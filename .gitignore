@@ -1,0 +1,24 @@
+# Virtual environments
+.venv/
+
+# Python bytecode & tool caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+
+# Packaging & build outputs
+dist/
+build/
+*.egg-info/
+
+# Coverage reports
+.coverage
+.coverage.*
+htmlcov/
+
+# OS & temporary files
+.DS_Store
+Thumbs.db
+*.tmp
