@@ -515,9 +515,7 @@ class FundingLedgerSnapshot:
         if isinstance(raw_settled, Mapping):
             settled_pairs = sorted((str(sym), int(ts)) for sym, ts in raw_settled.items())
         derived_phase = (
-            FundingLedgerPhase.AWAITING_DELAYED_SETTLEMENT
-            if snaps
-            else FundingLedgerPhase.IDLE
+            FundingLedgerPhase.AWAITING_DELAYED_SETTLEMENT if snaps else FundingLedgerPhase.IDLE
         )
         raw_phase = data.get("phase")
         valid_phases = (
@@ -580,11 +578,7 @@ def _prune_settled_snapshots(
 
 
 def _phase_for(snapshots: tuple[PendingPositionSnapshot, ...]) -> FundingLedgerPhase:
-    return (
-        FundingLedgerPhase.AWAITING_DELAYED_SETTLEMENT
-        if snapshots
-        else FundingLedgerPhase.IDLE
-    )
+    return FundingLedgerPhase.AWAITING_DELAYED_SETTLEMENT if snapshots else FundingLedgerPhase.IDLE
 
 
 def _handle_rebalance_cutoff(

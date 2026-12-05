@@ -1343,9 +1343,7 @@ def _run_node(
             last_aux={k: dict(v) for k, v in bridge.last_aux.items()},
             state_path=state_path,
             events_path=events_path,
-            funding_pnl=(
-                funding_ledger.cumulative_funding if funding_ledger is not None else 0.0
-            ),
+            funding_pnl=(funding_ledger.cumulative_funding if funding_ledger is not None else 0.0),
             funding_settlements=(
                 funding_ledger.settlement_seq if funding_ledger is not None else 0
             ),

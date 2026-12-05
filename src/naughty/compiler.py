@@ -1915,9 +1915,7 @@ def _build_slot_executor(
             multi_buffers[sid] = mbuf
             if ddof == 0:
                 bb_ma = (
-                    MovingAverageType.Exponential
-                    if ma_kind == "ema"
-                    else MovingAverageType.Simple
+                    MovingAverageType.Exponential if ma_kind == "ema" else MovingAverageType.Simple
                 )
                 return _MultiOutputRootExec(
                     slot_id=sid,
@@ -3282,9 +3280,7 @@ class NaughtyStrategy(NautilusStrategy):
             strategy_spec.weights_spec.model if strategy_spec.weights_spec is not None else None
         )
         self._model_history_window: int = (
-            model_history_window(self._portfolio_model)
-            if self._portfolio_model is not None
-            else 0
+            model_history_window(self._portfolio_model) if self._portfolio_model is not None else 0
         )
 
         self._inst_map: dict[str, InstrumentId] = dict(plan.instrument_map)
@@ -3552,8 +3548,7 @@ class NaughtyStrategy(NautilusStrategy):
             ts_arr = series_tf.ts_event
             neg_tf_ns = -sub.tf_ns
             events.extend(
-                (int(ts_arr[row_i]), neg_tf_ns, list_idx, row_i)
-                for row_i in range(len(series_tf))
+                (int(ts_arr[row_i]), neg_tf_ns, list_idx, row_i) for row_i in range(len(series_tf))
             )
 
         if not events:
@@ -3649,10 +3644,7 @@ class NaughtyStrategy(NautilusStrategy):
             if bt is not None:
                 self._pre_hydrated_bar_types.add(bt)
 
-        if (
-            sym_idx < tape.num_tradable
-            and max_ts_overall > self._barrier.ctx.last_flushed_ts_event
-        ):
+        if sym_idx < tape.num_tradable and max_ts_overall > self._barrier.ctx.last_flushed_ts_event:
             self._barrier.ctx.last_flushed_ts_event = max_ts_overall
             if self._barrier.ctx.phase is BarrierPhase.IDLE:
                 self._barrier.ctx.phase = BarrierPhase.FLUSHED
@@ -4732,9 +4724,7 @@ class NaughtyStrategy(NautilusStrategy):
 
         # Leg 1 partial scale-out
         t1_rule = (
-            so.target
-            if so.target is not None
-            else (so.long_target if is_long else so.short_target)
+            so.target if so.target is not None else (so.long_target if is_long else so.short_target)
         )
         t1_slot = (
             self._plan.scale_out_target_slot
@@ -4797,9 +4787,7 @@ class NaughtyStrategy(NautilusStrategy):
 
             if be_triggered:
                 be_px = (
-                    ctx.avg_entry_px + so.be_offset
-                    if is_long
-                    else ctx.avg_entry_px - so.be_offset
+                    ctx.avg_entry_px + so.be_offset if is_long else ctx.avg_entry_px - so.be_offset
                 )
                 if math.isfinite(be_px) and be_px > 0.0:
                     cur_rem = abs(float(self.portfolio.net_position(iid)))
@@ -4807,9 +4795,8 @@ class NaughtyStrategy(NautilusStrategy):
                         cur_rem = min(cur_rem, ctx.protected_qty)
                     if cur_rem > 1e-12:
                         _, cur_rem_obj = _quantize_qty_down(inst, cur_rem)
-                        if (
-                            ctx.sl_order_id is not None
-                            and self.cache.is_order_open(ctx.sl_order_id)
+                        if ctx.sl_order_id is not None and self.cache.is_order_open(
+                            ctx.sl_order_id
                         ):
                             self.modify_order(
                                 ctx.sl_order_id,
@@ -5720,9 +5707,7 @@ class NaughtyStrategy(NautilusStrategy):
             case DriftMode.BASKET_L1:
                 l1_d = sum(float(deltas[i]) for i in range(num_legs) if not bool(skip_leg[i]))
                 l1_tgt = sum(
-                    abs(float(eff_weights[i]))
-                    for i in range(num_legs)
-                    if not bool(skip_leg[i])
+                    abs(float(eff_weights[i])) for i in range(num_legs) if not bool(skip_leg[i])
                 )
                 l1_thresh = max(w_spec.drift, w_spec.rel_drift * l1_tgt)
                 if l1_d >= l1_thresh and l1_d > 1e-12:

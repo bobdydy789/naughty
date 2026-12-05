@@ -756,4 +756,3 @@ def test_basket_drift_modes_rel_drift_and_always_close_zero() -> None:
         assert strat.naughty_diagnostics()["rebalances"] == 2
         assert abs(float(eng.portfolio.net_position(btc.id))) <= 1e-12
         assert abs(float(eng.portfolio.net_position(eth.id))) <= 1e-12
-

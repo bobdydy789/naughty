@@ -395,9 +395,7 @@ class Hyperliquid(BaseAdapter):
             symbols
             if symbols is not None
             else (
-                getattr(plan, "traded_symbols", ())
-                or getattr(plan, "tradable_symbols", ())
-                or ()
+                getattr(plan, "traded_symbols", ()) or getattr(plan, "tradable_symbols", ()) or ()
             )
         )
         matched = [s for s in traded if self.can_provide_symbol(s)]

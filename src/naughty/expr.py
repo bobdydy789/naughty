@@ -937,9 +937,7 @@ class SessionClockExpr(Expr[bool]):
             object.__setattr__(self, "sunday_start", canon_sun)
 
         if not isinstance(self.skip_half_hour, bool):
-            raise InvalidExprError(
-                f"skip_half_hour must be a bool, got {self.skip_half_hour!r}."
-            )
+            raise InvalidExprError(f"skip_half_hour must be a bool, got {self.skip_half_hour!r}.")
 
         if self.weekdays is not None:
             norm_days: list[int] = []

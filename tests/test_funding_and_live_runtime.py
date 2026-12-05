@@ -1074,9 +1074,7 @@ def test_build_live_instrument_map_respects_universe_and_model_exclude_symbols(
     hl_std = Hyperliquid(hip3=False)
     seen_exclude: list[frozenset[str]] = []
 
-    def _fake_fetch_perp_universe(
-        *, exclude: Any = (), timeout: float = 6.0
-    ) -> list[str]:
+    def _fake_fetch_perp_universe(*, exclude: Any = (), timeout: float = 6.0) -> list[str]:
         del timeout
         ex = frozenset(str(s) for s in exclude)
         seen_exclude.append(ex)
@@ -1109,5 +1107,3 @@ def test_build_live_instrument_map_respects_universe_and_model_exclude_symbols(
         strat, hl_std, None, None, raw_adapters=(fake_adapter,)
     )
     assert traded_ad == ("BTC", "ETH")
-
-

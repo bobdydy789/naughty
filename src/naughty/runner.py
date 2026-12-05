@@ -615,9 +615,7 @@ def _align_reference_series_asof(
             aux={k: np.empty(0, dtype=np.float64) for k in src.aux},
         )
     chosen = idx[valid]
-    aligned_aux = {
-        k: np.ascontiguousarray(v[chosen], dtype=np.float64) for k, v in src.aux.items()
-    }
+    aligned_aux = {k: np.ascontiguousarray(v[chosen], dtype=np.float64) for k, v in src.aux.items()}
     return BarArraySeries(
         ts_event=np.ascontiguousarray(target_ts[valid], dtype=np.int64),
         open=np.ascontiguousarray(src.open[chosen], dtype=np.float64),
@@ -840,10 +838,9 @@ def series_to_nautilus_bars(
 
     p_prec = int(instrument.price_precision)
     s_prec = int(instrument.size_precision)
-    use_direct_ctor = (
-        Decimal(str(instrument.price_increment)) == (Decimal(10) ** (-p_prec))
-        and Decimal(str(instrument.size_increment)) == (Decimal(10) ** (-s_prec))
-    )
+    use_direct_ctor = Decimal(str(instrument.price_increment)) == (
+        Decimal(10) ** (-p_prec)
+    ) and Decimal(str(instrument.size_increment)) == (Decimal(10) ** (-s_prec))
     if use_direct_ctor:
         return [
             Bar(
@@ -1348,9 +1345,7 @@ def _prepare_dataset(
         if timeframe not in sym_tfs:
             if sym_tfs and base_ts_grid.size > 0:
                 finest_tf = min(sym_tfs.keys(), key=parse_timeframe_ns)
-                sym_tfs[timeframe] = _align_reference_series_asof(
-                    sym_tfs[finest_tf], base_ts_grid
-                )
+                sym_tfs[timeframe] = _align_reference_series_asof(sym_tfs[finest_tf], base_ts_grid)
             else:
                 raise CompilationError(
                     f"Missing base timeframe ({timeframe!r}) bars for symbol {alias!r}."
@@ -1363,9 +1358,7 @@ def _prepare_dataset(
                     k for k in sym_tfs if parse_timeframe_ns(k) <= parse_timeframe_ns(tf)
                 ]
                 src_tf = (
-                    max(finer_candidates, key=parse_timeframe_ns)
-                    if finer_candidates
-                    else timeframe
+                    max(finer_candidates, key=parse_timeframe_ns) if finer_candidates else timeframe
                 )
                 sym_tfs[tf] = resample_closed_bars(
                     sym_tfs[src_tf],
@@ -1460,9 +1453,8 @@ class BacktestResult:
 
         eq_m = eq.with_columns(pl.col("timestamp").dt.strftime("%Y-%m").alias("month"))
         months_ordered = eq_m.get_column("month").unique(maintain_order=True).to_list()
-        month_end_eq = (
-            eq_m.group_by("month", maintain_order=True)
-            .agg(pl.col("equity").last().alias("end_eq"))
+        month_end_eq = eq_m.group_by("month", maintain_order=True).agg(
+            pl.col("equity").last().alias("end_eq")
         )
         end_eq_map = dict(
             zip(
@@ -1908,9 +1900,7 @@ def _compute_metrics_and_frames(
         _nautilus_stats_returns=dict(nautilus_stats_returns) if nautilus_stats_returns else {},
         _nautilus_stats_general=dict(nautilus_stats_general) if nautilus_stats_general else {},
         _nautilus_returns_ts=(
-            nautilus_returns_ts
-            if nautilus_returns_ts is not None
-            else np.empty(0, dtype=np.int64)
+            nautilus_returns_ts if nautilus_returns_ts is not None else np.empty(0, dtype=np.int64)
         ),
         _nautilus_returns_vals=(
             nautilus_returns_vals

@@ -756,9 +756,7 @@ class ScaleOutSpec:
         be_off = float(_validate_finite_number(self.be_offset, "scale_out(be_offset=...)"))
         object.__setattr__(self, "be_offset", be_off)
 
-        has_dir_runner = (
-            self.long_runner_target is not None or self.short_runner_target is not None
-        )
+        has_dir_runner = self.long_runner_target is not None or self.short_runner_target is not None
         if self.runner_target is not None and has_dir_runner:
             raise InvalidExprError(
                 "scale_out() cannot combine runner_target= with long_runner_target= or "
@@ -866,9 +864,7 @@ class WeightsSpec:
 
     def __post_init__(self) -> None:
         active_sources = (
-            int(self.expr is not None)
-            + int(self.legs is not None)
-            + int(self.model is not None)
+            int(self.expr is not None) + int(self.legs is not None) + int(self.model is not None)
         )
         if active_sources != 1:
             raise InvalidExprError("WeightsSpec requires exactly one of expr, legs, or model.")
@@ -908,9 +904,7 @@ class WeightsSpec:
         object.__setattr__(self, "drift", float(drift_num))
         rel_drift_num = _validate_finite_number(self.rel_drift, "weights(rel_drift=...)")
         if rel_drift_num < 0.0:
-            raise InvalidExprError(
-                f"weights(rel_drift=...) must be >= 0.0, got {rel_drift_num}."
-            )
+            raise InvalidExprError(f"weights(rel_drift=...) must be >= 0.0, got {rel_drift_num}.")
         object.__setattr__(self, "rel_drift", float(rel_drift_num))
         if not isinstance(self.always_close_zero, bool):
             raise InvalidExprError(
@@ -1386,9 +1380,7 @@ class Strategy:
     def resolution(self, mode: ResolutionModeLiteral) -> Strategy:
         """Explicitly set execution/data resolution (``'auto'``, ``'bar'``, or ``'tick'``)."""
         if mode not in ("auto", "bar", "tick"):
-            raise InvalidExprError(
-                f"resolution() must be 'auto', 'bar', or 'tick', got {mode!r}."
-            )
+            raise InvalidExprError(f"resolution() must be 'auto', 'bar', or 'tick', got {mode!r}.")
         return replace(self, resolution_mode=mode)
 
     def universe(
@@ -1771,9 +1763,7 @@ class Strategy:
             long_target_rule = None
             short_target_rule = None
 
-        if be_trigger is not None and (
-            long_be_trigger is not None or short_be_trigger is not None
-        ):
+        if be_trigger is not None and (long_be_trigger is not None or short_be_trigger is not None):
             raise InvalidExprError(
                 "scale_out() cannot combine be_trigger= with long_be_trigger= or short_be_trigger=."
             )
