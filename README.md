@@ -1,13 +1,16 @@
 # naughty
 
-**Declarative, strictly causal, statically typed Python 3.15 DSL that compiles directly into native [NautilusTrader](https://github.com/nautechsystems/nautilus_trader) (`v2.0.0rc10` Rust/PyO3) `Strategy` instances.**
+**Declarative, strictly causal, statically typed Python 3.15 DSL that compiles directly into native [NautilusTrader](https://github.com/nautechsystems/nautilus_trader) (`v2.0.0rc10` Rust/PyO3) `Strategy` instances—with pluggable Hyperliquid (HIP-3 + Perps), 0xArchive, and TradFi adapters.**
 
-`naughty` (`import naughty as nt`) lets you express single-asset setups, multi-timeframe filters, cross-sectional factor portfolios, and multi-leg stat-arb spreads as immutable typed ASTs—run 10-line backtests and parallel sweeps on `BacktestEngine`, then deploy the **exact same compiled `Strategy` object** to a live `LiveNode` with zero rewrite or research-to-live drift.
+`naughty` (`import naughty as nt`) unifies OHLCV, microstructure/derivative streams (`oi`, `premium`, `funding`, `buy_vol`, `sell_vol`, `spread`, `l1_depth_usd`), cross-venue reference feeds (`TradFi -> Hyperliquid`), DST-aware session clocks, bar/tick resolutions, Nautilus Rust tearsheets, and live paper/sandbox execution through **one declarative `nt.Strategy` AST**.
 
-- **One Strategy, Research to Live:** Compiles to `nautilus_trader.trading.Strategy` + serializable `NaughtyStrategyConfig` (`on_save` / `on_load` state persistence, live bar hydration, `reduce_only` safety).
-- **Zero-Lookahead 5D Grammar:** Orthogonal syntax for per-symbol time windows, stateful latches (`nt.hold`), closed higher-timeframe bars (`.tf("4h")`), reference assets (`.on("BTCUSDT")` / `close["BTCUSDT"]`), and universe-masked cross-sections (`.cs.*`).
-- **Two Explicit Execution Modes:** **Mode A** discrete trade lifecycles (`.long` / `.short` + `.size`, limit/stop entries, dynamic ATR/pct brackets) and **Mode B** continuous target weights (`.weights`, two-phase reduce-then-increase margin-safe rebalancer).
-- **Flat-Tape Runtime & Static Safety:** Toposorted expressions lower to a pre-allocated NumPy `float64` / `bool_` flat-slot execution tape with `NaN`-gated Rust/Cython indicators and 100% clean `ty` + `ruff` checking.
+- **One Unified AST, Research to Live:** The exact same `nt.Strategy` runs fast backtests (`nt.run`), parallel sweeps (`nt.sweep`), interactive Plotly tearsheets (`res.tearsheet`), paper trading on live exchange feeds (`nt.paper`), and live execution (`nt.live`).
+- **Pluggable, Capability-Driven Adapters (`.use(...)`):**
+  - `nt.Hyperliquid(hip3=True, ...)` wraps Nautilus v2's native Rust `HyperliquidDataClient`, `HyperliquidExecutionClient`, and `SandboxExecutionClient` (including negative maker rebates and HIP-3 `xyz:XYZ100`).
+  - `nt.OxArchive(...)` inspects `strat.inspect()` to load/fetch ONLY the auxiliary streams (`oi`, `premium`, `buy_vol`, `l1_depth_usd`, `liq_*`) and resolution (`bar` vs `tick`) your strategy actually requires—with strict `snap_ts_ms <= bar_close_ms` causality and `crossed=True` `(trade_id, order_id)` dedup.
+  - `nt.ParquetTradFi(...)` / `nt.YahooTradFi(...)` / `nt.TradFi(...)` stream data-only (`tradeable=False`) reference series (`^VIX`, `^VXN`, `NQ=F`, `QQQ`) causally into `CompiledTape` so TradFi signals can trade Hyperliquid without ever routing orders to TradFi symbols.
+- **Native Nautilus Rust Indicators & Tearsheets:** Wraps Nautilus v2's compiled Rust `nautilus_trader.indicators` (`sma`, `ema`, `rma`, `wma`, `dema`, `hma`, `kama`, `bbands`, `atr`, `keltner`, `donchian`) and `nautilus_trader.analysis` (`PortfolioAnalyzer` + interactive Plotly `create_tearsheet`).
+- **Zero Implicit State Machines:** Immutable frozen AST nodes, explicit algebraic FSMs, atomic JSON state persistence, and 100% clean `ruff` + `ty` static checking.
 
 ---
 
@@ -15,22 +18,16 @@
 
 Requires **Python `>= 3.15`** and **[`uv`](https://docs.astral.sh/uv/)**.
 
-> [!NOTE]
-> `naughty` targets `nautilus-trader >= 2.0.0rc10`, so `pyproject.toml` sets `[tool.uv] prerelease = "allow"` (or pass `--prerelease=allow` on the `uv` CLI).
-
 ```bash
-git clone https://github.com/voladelta/naughty.git
-cd naughty
-uv sync
+uv sync --all-extras
 ```
 
-To add `naughty` to an existing Python `>= 3.15` project managed by `uv`:
+To add `naughty` to a Python `>= 3.15` project managed by `uv`:
 
 ```toml
-# pyproject.toml
 [project]
 requires-python = ">=3.15"
-dependencies = ["naughty @ git+https://github.com/voladelta/naughty.git"]
+dependencies = ["naughty"]
 
 [tool.uv]
 prerelease = "allow"
@@ -38,239 +35,111 @@ prerelease = "allow"
 
 ---
 
-## Quickstart & Strategy Examples
+## Quickstart Examples
 
-### 1. 10-Line Quickstart (Mode A Momentum)
+### 1. Microstructure + Derivatives + TradFi Guard on Hyperliquid HIP-3
 
 ```python
 import naughty as nt
-from naughty.ta import sma
+from naughty.streams import ask_sz, bid_sz, buy_vol, l1_depth_usd, oi, premium, sell_vol
+from naughty.ta import bbands, close, high, low
 
-fast, slow = sma(20), sma(50)
-strat = (
-    nt.Strategy("sma_momentum")
-    .long(enter=fast.crosses_above(slow), exit=fast.crosses_below(slow))
-    .size(pct_equity=0.25)
-    .stop_loss(pct=0.03)
-    .take_profit(pct=0.08)
+bb = bbands(close, 20, 3.0, ddof=0)
+mean, upper, lower = bb.middle, bb.upper, bb.lower
+sd = (upper - mean) / 3.0
+
+poke_up = nt.all_of(high.lag(1) > upper.lag(1), high.lag(2) <= upper.lag(2), high <= upper)
+poke_dn = nt.all_of(low.lag(1) < lower.lag(1), low.lag(2) >= lower.lag(2), low >= lower)
+
+doi_6m_ok = (oi - oi.lag(2)) / oi.lag(2).clip(lower=1e-9) >= 0.0
+l1_ok = l1_depth_usd.median(20) >= 100_000.0
+vix_ok = (close["^VIX"] / close["^VXN"]) <= 0.78
+sess_ok = nt.in_session(
+    tz="America/New_York",
+    start="17:00",
+    end="09:24",
+    exclude=["02:00-05:00"],
+    sunday_start="18:00",
+    skip_half_hour=True,
 )
-result = nt.run(strat, data=bars, timeframe="1h", venue="BINANCE_PERP")
-print(result.summary())
+
+strat = (
+    nt.Strategy("xyz100_fade")
+    .use(
+        nt.Hyperliquid(hip3=True, fee_preset="retail_tt"),
+        nt.OxArchive(legacy_nq_dir="/home/this_pc/nq-absorption-fade/data"),
+        nt.ParquetTradFi("/home/this_pc/nq-absorption-fade/data/tradfi_2026"),
+    )
+    .short(enter=nt.all_of(poke_up, doi_6m_ok, premium > 0.0, l1_ok, vix_ok, sess_ok), exit=close <= mean - 0.25 * sd)
+    .long(enter=nt.all_of(poke_dn, doi_6m_ok, premium < 0.0, l1_ok, vix_ok, sess_ok), exit=close >= mean + 0.25 * sd)
+    .size(qty=20.0)
+    .stop_loss(offset=60.0)
+    .max_hold("30b")
+    .session_flatten("09:30", tz="America/New_York")
+)
+
+plan = strat.inspect(timeframe="3m")
+res = nt.run(strat, timeframe="3m", symbol="xyz:XYZ100")
+print(res.summary())
+res.tearsheet("xyz100_tearsheet.html")
 ```
 
-`nt.run(...)` accepts a Polars/Pandas `DataFrame`, `dict[symbol, DataFrame]`, Parquet file path, or Nautilus `ParquetDataCatalog`. Venue presets include `"BINANCE_PERP"`, `"BINANCE_SPOT"`, `"BYBIT_PERP"`, `"EQUITY"`, `"NASDAQ"`, and `"NYSE"`, with fee overrides via `nt.Fees(maker=nt.bps(2), taker=nt.bps(4))`.
-
-### 2. Parameterized Multi-Timeframe Strategy & Parallel Sweep
-
-`@nt.strategy` uses standard `typing.Annotated` sweep metadata so static type checkers (`ty`, `pyright`, `mypy`) validate parameters as concrete scalars while `nt.sweep(...)` expands and filters the grid in the parent process before worker dispatch:
+### 2. Cross-Venue `TradFi -> Hyperliquid` + Parameter Sweep
 
 ```python
 from typing import Annotated
-
 import naughty as nt
-from naughty.ta import atr, close, ema, rsi, sma
-
+from naughty.streams import oi
+from naughty.ta import close, ema
 
 @nt.strategy
-def momentum_pullback(
-    fast_n: Annotated[int, nt.Range(10, 40, 5)] = 20,
-    slow_n: Annotated[int, nt.Range(40, 120, 10)] = 50,
+def tradfi_lead_hl(
+    ema_n: Annotated[int, nt.Range(5, 15, 5)] = 10,
+    vix_max: Annotated[float, nt.Choice(0.78, 0.85)] = 0.85,
 ) -> nt.Strategy:
-    fast, slow = sma(fast_n), sma(slow_n)
-    trend_4h = (close > ema(200)).tf("4h")  # steps strictly on closed 4h bars
-
+    signal = nt.all_of(
+        close["NQ=F"] > ema(close["NQ=F"], ema_n),
+        (close["^VIX"] / close["^VXN"]) <= vix_max,
+        oi > oi.lag(1),
+    )
     return (
-        nt.Strategy("momentum_pullback")
-        .long(
-            enter=nt.all_of(trend_4h, fast > slow, rsi(14) < 65),
-            exit=fast.crosses_below(slow),
-            order=nt.Order.limit(at=close - 0.5 * atr(14), post_only=True, expire="3b"),
-            reenter="on_reset",
-            on_opposite="ignore",
+        nt.Strategy("tradfi_lead_hl")
+        .use(
+            nt.Hyperliquid(hip3=True, fee_preset="retail_tt"),
+            nt.OxArchive(legacy_nq_dir="/home/this_pc/nq-absorption-fade/data"),
+            nt.ParquetTradFi("/home/this_pc/nq-absorption-fade/data/tradfi_2026"),
         )
-        .size(risk_pct=0.01, max_gross=2.0)  # risks 1% of equity using stop distance
-        .stop_loss(offset=atr(14) * 2.0, sl_anchor="fill_price")
-        .take_profit(offset=atr(14) * 5.0)
-        .max_hold("48b")
-        .watch(fast=fast, slow=slow)
+        .long(enter=signal, exit=close["NQ=F"] < ema(close["NQ=F"], ema_n))
+        .size(qty=5.0)
+        .stop_loss(pct=0.01)
     )
 
-
-# Single run with structured diagnostics & aligned watched telemetry frame
-res = nt.run(momentum_pullback(20, 50), data=bars, timeframe="1h", capital=100_000)
-diag = res.diagnose()  # dict: sharpe, calmar, max_drawdown, fee_drag_pct, stop_hit_rate, ...
-watched = res.watched()  # Polars DataFrame aligned on (ts_event, symbol)
-
-# Parallel parameter sweep filtered in parent before worker execution
-grid = nt.sweep(
-    momentum_pullback,
-    data=bars,
-    timeframe="1h",
-    where=lambda p: p.fast_n < p.slow_n,
-)
-best = grid.best(metric="sharpe")
-leaderboard = grid.to_polars()
+grid = nt.sweep(tradfi_lead_hl, timeframe="3m", symbol="xyz:XYZ100", start="2026-06-01", end="2026-06-15")
+print(grid.to_polars())
 ```
 
-### 3. Multi-Asset Cross-Sectional Factor Portfolio (Mode B)
-
-Cross-sectional `.cs.*` transforms automatically mask out `NaN` warmups and instruments excluded by `.universe(where=...)` (assigning excluded symbols target weight `0.0`). At each rebalance, Mode B executes **Phase 1 exposure-reducing orders first** (`reduce_only=True`) before sizing **Phase 2 exposure-increasing orders** against realized free margin:
+### 3. Paper Trading Against Real Hyperliquid Mainnet (`nt.paper`)
 
 ```python
-import naughty as nt
-from naughty.ta import close, volume
-
-liquid = ((close * volume).sma(20) > 10_000_000).tf("1d")
-alpha = -(close.ret(5) / close.ret_vol(20))
-
-cs_reversion = (
-    nt.Strategy("cs_reversion")
-    .universe(where=liquid)
-    .weights(
-        alpha.cs.winsorize(0.05).cs.zscore().cs.demean().cs.scale(gross=1.0, max_abs=0.08),
-        every="4h",
-        drift=0.02,
-    )
-    .stop_loss(pct=0.06, ref="rebalance_px", cooldown="next_rebalance")
+live_res = nt.paper(
+    strat,
+    timeframe="1m",
+    symbol="xyz:XYZ100",
+    state_dir="/tmp/hl_paper_state",
+    max_seconds=8,
 )
-
-res = nt.run(cs_reversion, data=universe_bars, timeframe="1h", venue="BINANCE_PERP")
+print(live_res.summary())
 ```
 
-### 4. Multi-Leg Dynamic-Beta Stat-Arb Spread
-
-Pair and basket strategies combine leaf symbol bindings (`close["ETHUSDT"]`), rolling OLS hedge ratios (`rolling_beta`), stateful SR-latches (`nt.hold`), exhaustive piecewise branching (`nt.when(...).otherwise(...)`), and atomic basket drift triggers (`drift_mode="basket_max"`):
-
-```python
-import naughty as nt
-from naughty.ta import close, rolling_beta
-
-eth_ret, btc_ret = close["ETHUSDT"].ret(1), close["BTCUSDT"].ret(1)
-beta = rolling_beta(eth_ret, btc_ret, 60)
-z = (close["ETHUSDT"].log() - beta * close["BTCUSDT"].log()).zscore(60)
-
-long_spread = nt.hold(enter=z < -2.0, exit=z > -0.2, on_conflict="exit")
-short_spread = nt.hold(enter=z > 2.0, exit=z < 0.2, on_conflict="exit")
-side = nt.when(long_spread, 1.0).when(short_spread, -1.0).otherwise(0.0)
-
-pair_arb = (
-    nt.Strategy("eth_btc_statarb")
-    .weights(
-        {"ETHUSDT": 0.5 * side, "BTCUSDT": -0.5 * beta * side},
-        drift=0.03,
-        drift_mode="basket_max",  # rebalance all legs atomically when max leg drift >= 3%
-    )
-    .watch(beta=beta, z=z, side=side)
-)
-```
-
-### 5. Custom `@nt.indicator` Escape Hatch & Live `LiveNode` Deployment
-
-`@nt.indicator` wraps any pure NumPy rolling function into a `NaN`-gated DSL node, decoupling the slice `window` from `warmup` (`int`, parameter name `str`, or `Callable`) and composing seamlessly with `.tf()`, `.on()`, and `.cs.*`. Calling `.compile(...)` emits a native `nautilus_trader.trading.Strategy` ready for a Nautilus v2 `LiveNode`:
-
-```python
-import numpy as np
-from nautilus_trader.live import LiveNode
-
-import naughty as nt
-from naughty.ta import atr, close, high, low
-
-
-@nt.indicator(window="period", warmup=lambda period: period * 2)
-def hl_efficiency(h: np.ndarray, l_: np.ndarray, c: np.ndarray, period: int = 20) -> float:
-    span = float(np.max(h) - np.min(l_))
-    return 0.0 if span == 0.0 else float(abs(c[-1] - c[0]) / span)
-
-
-regime_strat = (
-    nt.Strategy("live_efficiency_breakout")
-    .long(
-        enter=nt.all_of(
-            hl_efficiency(high, low, close, period=20).tf("4h") > 0.55,
-            close > high.max(20).lag(1),
-        ),
-        exit=close < low.min(10).lag(1),
-    )
-    .size(risk_pct=0.01)
-    .stop_loss(offset=atr(14) * 2.0)
-)
-
-# Static pre-flight validation without loading market data (CSE slots, warmup by TF, OMS rules)
-plan = regime_strat.inspect(
-    timeframe="1h",
-    instruments={"BTCUSDT": "BTCUSDT-PERP.BINANCE"},
-)
-
-# Compile directly into a native NautilusTrader Strategy instance
-live_strategy = regime_strat.compile(
-    instruments={"BTCUSDT": "BTCUSDT-PERP.BINANCE"},
-    timeframe="1h",
-    missing_bar="ffill",
-    sync_grace_ms=250,
-)
-
-# Attach to your configured Nautilus v2 LiveNode
-node = LiveNode.build("live", config=node_config)
-node.add_strategy(live_strategy)
-```
+`nt.paper(...)` connects NautilusTrader v2's native Rust `HyperliquidDataClient` to live Hyperliquid mainnet quotes, trades, mark/index prices, funding, and bars, routes orders into Nautilus's `SandboxExecutionClient`, refreshes HIP-3 `oi`/`premium` via `metaAndAssetCtxs`, and persists atomic `state.json` + structured `events.jsonl` in `state_dir`.
 
 ---
 
-## Core Invariants & Architecture
+## Documentation & Verification
 
-```mermaid
-flowchart LR
-    A["StrategyTemplate / Strategy & Typed Expr AST"] --> B["Static Validator & Scoped CSE (.inspect)"]
-    B --> C["Flat-Slot Execution Tape + NaN Gates"]
-    C --> D["Synchronized ts_event Barrier (BarrierFSM)"]
-    D --> E["Explicit Enum Intent FSM (Mode A / Mode B)"]
-    E --> F["Nautilus OrderFactory & Async OMS"]
-```
-
-1. **Polars-Style Immutability & Scoped CSE:** Every `Expr[T]` node and `Strategy` builder method returns a new frozen `@dataclass(frozen=True, slots=True)` object (no post-build mutation). Identical subtrees are deduplicated via Common Subexpression Elimination keyed by `(node_hash, symbol_scope, tf_scope)`, keeping per-symbol universe state, `.on("SYM")` singletons, and `.cs.*` cross-sectional barriers strictly isolated.
-2. **One Decimal Ratio Scale (`0.0` to `1.0`):** Every percentage, portfolio weight, return, drift threshold, quantile, and fee uses standard decimals (`0.03` = 3%, `0.25` = 25%, `nt.bps(4)` = `0.0004`). Mixing `0..100` and `0..1` is banned across the entire API.
-3. **Explicit Price Disambiguation (`pct=` vs `offset=` vs `at=`):** Stops, targets, trailing stops, and limit/stop orders require an explicit keyword—`pct=0.03` (fraction of reference price), `offset=atr(14) * 2.0` (quote distance), or `at=low.min(10)` (exact price level).
-4. **Strict `Expr[float]` vs `Expr[bool]` Typing:** `Expr.__bool__` unconditionally raises `TypeError` at AST build time, immediately catching accidental Python `and`, `or`, `not`, or `if expr:`. Arithmetic on booleans raises `InvalidExprError`; combine conditions with `nt.all_of(...)`, `nt.any_of(...)`, `nt.not_(...)` and convert explicitly via `.as_float()` or `nt.when(...).otherwise(...)`.
-5. **Causal 5D Grammar & Synchronized `ts_event` Barrier:** `.lag(n)` requires `n >= 1`; `.tf("4h")` evaluates strictly on closed higher-timeframe bars (rejecting nested or sub-base `.tf()`); `BarrierFSM` coalesces coincident multi-asset/multi-TF bar arrivals at `ts_event` before evaluating intents once—guaranteeing subscription-order invariance and zero backward lookahead.
-6. **Explicit `Enum` + `match/case` FSMs over a Flat-Slot Tape:** Runtime execution evaluates a toposorted flat-slot tape over contiguous NumPy `float64`/`bool_` buffers (zero per-bar AST recursion or dict lookups) and drives Nautilus OMS orders via explicit `enum.Enum` + `match/case` state machines (`BarrierFSM`, Mode A `LifecycleFSM`, Mode B `RebalancerFSM`).
-
-### Module Layout (`src/naughty/`)
-
-| Module | Responsibility |
-| :--- | :--- |
-| `expr.py` | Frozen `Expr[float]` / `Expr[bool]` AST, `TypeError` `__bool__`, `all_of`, `any_of`, `not_`, `when`, `hold`, `bps`, `.as_float()`, `.lag()`, `.tf()`, `.on()`, scoped CSE |
-| `ta.py` | Bar fields (`open_`, `high`, `low`, `close`, `volume` + `field["SYM"]`), `NaN`-gated Nautilus indicators (`sma`, `ema`, `rsi`, `atr`, `adx`, `bbands`, `macd`, `stoch`), rolling stats (`ret`, `ret_vol`, `std`, `zscore`, `min`, `max`, `rolling_beta`), `@indicator` UDFs |
-| `cs.py` | `NaN`-safe, universe-masked cross-sectional operators (`Expr[float].cs`: `rank`, `zscore`, `demean`, `winsorize`, `top`, `bottom`, `scale`) |
-| `strategy.py` | Immutable `Strategy`, `@strategy` -> `StrategyTemplate`, `Range` / `Choice`, `Order`, sizing/bracket specs, `.watch()`, static `.inspect()` validator |
-| `compiler.py` | Compiles `Strategy` into `nautilus_trader.trading.Strategy` + `NaughtyStrategyConfig` (flat-slot tape, `BarrierFSM`, `LifecycleFSM`, `RebalancerFSM`, `on_save` / `on_load`) |
-| `runner.py` | `nt.run()`, parent-filtered `nt.sweep()`, Polars/Pandas/Parquet/Catalog adapters, venue presets & `Fees`, `BacktestResult` (`.summary()`, `.diagnose()`, `.watched()`) |
-
----
-
-## Using with Coding Agents (`SKILL.md`)
-
-`naughty` ships a bundled AI Agent Skill at `.agents/skills/naughty/SKILL.md` (with full compiler and OMS semantics in `.agents/skills/naughty/references/spec.md`) designed to give coding and quant agents the exact workflow, static `.inspect()` guardrails, ratio/price invariants, and API signatures needed to author and iterate on strategies without hallucinated syntax.
-
-- **Inside this workspace:** Antigravity and compatible coding agents that scan `.agents/skills/` discover the `naughty` skill automatically when this repository is open.
-- **Global installation (for external strategy repos):** Copy or symlink `.agents/skills/naughty` into your agent's global skills directory:
+- Agent Skill Runbook: [`.agents/skills/naughty/SKILL.md`](./.agents/skills/naughty/SKILL.md)
+- Full Technical Specification: [`.agents/skills/naughty/references/spec.md`](./.agents/skills/naughty/references/spec.md)
 
 ```bash
-# Antigravity global skills directory
-ln -s "$(pwd)/.agents/skills/naughty" ~/.gemini/antigravity/skills/naughty
-
-# Generic .agents global skills directory
-ln -s "$(pwd)/.agents/skills/naughty" ~/.agents/skills/naughty
-```
-
----
-
-## Development & Verification
-
-Run the test suite, linter, formatter check, and static type checker via `uv`:
-
-```bash
-uv run pytest
-uv run ruff check .
-uv run ruff format --check .
-uv run ty check
+uv run ruff check . && uv run ty check && uv run pytest -v
 ```

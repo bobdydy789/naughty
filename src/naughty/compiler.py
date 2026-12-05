@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, time, timedelta
 from decimal import ROUND_DOWN, Decimal
 from enum import Enum
 from typing import Any, Final, Protocol, Self
@@ -14,15 +15,22 @@ import numpy as np
 from nautilus_trader.common import Clock, TimeEvent
 from nautilus_trader.core import UUID4
 from nautilus_trader.indicators import (
+    AdaptiveMovingAverage,
     AverageTrueRange,
     BollingerBands,
+    DonchianChannel,
+    DoubleExponentialMovingAverage,
     ExponentialMovingAverage,
+    HullMovingAverage,
+    KeltnerChannel,
     MovingAverageConvergenceDivergence,
     MovingAverageType,
     RelativeStrengthIndex,
     SimpleMovingAverage,
     Stochastics,
     StochasticsDMethod,
+    WeightedMovingAverage,
+    WilderMovingAverage,
 )
 from nautilus_trader.model import (
     AggregationSource,
@@ -74,12 +82,16 @@ from naughty.expr import (
     InvalidExprError,
     LagExpr,
     LiteralExpr,
+    SessionClockExpr,
+    StreamField,
     TimeframeExpr,
     UnaryExpr,
     UnaryOp,
     WhenExpr,
+    parse_clock_time_sec,
     parse_timeframe_ns,
     parse_timeframe_spec,
+    resolve_zoneinfo,
 )
 from naughty.strategy import (
     DriftMode,
@@ -93,6 +105,8 @@ from naughty.strategy import (
     PriceRule,
     PriceRuleKind,
     ReenterMode,
+    ScaleOutSpec,
+    SessionFlattenSpec,
     SideRule,
     SizeKind,
     SlotSpec,
@@ -104,27 +118,38 @@ from naughty.strategy import (
     StrategyMode,
     StrategyPlan,
 )
+from naughty.streams import AuxStreamUpdate
 from naughty.ta import (
     AdxExpr,
     AtrExpr,
     BBandsNode,
+    DemaExpr,
+    DonchianNode,
     EmaExpr,
+    EwmaExpr,
+    HmaExpr,
+    KamaExpr,
+    KeltnerNode,
     MacdNode,
     MultiOutputRoot,
     OutputFieldExpr,
     RetExpr,
     RetVolExpr,
     RingBuffer,
+    RmaExpr,
     RollingBetaExpr,
     RollingStatExpr,
     RsiExpr,
     SmaExpr,
     StochNode,
     StreamingAdx,
+    StreamingBBands,
+    StreamingEwma,
     StreamingRollingBeta,
     StreamingRollingStats,
     StreamingUdf,
     UdfExpr,
+    WmaExpr,
     compute_bbands_width,
 )
 
@@ -150,6 +175,8 @@ _DIAGNOSTIC_KEYS: Final[tuple[str, ...]] = (
     "trail_hits",
     "max_hold_exits",
     "signal_exits",
+    "session_flattens",
+    "scale_outs",
     "rebalances",
     "dust_skips",
     "conflict_skips",
@@ -167,6 +194,46 @@ def _is_timeframe_boundary(ts_event: int, tf_ns: int) -> bool:
     if tf_ns % _WEEK_NS == 0:
         return (ts_event - _MONDAY_EPOCH_OFFSET_NS) % tf_ns == 0
     return ts_event % tf_ns == 0
+
+
+def _next_flatten_ts_ns(after_ts_ns: int, spec: SessionFlattenSpec) -> int:
+    """Compute the next DST-aware flatten bell UTC timestamp strictly after ``after_ts_ns``."""
+    zone = resolve_zoneinfo(spec.tz)
+    _, target_sec = parse_clock_time_sec(spec.time)
+    hh, rem = divmod(target_sec, 3600)
+    mm, ss = divmod(rem, 60)
+    target_t = time(hh, mm, ss)
+
+    dt_local = datetime.fromtimestamp(after_ts_ns / 1_000_000_000.0, tz=UTC).astimezone(zone)
+    cand_day = dt_local.date()
+    cand_local = datetime.combine(cand_day, target_t, tzinfo=zone)
+    cand_ns = int(cand_local.astimezone(UTC).timestamp() * 1_000_000_000)
+    if cand_ns <= after_ts_ns:
+        cand_local = datetime.combine(cand_day + timedelta(days=1), target_t, tzinfo=zone)
+        cand_ns = int(cand_local.astimezone(UTC).timestamp() * 1_000_000_000)
+    return cand_ns
+
+
+def _resolve_target_price_unrestricted(
+    rule_kind: PriceRuleKind,
+    val: float,
+    side: OrderSide,
+    anchor_px: float,
+) -> float:
+    """Resolve target price allowing dynamic AT prices that have crossed entry."""
+    if not math.isfinite(val) or not math.isfinite(anchor_px) or anchor_px <= 0.0:
+        return math.nan
+    match rule_kind:
+        case PriceRuleKind.AT:
+            return val if val > 0.0 else math.nan
+        case PriceRuleKind.OFFSET:
+            if val <= 0.0:
+                return math.nan
+            return anchor_px + val if side is OrderSide.BUY else anchor_px - val
+        case PriceRuleKind.PCT:
+            if val <= 0.0:
+                return math.nan
+            return anchor_px * (1.0 + val) if side is OrderSide.BUY else anchor_px * (1.0 - val)
 
 
 def _make_external_bar_type(instrument_id: InstrumentId, timeframe: str) -> BarType:
@@ -454,6 +521,29 @@ class _BarFieldSymExec:
     def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
         del bbuf
         fbuf[self.slot_id, :] = math.nan
+
+
+@dataclass(slots=True)
+class _SessionClockExec:
+    slot_id: int
+    expr: SessionClockExpr
+    tf_ns: int
+    ts_box: np.ndarray
+
+    def step(
+        self,
+        fbuf: np.ndarray,
+        bbuf: np.ndarray,
+        ohlcv_tf: np.ndarray,
+        step_active_tf: np.ndarray,
+    ) -> None:
+        del fbuf, ohlcv_tf, step_active_tf
+        ts_ns = int(self.ts_box[0])
+        bbuf[self.slot_id, :] = self.expr.evaluate_ts_ns(ts_ns, self.tf_ns) if ts_ns > 0 else False
+
+    def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
+        del fbuf
+        bbuf[self.slot_id, :] = False
 
 
 @dataclass(slots=True)
@@ -1094,6 +1184,8 @@ class _MultiKind(Enum):
     BBANDS = "bbands"
     MACD = "macd"
     STOCH = "stoch"
+    KELTNER = "keltner"
+    DONCHIAN = "donchian"
 
 
 @dataclass(slots=True)
@@ -1178,6 +1270,47 @@ class _MultiOutputRootExec:
                         continue
                     self._write_vals(idx, (float(ind.value_k), float(ind.value_d)), fbuf)
 
+                case _MultiKind.KELTNER:
+                    h = float(fbuf[self.child_slots[0], idx])
+                    lo = float(fbuf[self.child_slots[1], idx])
+                    c = float(fbuf[self.child_slots[2], idx])
+                    if not (math.isfinite(h) and math.isfinite(lo) and math.isfinite(c)):
+                        self._write_nan(idx, fbuf)
+                        continue
+                    ind.update_raw(h, lo, c)
+                    self.valid_counts[idx] += 1
+                    if (
+                        not bool(ind.initialized)
+                        or int(self.valid_counts[idx]) < self.min_valid_bars
+                    ):
+                        self._write_nan(idx, fbuf)
+                        continue
+                    self._write_vals(
+                        idx,
+                        (float(ind.middle), float(ind.upper), float(ind.lower)),
+                        fbuf,
+                    )
+
+                case _MultiKind.DONCHIAN:
+                    h = float(fbuf[self.child_slots[0], idx])
+                    lo = float(fbuf[self.child_slots[1], idx])
+                    if not (math.isfinite(h) and math.isfinite(lo)):
+                        self._write_nan(idx, fbuf)
+                        continue
+                    ind.update_raw(h, lo)
+                    self.valid_counts[idx] += 1
+                    if (
+                        not bool(ind.initialized)
+                        or int(self.valid_counts[idx]) < self.min_valid_bars
+                    ):
+                        self._write_nan(idx, fbuf)
+                        continue
+                    self._write_vals(
+                        idx,
+                        (float(ind.middle), float(ind.upper), float(ind.lower)),
+                        fbuf,
+                    )
+
     def _write_nan(self, idx: int, fbuf: np.ndarray) -> None:
         if self.is_vec:
             self.multi_buf[:, idx] = math.nan
@@ -1223,6 +1356,84 @@ class _OutputFieldProjExec:
 
     def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
         del bbuf
+        fbuf[self.slot_id, :] = math.nan
+
+
+@dataclass(slots=True)
+class _StreamingBBandsExec:
+    slot_id: int
+    src_slot_id: int
+    is_vec: bool
+    sym_idx: int | None
+    ref_indices: tuple[int, ...]
+    evaluators: tuple[StreamingBBands, ...]
+    multi_buf: np.ndarray
+
+    def step(
+        self,
+        fbuf: np.ndarray,
+        bbuf: np.ndarray,
+        ohlcv_tf: np.ndarray,
+        step_active_tf: np.ndarray,
+    ) -> None:
+        del bbuf, ohlcv_tf
+        for idx, ev in enumerate(self.evaluators):
+            if not _lane_active(step_active_tf, idx, self.sym_idx, self.ref_indices, self.is_vec):
+                u, m, lo, w = math.nan, math.nan, math.nan, math.nan
+            else:
+                u, m, lo, w = ev.update(float(fbuf[self.src_slot_id, idx]))
+            if self.is_vec:
+                self.multi_buf[0, idx] = u
+                self.multi_buf[1, idx] = m
+                self.multi_buf[2, idx] = lo
+                self.multi_buf[3, idx] = w
+                fbuf[self.slot_id, idx] = u
+            else:
+                self.multi_buf[0, :] = u
+                self.multi_buf[1, :] = m
+                self.multi_buf[2, :] = lo
+                self.multi_buf[3, :] = w
+                fbuf[self.slot_id, :] = u
+
+    def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
+        del bbuf
+        for ev in self.evaluators:
+            ev.reset()
+        self.multi_buf.fill(math.nan)
+        fbuf[self.slot_id, :] = math.nan
+
+
+@dataclass(slots=True)
+class _EwmaExec:
+    slot_id: int
+    src_slot_id: int
+    is_vec: bool
+    sym_idx: int | None
+    ref_indices: tuple[int, ...]
+    evaluators: tuple[StreamingEwma, ...]
+
+    def step(
+        self,
+        fbuf: np.ndarray,
+        bbuf: np.ndarray,
+        ohlcv_tf: np.ndarray,
+        step_active_tf: np.ndarray,
+    ) -> None:
+        del bbuf, ohlcv_tf
+        for idx, ev in enumerate(self.evaluators):
+            if not _lane_active(step_active_tf, idx, self.sym_idx, self.ref_indices, self.is_vec):
+                out = math.nan
+            else:
+                out = ev.update(float(fbuf[self.src_slot_id, idx]))
+            if self.is_vec:
+                fbuf[self.slot_id, idx] = out
+            else:
+                fbuf[self.slot_id, :] = out
+
+    def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
+        del bbuf
+        for ev in self.evaluators:
+            ev.reset()
         fbuf[self.slot_id, :] = math.nan
 
 
@@ -1363,6 +1574,8 @@ class CompiledTape:
     width: int
     all_symbols: tuple[str, ...]
     sym_to_idx: dict[str, int]
+    aux_names: tuple[str, ...]
+    aux_name_to_col: dict[str, int]
     base_tf_idx: int
     htf_indices_desc: tuple[int, ...]
     sub_tapes: tuple[CompiledSubTape, ...]
@@ -1373,6 +1586,7 @@ class CompiledTape:
     prev_close: np.ndarray
     has_init_bar: np.ndarray
     step_active: np.ndarray
+    ts_box: np.ndarray
 
     def reset(self) -> None:
         self.fbuf.fill(math.nan)
@@ -1381,6 +1595,7 @@ class CompiledTape:
         self.prev_close.fill(math.nan)
         self.has_init_bar.fill(False)
         self.step_active.fill(False)
+        self.ts_box[0] = 0
         for sub in self.sub_tapes:
             for ex in sub.executors:
                 ex.reset(self.fbuf, self.bbuf)
@@ -1409,6 +1624,8 @@ def _build_slot_executor(
     *,
     plan: StrategyPlan,
     sym_to_idx: dict[str, int],
+    aux_name_to_col: dict[str, int],
+    ts_box: np.ndarray,
     num_tradable: int,
     width: int,
     multi_buffers: dict[int, np.ndarray],
@@ -1432,6 +1649,17 @@ def _build_slot_executor(
             if sym is not None:
                 return _BarFieldSymExec(slot_id=sid, sym_idx=sym_to_idx[sym], col_idx=col)
             return _BarFieldVecExec(slot_id=sid, col_idx=col, num_tradable=num_tradable)
+
+        case StreamField(name=sname, symbol=sym):
+            col = _BAR_FIELD_COL[sname] if sname in _BAR_FIELD_COL else aux_name_to_col[sname]
+            if sym is not None:
+                return _BarFieldSymExec(slot_id=sid, sym_idx=sym_to_idx[sym], col_idx=col)
+            return _BarFieldVecExec(slot_id=sid, col_idx=col, num_tradable=num_tradable)
+
+        case SessionClockExpr():
+            tf_str = slot.tf_scope if slot.tf_scope is not None else plan.base_timeframe
+            tf_ns = parse_timeframe_ns(tf_str) if tf_str is not None else 0
+            return _SessionClockExec(slot_id=sid, expr=expr, tf_ns=tf_ns, ts_box=ts_box)
 
         case TimeframeExpr():
             return _TimeframeBridgeExec(
@@ -1553,6 +1781,66 @@ def _build_slot_executor(
                 indicators=tuple(ExponentialMovingAverage(p) for _ in range(lanes)),
             )
 
+        case RmaExpr(period=p):
+            return _NautilusSingleExec(
+                slot_id=sid,
+                src_slot_id=slot.child_slots[0],
+                is_vec=is_vec,
+                sym_idx=sym_idx,
+                ref_indices=ref_indices,
+                indicators=tuple(WilderMovingAverage(p) for _ in range(lanes)),
+            )
+
+        case WmaExpr(period=p):
+            return _NautilusSingleExec(
+                slot_id=sid,
+                src_slot_id=slot.child_slots[0],
+                is_vec=is_vec,
+                sym_idx=sym_idx,
+                ref_indices=ref_indices,
+                indicators=tuple(WeightedMovingAverage(p) for _ in range(lanes)),
+            )
+
+        case DemaExpr(period=p):
+            return _NautilusSingleExec(
+                slot_id=sid,
+                src_slot_id=slot.child_slots[0],
+                is_vec=is_vec,
+                sym_idx=sym_idx,
+                ref_indices=ref_indices,
+                indicators=tuple(DoubleExponentialMovingAverage(p) for _ in range(lanes)),
+            )
+
+        case HmaExpr(period=p):
+            return _NautilusSingleExec(
+                slot_id=sid,
+                src_slot_id=slot.child_slots[0],
+                is_vec=is_vec,
+                sym_idx=sym_idx,
+                ref_indices=ref_indices,
+                indicators=tuple(HullMovingAverage(p) for _ in range(lanes)),
+            )
+
+        case KamaExpr(period=p, fast_period=fp, slow_period=sp):
+            return _NautilusSingleExec(
+                slot_id=sid,
+                src_slot_id=slot.child_slots[0],
+                is_vec=is_vec,
+                sym_idx=sym_idx,
+                ref_indices=ref_indices,
+                indicators=tuple(AdaptiveMovingAverage(p, fp, sp) for _ in range(lanes)),
+            )
+
+        case EwmaExpr(alpha=a, min_periods=mp):
+            return _EwmaExec(
+                slot_id=sid,
+                src_slot_id=slot.child_slots[0],
+                is_vec=is_vec,
+                sym_idx=sym_idx,
+                ref_indices=ref_indices,
+                evaluators=tuple(StreamingEwma(a, mp) for _ in range(lanes)),
+            )
+
         case RsiExpr(period=p):
             return _NautilusSingleExec(
                 slot_id=sid,
@@ -1563,7 +1851,12 @@ def _build_slot_executor(
                 indicators=tuple(RelativeStrengthIndex(p) for _ in range(lanes)),
             )
 
-        case AtrExpr(period=p):
+        case AtrExpr(period=p, method=m):
+            ma_t = (
+                MovingAverageType.Simple
+                if m == "sma"
+                else (MovingAverageType.Exponential if m == "ema" else MovingAverageType.Wilder)
+            )
             return _NautilusAtrExec(
                 slot_id=sid,
                 high_slot_id=slot.child_slots[0],
@@ -1572,7 +1865,7 @@ def _build_slot_executor(
                 is_vec=is_vec,
                 sym_idx=sym_idx,
                 ref_indices=ref_indices,
-                indicators=tuple(AverageTrueRange(p) for _ in range(lanes)),
+                indicators=tuple(AverageTrueRange(p, ma_t) for _ in range(lanes)),
             )
 
         case AdxExpr(period=p):
@@ -1587,18 +1880,67 @@ def _build_slot_executor(
                 evaluators=tuple(StreamingAdx(p) for _ in range(lanes)),
             )
 
-        case BBandsNode(period=p, k=k):
+        case BBandsNode(period=p, k=k, ddof=ddof, ma=ma_kind):
             mbuf = np.full((4, width), math.nan, dtype=np.float64)
+            multi_buffers[sid] = mbuf
+            if ddof == 0:
+                bb_ma = (
+                    MovingAverageType.Exponential
+                    if ma_kind == "ema"
+                    else MovingAverageType.Simple
+                )
+                return _MultiOutputRootExec(
+                    slot_id=sid,
+                    kind=_MultiKind.BBANDS,
+                    child_slots=slot.child_slots,
+                    min_valid_bars=p,
+                    is_vec=is_vec,
+                    sym_idx=sym_idx,
+                    ref_indices=ref_indices,
+                    indicators=tuple(BollingerBands(p, k, bb_ma) for _ in range(lanes)),
+                    valid_counts=np.zeros(lanes, dtype=np.int64),
+                    multi_buf=mbuf,
+                )
+            return _StreamingBBandsExec(
+                slot_id=sid,
+                src_slot_id=slot.child_slots[0],
+                is_vec=is_vec,
+                sym_idx=sym_idx,
+                ref_indices=ref_indices,
+                evaluators=tuple(
+                    StreamingBBands(p, k, ddof=ddof, ma=ma_kind) for _ in range(lanes)
+                ),
+                multi_buf=mbuf,
+            )
+
+        case KeltnerNode(period=p, mult=m):
+            mbuf = np.full((3, width), math.nan, dtype=np.float64)
             multi_buffers[sid] = mbuf
             return _MultiOutputRootExec(
                 slot_id=sid,
-                kind=_MultiKind.BBANDS,
+                kind=_MultiKind.KELTNER,
                 child_slots=slot.child_slots,
                 min_valid_bars=p,
                 is_vec=is_vec,
                 sym_idx=sym_idx,
                 ref_indices=ref_indices,
-                indicators=tuple(BollingerBands(p, k) for _ in range(lanes)),
+                indicators=tuple(KeltnerChannel(p, m) for _ in range(lanes)),
+                valid_counts=np.zeros(lanes, dtype=np.int64),
+                multi_buf=mbuf,
+            )
+
+        case DonchianNode(period=p):
+            mbuf = np.full((3, width), math.nan, dtype=np.float64)
+            multi_buffers[sid] = mbuf
+            return _MultiOutputRootExec(
+                slot_id=sid,
+                kind=_MultiKind.DONCHIAN,
+                child_slots=slot.child_slots,
+                min_valid_bars=p,
+                is_vec=is_vec,
+                sym_idx=sym_idx,
+                ref_indices=ref_indices,
+                indicators=tuple(DonchianChannel(p) for _ in range(lanes)),
                 valid_counts=np.zeros(lanes, dtype=np.int64),
                 multi_buf=mbuf,
             )
@@ -1700,6 +2042,9 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
     tradable = plan.tradable_symbols
     all_symbols = (*tradable, *plan.reference_only_symbols)
     sym_to_idx = {sym: i for i, sym in enumerate(all_symbols)}
+    aux_names = tuple(sorted(plan.required_streams))
+    aux_name_to_col = {name: 5 + i for i, name in enumerate(aux_names)}
+    num_cols = 5 + len(aux_names)
 
     num_slots = len(plan.slots)
     num_tradable = len(tradable)
@@ -1709,10 +2054,11 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
 
     fbuf = np.full((num_slots, width), math.nan, dtype=np.float64)
     bbuf = np.zeros((num_slots, width), dtype=np.bool_)
-    ohlcv = np.full((num_tfs, num_all_syms, 5), math.nan, dtype=np.float64)
+    ohlcv = np.full((num_tfs, num_all_syms, num_cols), math.nan, dtype=np.float64)
     prev_close = np.full((num_tfs, num_all_syms), math.nan, dtype=np.float64)
     has_init_bar = np.zeros((num_tfs, num_all_syms), dtype=np.bool_)
     step_active = np.zeros((num_tfs, num_all_syms), dtype=np.bool_)
+    ts_box = np.zeros(1, dtype=np.int64)
 
     multi_buffers: dict[int, np.ndarray] = {}
     hold_execs: dict[int, _HoldExec] = {}
@@ -1722,7 +2068,7 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
 
     for slot in plan.slots:
         tf_key = slot.tf_scope if slot.tf_scope is not None else plan.base_timeframe
-        if isinstance(slot.expr, BarField):
+        if isinstance(slot.expr, BarField | StreamField):
             if slot.expr.symbol is not None:
                 sym_sets_by_tf[tf_key].add(sym_to_idx[slot.expr.symbol])
             else:
@@ -1731,6 +2077,8 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
             slot,
             plan=plan,
             sym_to_idx=sym_to_idx,
+            aux_name_to_col=aux_name_to_col,
+            ts_box=ts_box,
             num_tradable=num_tradable,
             width=width,
             multi_buffers=multi_buffers,
@@ -1762,6 +2110,8 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
         width=width,
         all_symbols=all_symbols,
         sym_to_idx=sym_to_idx,
+        aux_names=aux_names,
+        aux_name_to_col=aux_name_to_col,
         base_tf_idx=base_tf_idx,
         htf_indices_desc=htf_indices_desc,
         sub_tapes=sub_tapes,
@@ -1772,6 +2122,7 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
         prev_close=prev_close,
         has_init_bar=has_init_bar,
         step_active=step_active,
+        ts_box=ts_box,
     )
 
 
@@ -2015,6 +2366,7 @@ class LifecycleActionKind(Enum):
     CANCEL_EXPIRED_ENTRY = "cancel_expired_entry"
     CLOSE_SIGNAL = "close_signal"
     CLOSE_MAX_HOLD = "close_max_hold"
+    CLOSE_SESSION_FLATTEN = "close_session_flatten"
     REVERSE_POSITION = "reverse_position"
 
 
@@ -2096,6 +2448,11 @@ class LifecycleContext:
     filled_qty: float = 0.0
     protected_qty: float = 0.0
     avg_entry_px: float = math.nan
+    flatten_deadline_ns: int | None = None
+    scale_out_done: bool = False
+    scale_out_order_id: ClientOrderId | None = None
+    scale_out_ts_event: int = 0
+    be_moved: bool = False
     frozen_risk: FrozenRiskSpec = field(default_factory=FrozenRiskSpec)
 
     def clear_position_fields(self) -> None:
@@ -2113,6 +2470,11 @@ class LifecycleContext:
         self.filled_qty = 0.0
         self.protected_qty = 0.0
         self.avg_entry_px = math.nan
+        self.flatten_deadline_ns = None
+        self.scale_out_done = False
+        self.scale_out_order_id = None
+        self.scale_out_ts_event = 0
+        self.be_moved = False
         self.frozen_risk = FrozenRiskSpec()
 
     def to_dict(self) -> dict[str, Any]:
@@ -2136,6 +2498,13 @@ class LifecycleContext:
             "filled_qty": self.filled_qty,
             "protected_qty": self.protected_qty,
             "avg_entry_px": _encode_opt_float(self.avg_entry_px),
+            "flatten_deadline_ns": self.flatten_deadline_ns,
+            "scale_out_done": self.scale_out_done,
+            "scale_out_order_id": (
+                str(self.scale_out_order_id) if self.scale_out_order_id else None
+            ),
+            "scale_out_ts_event": self.scale_out_ts_event,
+            "be_moved": self.be_moved,
             "frozen_risk": self.frozen_risk.to_dict(),
         }
 
@@ -2152,6 +2521,7 @@ class LifecycleContext:
             return ClientOrderId(str(val)) if isinstance(val, str) and val else None
 
         dl = raw.get("entry_deadline_ns")
+        fdl = raw.get("flatten_deadline_ns")
         return cls(
             state=LifecycleState(str(raw.get("state", LifecycleState.FLAT_READY.value))),
             side=_parse_side(raw.get("side")),
@@ -2170,6 +2540,11 @@ class LifecycleContext:
             filled_qty=float(raw.get("filled_qty", 0.0)),
             protected_qty=float(raw.get("protected_qty", raw.get("filled_qty", 0.0))),
             avg_entry_px=_decode_opt_float(raw.get("avg_entry_px")),
+            flatten_deadline_ns=int(fdl) if isinstance(fdl, int) else None,
+            scale_out_done=bool(raw.get("scale_out_done", False)),
+            scale_out_order_id=_parse_cid(raw.get("scale_out_order_id")),
+            scale_out_ts_event=int(raw.get("scale_out_ts_event", 0)),
+            be_moved=bool(raw.get("be_moved", False)),
             frozen_risk=FrozenRiskSpec.from_dict(dict(raw.get("frozen_risk", {}))),
         )
 
@@ -2177,7 +2552,15 @@ class LifecycleContext:
 class LifecycleFSM:
     """Explicit ``match/case`` OMS state machine for a single Mode A symbol."""
 
-    __slots__ = ("_long_rule", "_max_hold", "_short_rule", "ctx", "symbol")
+    __slots__ = (
+        "_long_rule",
+        "_max_hold",
+        "_runner_max_hold",
+        "_session_flatten",
+        "_short_rule",
+        "ctx",
+        "symbol",
+    )
 
     def __init__(
         self,
@@ -2186,11 +2569,15 @@ class LifecycleFSM:
         long_rule: SideRule | None,
         short_rule: SideRule | None,
         max_hold: DurationSpec | None,
+        runner_max_hold: DurationSpec | None = None,
+        session_flatten: SessionFlattenSpec | None = None,
     ) -> None:
         self.symbol = symbol
         self._long_rule = long_rule
         self._short_rule = short_rule
         self._max_hold = max_hold
+        self._runner_max_hold = runner_max_hold
+        self._session_flatten = session_flatten
         self.ctx = LifecycleContext()
 
     @property
@@ -2230,7 +2617,11 @@ class LifecycleFSM:
                 )
 
     def _max_hold_reached(self, ts_event: int) -> bool:
-        mh = self._max_hold
+        mh = (
+            self._runner_max_hold
+            if (self.ctx.scale_out_done and self._runner_max_hold is not None)
+            else self._max_hold
+        )
         if mh is None:
             return False
         match mh.kind:
@@ -2242,6 +2633,20 @@ class LifecycleFSM:
             case DurationKind.WALL:
                 assert mh.nanoseconds is not None
                 return (ts_event - self.ctx.opened_ts_event) >= mh.nanoseconds
+
+    def _session_flatten_reached(self, ts_event: int) -> bool:
+        if self._session_flatten is None:
+            return False
+        if self.ctx.flatten_deadline_ns is None:
+            anchor_ts = (
+                self.ctx.opened_ts_event
+                if self.ctx.opened_ts_event > 0
+                else self.ctx.entry_submitted_ts
+            )
+            if anchor_ts <= 0:
+                return False
+            self.ctx.flatten_deadline_ns = _next_flatten_ts_ns(anchor_ts, self._session_flatten)
+        return ts_event >= self.ctx.flatten_deadline_ns
 
     def on_step(
         self,
@@ -2273,6 +2678,11 @@ class LifecycleFSM:
                 return LifecycleStepDecision(), False
 
             case LifecycleState.ENTRY_WORKING:
+                if self._session_flatten_reached(ts_event):
+                    return (
+                        LifecycleStepDecision(action=LifecycleActionKind.CANCEL_EXPIRED_ENTRY),
+                        False,
+                    )
                 rule = self._rule_for_side(self.ctx.side)
                 if rule is not None and self._entry_expired(ts_event, rule.order):
                     return (
@@ -2288,6 +2698,12 @@ class LifecycleFSM:
                     and rule is not None
                     and self._entry_expired(ts_event, rule.order)
                 )
+
+                if self._session_flatten_reached(ts_event):
+                    return (
+                        LifecycleStepDecision(action=LifecycleActionKind.CLOSE_SESSION_FLATTEN),
+                        False,
+                    )
 
                 if self._max_hold_reached(ts_event):
                     return LifecycleStepDecision(action=LifecycleActionKind.CLOSE_MAX_HOLD), False
@@ -2376,6 +2792,15 @@ class LifecycleFSM:
                 self.ctx.filled_qty = 0.0
                 self.ctx.protected_qty = 0.0
                 self.ctx.avg_entry_px = math.nan
+                self.ctx.flatten_deadline_ns = (
+                    _next_flatten_ts_ns(ts_event, self._session_flatten)
+                    if self._session_flatten is not None and ts_event > 0
+                    else None
+                )
+                self.ctx.scale_out_done = False
+                self.ctx.scale_out_order_id = None
+                self.ctx.scale_out_ts_event = 0
+                self.ctx.be_moved = False
                 self.ctx.frozen_risk = frozen_risk
             case _:
                 raise RuntimeError(
@@ -2431,6 +2856,10 @@ class LifecycleFSM:
             case LifecycleState.ENTRY_WORKING:
                 self.ctx.opened_ts_event = ts_event
                 self.ctx.hold_bars_elapsed = 0
+                if self._session_flatten is not None and ts_event > 0:
+                    self.ctx.flatten_deadline_ns = _next_flatten_ts_ns(
+                        ts_event, self._session_flatten
+                    )
                 self.ctx.state = LifecycleState.OPEN_PROTECTED
             case LifecycleState.OPEN_PROTECTED:
                 return
@@ -2814,10 +3243,12 @@ class NaughtyStrategy(NautilusStrategy):
             iid: idx for idx, iid in enumerate(self._tradable_inst_ids)
         }
         self._venues: tuple[Venue, ...] = tuple(
-            dict.fromkeys(iid.venue for iid in self._inst_map.values())
+            dict.fromkeys(iid.venue for iid in self._tradable_inst_ids)
         )
 
         self._tape = _compile_tape(plan)
+        self._aux_series: dict[tuple[int, int], tuple[np.ndarray, dict[int, np.ndarray], int]] = {}
+        self._live_aux_by_tf_sym: dict[tuple[int | None, int], dict[int, float]] = {}
         self._bar_type_to_feed: dict[BarType, tuple[int, int]] = {}
         self._subscribe_bar_types: list[BarType] = []
         for tf_i, sub in enumerate(self._tape.sub_tapes):
@@ -2838,16 +3269,24 @@ class NaughtyStrategy(NautilusStrategy):
             tf_sym_indices=tf_sym_indices,
         )
 
+        runner_mh = (
+            strategy_spec.scale_out_spec.runner_max_hold
+            if strategy_spec.scale_out_spec is not None
+            else None
+        )
         self._lifecycles: tuple[LifecycleFSM, ...] = tuple(
             LifecycleFSM(
                 symbol=sym,
                 long_rule=strategy_spec.long_rule,
                 short_rule=strategy_spec.short_rule,
                 max_hold=strategy_spec.max_hold_spec,
+                runner_max_hold=runner_mh,
+                session_flatten=strategy_spec.session_flatten_spec,
             )
             for sym in self._tradable_symbols
         )
         self._order_to_tradable_idx: dict[ClientOrderId, int] = {}
+        self._mode_b_next_flatten_ns: int | None = None
 
         cooldown_pol = (
             strategy_spec.stop_loss_spec.cooldown
@@ -2913,6 +3352,70 @@ class NaughtyStrategy(NautilusStrategy):
         """Return mark-to-market ``(ts_event, equity)`` series recorded on base flushes."""
         return list(self._equity_points)
 
+    def naughty_ingest_aux_series(
+        self,
+        aux_by_sym_tf: Mapping[tuple[str, str], tuple[np.ndarray, Mapping[str, np.ndarray]]],
+    ) -> None:
+        """Attach pre-indexed backtest auxiliary float64 streams aligned to bar ``ts_event``."""
+        if not self._tape.aux_name_to_col:
+            return
+        tf_to_idx = {sub.timeframe: sub.tf_idx for sub in self._tape.sub_tapes}
+        for (sym, tf), (ts_arr, col_map) in aux_by_sym_tf.items():
+            sym_i = self._tape.sym_to_idx.get(sym)
+            tf_i = tf_to_idx.get(tf)
+            if sym_i is None or tf_i is None:
+                continue
+            mapped: dict[int, np.ndarray] = {}
+            for sname, vals in col_map.items():
+                col_i = self._tape.aux_name_to_col.get(sname)
+                if col_i is not None:
+                    mapped[col_i] = np.ascontiguousarray(vals, dtype=np.float64)
+            if mapped:
+                self._aux_series[(tf_i, sym_i)] = (
+                    np.ascontiguousarray(ts_arr, dtype=np.int64),
+                    mapped,
+                    0,
+                )
+
+    def naughty_set_aux(
+        self,
+        symbol: str,
+        values: Mapping[str, float],
+        *,
+        timeframe: str | None = None,
+        ts_event: int | None = None,
+    ) -> None:
+        """Push causal auxiliary stream snapshot for live/paper evaluation."""
+        del ts_event
+        if not self._tape.aux_name_to_col:
+            return
+        sym_i = self._tape.sym_to_idx.get(symbol)
+        if sym_i is None:
+            return
+        tf_i: int | None = None
+        if timeframe is not None:
+            for sub in self._tape.sub_tapes:
+                if sub.timeframe == timeframe:
+                    tf_i = sub.tf_idx
+                    break
+            if tf_i is None:
+                return
+        slot_map = self._live_aux_by_tf_sym.setdefault((tf_i, sym_i), {})
+        for sname, raw_v in values.items():
+            col_i = self._tape.aux_name_to_col.get(sname)
+            if col_i is not None:
+                slot_map[col_i] = float(raw_v)
+
+    def on_data(self, data: Any) -> None:
+        """Consume causal ``AuxStreamUpdate`` messages published over Nautilus MessageBus."""
+        if isinstance(data, AuxStreamUpdate):
+            self.naughty_set_aux(
+                data.symbol,
+                data.values,
+                timeframe=data.timeframe,
+                ts_event=data.ts_event,
+            )
+
     # --- Nautilus Lifecycle Hooks ---
 
     def _detect_live_clock(self) -> bool:
@@ -2961,6 +3464,8 @@ class NaughtyStrategy(NautilusStrategy):
                 tape.has_init_bar[tf_idx, sym_idx] = True
             active_tf.fill(False)
             active_tf[sym_idx] = True
+            tape.ts_box[0] = int(bar.ts_event)
+            self._populate_aux_for_step(tf_idx, sym_idx, int(bar.ts_event), ohlcv_tf)
             tape.sub_tapes[tf_idx].step(tape.fbuf, tape.bbuf, ohlcv_tf, active_tf)
         if saved_latches is not None:
             tape.load_hold_state(saved_latches)
@@ -2993,6 +3498,10 @@ class NaughtyStrategy(NautilusStrategy):
             self._diagnostics[k] = 0
         self._watched_records.clear()
         self._equity_points.clear()
+        self._live_aux_by_tf_sym.clear()
+        for key, (ts_arr, col_map, _) in list(self._aux_series.items()):
+            self._aux_series[key] = (ts_arr, col_map, 0)
+        self._mode_b_next_flatten_ns = None
         self._loaded_from_state = False
 
     def on_save(self) -> dict[str, bytes]:
@@ -3168,6 +3677,34 @@ class NaughtyStrategy(NautilusStrategy):
             ctx.pending_p1_ids.clear()
             self._execute_phase2_increases()
 
+    def _populate_aux_for_step(
+        self,
+        tf_idx: int,
+        sym_i: int,
+        ts_event: int,
+        ohlcv_tf: np.ndarray,
+    ) -> None:
+        if not self._tape.aux_name_to_col:
+            return
+        entry = self._aux_series.get((tf_idx, sym_i))
+        if entry is not None:
+            ts_arr, col_map, cursor = entry
+            n_ts = int(ts_arr.shape[0])
+            while cursor < n_ts and int(ts_arr[cursor]) < ts_event:
+                cursor += 1
+            if cursor < n_ts and int(ts_arr[cursor]) == ts_event:
+                for col_i, arr in col_map.items():
+                    ohlcv_tf[sym_i, col_i] = float(arr[cursor])
+                cursor += 1
+            self._aux_series[(tf_idx, sym_i)] = (ts_arr, col_map, cursor)
+            return
+        live_vals = self._live_aux_by_tf_sym.get((tf_idx, sym_i))
+        if live_vals is None:
+            live_vals = self._live_aux_by_tf_sym.get((None, sym_i))
+        if live_vals is not None:
+            for col_i, val in live_vals.items():
+                ohlcv_tf[sym_i, col_i] = val
+
     def _step_timeframe_sub_tape(self, tf_idx: int, batch: FlushBatch) -> None:
         tape = self._tape
         ohlcv_tf = tape.ohlcv[tf_idx]
@@ -3176,6 +3713,7 @@ class NaughtyStrategy(NautilusStrategy):
         init_tf = tape.has_init_bar[tf_idx]
         ohlcv_tf.fill(math.nan)
         active_tf.fill(False)
+        tape.ts_box[0] = batch.ts_event
 
         for sym_i in tape.sub_tapes[tf_idx].sym_indices:
             bar_vals = batch.bars.get((tf_idx, sym_i))
@@ -3190,6 +3728,7 @@ class NaughtyStrategy(NautilusStrategy):
                     prev_c_tf[sym_i] = c_v
                     init_tf[sym_i] = True
                 active_tf[sym_i] = True
+                self._populate_aux_for_step(tf_idx, sym_i, batch.ts_event, ohlcv_tf)
             elif self._missing_bar == "ffill" and bool(init_tf[sym_i]):
                 c_prev = float(prev_c_tf[sym_i])
                 ohlcv_tf[sym_i, 0] = c_prev
@@ -3198,6 +3737,7 @@ class NaughtyStrategy(NautilusStrategy):
                 ohlcv_tf[sym_i, 3] = c_prev
                 ohlcv_tf[sym_i, 4] = 0.0
                 active_tf[sym_i] = True
+                self._populate_aux_for_step(tf_idx, sym_i, batch.ts_event, ohlcv_tf)
 
         tape.sub_tapes[tf_idx].step(tape.fbuf, tape.bbuf, ohlcv_tf, active_tf)
 
@@ -3369,7 +3909,8 @@ class NaughtyStrategy(NautilusStrategy):
 
             match decision.action:
                 case LifecycleActionKind.NONE:
-                    pass
+                    if lfsm.ctx.state is LifecycleState.OPEN_PROTECTED:
+                        self._check_mode_a_dynamic_targets_and_scale_out(idx, ts_event)
                 case LifecycleActionKind.CANCEL_EXPIRED_ENTRY:
                     self._safe_cancel_order(lfsm.ctx.entry_order_id)
                 case LifecycleActionKind.CLOSE_SIGNAL:
@@ -3377,6 +3918,9 @@ class NaughtyStrategy(NautilusStrategy):
                     self._close_mode_a_position(idx, reverse_to=None)
                 case LifecycleActionKind.CLOSE_MAX_HOLD:
                     self._diagnostics["max_hold_exits"] += 1
+                    self._close_mode_a_position(idx, reverse_to=None)
+                case LifecycleActionKind.CLOSE_SESSION_FLATTEN:
+                    self._diagnostics["session_flattens"] += 1
                     self._close_mode_a_position(idx, reverse_to=None)
                 case LifecycleActionKind.REVERSE_POSITION:
                     self._diagnostics["signal_exits"] += 1
@@ -3438,6 +3982,132 @@ class NaughtyStrategy(NautilusStrategy):
                 if occupied >= max_slots:
                     break
             self._submit_mode_a_entry(idx=idx, side=side, ts_event=ts_event)
+
+    def _check_mode_a_dynamic_targets_and_scale_out(self, idx: int, ts_event: int) -> None:
+        """Evaluate dynamic ``take_profit(..., dynamic=True)`` and optional 2-leg ``scale_out``."""
+        lfsm = self._lifecycles[idx]
+        ctx = lfsm.ctx
+        if ctx.side is None or not math.isfinite(ctx.avg_entry_px):
+            return
+        iid = self._tradable_inst_ids[idx]
+        inst = self.cache.instrument(iid)
+        if inst is None:
+            return
+        close_px = self._latest_mark_price(idx)
+        if not math.isfinite(close_px) or close_px <= 0.0:
+            return
+        is_long = ctx.side is OrderSide.BUY
+
+        # 1. Dynamic take_profit(..., dynamic=True)
+        if self._spec.take_profit_dynamic and self._spec.take_profit_rule is not None:
+            tp_val = self._read_float_signal(self._plan.take_profit_slot, idx)
+            tp_px = _resolve_target_price_unrestricted(
+                self._spec.take_profit_rule.kind, tp_val, ctx.side, ctx.avg_entry_px
+            )
+            if math.isfinite(tp_px) and tp_px > 0.0:
+                hit = (close_px >= tp_px) if is_long else (close_px <= tp_px)
+                if hit:
+                    self._diagnostics["tp_hits"] += 1
+                    self._close_mode_a_position(idx, reverse_to=None)
+                    return
+                if ctx.tp_order_id is not None and self.cache.is_order_open(ctx.tp_order_id):
+                    self.modify_order(ctx.tp_order_id, price=inst.make_price(tp_px))
+
+        # 2. Optional 2-leg scale_out
+        so: ScaleOutSpec | None = self._spec.scale_out_spec
+        if so is None:
+            return
+
+        net_qty = abs(float(self.portfolio.net_position(iid)))
+        if net_qty <= 1e-12:
+            return
+        exit_side = OrderSide.SELL if is_long else OrderSide.BUY
+
+        # Leg 1 partial scale-out
+        if not ctx.scale_out_done and ctx.scale_out_order_id is None:
+            t1_val = self._read_float_signal(self._plan.scale_out_target_slot, idx)
+            t1_px = _resolve_target_price_unrestricted(
+                so.target.kind, t1_val, ctx.side, ctx.avg_entry_px
+            )
+            if math.isfinite(t1_px) and t1_px > 0.0:
+                hit_t1 = (close_px >= t1_px) if is_long else (close_px <= t1_px)
+                if hit_t1:
+                    trim_f, trim_obj = _quantize_qty_down(inst, net_qty * so.fraction)
+                    rem_f, rem_obj = _quantize_qty_down(inst, max(0.0, net_qty - trim_f))
+                    if trim_obj is None or rem_obj is None or rem_f <= 0.0:
+                        self._diagnostics["tp_hits"] += 1
+                        self._close_mode_a_position(idx, reverse_to=None)
+                        return
+                    trim_ord = self.order_factory.market(
+                        instrument_id=iid,
+                        order_side=exit_side,
+                        quantity=trim_obj,
+                        reduce_only=True,
+                    )
+                    ctx.scale_out_order_id = trim_ord.client_order_id
+                    ctx.scale_out_done = True
+                    ctx.scale_out_ts_event = ts_event
+                    self._order_to_tradable_idx[trim_ord.client_order_id] = idx
+                    self._diagnostics["scale_outs"] += 1
+                    # Resize resting SL to remaining runner quantity before submitting trim
+                    if ctx.sl_order_id is not None and self.cache.is_order_open(ctx.sl_order_id):
+                        self.modify_order(ctx.sl_order_id, quantity=rem_obj)
+                    ctx.protected_qty = rem_f
+                    self.submit_order(trim_ord)
+
+        # Breakeven stop adjustment
+        if not ctx.be_moved:
+            be_triggered = False
+            if self._plan.scale_out_be_trigger_slot is not None:
+                be_val = self._read_float_signal(self._plan.scale_out_be_trigger_slot, idx)
+                if math.isfinite(be_val) and be_val > 0.0:
+                    be_triggered = (close_px >= be_val) if is_long else (close_px <= be_val)
+            else:
+                be_triggered = ctx.scale_out_done
+
+            if be_triggered:
+                be_px = (
+                    ctx.avg_entry_px + so.be_offset
+                    if is_long
+                    else ctx.avg_entry_px - so.be_offset
+                )
+                if math.isfinite(be_px) and be_px > 0.0:
+                    cur_rem = abs(float(self.portfolio.net_position(iid)))
+                    if cur_rem > 1e-12:
+                        _, cur_rem_obj = _quantize_qty_down(inst, cur_rem)
+                        if (
+                            ctx.sl_order_id is not None
+                            and self.cache.is_order_open(ctx.sl_order_id)
+                        ):
+                            self.modify_order(
+                                ctx.sl_order_id,
+                                quantity=cur_rem_obj,
+                                trigger_price=inst.make_price(be_px),
+                            )
+                        elif cur_rem_obj is not None:
+                            be_sl = self.order_factory.stop_market(
+                                instrument_id=iid,
+                                order_side=exit_side,
+                                quantity=cur_rem_obj,
+                                trigger_price=inst.make_price(be_px),
+                                reduce_only=True,
+                            )
+                            ctx.sl_order_id = be_sl.client_order_id
+                            self._order_to_tradable_idx[be_sl.client_order_id] = idx
+                            self.submit_order(be_sl)
+                    ctx.be_moved = True
+
+        # Leg 2 runner target
+        if ctx.scale_out_done and so.runner_target is not None:
+            r_val = self._read_float_signal(self._plan.scale_out_runner_target_slot, idx)
+            r_px = _resolve_target_price_unrestricted(
+                so.runner_target.kind, r_val, ctx.side, ctx.avg_entry_px
+            )
+            if math.isfinite(r_px) and r_px > 0.0:
+                hit_runner = (close_px >= r_px) if is_long else (close_px <= r_px)
+                if hit_runner:
+                    self._diagnostics["tp_hits"] += 1
+                    self._close_mode_a_position(idx, reverse_to=None)
 
     def _close_mode_a_position(self, idx: int, *, reverse_to: OrderSide | None) -> None:
         lfsm = self._lifecycles[idx]
@@ -3536,6 +4206,12 @@ class NaughtyStrategy(NautilusStrategy):
                 if not math.isfinite(pct) or pct <= 0.0:
                     return None
                 raw_qty = min(equity * pct, rem_gross) / unit_not
+
+            case SizeKind.QTY:
+                fixed_qty = self._read_float_signal(self._plan.size_slot, idx)
+                if not math.isfinite(fixed_qty) or fixed_qty <= 0.0:
+                    return None
+                raw_qty = min(fixed_qty, rem_gross / unit_not)
 
             case SizeKind.EQUAL_WEIGHT:
                 slots_denom = (
@@ -4034,6 +4710,41 @@ class NaughtyStrategy(NautilusStrategy):
     def _evaluate_mode_b(self, ts_event: int) -> None:
         # 1. Evaluate in-process Mode B emergency .stop_loss(...) on every base step
         self._check_mode_b_emergency_stops(ts_event)
+
+        # 1b. Optional session_flatten for Mode B
+        if self._spec.session_flatten_spec is not None:
+            if self._mode_b_next_flatten_ns is None:
+                self._mode_b_next_flatten_ns = _next_flatten_ts_ns(
+                    ts_event, self._spec.session_flatten_spec
+                )
+            elif ts_event >= self._mode_b_next_flatten_ns:
+                self._mode_b_next_flatten_ns = _next_flatten_ts_ns(
+                    ts_event, self._spec.session_flatten_spec
+                )
+                flattened_any = False
+                for iid in self._tradable_inst_ids:
+                    sqty = float(self.portfolio.net_position(iid))
+                    if abs(sqty) <= 1e-12:
+                        continue
+                    inst = self.cache.instrument(iid)
+                    if inst is None:
+                        continue
+                    self.cancel_all_orders(iid)
+                    _, q_obj = _quantize_qty_down(inst, abs(sqty))
+                    if q_obj is not None:
+                        c_side = OrderSide.SELL if sqty > 0.0 else OrderSide.BUY
+                        self.submit_order(
+                            self.order_factory.market(
+                                instrument_id=iid,
+                                order_side=c_side,
+                                quantity=q_obj,
+                                reduce_only=True,
+                            )
+                        )
+                        flattened_any = True
+                if flattened_any:
+                    self._diagnostics["session_flattens"] += 1
+                    return
 
         # 2. Check if ts_event is a scheduled every= rebalance boundary
         if self._every_ns is not None and not _is_timeframe_boundary(ts_event, self._every_ns):
@@ -4578,6 +5289,7 @@ def compile_strategy(
     rebalance_timeout_ms: int = 5_000,
     strategy_id: str | None = None,
     is_live: bool | None = None,
+    reference_only: Sequence[str] = (),
 ) -> NaughtyStrategy:
     """Compile an immutable ``Strategy`` into a native ``NaughtyStrategy``."""
     if not isinstance(strategy, Strategy):
@@ -4601,7 +5313,11 @@ def compile_strategy(
     if is_live is not None and not isinstance(is_live, bool):
         raise InvalidExprError(f"is_live must be bool | None, got {is_live!r}.")
 
-    plan = strategy.inspect(timeframe=timeframe, instruments=instruments)
+    plan = strategy.inspect(
+        timeframe=timeframe,
+        instruments=instruments,
+        reference_only=reference_only,
+    )
     oms_type = OmsType.NETTING
     resolved_sid: StrategyId | None = None
     if strategy_id is not None:

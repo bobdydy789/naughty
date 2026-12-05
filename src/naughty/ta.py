@@ -28,7 +28,9 @@ from naughty.expr import (
 )
 
 type WindowSpec = int | str | Callable[..., int]
-type StreamingOpLiteral = Literal["ret", "ret_vol", "std", "zscore", "min", "max"]
+type AtrMethodLiteral = Literal["wilder", "sma", "ema"]
+type BBandsMaLiteral = Literal["sma", "ema"]
+type StreamingOpLiteral = Literal["ret", "ret_vol", "std", "zscore", "min", "max", "median", "sum"]
 
 
 # --- Validation helpers ---
@@ -62,6 +64,12 @@ def _require_int_ge(val: object, min_val: int, param_name: str, op_name: str) ->
 def _require_bool_flag(val: object, param_name: str, op_name: str) -> bool:
     if not isinstance(val, bool):
         raise InvalidExprError(f"{op_name} parameter {param_name!r} must be a bool, got {val!r}.")
+    return val
+
+
+def _require_ddof(val: object, op_name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val not in (0, 1):
+        raise InvalidExprError(f"{op_name} parameter 'ddof' must be 0 or 1, got {val!r}.")
     return val
 
 
@@ -199,6 +207,188 @@ class EmaExpr(Expr[float]):
 
 
 @dataclass(frozen=True, slots=True)
+class RmaExpr(Expr[float]):
+    """Wilder's Moving Average (RMA) AST node backed by Nautilus Rust ``WilderMovingAverage``."""
+
+    source: Expr[float]
+    period: int
+
+    def __post_init__(self) -> None:
+        _require_float_expr(self.source, "RmaExpr")
+        _require_int_ge(self.period, 1, "period", "RmaExpr")
+
+    @property
+    def dtype(self) -> ExprDType:
+        return ExprDType.FLOAT
+
+    def children(self) -> tuple[Expr[Any], ...]:
+        return (self.source,)
+
+    def intrinsic_warmup(self) -> int:
+        return self.period
+
+    def rebind_symbol(self, symbol: str) -> Self:
+        validate_symbol(symbol)
+        if not self.has_unbound_leaves():
+            return self
+        return type(self)(self.source.rebind_symbol(symbol), self.period)
+
+
+@dataclass(frozen=True, slots=True)
+class WmaExpr(Expr[float]):
+    """Weighted Moving Average AST node backed by Nautilus Rust ``WeightedMovingAverage``."""
+
+    source: Expr[float]
+    period: int
+
+    def __post_init__(self) -> None:
+        _require_float_expr(self.source, "WmaExpr")
+        _require_int_ge(self.period, 1, "period", "WmaExpr")
+
+    @property
+    def dtype(self) -> ExprDType:
+        return ExprDType.FLOAT
+
+    def children(self) -> tuple[Expr[Any], ...]:
+        return (self.source,)
+
+    def intrinsic_warmup(self) -> int:
+        return self.period
+
+    def rebind_symbol(self, symbol: str) -> Self:
+        validate_symbol(symbol)
+        if not self.has_unbound_leaves():
+            return self
+        return type(self)(self.source.rebind_symbol(symbol), self.period)
+
+
+@dataclass(frozen=True, slots=True)
+class DemaExpr(Expr[float]):
+    """Double Exponential Moving Average backed by Rust ``DoubleExponentialMovingAverage``."""
+
+    source: Expr[float]
+    period: int
+
+    def __post_init__(self) -> None:
+        _require_float_expr(self.source, "DemaExpr")
+        _require_int_ge(self.period, 1, "period", "DemaExpr")
+
+    @property
+    def dtype(self) -> ExprDType:
+        return ExprDType.FLOAT
+
+    def children(self) -> tuple[Expr[Any], ...]:
+        return (self.source,)
+
+    def intrinsic_warmup(self) -> int:
+        return self.period
+
+    def rebind_symbol(self, symbol: str) -> Self:
+        validate_symbol(symbol)
+        if not self.has_unbound_leaves():
+            return self
+        return type(self)(self.source.rebind_symbol(symbol), self.period)
+
+
+@dataclass(frozen=True, slots=True)
+class HmaExpr(Expr[float]):
+    """Hull Moving Average backed by Nautilus Rust ``HullMovingAverage``."""
+
+    source: Expr[float]
+    period: int
+
+    def __post_init__(self) -> None:
+        _require_float_expr(self.source, "HmaExpr")
+        _require_int_ge(self.period, 2, "period", "HmaExpr")
+
+    @property
+    def dtype(self) -> ExprDType:
+        return ExprDType.FLOAT
+
+    def children(self) -> tuple[Expr[Any], ...]:
+        return (self.source,)
+
+    def intrinsic_warmup(self) -> int:
+        return self.period
+
+    def rebind_symbol(self, symbol: str) -> Self:
+        validate_symbol(symbol)
+        if not self.has_unbound_leaves():
+            return self
+        return type(self)(self.source.rebind_symbol(symbol), self.period)
+
+
+@dataclass(frozen=True, slots=True)
+class KamaExpr(Expr[float]):
+    """Kaufman Adaptive Moving Average backed by Nautilus Rust ``AdaptiveMovingAverage``."""
+
+    source: Expr[float]
+    period: int = 10
+    fast_period: int = 2
+    slow_period: int = 30
+
+    def __post_init__(self) -> None:
+        _require_float_expr(self.source, "KamaExpr")
+        _require_int_ge(self.period, 1, "period", "KamaExpr")
+        _require_int_ge(self.fast_period, 1, "fast_period", "KamaExpr")
+        _require_int_ge(self.slow_period, 2, "slow_period", "KamaExpr")
+
+    @property
+    def dtype(self) -> ExprDType:
+        return ExprDType.FLOAT
+
+    def children(self) -> tuple[Expr[Any], ...]:
+        return (self.source,)
+
+    def intrinsic_warmup(self) -> int:
+        return self.period
+
+    def rebind_symbol(self, symbol: str) -> Self:
+        validate_symbol(symbol)
+        if not self.has_unbound_leaves():
+            return self
+        return type(self)(
+            self.source.rebind_symbol(symbol),
+            self.period,
+            self.fast_period,
+            self.slow_period,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class EwmaExpr(Expr[float]):
+    """Exact exponentially weighted moving average parameterized by float ``alpha in (0, 1]``."""
+
+    source: Expr[float]
+    alpha: float
+    min_periods: int = 1
+
+    def __post_init__(self) -> None:
+        _require_float_expr(self.source, "EwmaExpr")
+        a = _require_positive_finite_float(self.alpha, "alpha", "EwmaExpr")
+        if a > 1.0:
+            raise InvalidExprError(f"EwmaExpr.alpha must be in (0.0, 1.0], got {a}.")
+        object.__setattr__(self, "alpha", a)
+        _require_int_ge(self.min_periods, 1, "min_periods", "EwmaExpr")
+
+    @property
+    def dtype(self) -> ExprDType:
+        return ExprDType.FLOAT
+
+    def children(self) -> tuple[Expr[Any], ...]:
+        return (self.source,)
+
+    def intrinsic_warmup(self) -> int:
+        return self.min_periods
+
+    def rebind_symbol(self, symbol: str) -> Self:
+        validate_symbol(symbol)
+        if not self.has_unbound_leaves():
+            return self
+        return type(self)(self.source.rebind_symbol(symbol), self.alpha, self.min_periods)
+
+
+@dataclass(frozen=True, slots=True)
 class RsiExpr(Expr[float]):
     """Relative Strength Index (0..100 scale) AST node over ``period >= 1`` bars."""
 
@@ -237,12 +427,17 @@ class AtrExpr(Expr[float]):
     low: Expr[float]
     close: Expr[float]
     period: int = 14
+    method: AtrMethodLiteral = "wilder"
 
     def __post_init__(self) -> None:
         _require_float_expr(self.high, "AtrExpr.high")
         _require_float_expr(self.low, "AtrExpr.low")
         _require_float_expr(self.close, "AtrExpr.close")
         _require_int_ge(self.period, 1, "period", "AtrExpr")
+        if self.method not in ("wilder", "sma", "ema"):
+            raise InvalidExprError(
+                f"AtrExpr.method must be 'wilder', 'sma', or 'ema', got {self.method!r}."
+            )
 
     @property
     def dtype(self) -> ExprDType:
@@ -268,6 +463,7 @@ class AtrExpr(Expr[float]):
             self.low.rebind_symbol(symbol),
             self.close.rebind_symbol(symbol),
             self.period,
+            self.method,
         )
 
 
@@ -336,12 +532,17 @@ class BBandsNode(MultiOutputRoot):
     source: Expr[float]
     period: int = 20
     k: float = 2.0
+    ddof: int = 1
+    ma: BBandsMaLiteral = "sma"
 
     def __post_init__(self) -> None:
         _require_float_expr(self.source, "BBandsNode")
         _require_int_ge(self.period, 1, "period", "BBandsNode")
         norm_k = _require_positive_finite_float(self.k, "k", "BBandsNode")
         object.__setattr__(self, "k", norm_k)
+        _require_ddof(self.ddof, "BBandsNode")
+        if self.ma not in ("sma", "ema"):
+            raise InvalidExprError(f"BBandsNode.ma must be 'sma' or 'ema', got {self.ma!r}.")
 
     def output_fields(self) -> tuple[str, ...]:
         return ("upper", "mid", "lower", "width")
@@ -356,7 +557,82 @@ class BBandsNode(MultiOutputRoot):
         validate_symbol(symbol)
         if not self.has_unbound_leaves():
             return self
-        return type(self)(self.source.rebind_symbol(symbol), self.period, self.k)
+        return type(self)(
+            self.source.rebind_symbol(symbol), self.period, self.k, self.ddof, self.ma
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class KeltnerNode(MultiOutputRoot):
+    """Shared CSE core node for Keltner Channel backed by Rust ``KeltnerChannel``."""
+
+    high: Expr[float]
+    low: Expr[float]
+    close: Expr[float]
+    period: int = 20
+    mult: float = 2.0
+
+    def __post_init__(self) -> None:
+        _require_float_expr(self.high, "KeltnerNode.high")
+        _require_float_expr(self.low, "KeltnerNode.low")
+        _require_float_expr(self.close, "KeltnerNode.close")
+        _require_int_ge(self.period, 1, "period", "KeltnerNode")
+        m = _require_positive_finite_float(self.mult, "mult", "KeltnerNode")
+        object.__setattr__(self, "mult", m)
+
+    def output_fields(self) -> tuple[str, ...]:
+        return ("middle", "upper", "lower")
+
+    def children(self) -> tuple[Expr[Any], ...]:
+        return (self.high, self.low, self.close)
+
+    def intrinsic_warmup(self) -> int:
+        return self.period
+
+    def rebind_symbol(self, symbol: str) -> Self:
+        validate_symbol(symbol)
+        if not self.has_unbound_leaves():
+            return self
+        return type(self)(
+            self.high.rebind_symbol(symbol),
+            self.low.rebind_symbol(symbol),
+            self.close.rebind_symbol(symbol),
+            self.period,
+            self.mult,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DonchianNode(MultiOutputRoot):
+    """Shared CSE core node for Donchian Channel backed by Rust ``DonchianChannel``."""
+
+    high: Expr[float]
+    low: Expr[float]
+    period: int = 20
+
+    def __post_init__(self) -> None:
+        _require_float_expr(self.high, "DonchianNode.high")
+        _require_float_expr(self.low, "DonchianNode.low")
+        _require_int_ge(self.period, 1, "period", "DonchianNode")
+
+    def output_fields(self) -> tuple[str, ...]:
+        return ("middle", "upper", "lower")
+
+    def children(self) -> tuple[Expr[Any], ...]:
+        return (self.high, self.low)
+
+    def intrinsic_warmup(self) -> int:
+        return self.period
+
+    def rebind_symbol(self, symbol: str) -> Self:
+        validate_symbol(symbol)
+        if not self.has_unbound_leaves():
+            return self
+        return type(self)(
+            self.high.rebind_symbol(symbol),
+            self.low.rebind_symbol(symbol),
+            self.period,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -495,13 +771,27 @@ class BBandsOutput(NamedTuple):
     """Named multi-output struct ``(upper, mid, lower, width)`` for Bollinger Bands.
 
     ``width`` is normalized decimal Bollinger BandWidth ``(upper - lower) / mid``
-    (evaluating to ``NaN`` if ``mid == 0``).
+    (evaluating to ``NaN`` if ``mid == 0``). Also exposes ``.middle`` (alias for ``.mid``)
+    and ``.pct_b`` (``(source - lower) / (upper - lower)``).
     """
 
     upper: Expr[float]
     mid: Expr[float]
     lower: Expr[float]
     width: Expr[float]
+
+    @property
+    def middle(self) -> Expr[float]:
+        """Alias for ``.mid``."""
+        return self.mid
+
+    @property
+    def pct_b(self) -> Expr[float]:
+        """Normalized Bollinger %B ``(source - lower) / (upper - lower)``."""
+        src: Expr[float] = close
+        if isinstance(self.upper, OutputFieldExpr) and isinstance(self.upper.root, BBandsNode):
+            src = self.upper.root.source
+        return (src - self.lower) / (self.upper - self.lower)
 
     def on(self, symbol: str) -> BBandsOutput:
         """Scope all unbound leaves in ``(upper, mid, lower, width)`` to ``symbol``."""
@@ -600,6 +890,90 @@ class StochOutput(NamedTuple):
         return StochOutput(k=self.k.tf(timeframe), d=self.d.tf(timeframe))
 
 
+class KeltnerOutput(NamedTuple):
+    """Named multi-output struct ``(middle, upper, lower)`` for Keltner Channel."""
+
+    middle: Expr[float]
+    upper: Expr[float]
+    lower: Expr[float]
+
+    @property
+    def mid(self) -> Expr[float]:
+        """Alias for ``.middle``."""
+        return self.middle
+
+    def on(self, symbol: str) -> KeltnerOutput:
+        """Scope all unbound leaves in ``(middle, upper, lower)`` to ``symbol``."""
+        if (
+            isinstance(self.middle, OutputFieldExpr)
+            and isinstance(self.upper, OutputFieldExpr)
+            and isinstance(self.lower, OutputFieldExpr)
+            and self.middle.root is self.upper.root
+            and self.upper.root is self.lower.root
+        ):
+            bound_root = self.middle.root.on(symbol)
+            return KeltnerOutput(
+                middle=OutputFieldExpr(bound_root, "middle"),
+                upper=OutputFieldExpr(bound_root, "upper"),
+                lower=OutputFieldExpr(bound_root, "lower"),
+            )
+        return KeltnerOutput(
+            middle=self.middle.on(symbol),
+            upper=self.upper.on(symbol),
+            lower=self.lower.on(symbol),
+        )
+
+    def tf(self, timeframe: str) -> KeltnerOutput:
+        """Evaluate all Keltner Channel outputs on closed ``timeframe`` bars."""
+        return KeltnerOutput(
+            middle=self.middle.tf(timeframe),
+            upper=self.upper.tf(timeframe),
+            lower=self.lower.tf(timeframe),
+        )
+
+
+class DonchianOutput(NamedTuple):
+    """Named multi-output struct ``(middle, upper, lower)`` for Donchian Channel."""
+
+    middle: Expr[float]
+    upper: Expr[float]
+    lower: Expr[float]
+
+    @property
+    def mid(self) -> Expr[float]:
+        """Alias for ``.middle``."""
+        return self.middle
+
+    def on(self, symbol: str) -> DonchianOutput:
+        """Scope all unbound leaves in ``(middle, upper, lower)`` to ``symbol``."""
+        if (
+            isinstance(self.middle, OutputFieldExpr)
+            and isinstance(self.upper, OutputFieldExpr)
+            and isinstance(self.lower, OutputFieldExpr)
+            and self.middle.root is self.upper.root
+            and self.upper.root is self.lower.root
+        ):
+            bound_root = self.middle.root.on(symbol)
+            return DonchianOutput(
+                middle=OutputFieldExpr(bound_root, "middle"),
+                upper=OutputFieldExpr(bound_root, "upper"),
+                lower=OutputFieldExpr(bound_root, "lower"),
+            )
+        return DonchianOutput(
+            middle=self.middle.on(symbol),
+            upper=self.upper.on(symbol),
+            lower=self.lower.on(symbol),
+        )
+
+    def tf(self, timeframe: str) -> DonchianOutput:
+        """Evaluate all Donchian Channel outputs on closed ``timeframe`` bars."""
+        return DonchianOutput(
+            middle=self.middle.tf(timeframe),
+            upper=self.upper.tf(timeframe),
+            lower=self.lower.tf(timeframe),
+        )
+
+
 # --- Rolling & return statistical AST nodes ---
 
 
@@ -692,21 +1066,25 @@ class RollingOp(Enum):
     ZSCORE = "zscore"
     MIN = "min"
     MAX = "max"
+    MEDIAN = "median"
+    SUM = "sum"
 
 
 @dataclass(frozen=True, slots=True)
 class RollingStatExpr(Expr[float]):
-    """Univariate rolling statistical AST node (``std``, ``zscore``, ``min``, ``max``)."""
+    """Univariate rolling statistical AST node (std, zscore, min, max, median, sum)."""
 
     source: Expr[float]
     op: RollingOp
     window: int
+    ddof: int = 1
 
     def __post_init__(self) -> None:
         _require_float_expr(self.source, "RollingStatExpr")
         if not isinstance(self.op, RollingOp):
             raise InvalidExprError(f"Expected RollingOp, got {self.op!r}.")
-        min_w = 2 if self.op in (RollingOp.STD, RollingOp.ZSCORE) else 1
+        _require_ddof(self.ddof, f"RollingStatExpr({self.op.value})")
+        min_w = 2 if (self.op in (RollingOp.STD, RollingOp.ZSCORE) and self.ddof == 1) else 1
         _require_int_ge(self.window, min_w, "window", f"RollingStatExpr({self.op.value})")
 
     @property
@@ -723,7 +1101,7 @@ class RollingStatExpr(Expr[float]):
         validate_symbol(symbol)
         if not self.has_unbound_leaves():
             return self
-        return type(self)(self.source.rebind_symbol(symbol), self.op, self.window)
+        return type(self)(self.source.rebind_symbol(symbol), self.op, self.window, self.ddof)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1014,6 +1392,134 @@ def ema(
     return EmaExpr(source=src, period=p)
 
 
+def ewma(
+    source: Expr[float] = close,
+    *,
+    alpha: float | None = None,
+    span: float | None = None,
+    halflife: float | None = None,
+    com: float | None = None,
+    min_periods: int = 1,
+) -> EwmaExpr:
+    """Exact exponentially weighted moving average parameterized by alpha/span/halflife/com."""
+    src = _require_float_expr(source, "ewma")
+    supplied = [
+        name
+        for name, val in (
+            ("alpha", alpha),
+            ("span", span),
+            ("halflife", halflife),
+            ("com", com),
+        )
+        if val is not None
+    ]
+    if len(supplied) != 1:
+        raise InvalidExprError(
+            "ewma() requires exactly one of alpha=, span=, halflife=, or com=; "
+            f"got {supplied or 'none'}."
+        )
+    if alpha is not None:
+        a = _require_positive_finite_float(alpha, "alpha", "ewma")
+        if a > 1.0:
+            raise InvalidExprError(f"ewma(alpha=...) must be in (0.0, 1.0], got {a}.")
+    elif span is not None:
+        s = _require_positive_finite_float(span, "span", "ewma")
+        if s < 1.0:
+            raise InvalidExprError(f"ewma(span=...) must be >= 1.0, got {s}.")
+        a = 2.0 / (s + 1.0)
+    elif halflife is not None:
+        h = _require_positive_finite_float(halflife, "halflife", "ewma")
+        a = 1.0 - math.exp(-math.log(2.0) / h)
+    else:
+        assert com is not None
+        if (
+            isinstance(com, bool)
+            or not isinstance(com, int | float)
+            or not math.isfinite(float(com))
+            or float(com) < 0.0
+        ):
+            raise InvalidExprError(f"ewma(com=...) must be finite and >= 0.0, got {com!r}.")
+        a = 1.0 / (1.0 + float(com))
+    mp = _require_int_ge(min_periods, 1, "min_periods", "ewma")
+    return EwmaExpr(source=src, alpha=a, min_periods=mp)
+
+
+@overload
+def rma(period: int, /) -> RmaExpr: ...
+@overload
+def rma(source: Expr[float] = ..., *, period: int) -> RmaExpr: ...
+@overload
+def rma(source: Expr[float], period: int) -> RmaExpr: ...
+def rma(source: Expr[float] | int = close, period: int | None = None) -> RmaExpr:
+    """Wilder's Moving Average (RMA, ``alpha=1/period``) backed by Rust ``WilderMovingAverage``."""
+    src, p = _resolve_source_and_int(source, period, min_val=1, param_name="period", op_name="rma")
+    return RmaExpr(source=src, period=p)
+
+
+@overload
+def wma(period: int, /) -> WmaExpr: ...
+@overload
+def wma(source: Expr[float] = ..., *, period: int) -> WmaExpr: ...
+@overload
+def wma(source: Expr[float], period: int) -> WmaExpr: ...
+def wma(source: Expr[float] | int = close, period: int | None = None) -> WmaExpr:
+    """Linearly Weighted Moving Average backed by Rust ``WeightedMovingAverage``."""
+    src, p = _resolve_source_and_int(source, period, min_val=1, param_name="period", op_name="wma")
+    return WmaExpr(source=src, period=p)
+
+
+@overload
+def dema(period: int, /) -> DemaExpr: ...
+@overload
+def dema(source: Expr[float] = ..., *, period: int) -> DemaExpr: ...
+@overload
+def dema(source: Expr[float], period: int) -> DemaExpr: ...
+def dema(source: Expr[float] | int = close, period: int | None = None) -> DemaExpr:
+    """Double Exponential Moving Average backed by Rust ``DoubleExponentialMovingAverage``."""
+    src, p = _resolve_source_and_int(source, period, min_val=1, param_name="period", op_name="dema")
+    return DemaExpr(source=src, period=p)
+
+
+@overload
+def hma(period: int, /) -> HmaExpr: ...
+@overload
+def hma(source: Expr[float] = ..., *, period: int) -> HmaExpr: ...
+@overload
+def hma(source: Expr[float], period: int) -> HmaExpr: ...
+def hma(source: Expr[float] | int = close, period: int | None = None) -> HmaExpr:
+    """Hull Moving Average backed by Rust ``HullMovingAverage``."""
+    src, p = _resolve_source_and_int(source, period, min_val=2, param_name="period", op_name="hma")
+    return HmaExpr(source=src, period=p)
+
+
+def kama(
+    source: Expr[float] = close,
+    period: int = 10,
+    fast_period: int = 2,
+    slow_period: int = 30,
+) -> KamaExpr:
+    """Kaufman Adaptive Moving Average backed by Rust ``AdaptiveMovingAverage``."""
+    src = _require_float_expr(source, "kama")
+    return KamaExpr(source=src, period=period, fast_period=fast_period, slow_period=slow_period)
+
+
+@overload
+def vwma(period: int, /) -> Expr[float]: ...
+@overload
+def vwma(source: Expr[float] = ..., *, period: int) -> Expr[float]: ...
+@overload
+def vwma(source: Expr[float], period: int) -> Expr[float]: ...
+def vwma(source: Expr[float] | int = close, period: int | None = None) -> Expr[float]:
+    """Volume-weighted moving average ``sum(price * volume, n) / sum(volume, n)``."""
+    src, p = _resolve_source_and_int(source, period, min_val=1, param_name="period", op_name="vwma")
+    vol_expr: Expr[float] = volume
+    if not src.has_unbound_leaves():
+        syms = src.referenced_symbols()
+        if len(syms) == 1:
+            vol_expr = volume.on(next(iter(syms)))
+    return sum_(src * vol_expr, p) / sum_(vol_expr, p)
+
+
 @overload
 def rsi(period: int = 14, /) -> RsiExpr: ...
 @overload
@@ -1031,9 +1537,14 @@ def rsi(
     return RsiExpr(source=src, period=p)
 
 
-def atr(period: int = 14) -> AtrExpr:
+def atr(period: int = 14, *, method: AtrMethodLiteral = "wilder") -> AtrExpr:
     """Average True Range over ``period`` bars on enclosing ``(high, low, close)``."""
-    return AtrExpr(high=high, low=low, close=close, period=period)
+    return AtrExpr(high=high, low=low, close=close, period=period, method=method)
+
+
+def sma_atr(period: int = 14) -> AtrExpr:
+    """Simple-moving-average True Range over ``period`` bars on enclosing ``(high, low, close)``."""
+    return AtrExpr(high=high, low=low, close=close, period=period, method="sma")
 
 
 def adx(period: int = 14) -> AdxExpr:
@@ -1042,17 +1553,52 @@ def adx(period: int = 14) -> AdxExpr:
 
 
 @overload
-def bbands(period: int = 20, k: float = 2.0, /) -> BBandsOutput: ...
+def bbands(
+    period: int = 20, k: float = 2.0, /, *, ddof: int = 1, ma: BBandsMaLiteral = "sma"
+) -> BBandsOutput: ...
 @overload
-def bbands(period: int, /, *, k: float = 2.0) -> BBandsOutput: ...
+def bbands(
+    period: int, /, *, k: float = 2.0, ddof: int = 1, ma: BBandsMaLiteral = "sma"
+) -> BBandsOutput: ...
 @overload
-def bbands(source: Expr[float], period: int = 20, k: float = 2.0, /) -> BBandsOutput: ...
+def bbands(
+    source: Expr[float],
+    period: int = 20,
+    k: float = 2.0,
+    /,
+    *,
+    ddof: int = 1,
+    ma: BBandsMaLiteral = "sma",
+) -> BBandsOutput: ...
 @overload
-def bbands(source: Expr[float], period: int, /, *, k: float = 2.0) -> BBandsOutput: ...
+def bbands(
+    source: Expr[float],
+    period: int,
+    /,
+    *,
+    k: float = 2.0,
+    ddof: int = 1,
+    ma: BBandsMaLiteral = "sma",
+) -> BBandsOutput: ...
 @overload
-def bbands(source: Expr[float], /, *, period: int = 20, k: float = 2.0) -> BBandsOutput: ...
+def bbands(
+    source: Expr[float],
+    /,
+    *,
+    period: int = 20,
+    k: float = 2.0,
+    ddof: int = 1,
+    ma: BBandsMaLiteral = "sma",
+) -> BBandsOutput: ...
 @overload
-def bbands(*, source: Expr[float] = ..., period: int = 20, k: float = 2.0) -> BBandsOutput: ...
+def bbands(
+    *,
+    source: Expr[float] = ...,
+    period: int = 20,
+    k: float = 2.0,
+    ddof: int = 1,
+    ma: BBandsMaLiteral = "sma",
+) -> BBandsOutput: ...
 def bbands(
     source_or_period: Expr[float] | int = close,
     period_or_k: int | float | None = None,
@@ -1062,6 +1608,8 @@ def bbands(
     source: Expr[float] | None = None,
     period: int | None = None,
     k: float | None = None,
+    ddof: int = 1,
+    ma: BBandsMaLiteral = "sma",
 ) -> BBandsOutput:
     """Bollinger Bands ``(upper, mid, lower, width)`` backed by a single ``BBandsNode``."""
     if isinstance(source_or_period, Expr):
@@ -1102,12 +1650,41 @@ def bbands(
 
     p = _require_int_ge(raw_period, 1, "period", "bbands")
     mult = _require_positive_finite_float(raw_k, "k", "bbands")
-    root = BBandsNode(source=src, period=p, k=mult)
+    checked_ddof = _require_ddof(ddof, "bbands")
+    root = BBandsNode(source=src, period=p, k=mult, ddof=checked_ddof, ma=ma)
     return BBandsOutput(
         upper=OutputFieldExpr(root, "upper"),
         mid=OutputFieldExpr(root, "mid"),
         lower=OutputFieldExpr(root, "lower"),
         width=OutputFieldExpr(root, "width"),
+    )
+
+
+def keltner(period: int = 20, mult: float = 2.0, atr_period: int | None = None) -> KeltnerOutput:
+    """Keltner Channel ``(middle, upper, lower)`` backed by Rust ``KeltnerChannel`` / EMA+ATR."""
+    p = _require_int_ge(period, 1, "period", "keltner")
+    m = _require_positive_finite_float(mult, "mult", "keltner")
+    if atr_period is None or atr_period == p:
+        root = KeltnerNode(high=high, low=low, close=close, period=p, mult=m)
+        return KeltnerOutput(
+            middle=OutputFieldExpr(root, "middle"),
+            upper=OutputFieldExpr(root, "upper"),
+            lower=OutputFieldExpr(root, "lower"),
+        )
+    ap = _require_int_ge(atr_period, 1, "atr_period", "keltner")
+    mid = EmaExpr(source=close, period=p)
+    band = AtrExpr(high=high, low=low, close=close, period=ap, method="wilder") * m
+    return KeltnerOutput(middle=mid, upper=mid + band, lower=mid - band)
+
+
+def donchian(period: int = 20) -> DonchianOutput:
+    """Donchian Channel ``(middle, upper, lower)`` backed by Rust ``DonchianChannel``."""
+    p = _require_int_ge(period, 1, "period", "donchian")
+    root = DonchianNode(high=high, low=low, period=p)
+    return DonchianOutput(
+        middle=OutputFieldExpr(root, "middle"),
+        upper=OutputFieldExpr(root, "upper"),
+        lower=OutputFieldExpr(root, "lower"),
     )
 
 
@@ -1253,18 +1830,52 @@ def ret_vol(
 
 
 @overload
-def std(n: int, /) -> RollingStatExpr: ...
+def std(n: int, /, *, ddof: int = 1) -> RollingStatExpr: ...
 @overload
-def std(source: Expr[float] = ..., *, n: int) -> RollingStatExpr: ...
+def std(source: Expr[float] = ..., *, n: int, ddof: int = 1) -> RollingStatExpr: ...
 @overload
-def std(source: Expr[float], n: int) -> RollingStatExpr: ...
+def std(source: Expr[float], n: int, *, ddof: int = 1) -> RollingStatExpr: ...
 def std(
     source: Expr[float] | int = close,
     n: int | None = None,
+    *,
+    ddof: int = 1,
 ) -> RollingStatExpr:
-    """Rolling sample standard deviation (``ddof=1``) over ``n >= 2`` bars."""
-    src, win = _resolve_source_and_int(source, n, min_val=2, param_name="n", op_name="std")
-    return RollingStatExpr(source=src, op=RollingOp.STD, window=win)
+    """Rolling standard deviation over ``n`` bars (``ddof=1`` sample or ``ddof=0`` population)."""
+    checked_ddof = _require_ddof(ddof, "std")
+    min_w = 2 if checked_ddof == 1 else 1
+    src, win = _resolve_source_and_int(source, n, min_val=min_w, param_name="n", op_name="std")
+    return RollingStatExpr(source=src, op=RollingOp.STD, window=win, ddof=checked_ddof)
+
+
+@overload
+def median(n: int, /) -> RollingStatExpr: ...
+@overload
+def median(source: Expr[float] = ..., *, n: int) -> RollingStatExpr: ...
+@overload
+def median(source: Expr[float], n: int) -> RollingStatExpr: ...
+def median(
+    source: Expr[float] | int = close,
+    n: int | None = None,
+) -> RollingStatExpr:
+    """Rolling median over ``n >= 1`` bars (defaults ``source=close``)."""
+    src, win = _resolve_source_and_int(source, n, min_val=1, param_name="n", op_name="median")
+    return RollingStatExpr(source=src, op=RollingOp.MEDIAN, window=win)
+
+
+@overload
+def sum_(n: int, /) -> RollingStatExpr: ...
+@overload
+def sum_(source: Expr[float] = ..., *, n: int) -> RollingStatExpr: ...
+@overload
+def sum_(source: Expr[float], n: int) -> RollingStatExpr: ...
+def sum_(
+    source: Expr[float] | int = close,
+    n: int | None = None,
+) -> RollingStatExpr:
+    """Rolling sum over ``n >= 1`` bars (defaults ``source=close``)."""
+    src, win = _resolve_source_and_int(source, n, min_val=1, param_name="n", op_name="sum_")
+    return RollingStatExpr(source=src, op=RollingOp.SUM, window=win)
 
 
 @overload
@@ -1437,6 +2048,8 @@ class StreamingStatOp(Enum):
     ZSCORE = "zscore"
     MIN = "min"
     MAX = "max"
+    MEDIAN = "median"
+    SUM = "sum"
 
 
 def _normalize_streaming_op(
@@ -1456,11 +2069,12 @@ def _normalize_streaming_op(
 
 @dataclass(frozen=True, slots=True)
 class StreamingRollingStats:
-    """NaN-gated O(1) evaluator for ``ret``, ``ret_vol``, ``std``, ``zscore``, ``min``, ``max``."""
+    """NaN-gated streaming evaluator for ret, ret_vol, std, zscore, min, max, median, sum."""
 
     op: StreamingStatOp
     window: int
     log: bool = False
+    ddof: int = 1
     _buf: RingBuffer = field(init=False, repr=False, compare=False)
     _scratch: np.ndarray = field(init=False, repr=False, compare=False)
     _fstate: np.ndarray = field(init=False, repr=False, compare=False)
@@ -1473,11 +2087,16 @@ class StreamingRollingStats:
         window: int,
         *,
         log: bool = False,
+        ddof: int = 1,
     ) -> None:
         norm_op = _normalize_streaming_op(op)
+        checked_ddof = _require_ddof(ddof, f"StreamingRollingStats({norm_op.value})")
         min_w = (
             2
-            if norm_op in (StreamingStatOp.RET_VOL, StreamingStatOp.STD, StreamingStatOp.ZSCORE)
+            if (
+                norm_op is StreamingStatOp.RET_VOL
+                or (norm_op in (StreamingStatOp.STD, StreamingStatOp.ZSCORE) and checked_ddof == 1)
+            )
             else 1
         )
         checked_win = _require_int_ge(
@@ -1487,6 +2106,7 @@ class StreamingRollingStats:
         object.__setattr__(self, "op", norm_op)
         object.__setattr__(self, "window", checked_win)
         object.__setattr__(self, "log", checked_log)
+        object.__setattr__(self, "ddof", checked_ddof)
         object.__setattr__(self, "_buf", RingBuffer(checked_win))
         object.__setattr__(self, "_scratch", np.empty(checked_win, dtype=np.float64))
         # _fstate: [mean, m2, prev_price, last_value, prev_wx, peak_m2]
@@ -1510,9 +2130,9 @@ class StreamingRollingStats:
         return cls(StreamingStatOp.RET_VOL, n, log=log)
 
     @classmethod
-    def for_stat(cls, op: RollingOp, window: int) -> StreamingRollingStats:
-        """Create a streaming ``std``, ``zscore``, ``min``, or ``max`` evaluator."""
-        return cls(op, window)
+    def for_stat(cls, op: RollingOp, window: int, *, ddof: int = 1) -> StreamingRollingStats:
+        """Create a streaming ``std``, ``zscore``, ``min``, ``max``, or ``median`` evaluator."""
+        return cls(op, window, ddof=ddof)
 
     @classmethod
     def from_expr(cls, expr: Expr[Any]) -> StreamingRollingStats:
@@ -1522,8 +2142,8 @@ class StreamingRollingStats:
                 return cls(StreamingStatOp.RET, n, log=is_log)
             case RetVolExpr(n=n, is_log=is_log):
                 return cls(StreamingStatOp.RET_VOL, n, log=is_log)
-            case RollingStatExpr(op=op, window=win):
-                return cls(op, win)
+            case RollingStatExpr(op=op, window=win, ddof=ddof):
+                return cls(op, win, ddof=ddof)
             case _:
                 raise InvalidExprError(f"Unsupported AST node for StreamingRollingStats: {expr!r}.")
 
@@ -1591,7 +2211,8 @@ class StreamingRollingStats:
             resync_cnt = 0
         self._istate[1] = resync_cnt
 
-        var = max(0.0, m2) / (win - 1)
+        denom = win - self.ddof
+        var = max(0.0, m2) / denom if denom > 0 else 0.0
         return True, new_mean, math.sqrt(var)
 
     def _compute_return(self, curr: float, prev: float) -> float:
@@ -1622,6 +2243,23 @@ class StreamingRollingStats:
                     self._istate[2] = 1
                 self._fstate[3] = out
                 return out
+
+            case StreamingStatOp.SUM:
+                evicted = self._buf.push(x)
+                run_sum = float(self._fstate[0]) + x - (evicted if math.isfinite(evicted) else 0.0)
+                self._fstate[0] = run_sum
+                if not self._buf.full:
+                    self._fstate[3] = math.nan
+                    return math.nan
+                resync_cnt = int(self._istate[1]) + 1
+                if resync_cnt >= max(256, 4 * self.window):
+                    run_sum = float(np.sum(self._buf.to_array(self._scratch)))
+                    self._fstate[0] = run_sum
+                    resync_cnt = 0
+                self._istate[1] = resync_cnt
+                self._istate[2] = 1
+                self._fstate[3] = run_sum
+                return run_sum
 
             case StreamingStatOp.RET_VOL:
                 prev_px = float(self._fstate[2])
@@ -1679,6 +2317,40 @@ class StreamingRollingStats:
                 self._fstate[3] = out
                 return out
 
+            case StreamingStatOp.MEDIAN:
+                self._buf.push(x)
+                if not self._buf.full:
+                    self._fstate[3] = math.nan
+                    return math.nan
+                arr = self._buf.to_array(self._scratch)
+                mid = self.window // 2
+                if self.window % 2 == 1:
+                    arr.partition(mid)
+                    out = float(arr[mid])
+                else:
+                    arr.partition((mid - 1, mid))
+                    out = 0.5 * (float(arr[mid - 1]) + float(arr[mid]))
+                self._istate[2] = 1
+                self._fstate[3] = out
+                return out
+
+            case StreamingStatOp.SUM:
+                evicted = self._buf.push(x)
+                run_sum = float(self._fstate[0]) + x - (evicted if math.isfinite(evicted) else 0.0)
+                self._fstate[0] = run_sum
+                if not self._buf.full:
+                    self._fstate[3] = math.nan
+                    return math.nan
+                resync_cnt = int(self._istate[1]) + 1
+                if resync_cnt >= max(256, 4 * self.window):
+                    run_sum = float(np.sum(self._buf.to_array(self._scratch)))
+                    self._fstate[0] = run_sum
+                    resync_cnt = 0
+                self._istate[1] = resync_cnt
+                self._istate[2] = 1
+                self._fstate[3] = run_sum
+                return run_sum
+
             case StreamingStatOp.MAX:
                 step = int(self._istate[0])
                 cutoff = step - self.window
@@ -1697,6 +2369,40 @@ class StreamingRollingStats:
                 out = dq[0][1]
                 self._fstate[3] = out
                 return out
+
+            case StreamingStatOp.MEDIAN:
+                self._buf.push(x)
+                if not self._buf.full:
+                    self._fstate[3] = math.nan
+                    return math.nan
+                arr = self._buf.to_array(self._scratch)
+                mid = self.window // 2
+                if self.window % 2 == 1:
+                    arr.partition(mid)
+                    out = float(arr[mid])
+                else:
+                    arr.partition((mid - 1, mid))
+                    out = 0.5 * (float(arr[mid - 1]) + float(arr[mid]))
+                self._istate[2] = 1
+                self._fstate[3] = out
+                return out
+
+            case StreamingStatOp.SUM:
+                evicted = self._buf.push(x)
+                run_sum = float(self._fstate[0]) + x - (evicted if math.isfinite(evicted) else 0.0)
+                self._fstate[0] = run_sum
+                if not self._buf.full:
+                    self._fstate[3] = math.nan
+                    return math.nan
+                resync_cnt = int(self._istate[1]) + 1
+                if resync_cnt >= max(256, 4 * self.window):
+                    run_sum = float(np.sum(self._buf.to_array(self._scratch)))
+                    self._fstate[0] = run_sum
+                    resync_cnt = 0
+                self._istate[1] = resync_cnt
+                self._istate[2] = 1
+                self._fstate[3] = run_sum
+                return run_sum
 
     def reset(self) -> None:
         """Reset all streaming buffers and running accumulators."""
@@ -2112,6 +2818,116 @@ class StreamingUdf:
         self._fstate[0] = math.nan
 
 
+@dataclass(frozen=True, slots=True)
+class StreamingEwma:
+    """NaN-gated O(1) exact exponentially weighted moving average evaluator."""
+
+    alpha: float
+    min_periods: int = 1
+    _fstate: np.ndarray = field(init=False, repr=False, compare=False)
+    _istate: np.ndarray = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        a = _require_positive_finite_float(self.alpha, "alpha", "StreamingEwma")
+        if a > 1.0:
+            raise InvalidExprError(f"StreamingEwma.alpha must be in (0.0, 1.0], got {a}.")
+        object.__setattr__(self, "alpha", a)
+        _require_int_ge(self.min_periods, 1, "min_periods", "StreamingEwma")
+        object.__setattr__(self, "_fstate", np.array([math.nan, math.nan], dtype=np.float64))
+        object.__setattr__(self, "_istate", np.zeros(2, dtype=np.int64))
+
+    @property
+    def initialized(self) -> bool:
+        return bool(self._istate[1])
+
+    @property
+    def value(self) -> float:
+        return float(self._fstate[1])
+
+    def update(self, x: float) -> float:
+        """Ingest one finite value (NaN-gated) and return exact EWMA."""
+        if not math.isfinite(x):
+            self._fstate[1] = math.nan
+            return math.nan
+        cnt = int(self._istate[0]) + 1
+        self._istate[0] = cnt
+        prev = float(self._fstate[0])
+        ewm = x if not math.isfinite(prev) else (self.alpha * x + (1.0 - self.alpha) * prev)
+        self._fstate[0] = ewm
+        if cnt < self.min_periods:
+            self._fstate[1] = math.nan
+            return math.nan
+        self._istate[1] = 1
+        self._fstate[1] = ewm
+        return ewm
+
+    def reset(self) -> None:
+        """Reset EWMA accumulator."""
+        self._fstate[:] = [math.nan, math.nan]
+        self._istate.fill(0)
+
+
+@dataclass(frozen=True, slots=True)
+class StreamingBBands:
+    """NaN-gated O(1) Bollinger Bands evaluator used when ``ddof=1`` (sample std)."""
+
+    period: int = 20
+    k: float = 2.0
+    ddof: int = 1
+    ma: BBandsMaLiteral = "sma"
+    _stats: StreamingRollingStats = field(init=False, repr=False, compare=False)
+    _ema: StreamingEwma | None = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        _require_int_ge(self.period, 1, "period", "StreamingBBands")
+        _require_positive_finite_float(self.k, "k", "StreamingBBands")
+        _require_ddof(self.ddof, "StreamingBBands")
+        if self.ma not in ("sma", "ema"):
+            raise InvalidExprError(f"StreamingBBands.ma must be 'sma' or 'ema', got {self.ma!r}.")
+        min_w = 2 if self.ddof == 1 else 1
+        if self.period < min_w:
+            object.__setattr__(self, "_stats", StreamingRollingStats(RollingOp.STD, 1, ddof=0))
+        else:
+            object.__setattr__(
+                self, "_stats", StreamingRollingStats(RollingOp.STD, self.period, ddof=self.ddof)
+            )
+        if self.ma == "ema":
+            object.__setattr__(
+                self,
+                "_ema",
+                StreamingEwma(alpha=2.0 / (self.period + 1.0), min_periods=self.period),
+            )
+        else:
+            object.__setattr__(self, "_ema", None)
+
+    @property
+    def initialized(self) -> bool:
+        return self._stats.initialized
+
+    def update(self, x: float) -> tuple[float, float, float, float]:
+        """Ingest one finite value (NaN-gated) and return ``(upper, mid, lower, width)``."""
+        if not math.isfinite(x):
+            return math.nan, math.nan, math.nan, math.nan
+        ema_val = self._ema.update(x) if self._ema is not None else math.nan
+        ready, mean, sd = self._stats._welford_push_and_std(x)
+        if not ready:
+            return math.nan, math.nan, math.nan, math.nan
+        self._stats._istate[2] = 1
+        mid = ema_val if self._ema is not None else mean
+        if self.period == 1:
+            sd = 0.0
+        upper = mid + self.k * sd
+        lower = mid - self.k * sd
+        width = compute_bbands_width(upper, mid, lower)
+        return upper, mid, lower, width
+
+    def reset(self) -> None:
+        """Reset underlying Welford ring buffer (and EMA if configured)."""
+        self._stats.reset()
+        if self._ema is not None:
+            self._ema.reset()
+
+
 # --- Expr method registration ---
 
 
@@ -2121,6 +2937,51 @@ def _method_sma(self_expr: Expr[float], period: int) -> SmaExpr:
 
 def _method_ema(self_expr: Expr[float], period: int) -> EmaExpr:
     return EmaExpr(source=self_expr, period=period)
+
+
+def _method_ewma(
+    self_expr: Expr[float],
+    *,
+    alpha: float | None = None,
+    span: float | None = None,
+    halflife: float | None = None,
+    com: float | None = None,
+    min_periods: int = 1,
+) -> EwmaExpr:
+    return ewma(
+        self_expr, alpha=alpha, span=span, halflife=halflife, com=com, min_periods=min_periods
+    )
+
+
+def _method_rma(self_expr: Expr[float], period: int) -> RmaExpr:
+    return RmaExpr(source=self_expr, period=period)
+
+
+def _method_wma(self_expr: Expr[float], period: int) -> WmaExpr:
+    return WmaExpr(source=self_expr, period=period)
+
+
+def _method_dema(self_expr: Expr[float], period: int) -> DemaExpr:
+    return DemaExpr(source=self_expr, period=period)
+
+
+def _method_hma(self_expr: Expr[float], period: int) -> HmaExpr:
+    return HmaExpr(source=self_expr, period=period)
+
+
+def _method_kama(
+    self_expr: Expr[float],
+    period: int = 10,
+    fast_period: int = 2,
+    slow_period: int = 30,
+) -> KamaExpr:
+    return KamaExpr(
+        source=self_expr, period=period, fast_period=fast_period, slow_period=slow_period
+    )
+
+
+def _method_vwma(self_expr: Expr[float], period: int) -> Expr[float]:
+    return vwma(self_expr, period)
 
 
 def _method_rsi(self_expr: Expr[float], period: int = 14) -> RsiExpr:
@@ -2135,8 +2996,16 @@ def _method_ret_vol(self_expr: Expr[float], n: int, *, log: bool = False) -> Ret
     return RetVolExpr(source=self_expr, n=n, log=log)
 
 
-def _method_std(self_expr: Expr[float], n: int) -> RollingStatExpr:
-    return RollingStatExpr(source=self_expr, op=RollingOp.STD, window=n)
+def _method_std(self_expr: Expr[float], n: int, *, ddof: int = 1) -> RollingStatExpr:
+    return RollingStatExpr(source=self_expr, op=RollingOp.STD, window=n, ddof=ddof)
+
+
+def _method_median(self_expr: Expr[float], n: int) -> RollingStatExpr:
+    return RollingStatExpr(source=self_expr, op=RollingOp.MEDIAN, window=n)
+
+
+def _method_sum(self_expr: Expr[float], n: int) -> RollingStatExpr:
+    return RollingStatExpr(source=self_expr, op=RollingOp.SUM, window=n)
 
 
 def _method_zscore(self_expr: Expr[float], n: int) -> RollingStatExpr:
@@ -2163,8 +3032,11 @@ def _method_bbands(
     self_expr: Expr[float],
     period: int = 20,
     k: float = 2.0,
+    *,
+    ddof: int = 1,
+    ma: BBandsMaLiteral = "sma",
 ) -> BBandsOutput:
-    return bbands(self_expr, period, k)
+    return bbands(self_expr, period, k, ddof=ddof, ma=ma)
 
 
 def _method_macd(
@@ -2180,10 +3052,19 @@ register_ta_methods(
     {
         "sma": _method_sma,
         "ema": _method_ema,
+        "ewma": _method_ewma,
+        "rma": _method_rma,
+        "wma": _method_wma,
+        "dema": _method_dema,
+        "hma": _method_hma,
+        "kama": _method_kama,
+        "vwma": _method_vwma,
         "rsi": _method_rsi,
         "ret": _method_ret,
         "ret_vol": _method_ret_vol,
         "std": _method_std,
+        "median": _method_median,
+        "sum": _method_sum,
         "zscore": _method_zscore,
         "min": _method_min,
         "max": _method_max,
@@ -2197,9 +3078,19 @@ register_ta_methods(
 __all__ = [
     "AdxExpr",
     "AtrExpr",
+    "AtrMethodLiteral",
+    "BBandsMaLiteral",
     "BBandsNode",
     "BBandsOutput",
+    "DemaExpr",
+    "DonchianNode",
+    "DonchianOutput",
     "EmaExpr",
+    "EwmaExpr",
+    "HmaExpr",
+    "KamaExpr",
+    "KeltnerNode",
+    "KeltnerOutput",
     "MacdNode",
     "MacdOutput",
     "MultiOutputRoot",
@@ -2207,6 +3098,7 @@ __all__ = [
     "RetExpr",
     "RetVolExpr",
     "RingBuffer",
+    "RmaExpr",
     "RollingBetaExpr",
     "RollingOp",
     "RollingStatExpr",
@@ -2215,6 +3107,8 @@ __all__ = [
     "StochNode",
     "StochOutput",
     "StreamingAdx",
+    "StreamingBBands",
+    "StreamingEwma",
     "StreamingOpLiteral",
     "StreamingRollingBeta",
     "StreamingRollingStats",
@@ -2223,28 +3117,41 @@ __all__ = [
     "UdfExpr",
     "UdfIndicator",
     "WindowSpec",
+    "WmaExpr",
     "adx",
     "atr",
     "bbands",
     "close",
     "compute_bbands_width",
+    "dema",
+    "donchian",
     "ema",
+    "ewma",
     "high",
     "highest",
+    "hma",
     "indicator",
+    "kama",
+    "keltner",
     "low",
     "lowest",
     "macd",
+    "median",
     "open_",
     "ret",
     "ret_vol",
+    "rma",
     "rolling_beta",
     "rolling_max",
     "rolling_min",
     "rsi",
     "sma",
+    "sma_atr",
     "std",
     "stoch",
+    "sum_",
     "volume",
+    "vwma",
+    "wma",
     "zscore",
 ]

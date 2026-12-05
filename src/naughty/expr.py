@@ -5,10 +5,12 @@ from __future__ import annotations
 import importlib
 import math
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Literal, NoReturn, Self, cast, overload
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 type BarFieldName = Literal["open", "high", "low", "close", "volume"]
 type CrossDirection = Literal["above", "below"]
@@ -82,6 +84,8 @@ LOGICAL_BINARY_OPS: frozenset[BinaryOp] = frozenset({BinaryOp.AND, BinaryOp.OR})
 
 _VALID_BAR_FIELDS: frozenset[str] = frozenset({"open", "high", "low", "close", "volume"})
 _TIMEFRAME_RE = re.compile(r"^([1-9][0-9]*)([smhdw])$")
+_CLOCK_TIME_RE = re.compile(r"^([0-9]{1,2}):([0-9]{2})(?::([0-9]{2}))?$")
+_ZONE_CACHE: dict[str, ZoneInfo] = {}
 _UNIT_NS: dict[str, int] = {
     "s": 1_000_000_000,
     "m": 60 * 1_000_000_000,
@@ -138,6 +142,41 @@ def parse_timeframe_ns(tf: str) -> int:
     """Parse a timeframe string into its exact duration in nanoseconds."""
     step, unit = parse_timeframe_spec(tf)
     return step * _UNIT_NS[unit]
+
+
+def resolve_zoneinfo(tz: str) -> ZoneInfo:
+    """Validate and cache an IANA timezone name into a ``ZoneInfo`` instance."""
+    if not isinstance(tz, str) or not tz or tz != tz.strip():
+        raise InvalidExprError(f"Timezone must be a non-empty IANA string, got {tz!r}.")
+    cached = _ZONE_CACHE.get(tz)
+    if cached is not None:
+        return cached
+    try:
+        zone = ZoneInfo(tz)
+    except ZoneInfoNotFoundError as exc:
+        raise InvalidExprError(f"Unknown IANA timezone {tz!r}.") from exc
+    _ZONE_CACHE[tz] = zone
+    return zone
+
+
+def parse_clock_time_sec(raw: str) -> tuple[str, int]:
+    """Parse ``'HH:MM'`` or ``'HH:MM:SS'`` into canonical string and seconds since midnight."""
+    if not isinstance(raw, str):
+        raise InvalidExprError(f"Clock time must be a string 'HH:MM', got {raw!r}.")
+    match = _CLOCK_TIME_RE.match(raw.strip())
+    if match is None:
+        raise InvalidExprError(
+            f"Invalid clock time {raw!r}; expected 'HH:MM' or 'HH:MM:SS' (24-hour clock)."
+        )
+    hour = int(match.group(1))
+    minute = int(match.group(2))
+    second = int(match.group(3)) if match.group(3) is not None else 0
+    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
+        raise InvalidExprError(
+            f"Clock time {raw!r} out of range (hour 0..23, minute 0..59, second 0..59)."
+        )
+    canon = f"{hour:02d}:{minute:02d}" if second == 0 else f"{hour:02d}:{minute:02d}:{second:02d}"
+    return canon, hour * 3600 + minute * 60 + second
 
 
 def _field_structural_key(val: Any) -> Any:
@@ -298,6 +337,16 @@ class Expr[T: (float, bool)]:
             acc.update(child.referenced_symbols())
         return frozenset(acc)
 
+    def required_streams(self) -> frozenset[str]:
+        """Return all non-OHLCV auxiliary stream names referenced in this subtree."""
+        kids = self.children()
+        if not kids:
+            return frozenset()
+        acc: set[str] = set()
+        for child in kids:
+            acc.update(child.required_streams())
+        return frozenset(acc)
+
     def has_tf_node(self) -> bool:
         """Return ``True`` if this subtree contains any ``.tf(...)`` timeframe node."""
         return any(child.has_tf_node() for child in self.children())
@@ -405,6 +454,57 @@ class Expr[T: (float, bool)]:
         """Exponential moving average over ``period`` bars."""
         return cast("Expr[float]", self._call_ta("ema", period))
 
+    def ewma(
+        self,
+        *,
+        alpha: float | None = None,
+        span: float | None = None,
+        halflife: float | None = None,
+        com: float | None = None,
+        min_periods: int = 1,
+    ) -> Expr[float]:
+        """Exponentially weighted moving average parameterized by alpha/span/halflife/com."""
+        return cast(
+            "Expr[float]",
+            self._call_ta(
+                "ewma",
+                alpha=alpha,
+                span=span,
+                halflife=halflife,
+                com=com,
+                min_periods=min_periods,
+            ),
+        )
+
+    def rma(self, period: int) -> Expr[float]:
+        """Wilder's moving average (RMA, ``alpha=1/period``) over ``period`` bars."""
+        return cast("Expr[float]", self._call_ta("rma", period))
+
+    def wma(self, period: int) -> Expr[float]:
+        """Linearly weighted moving average over ``period`` bars."""
+        return cast("Expr[float]", self._call_ta("wma", period))
+
+    def dema(self, period: int) -> Expr[float]:
+        """Double exponential moving average over ``period`` bars."""
+        return cast("Expr[float]", self._call_ta("dema", period))
+
+    def hma(self, period: int) -> Expr[float]:
+        """Hull moving average over ``period`` bars."""
+        return cast("Expr[float]", self._call_ta("hma", period))
+
+    def kama(
+        self,
+        period: int = 10,
+        fast_period: int = 2,
+        slow_period: int = 30,
+    ) -> Expr[float]:
+        """Kaufman adaptive moving average."""
+        return cast("Expr[float]", self._call_ta("kama", period, fast_period, slow_period))
+
+    def vwma(self, period: int) -> Expr[float]:
+        """Volume-weighted moving average over ``period`` bars."""
+        return cast("Expr[float]", self._call_ta("vwma", period))
+
     def rsi(self, period: int) -> Expr[float]:
         """Relative Strength Index (0..100 scale) over ``period`` bars."""
         return cast("Expr[float]", self._call_ta("rsi", period))
@@ -417,9 +517,17 @@ class Expr[T: (float, bool)]:
         """Rolling per-bar sample standard deviation (ddof=1) of 1-bar returns over ``n`` bars."""
         return cast("Expr[float]", self._call_ta("ret_vol", n, log=log))
 
-    def std(self, n: int) -> Expr[float]:
-        """Rolling sample standard deviation (ddof=1) over ``n`` bars."""
-        return cast("Expr[float]", self._call_ta("std", n))
+    def std(self, n: int, *, ddof: int = 1) -> Expr[float]:
+        """Rolling standard deviation over ``n`` bars (``ddof=1`` sample or ``ddof=0`` pop)."""
+        return cast("Expr[float]", self._call_ta("std", n, ddof=ddof))
+
+    def median(self, n: int) -> Expr[float]:
+        """Rolling median over ``n`` bars."""
+        return cast("Expr[float]", self._call_ta("median", n))
+
+    def sum(self, n: int) -> Expr[float]:
+        """Rolling sum over ``n`` bars."""
+        return cast("Expr[float]", self._call_ta("sum", n))
 
     def zscore(self, n: int) -> Expr[float]:
         """Rolling time-series z-score ``(x - x.sma(n)) / x.std(n)`` over ``n`` bars."""
@@ -439,9 +547,16 @@ class Expr[T: (float, bool)]:
         other_expr = _as_float_expr(other, "rolling_beta")
         return cast("Expr[float]", self._call_ta("rolling_beta", other_expr, n))
 
-    def bbands(self, period: int = 20, k: float = 2.0) -> Any:
+    def bbands(
+        self,
+        period: int = 20,
+        k: float = 2.0,
+        *,
+        ddof: int = 1,
+        ma: Literal["sma", "ema"] = "sma",
+    ) -> Any:
         """Bollinger Bands ``(upper, mid, lower, width)`` over ``period`` bars."""
-        return self._call_ta("bbands", period, k)
+        return self._call_ta("bbands", period, k, ddof=ddof, ma=ma)
 
     def macd(
         self,
@@ -729,6 +844,209 @@ high: BarField = BarField("high")
 low: BarField = BarField("low")
 close: BarField = BarField("close")
 volume: BarField = BarField("volume")
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class StreamField(Expr[float]):
+    """Leaf auxiliary float64 stream (e.g. ``oi``, ``premium``, ``l1_depth_usd``, custom)."""
+
+    name: str
+    symbol: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name or self.name != self.name.strip():
+            raise InvalidExprError(
+                "Stream name must be a non-empty string without surrounding whitespace, "
+                f"got {self.name!r}."
+            )
+        if self.symbol is not None:
+            validate_symbol(self.symbol)
+
+    @property
+    def dtype(self) -> ExprDType:
+        return ExprDType.FLOAT
+
+    def has_unbound_leaves(self) -> bool:
+        return self.symbol is None
+
+    def referenced_symbols(self) -> frozenset[str]:
+        if self.symbol is None:
+            return frozenset()
+        return frozenset((self.symbol,))
+
+    def required_streams(self) -> frozenset[str]:
+        if self.name in _VALID_BAR_FIELDS:
+            return frozenset()
+        return frozenset((self.name,))
+
+    def rebind_symbol(self, symbol: str) -> Self:
+        validate_symbol(symbol)
+        if self.symbol is not None:
+            return self
+        return type(self)(self.name, symbol=symbol)
+
+    def __getitem__(self, symbol: str) -> StreamField:
+        """Leaf-only shorthand ``stream['SYM']`` equivalent to ``stream.on('SYM')``."""
+        return self.on(symbol)
+
+
+def stream(name: str, symbol: str | None = None) -> BarField | StreamField:
+    """Reference any named OHLCV or auxiliary float64 stream (e.g. ``nt.stream('oi')``)."""
+    if not isinstance(name, str) or not name or name != name.strip():
+        raise InvalidExprError(
+            "stream() name must be a non-empty string without surrounding whitespace, "
+            f"got {name!r}."
+        )
+    if name in _VALID_BAR_FIELDS:
+        return BarField(cast("BarFieldName", name), symbol=symbol)
+    return StreamField(name=name, symbol=symbol)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class SessionClockExpr(Expr[bool]):
+    """DST-aware session window predicate evaluated causally from bar ``ts_event``."""
+
+    tz: str = "America/New_York"
+    start: str = "17:00"
+    end: str = "09:24"
+    exclude: tuple[tuple[str, str], ...] = ()
+    sunday_start: str | None = None
+    skip_half_hour: bool = False
+    weekdays: tuple[int, ...] | None = None
+
+    def __post_init__(self) -> None:
+        resolve_zoneinfo(self.tz)
+        canon_start, _ = parse_clock_time_sec(self.start)
+        canon_end, _ = parse_clock_time_sec(self.end)
+        object.__setattr__(self, "start", canon_start)
+        object.__setattr__(self, "end", canon_end)
+
+        norm_excl: list[tuple[str, str]] = []
+        for item in self.exclude:
+            if not isinstance(item, tuple) or len(item) != 2:
+                raise InvalidExprError(
+                    f"SessionClockExpr.exclude entries must be (start, end) pairs, got {item!r}."
+                )
+            lo_str, _ = parse_clock_time_sec(item[0])
+            hi_str, _ = parse_clock_time_sec(item[1])
+            norm_excl.append((lo_str, hi_str))
+        object.__setattr__(self, "exclude", tuple(norm_excl))
+
+        if self.sunday_start is not None:
+            canon_sun, _ = parse_clock_time_sec(self.sunday_start)
+            object.__setattr__(self, "sunday_start", canon_sun)
+
+        if not isinstance(self.skip_half_hour, bool):
+            raise InvalidExprError(
+                f"skip_half_hour must be a bool, got {self.skip_half_hour!r}."
+            )
+
+        if self.weekdays is not None:
+            norm_days: list[int] = []
+            for d in self.weekdays:
+                if isinstance(d, bool) or not isinstance(d, int) or not (0 <= d <= 6):
+                    raise InvalidExprError(
+                        f"weekdays entries must be ints in 0..6 (Mon..Sun), got {d!r}."
+                    )
+                if d not in norm_days:
+                    norm_days.append(d)
+            if not norm_days:
+                raise InvalidExprError("weekdays cannot be empty when specified.")
+            object.__setattr__(self, "weekdays", tuple(sorted(norm_days)))
+
+    @property
+    def dtype(self) -> ExprDType:
+        return ExprDType.BOOL
+
+    def rebind_symbol(self, symbol: str) -> Self:
+        validate_symbol(symbol)
+        return self
+
+    def evaluate_ts_ns(self, ts_event_ns: int, tf_ns: int = 0) -> bool:
+        """Evaluate this DST-aware session clock causally for bar close ``ts_event_ns``."""
+        zone = resolve_zoneinfo(self.tz)
+        dt_local = datetime.fromtimestamp(ts_event_ns / 1_000_000_000.0, tz=UTC).astimezone(zone)
+        if self.weekdays is not None and dt_local.weekday() not in self.weekdays:
+            return False
+
+        sec_of_day = dt_local.hour * 3600 + dt_local.minute * 60 + dt_local.second
+        _, start_sec = parse_clock_time_sec(self.start)
+        _, end_sec = parse_clock_time_sec(self.end)
+
+        if start_sec <= end_sec:
+            in_win = start_sec <= sec_of_day <= end_sec
+        else:
+            in_win = sec_of_day >= start_sec or sec_of_day <= end_sec
+        if not in_win:
+            return False
+
+        if self.sunday_start is not None and dt_local.weekday() == 6:
+            _, sun_sec = parse_clock_time_sec(self.sunday_start)
+            if sec_of_day < sun_sec:
+                return False
+
+        for lo_s, hi_s in self.exclude:
+            _, lo_sec = parse_clock_time_sec(lo_s)
+            _, hi_sec = parse_clock_time_sec(hi_s)
+            if lo_sec <= hi_sec:
+                if lo_sec <= sec_of_day < hi_sec:
+                    return False
+            elif sec_of_day >= lo_sec or sec_of_day < hi_sec:
+                return False
+
+        if self.skip_half_hour:
+            open_ns = ts_event_ns - tf_ns if tf_ns > 0 else ts_event_ns
+            dt_open = datetime.fromtimestamp(open_ns / 1_000_000_000.0, tz=UTC).astimezone(zone)
+            if (dt_open.minute % 30) == 0 and dt_open.second == 0:
+                return False
+
+        return True
+
+
+def in_session(
+    tz: str = "America/New_York",
+    start: str = "17:00",
+    end: str = "09:24",
+    *,
+    exclude: Sequence[tuple[str, str] | str] = (),
+    sunday_start: str | None = None,
+    skip_half_hour: bool = False,
+    weekdays: Sequence[int] | None = None,
+) -> SessionClockExpr:
+    """Build a DST-aware ``Expr[bool]`` session clock evaluated causally from bar ``ts_event``.
+
+    ``exclude`` accepts ``(start, end)`` 2-tuples or ``'HH:MM-HH:MM'`` strings.
+    """
+    if isinstance(exclude, str | bytes):
+        raise InvalidExprError(
+            "in_session(exclude=...) must be a sequence of (start, end) pairs or 'HH:MM-HH:MM' "
+            f"strings, not a bare {type(exclude).__name__}."
+        )
+    parsed_excl: list[tuple[str, str]] = []
+    for item in exclude:
+        if isinstance(item, str):
+            parts = item.split("-")
+            if len(parts) != 2:
+                raise InvalidExprError(
+                    f"Invalid exclude range string {item!r}; expected 'HH:MM-HH:MM'."
+                )
+            parsed_excl.append((parts[0].strip(), parts[1].strip()))
+        elif isinstance(item, Sequence) and len(item) == 2:
+            parsed_excl.append((str(item[0]), str(item[1])))
+        else:
+            raise InvalidExprError(
+                f"Invalid exclude entry {item!r}; expected (start, end) pair or 'HH:MM-HH:MM'."
+            )
+    days_tup = tuple(weekdays) if weekdays is not None else None
+    return SessionClockExpr(
+        tz=tz,
+        start=start,
+        end=end,
+        exclude=tuple(parsed_excl),
+        sunday_start=sunday_start,
+        skip_half_hour=skip_half_hour,
+        weekdays=days_tup,
+    )
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -1238,6 +1556,8 @@ __all__ = [
     "LiteralExpr",
     "NaughtyError",
     "ScopedExprKey",
+    "SessionClockExpr",
+    "StreamField",
     "TimeframeExpr",
     "TimeframeUnit",
     "UnaryExpr",
@@ -1251,14 +1571,18 @@ __all__ = [
     "close",
     "high",
     "hold",
+    "in_session",
     "low",
     "not_",
     "open_",
+    "parse_clock_time_sec",
     "parse_timeframe_ns",
     "parse_timeframe_spec",
     "register_cs_factory",
     "register_ta_method",
     "register_ta_methods",
+    "resolve_zoneinfo",
+    "stream",
     "validate_symbol",
     "volume",
     "when",

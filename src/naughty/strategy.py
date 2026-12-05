@@ -38,9 +38,12 @@ from naughty.expr import (
     UnaryExpr,
     UnaryOp,
     as_expr,
+    parse_clock_time_sec,
     parse_timeframe_ns,
+    resolve_zoneinfo,
     validate_symbol,
 )
+from naughty.streams import AdapterProtocol, ResolutionLiteral
 
 type ReenterLiteral = Literal["on_reset", "immediate"]
 type OppositeLiteral = Literal["ignore", "reverse"]
@@ -49,6 +52,7 @@ type StopRefLiteral = Literal["rebalance_px", "avg_entry"]
 type StopCooldownLiteral = Literal["next_rebalance", "on_sign_flip"]
 type DriftModeLiteral = Literal["per_leg", "basket_max", "basket_l1"]
 type MissingBarPolicy = Literal["ffill", "skip"]
+type ResolutionModeLiteral = Literal["auto", "bar", "tick"]
 type InstrumentsInput = Mapping[str, str | InstrumentId] | Sequence[str | InstrumentId]
 
 _DURATION_RE: Final[re.Pattern[str]] = re.compile(r"^([0-9]+)(b|ms|s|m|h|d|w)$")
@@ -624,6 +628,7 @@ class SizeKind(Enum):
     PCT_EQUITY = "pct_equity"
     RISK_PCT = "risk_pct"
     EQUAL_WEIGHT = "equal_weight"
+    QTY = "qty"
 
 
 @dataclass(frozen=True, slots=True)
@@ -639,7 +644,7 @@ class SizeSpec:
     def __post_init__(self) -> None:
         if not isinstance(self.kind, SizeKind):
             raise InvalidExprError(f"Expected SizeKind, got {self.kind!r}.")
-        if self.kind in (SizeKind.PCT_EQUITY, SizeKind.RISK_PCT):
+        if self.kind in (SizeKind.PCT_EQUITY, SizeKind.RISK_PCT, SizeKind.QTY):
             if not isinstance(self.expr, Expr) or self.expr.dtype is not ExprDType.FLOAT:
                 raise InvalidExprError(f"SizeSpec ({self.kind.value}) requires an Expr[float].")
             const_val = _extract_constant_float(self.expr)
@@ -668,6 +673,56 @@ class SizeSpec:
             not isinstance(self.rank_by, Expr) or self.rank_by.dtype is not ExprDType.FLOAT
         ):
             raise InvalidExprError("rank_by must be an Expr[float] or None.")
+
+
+@dataclass(frozen=True, slots=True)
+class SessionFlattenSpec:
+    """DST-aware session bell flatten rule (e.g. ``'09:30'`` in ``'America/New_York'``)."""
+
+    time: str
+    tz: str = "America/New_York"
+
+    def __post_init__(self) -> None:
+        canon_time, _ = parse_clock_time_sec(self.time)
+        resolve_zoneinfo(self.tz)
+        object.__setattr__(self, "time", canon_time)
+
+
+@dataclass(frozen=True, slots=True)
+class ScaleOutSpec:
+    """Mode A 2-leg partial scale-out + breakeven move + runner target/max-hold spec."""
+
+    fraction: float
+    target: PriceRule
+    be_trigger: Expr[float] | None = None
+    be_offset: float = 0.0
+    runner_target: PriceRule | None = None
+    runner_max_hold: DurationSpec | None = None
+
+    def __post_init__(self) -> None:
+        frac = float(_validate_finite_number(self.fraction, "scale_out(fraction=...)"))
+        if not (0.0 < frac < 1.0):
+            raise InvalidExprError(
+                f"scale_out(fraction=...) must be strictly in (0.0, 1.0), got {frac}."
+            )
+        object.__setattr__(self, "fraction", frac)
+        if not isinstance(self.target, PriceRule):
+            raise InvalidExprError(f"scale_out.target must be a PriceRule, got {self.target!r}.")
+        if self.be_trigger is not None and (
+            not isinstance(self.be_trigger, Expr) or self.be_trigger.dtype is not ExprDType.FLOAT
+        ):
+            raise InvalidExprError("scale_out.be_trigger must be Expr[float] or None.")
+        be_off = float(_validate_finite_number(self.be_offset, "scale_out(be_offset=...)"))
+        object.__setattr__(self, "be_offset", be_off)
+        if self.runner_target is not None and not isinstance(self.runner_target, PriceRule):
+            raise InvalidExprError(
+                f"scale_out.runner_target must be PriceRule or None, got {self.runner_target!r}."
+            )
+        if self.runner_max_hold is not None and not isinstance(self.runner_max_hold, DurationSpec):
+            raise InvalidExprError(
+                "scale_out.runner_max_hold must be DurationSpec or None, "
+                f"got {self.runner_max_hold!r}."
+            )
 
 
 # --- 3. Strategy Rule Containers & Immutable Strategy ---
@@ -889,6 +944,9 @@ class StrategyPlan:
     instrument_map: dict[str, InstrumentId] | None = None
     tradable_symbols: tuple[str, ...] | None = None
     reference_only_symbols: tuple[str, ...] = ()
+    required_streams: frozenset[str] = frozenset()
+    min_resolution: ResolutionLiteral = "bar"
+    adapter_names: tuple[str, ...] = ()
     # Root slot indices into `slots`
     universe_where_slot: int | None = None
     long_enter_slot: int | None = None
@@ -904,19 +962,37 @@ class StrategyPlan:
     stop_loss_slot: int | None = None
     take_profit_slot: int | None = None
     trailing_stop_slot: int | None = None
+    scale_out_target_slot: int | None = None
+    scale_out_be_trigger_slot: int | None = None
+    scale_out_runner_target_slot: int | None = None
     watch_slots: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def traded_symbols(self) -> tuple[str, ...]:
+        """Tuple of actively traded symbol aliases (empty when instruments are unresolved)."""
+        return self.tradable_symbols if self.tradable_symbols is not None else ()
+
+    @property
+    def reference_symbols(self) -> tuple[str, ...]:
+        """Tuple of data-only reference symbol aliases (``tradeable=False``)."""
+        return self.reference_only_symbols
 
     def __str__(self) -> str:
         tf_str = ", ".join(self.timeframes) if self.timeframes else "<unspecified>"
         warmup_str = ", ".join(f"{tf}: {bars}" for tf, bars in self.warmup_by_tf.items()) or "none"
         syms_str = ", ".join(sorted(self.referenced_symbols)) or "<universe>"
+        streams_str = ", ".join(sorted(self.required_streams)) or "ohlcv_only"
         lines: list[str] = [
             f"StrategyPlan({self.strategy_name!r}, mode={self.mode.value})",
             f"  base_timeframe: {self.base_timeframe or '<unspecified>'}",
             f"  timeframes: [{tf_str}]",
             f"  warmup_by_tf: {{{warmup_str}}}",
             f"  referenced_symbols: [{syms_str}]",
+            f"  required_streams: [{streams_str}]",
+            f"  min_resolution: {self.min_resolution}",
         ]
+        if self.adapter_names:
+            lines.append(f"  adapters: [{', '.join(self.adapter_names)}]")
         if self.tradable_symbols is not None:
             lines.append(f"  tradable_symbols: [{', '.join(self.tradable_symbols)}]")
         if self.reference_only_symbols:
@@ -954,6 +1030,9 @@ class StrategyPlan:
             ("stop_loss", self.stop_loss_slot),
             ("take_profit", self.take_profit_slot),
             ("trailing_stop", self.trailing_stop_slot),
+            ("scale_out.target", self.scale_out_target_slot),
+            ("scale_out.be_trigger", self.scale_out_be_trigger_slot),
+            ("scale_out.runner_target", self.scale_out_runner_target_slot),
         )
         for label, sid in root_pairs:
             if sid is not None:
@@ -988,6 +1067,7 @@ class _SlotBuilder:
         "_has_any_cs",
         "_key_to_id",
         "_referenced_symbols",
+        "_required_streams",
         "_slots",
         "_tf_set",
     )
@@ -1002,6 +1082,7 @@ class _SlotBuilder:
             self._tf_set.add(base_tf)
         self._has_any_cs = False
         self._referenced_symbols: set[str] = set()
+        self._required_streams: set[str] = set()
 
     @property
     def slots(self) -> tuple[SlotSpec, ...]:
@@ -1014,6 +1095,10 @@ class _SlotBuilder:
     @property
     def referenced_symbols(self) -> frozenset[str]:
         return frozenset(self._referenced_symbols)
+
+    @property
+    def required_streams(self) -> frozenset[str]:
+        return frozenset(self._required_streams)
 
     def add_explicit_symbol(self, symbol: str) -> None:
         self._referenced_symbols.add(symbol)
@@ -1047,6 +1132,7 @@ class _SlotBuilder:
         if expr.is_cs_node():
             self._has_any_cs = True
         self._referenced_symbols.update(expr.referenced_symbols())
+        self._required_streams.update(expr.required_streams())
 
         slot_id = len(self._slots)
         slot = SlotSpec(
@@ -1158,16 +1244,48 @@ class Strategy:
     weights_spec: WeightsSpec | None = None
     stop_loss_spec: StopLossSpec | None = None
     take_profit_rule: PriceRule | None = None
+    take_profit_dynamic: bool = False
     trailing_stop_rule: PriceRule | None = None
     max_hold_spec: DurationSpec | None = None
+    session_flatten_spec: SessionFlattenSpec | None = None
+    scale_out_spec: ScaleOutSpec | None = None
+    adapters: tuple[Any, ...] = ()
+    resolution_mode: ResolutionModeLiteral = "auto"
     watched: tuple[tuple[str, Expr[Any]], ...] = ()
 
     def __post_init__(self) -> None:
         _validate_strategy_name(self.name)
+        if self.resolution_mode not in ("auto", "bar", "tick"):
+            raise InvalidExprError(
+                f"resolution_mode must be 'auto', 'bar', or 'tick', got {self.resolution_mode!r}."
+            )
 
     def named(self, name: str) -> Strategy:
         """Return a new ``Strategy`` with updated ``name``."""
         return replace(self, name=_validate_strategy_name(name))
+
+    def use(self, *adapters: Any) -> Strategy:
+        """Attach data/execution adapters (e.g. ``Hyperliquid``, ``OxArchive``, ``TradFi``)."""
+        if not adapters:
+            raise InvalidExprError("use() requires at least one adapter instance.")
+        merged: list[Any] = list(self.adapters)
+        for adapter in adapters:
+            if not isinstance(adapter, AdapterProtocol):
+                raise InvalidExprError(
+                    f"use() expected an AdapterProtocol instance with .name/.capabilities(), "
+                    f"got {type(adapter).__name__!r}."
+                )
+            if adapter not in merged:
+                merged.append(adapter)
+        return replace(self, adapters=tuple(merged))
+
+    def resolution(self, mode: ResolutionModeLiteral) -> Strategy:
+        """Explicitly set execution/data resolution (``'auto'``, ``'bar'``, or ``'tick'``)."""
+        if mode not in ("auto", "bar", "tick"):
+            raise InvalidExprError(
+                f"resolution() must be 'auto', 'bar', or 'tick', got {mode!r}."
+            )
+        return replace(self, resolution_mode=mode)
 
     def universe(
         self,
@@ -1189,7 +1307,7 @@ class Strategy:
         self,
         *,
         enter: Expr[bool] | bool,
-        exit: Expr[bool] | bool,
+        exit: Expr[bool] | bool = False,
         order: OrderSpec = _DEFAULT_MARKET_ORDER,
         reenter: ReenterLiteral | ReenterMode = "on_reset",
         on_opposite: OppositeLiteral | OppositePolicy = "ignore",
@@ -1208,7 +1326,7 @@ class Strategy:
         self,
         *,
         enter: Expr[bool] | bool,
-        exit: Expr[bool] | bool,
+        exit: Expr[bool] | bool = False,
         order: OrderSpec = _DEFAULT_MARKET_ORDER,
         reenter: ReenterLiteral | ReenterMode = "on_reset",
         on_opposite: OppositeLiteral | OppositePolicy = "ignore",
@@ -1229,6 +1347,7 @@ class Strategy:
         pct_equity: Expr[float] | float | int | None = None,
         risk_pct: Expr[float] | float | int | None = None,
         equal_weight: bool = False,
+        qty: Expr[float] | float | int | None = None,
         max_slots: int | None = None,
         max_gross: float | int | None = None,
         max_leverage: float | int | None = None,
@@ -1245,15 +1364,20 @@ class Strategy:
             else (
                 float(_validate_finite_number(max_gross, "size(max_gross=...)"))
                 if max_gross is not None
-                else 1.0
+                else (1e9 if qty is not None else 1.0)
             )
         )
 
-        active_count = int(pct_equity is not None) + int(risk_pct is not None) + int(equal_weight)
+        active_count = (
+            int(pct_equity is not None)
+            + int(risk_pct is not None)
+            + int(equal_weight)
+            + int(qty is not None)
+        )
         if active_count != 1:
             raise InvalidExprError(
-                "size() requires exactly one of pct_equity=, risk_pct=, or equal_weight=True; "
-                f"got {active_count}."
+                "size() requires exactly one of pct_equity=, risk_pct=, equal_weight=True, "
+                f"or qty=; got {active_count}."
             )
 
         if pct_equity is not None:
@@ -1268,6 +1392,14 @@ class Strategy:
             spec = SizeSpec(
                 kind=SizeKind.RISK_PCT,
                 expr=_coerce_float_expr(risk_pct, "size(risk_pct=...)"),
+                max_slots=max_slots,
+                max_gross=resolved_gross,
+                rank_by=rank_by,
+            )
+        elif qty is not None:
+            spec = SizeSpec(
+                kind=SizeKind.QTY,
+                expr=_coerce_float_expr(qty, "size(qty=...)"),
                 max_slots=max_slots,
                 max_gross=resolved_gross,
                 rank_by=rank_by,
@@ -1364,8 +1496,11 @@ class Strategy:
         pct: Expr[float] | float | int | None = None,
         offset: Expr[float] | float | int | None = None,
         at: Expr[float] | float | int | None = None,
+        dynamic: bool = False,
     ) -> Strategy:
         """Return a new ``Strategy`` with a Mode A take-profit target."""
+        if not isinstance(dynamic, bool):
+            raise InvalidExprError(f"take_profit(dynamic=...) must be a bool, got {dynamic!r}.")
         rule = PriceRule.from_kwargs(
             pct=pct,
             offset=offset,
@@ -1373,7 +1508,7 @@ class Strategy:
             allow_at=True,
             context="take_profit",
         )
-        return replace(self, take_profit_rule=rule)
+        return replace(self, take_profit_rule=rule, take_profit_dynamic=dynamic)
 
     def trailing_stop(
         self,
@@ -1396,6 +1531,75 @@ class Strategy:
         dur_spec = duration if isinstance(duration, DurationSpec) else parse_duration(duration)
         return replace(self, max_hold_spec=dur_spec)
 
+    def session_flatten(self, time: str, *, tz: str = "America/New_York") -> Strategy:
+        """Force clean position flatten at the local session bell (e.g. ``'09:30'`` ET)."""
+        return replace(self, session_flatten_spec=SessionFlattenSpec(time=time, tz=tz))
+
+    def scale_out(
+        self,
+        fraction: float = 0.5,
+        *,
+        target: PriceRule | Expr[float] | float | int | None = None,
+        pct: Expr[float] | float | int | None = None,
+        offset: Expr[float] | float | int | None = None,
+        at: Expr[float] | float | int | None = None,
+        be_trigger: Expr[float] | float | int | None = None,
+        be_offset: float = 0.0,
+        runner_target: PriceRule | Expr[float] | float | int | None = None,
+        runner_max_hold: str | DurationSpec | None = None,
+    ) -> Strategy:
+        """Configure optional 2-leg Mode A partial scale-out + breakeven + runner target."""
+        if target is not None:
+            if pct is not None or offset is not None or at is not None:
+                raise InvalidExprError(
+                    "scale_out() cannot combine target= with pct=, offset=, or at=."
+                )
+            target_rule = (
+                target
+                if isinstance(target, PriceRule)
+                else PriceRule(
+                    PriceRuleKind.AT, _coerce_float_expr(target, "scale_out(target=...)")
+                )
+            )
+        else:
+            target_rule = PriceRule.from_kwargs(
+                pct=pct,
+                offset=offset,
+                at=at,
+                allow_at=True,
+                context="scale_out",
+            )
+
+        be_trig_expr = (
+            _coerce_float_expr(be_trigger, "scale_out(be_trigger=...)")
+            if be_trigger is not None
+            else None
+        )
+        if runner_target is None:
+            runner_rule: PriceRule | None = None
+        elif isinstance(runner_target, PriceRule):
+            runner_rule = runner_target
+        else:
+            runner_rule = PriceRule(
+                PriceRuleKind.AT,
+                _coerce_float_expr(runner_target, "scale_out(runner_target=...)"),
+            )
+
+        runner_mh = (
+            runner_max_hold
+            if isinstance(runner_max_hold, DurationSpec) or runner_max_hold is None
+            else parse_duration(runner_max_hold)
+        )
+        spec = ScaleOutSpec(
+            fraction=fraction,
+            target=target_rule,
+            be_trigger=be_trig_expr,
+            be_offset=be_offset,
+            runner_target=runner_rule,
+            runner_max_hold=runner_mh,
+        )
+        return replace(self, scale_out_spec=spec)
+
     def watch(self, **exprs: Expr[Any] | float | int | bool) -> Strategy:
         """Return a new ``Strategy`` recording named telemetry expressions on each base bar."""
         if not exprs:
@@ -1411,10 +1615,16 @@ class Strategy:
         self,
         timeframe: str | None = None,
         instruments: InstrumentsInput | None = None,
+        *,
+        symbol: str | None = None,
+        reference_only: Sequence[str] = (),
     ) -> StrategyPlan:
-        """Validate all DSL invariants and lower AST roots into a CSE ``StrategyPlan``."""
+        """Validate DSL invariants, adapter capabilities, and lower AST into ``StrategyPlan``."""
         if timeframe is not None:
             parse_timeframe_ns(timeframe)
+        if symbol is not None:
+            validate_symbol(symbol)
+        ref_only_set = frozenset(validate_symbol(s) for s in reference_only)
 
         if self.universe_spec.where is not None and self.universe_spec.where.has_cs_node():
             raise InvalidExprError(
@@ -1502,12 +1712,80 @@ class Strategy:
             if self.trailing_stop_rule is not None
             else None
         )
+        scale_out_target_slot: int | None = None
+        scale_out_be_trigger_slot: int | None = None
+        scale_out_runner_target_slot: int | None = None
+        if self.scale_out_spec is not None:
+            scale_out_target_slot = builder.intern_root(self.scale_out_spec.target.expr)
+            if self.scale_out_spec.be_trigger is not None:
+                scale_out_be_trigger_slot = builder.intern_root(self.scale_out_spec.be_trigger)
+            if self.scale_out_spec.runner_target is not None:
+                scale_out_runner_target_slot = builder.intern_root(
+                    self.scale_out_spec.runner_target.expr
+                )
 
         watch_slots = {
             watch_name: builder.intern_root(watch_expr) for watch_name, watch_expr in self.watched
         }
 
         ref_symbols = builder.referenced_symbols
+        required_streams = builder.required_streams
+        adapter_names = tuple(a.name for a in self.adapters)
+
+        # Compute min_resolution statically from AST order specs + explicit resolution override
+        has_post_only_limit = any(
+            r is not None and r.order.kind is OrderKind.LIMIT and r.order.post_only
+            for r in (self.long_rule, self.short_rule)
+        )
+        if self.resolution_mode == "tick":
+            min_resolution: ResolutionLiteral = "tick"
+        elif self.resolution_mode == "bar":
+            min_resolution = "bar"
+        else:
+            min_resolution = "tick" if has_post_only_limit else "bar"
+
+        # Static adapter capability validation when adapters are attached via .use(...)
+        adapter_ref_syms: set[str] = set()
+        adapter_tradable_syms: list[str] = []
+        if self.adapters:
+            caps = [a.capabilities() for a in self.adapters]
+            provided_streams: set[str] = set()
+            supported_res: set[str] = set()
+            for cap in caps:
+                provided_streams.update(cap.provides_streams)
+                supported_res.update(cap.resolutions)
+                if cap.tradeable and cap.symbols is not None:
+                    for s in sorted(cap.symbols):
+                        if s not in excluded_set and s not in adapter_tradable_syms:
+                            adapter_tradable_syms.append(s)
+
+            missing_streams = sorted(required_streams - provided_streams)
+            if missing_streams:
+                raise CompilationError(
+                    f"Strategy {self.name!r} requires auxiliary stream(s) {missing_streams}, "
+                    f"which none of the attached adapters {list(adapter_names)} provide "
+                    f"(available streams: {sorted(provided_streams)}). "
+                    "Attach an adapter that supplies these streams (e.g. OxArchive() or "
+                    "Hyperliquid()) or pass pre-enriched DataFrames."
+                )
+
+            if min_resolution == "tick" and "tick" not in supported_res:
+                raise CompilationError(
+                    f"Strategy {self.name!r} requires min_resolution='tick', but attached "
+                    f"adapters {list(adapter_names)} only support resolutions "
+                    f"{sorted(supported_res)}. Attach a tick-capable adapter (e.g. OxArchive() "
+                    "or Hyperliquid())."
+                )
+
+            for sym in ref_symbols:
+                claimed_ref = any(
+                    (not a.capabilities().tradeable) and a.can_provide_symbol(sym)
+                    for a in self.adapters
+                )
+                claimed_tradable = sym in adapter_tradable_syms
+                if claimed_ref and not claimed_tradable:
+                    adapter_ref_syms.add(sym)
+
         inst_map: dict[str, InstrumentId] | None = None
         tradable_symbols: tuple[str, ...] | None = None
         reference_only_symbols: tuple[str, ...] = ()
@@ -1520,10 +1798,13 @@ class Strategy:
                     f"Strategy {self.name!r} references symbol alias(es) {missing_refs} "
                     f"not present in instruments {sorted(inst_map)}."
                 )
+            non_tradable = excluded_set | ref_only_set | adapter_ref_syms
             if self.weights_spec is not None and self.weights_spec.legs is not None:
                 tradable_symbols = tuple(sym for sym, _ in self.weights_spec.legs)
+            elif symbol is not None and symbol in inst_map:
+                tradable_symbols = (symbol,)
             else:
-                tradable_symbols = tuple(alias for alias in inst_map if alias not in excluded_set)
+                tradable_symbols = tuple(alias for alias in inst_map if alias not in non_tradable)
             if not tradable_symbols:
                 raise CompilationError(
                     f"Strategy {self.name!r} has zero tradable instruments "
@@ -1533,6 +1814,17 @@ class Strategy:
             reference_only_symbols = tuple(
                 sorted(sym for sym in ref_symbols if sym not in tradable_set)
             )
+        else:
+            if symbol is not None:
+                tradable_symbols = (symbol,)
+                reference_only_symbols = tuple(sorted(sym for sym in ref_symbols if sym != symbol))
+            elif adapter_tradable_syms or adapter_ref_syms or ref_only_set:
+                if adapter_tradable_syms:
+                    tradable_symbols = tuple(adapter_tradable_syms)
+                ref_set = adapter_ref_syms | (ref_symbols & ref_only_set)
+                if tradable_symbols is not None:
+                    ref_set |= ref_symbols - frozenset(tradable_symbols)
+                reference_only_symbols = tuple(sorted(ref_set))
 
         if (
             mode is StrategyMode.MODE_A
@@ -1559,6 +1851,9 @@ class Strategy:
             instrument_map=inst_map,
             tradable_symbols=tradable_symbols,
             reference_only_symbols=reference_only_symbols,
+            required_streams=required_streams,
+            min_resolution=min_resolution,
+            adapter_names=adapter_names,
             universe_where_slot=universe_where_slot,
             long_enter_slot=long_enter_slot,
             long_exit_slot=long_exit_slot,
@@ -1573,6 +1868,9 @@ class Strategy:
             stop_loss_slot=stop_loss_slot,
             take_profit_slot=take_profit_slot,
             trailing_stop_slot=trailing_stop_slot,
+            scale_out_target_slot=scale_out_target_slot,
+            scale_out_be_trigger_slot=scale_out_be_trigger_slot,
+            scale_out_runner_target_slot=scale_out_runner_target_slot,
             watch_slots=watch_slots,
         )
 
@@ -1634,6 +1932,8 @@ class Strategy:
             raise InvalidExprError(".trailing_stop(...) is not supported in Mode B (.weights).")
         if self.max_hold_spec is not None:
             raise InvalidExprError(".max_hold(...) is not supported in Mode B (.weights).")
+        if self.scale_out_spec is not None:
+            raise InvalidExprError(".scale_out(...) is only supported in Mode A (.long/.short).")
         if self.stop_loss_spec is not None:
             if self.stop_loss_spec.sl_anchor is not StopAnchor.FILL_PRICE:
                 raise InvalidExprError(
@@ -1680,6 +1980,7 @@ class Strategy:
         sync_grace_ms: int = 250,
         rebalance_timeout_ms: int = 5_000,
         strategy_id: str | None = None,
+        reference_only: Sequence[str] = (),
     ) -> NautilusStrategy:
         """Compile this ``Strategy`` into a native ``nautilus_trader.trading.Strategy``."""
         from naughty.compiler import compile_strategy
@@ -1692,6 +1993,7 @@ class Strategy:
             sync_grace_ms=sync_grace_ms,
             rebalance_timeout_ms=rebalance_timeout_ms,
             strategy_id=strategy_id,
+            reference_only=reference_only,
         )
 
 
@@ -1714,6 +2016,9 @@ __all__ = [
     "Range",
     "ReenterLiteral",
     "ReenterMode",
+    "ResolutionModeLiteral",
+    "ScaleOutSpec",
+    "SessionFlattenSpec",
     "SideRule",
     "SizeKind",
     "SizeSpec",

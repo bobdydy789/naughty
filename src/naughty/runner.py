@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
@@ -15,6 +15,7 @@ from typing import Any, Final, Literal
 import numpy as np
 import pandas as pd
 import polars as pl
+from nautilus_trader.analysis import TearsheetConfig, create_tearsheet_from_stats
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.config import BacktestEngineConfig, LoggerConfig
 from nautilus_trader.execution import DefaultFillModel, FillModel, MakerTakerFeeModel
@@ -52,9 +53,11 @@ from naughty.strategy import (
     InstrumentsInput,
     MissingBarPolicy,
     Strategy,
+    StrategyPlan,
     StrategyTemplate,
     resolve_instrument_map,
 )
+from naughty.streams import AUX_RESAMPLE_AGG, AdapterDataBundle
 
 type BarTimestampAlignment = Literal["close", "open"]
 type NautilusInstrument = CryptoPerpetual | CurrencyPair | Equity
@@ -83,6 +86,8 @@ _DEFAULT_DIAGNOSTIC_KEYS: Final[tuple[str, ...]] = (
     "trail_hits",
     "max_hold_exits",
     "signal_exits",
+    "session_flattens",
+    "scale_outs",
     "rebalances",
     "dust_skips",
     "conflict_skips",
@@ -103,23 +108,53 @@ _UNIT_TO_BAR_AGG: Final[dict[str, BarAggregation]] = {
 
 @dataclass(frozen=True, slots=True)
 class Fees:
-    """Maker/taker commission rates in decimal ratio scale ``[0.0, 1.0)``."""
+    """Maker/taker commission rates in decimal ratio scale (maker permits rebates down to -5bps)."""
 
     maker: float = 0.0
     taker: float = 0.0
+    include_spread: bool = False
+    stop_slip_offset: float = 0.0
 
     def __post_init__(self) -> None:
-        for field_name, val in (("maker", self.maker), ("taker", self.taker)):
-            if isinstance(val, bool) or not isinstance(val, int | float):
-                raise InvalidExprError(
-                    f"Fees.{field_name} must be a finite float in [0.0, 1.0), got {val!r}."
-                )
-            fval = float(val)
-            if not math.isfinite(fval) or fval < 0.0 or fval >= 1.0:
-                raise InvalidExprError(
-                    f"Fees.{field_name} must be in ratio scale [0.0, 1.0), got {val!r}."
-                )
-            object.__setattr__(self, field_name, 0.0 if fval == 0.0 else fval)
+        if isinstance(self.maker, bool) or not isinstance(self.maker, int | float):
+            raise InvalidExprError(
+                f"Fees.maker must be a finite float in [-0.0005, 1.0), got {self.maker!r}."
+            )
+        m_val = float(self.maker)
+        if not math.isfinite(m_val) or m_val < -0.0005 or m_val >= 1.0:
+            raise InvalidExprError(
+                f"Fees.maker must be in ratio scale [-0.0005, 1.0), got {self.maker!r}."
+            )
+        object.__setattr__(self, "maker", 0.0 if m_val == 0.0 else m_val)
+
+        if isinstance(self.taker, bool) or not isinstance(self.taker, int | float):
+            raise InvalidExprError(
+                f"Fees.taker must be a finite float in [0.0, 1.0), got {self.taker!r}."
+            )
+        t_val = float(self.taker)
+        if not math.isfinite(t_val) or t_val < 0.0 or t_val >= 1.0:
+            raise InvalidExprError(
+                f"Fees.taker must be in ratio scale [0.0, 1.0), got {self.taker!r}."
+            )
+        object.__setattr__(self, "taker", 0.0 if t_val == 0.0 else t_val)
+
+        if not isinstance(self.include_spread, bool):
+            raise InvalidExprError(
+                f"Fees.include_spread must be a bool, got {self.include_spread!r}."
+            )
+        if isinstance(self.stop_slip_offset, bool) or not isinstance(
+            self.stop_slip_offset, int | float
+        ):
+            raise InvalidExprError(
+                "Fees.stop_slip_offset must be a finite float >= 0.0, "
+                f"got {self.stop_slip_offset!r}."
+            )
+        s_val = float(self.stop_slip_offset)
+        if not math.isfinite(s_val) or s_val < 0.0:
+            raise InvalidExprError(
+                f"Fees.stop_slip_offset must be finite and >= 0.0, got {self.stop_slip_offset!r}."
+            )
+        object.__setattr__(self, "stop_slip_offset", 0.0 if s_val == 0.0 else s_val)
 
 
 class AssetClass(Enum):
@@ -277,6 +312,39 @@ PRESET_VENUES: Final[dict[str, VenueSpec]] = {
         margin_maint=0.125,
         symbol_suffix="",
     ),
+    "HYPERLIQUID_PERP": VenueSpec(
+        name="HYPERLIQUID",
+        asset_class=AssetClass.CRYPTO_PERP,
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        base_currency="USDC",
+        fees=Fees(maker=0.00015, taker=0.00045),
+        margin_init=0.05,
+        margin_maint=0.025,
+        symbol_suffix="-USD-PERP",
+    ),
+    "HYPERLIQUID": VenueSpec(
+        name="HYPERLIQUID",
+        asset_class=AssetClass.CRYPTO_PERP,
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        base_currency="USDC",
+        fees=Fees(maker=0.00015, taker=0.00045),
+        margin_init=0.05,
+        margin_maint=0.025,
+        symbol_suffix="-USD-PERP",
+    ),
+    "HYPERLIQUID_HIP3": VenueSpec(
+        name="HYPERLIQUID",
+        asset_class=AssetClass.CRYPTO_PERP,
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        base_currency="USDC",
+        fees=Fees(maker=-0.00001, taker=0.00009),
+        margin_init=0.05,
+        margin_maint=0.025,
+        symbol_suffix="-USD-PERP",
+    ),
 }
 
 
@@ -313,7 +381,7 @@ def make_bar_type(instrument_id: InstrumentId, timeframe: str) -> BarType:
 
 @dataclass(frozen=True, slots=True)
 class BarArraySeries:
-    """Normalized monotonic OHLCV arrays in UTC Unix nanoseconds."""
+    """Normalized monotonic OHLCV + optional auxiliary float64 arrays in UTC Unix nanoseconds."""
 
     ts_event: np.ndarray
     open: np.ndarray
@@ -321,6 +389,7 @@ class BarArraySeries:
     low: np.ndarray
     close: np.ndarray
     volume: np.ndarray
+    aux: dict[str, np.ndarray] = field(default_factory=dict)
 
     def __len__(self) -> int:
         return int(self.ts_event.shape[0])
@@ -456,6 +525,16 @@ def normalize_ohlcv_frame(
     if ts.size > 1 and np.any(np.diff(ts) <= 0):
         raise CompilationError("Duplicate timestamps detected in single-symbol OHLCV series.")
 
+    skip_lower = set(_TIMESTAMP_CANDIDATES) | set(_REQUIRED_OHLCV) | {"symbol"}
+    aux_cols: dict[str, np.ndarray] = {}
+    for raw_col in df.columns:
+        if raw_col.lower() in skip_lower:
+            continue
+        col_s = df.get_column(raw_col)
+        if col_s.dtype.is_numeric():
+            arr = col_s.cast(pl.Float64).fill_null(math.nan).to_numpy()
+            aux_cols[raw_col] = np.ascontiguousarray(arr[order], dtype=np.float64)
+
     return BarArraySeries(
         ts_event=np.ascontiguousarray(ts, dtype=np.int64),
         open=np.ascontiguousarray(o_arr[order], dtype=np.float64),
@@ -463,6 +542,49 @@ def normalize_ohlcv_frame(
         low=np.ascontiguousarray(l_arr[order], dtype=np.float64),
         close=np.ascontiguousarray(c_arr[order], dtype=np.float64),
         volume=np.ascontiguousarray(v_arr[order], dtype=np.float64),
+        aux=aux_cols,
+    )
+
+
+def _align_reference_series_asof(
+    src: BarArraySeries,
+    target_ts: np.ndarray,
+) -> BarArraySeries:
+    """Causally project a coarser reference series onto ``target_ts`` (strict ``src_ts <= ts``)."""
+    if len(src) == 0 or target_ts.size == 0:
+        return BarArraySeries(
+            ts_event=np.empty(0, dtype=np.int64),
+            open=np.empty(0, dtype=np.float64),
+            high=np.empty(0, dtype=np.float64),
+            low=np.empty(0, dtype=np.float64),
+            close=np.empty(0, dtype=np.float64),
+            volume=np.empty(0, dtype=np.float64),
+            aux={k: np.empty(0, dtype=np.float64) for k in src.aux},
+        )
+    idx = np.searchsorted(src.ts_event, target_ts, side="right") - 1
+    valid = idx >= 0
+    if not bool(np.any(valid)):
+        return BarArraySeries(
+            ts_event=np.empty(0, dtype=np.int64),
+            open=np.empty(0, dtype=np.float64),
+            high=np.empty(0, dtype=np.float64),
+            low=np.empty(0, dtype=np.float64),
+            close=np.empty(0, dtype=np.float64),
+            volume=np.empty(0, dtype=np.float64),
+            aux={k: np.empty(0, dtype=np.float64) for k in src.aux},
+        )
+    chosen = idx[valid]
+    aligned_aux = {
+        k: np.ascontiguousarray(v[chosen], dtype=np.float64) for k, v in src.aux.items()
+    }
+    return BarArraySeries(
+        ts_event=np.ascontiguousarray(target_ts[valid], dtype=np.int64),
+        open=np.ascontiguousarray(src.open[chosen], dtype=np.float64),
+        high=np.ascontiguousarray(src.high[chosen], dtype=np.float64),
+        low=np.ascontiguousarray(src.low[chosen], dtype=np.float64),
+        close=np.ascontiguousarray(src.close[chosen], dtype=np.float64),
+        volume=np.ascontiguousarray(src.volume[chosen], dtype=np.float64),
+        aux=aligned_aux,
     )
 
 
@@ -509,6 +631,7 @@ def resample_closed_bars(
     out_l: list[float] = []
     out_c: list[float] = []
     out_v: list[float] = []
+    out_aux: dict[str, list[float]] = {k: [] for k in base.aux}
 
     for b_close_raw, start_raw, cnt_raw in zip(unique_closes, idx_start, counts, strict=True):
         b_close = int(b_close_raw)
@@ -523,6 +646,19 @@ def resample_closed_bars(
         out_l.append(float(np.min(base.low[s:e])))
         out_c.append(float(base.close[e - 1]))
         out_v.append(float(np.sum(base.volume[s:e])))
+        for aux_name, aux_arr in base.aux.items():
+            sl = aux_arr[s:e]
+            finite_mask = np.isfinite(sl)
+            if not bool(np.any(finite_mask)):
+                out_aux[aux_name].append(math.nan)
+                continue
+            agg = AUX_RESAMPLE_AGG.get(aux_name, "last")
+            if agg == "sum":
+                out_aux[aux_name].append(float(np.sum(sl[finite_mask])))
+            elif agg == "mean":
+                out_aux[aux_name].append(float(np.mean(sl[finite_mask])))
+            else:
+                out_aux[aux_name].append(float(sl[finite_mask][-1]))
 
     return BarArraySeries(
         ts_event=np.asarray(out_ts, dtype=np.int64),
@@ -531,6 +667,7 @@ def resample_closed_bars(
         low=np.asarray(out_l, dtype=np.float64),
         close=np.asarray(out_c, dtype=np.float64),
         volume=np.asarray(out_v, dtype=np.float64),
+        aux={k: np.asarray(vals, dtype=np.float64) for k, vals in out_aux.items()},
     )
 
 
@@ -688,6 +825,9 @@ class _PreparedDataset:
     instrument_id_strs: dict[str, str]
     price_precisions: dict[str, int]
     bars_by_symbol_tf: dict[str, dict[str, BarArraySeries]]
+    reference_symbols: frozenset[str] = frozenset()
+    instrument_specs: dict[str, Any] = field(default_factory=dict)
+    ticks_by_symbol: dict[str, list[Any]] = field(default_factory=dict)
 
 
 def _default_single_alias(
@@ -827,8 +967,131 @@ def _ingest_catalog(
     return series_map, inst_map, precisions
 
 
+def _merge_polars_bar_frames(base_df: pl.DataFrame, extra_df: pl.DataFrame) -> pl.DataFrame:
+    """Join auxiliary columns from ``extra_df`` onto ``base_df`` by timestamp."""
+    base_cols_lower = {c.lower() for c in base_df.columns}
+    new_cols = [
+        c
+        for c in extra_df.columns
+        if c.lower() not in base_cols_lower and c.lower() not in _TIMESTAMP_CANDIDATES
+    ]
+    if not new_cols:
+        return base_df
+    b_ts = _extract_timestamps_ns(base_df)
+    e_ts = _extract_timestamps_ns(extra_df)
+    b_keyed = base_df.with_columns(pl.Series("__naughty_ts_ns__", b_ts, dtype=pl.Int64))
+    e_keyed = extra_df.select(new_cols).with_columns(
+        pl.Series("__naughty_ts_ns__", e_ts, dtype=pl.Int64)
+    )
+    return b_keyed.join(e_keyed, on="__naughty_ts_ns__", how="left").drop("__naughty_ts_ns__")
+
+
+def _load_adapter_bundles(
+    adapters: Sequence[Any],
+    *,
+    plan: StrategyPlan,
+    timeframe: str,
+    symbol: str | None = None,
+    symbols: Sequence[str] | None = None,
+    instruments: InstrumentsInput | None = None,
+    start: str | None = None,
+    end: str | None = None,
+) -> tuple[
+    dict[str, dict[str, pl.DataFrame]],
+    dict[str, str],
+    dict[str, Any],
+    frozenset[str],
+    dict[str, list[Any]],
+    VenueSpec | None,
+    Fees | None,
+]:
+    """Query attached ``.use(*adapters)`` and merge their ``AdapterDataBundle`` outputs."""
+    explicit_traded: list[str] = []
+    if symbol is not None:
+        explicit_traded.append(validate_symbol(symbol))
+    if symbols is not None:
+        for s in symbols:
+            vs = validate_symbol(s)
+            if vs not in explicit_traded:
+                explicit_traded.append(vs)
+    if instruments is not None:
+        for alias in resolve_instrument_map(instruments):
+            if alias not in explicit_traded:
+                explicit_traded.append(alias)
+
+    requested_all: list[str] = list(explicit_traded)
+    for ref_s in sorted(plan.referenced_symbols):
+        if ref_s not in requested_all:
+            requested_all.append(ref_s)
+    req_syms: tuple[str, ...] | None = tuple(requested_all) if requested_all else None
+
+    merged_bars: dict[str, dict[str, pl.DataFrame]] = {}
+    merged_insts: dict[str, str] = {}
+    merged_specs: dict[str, Any] = {}
+    merged_ticks: dict[str, list[Any]] = {}
+    ref_syms: set[str] = set()
+    traded_syms_hint: set[str] = set(explicit_traded)
+    adapter_venue: VenueSpec | None = None
+    adapter_fees: Fees | None = None
+
+    for adapter in adapters:
+        cap = adapter.capabilities()
+        if adapter_venue is None and isinstance(cap.venue_spec, VenueSpec):
+            adapter_venue = cap.venue_spec
+        if adapter_fees is None and isinstance(cap.default_fees, Fees):
+            adapter_fees = cap.default_fees
+
+        bundle = adapter.load_backtest(
+            plan,
+            timeframe=timeframe,
+            symbols=req_syms,
+            start=start,
+            end=end,
+        )
+        if bundle is None:
+            continue
+        if not isinstance(bundle, AdapterDataBundle):
+            raise CompilationError(
+                f"Adapter {adapter.name!r}.load_backtest() must return AdapterDataBundle | None, "
+                f"got {type(bundle).__name__!r}."
+            )
+        if isinstance(bundle.venue_spec, VenueSpec):
+            adapter_venue = bundle.venue_spec
+        if isinstance(bundle.fees, Fees):
+            adapter_fees = bundle.fees
+        if bundle.tradeable_symbols is not None:
+            traded_syms_hint.update(bundle.tradeable_symbols)
+        ref_syms.update(bundle.reference_symbols)
+        if not cap.tradeable:
+            ref_syms.update(bundle.bars.keys())
+
+        for sym_k, tf_map in bundle.bars.items():
+            sym_dict = merged_bars.setdefault(sym_k, {})
+            for tf_k, df in tf_map.items():
+                if tf_k in sym_dict:
+                    sym_dict[tf_k] = _merge_polars_bar_frames(sym_dict[tf_k], df)
+                else:
+                    sym_dict[tf_k] = df
+        merged_insts.update(bundle.instruments)
+        merged_specs.update(bundle.instrument_specs)
+        for sym_k, tick_list in bundle.ticks.items():
+            merged_ticks.setdefault(sym_k, []).extend(tick_list)
+
+    # Explicitly requested traded symbols (via symbol= / symbols=) are never demoted to ref-only
+    final_refs = frozenset(s for s in ref_syms if s not in traded_syms_hint)
+    return (
+        merged_bars,
+        merged_insts,
+        merged_specs,
+        final_refs,
+        merged_ticks,
+        adapter_venue,
+        adapter_fees,
+    )
+
+
 def _prepare_dataset(
-    data: DataInput,
+    data: DataInput | None,
     *,
     timeframe: str,
     required_timeframes: Sequence[str],
@@ -837,120 +1100,162 @@ def _prepare_dataset(
     symbol: str | None = None,
     referenced_symbols: frozenset[str] = frozenset(),
     bar_timestamps: BarTimestampAlignment = "close",
+    adapter_bars: Mapping[str, Mapping[str, pl.DataFrame]] | None = None,
+    adapter_instruments: Mapping[str, str] | None = None,
+    adapter_instrument_specs: Mapping[str, Any] | None = None,
+    reference_symbols: frozenset[str] = frozenset(),
+    ticks_by_symbol: Mapping[str, list[Any]] | None = None,
 ) -> _PreparedDataset:
     parse_timeframe_ns(timeframe)
     explicit_inst_map: dict[str, InstrumentId] | None = None
     precisions: dict[str, int] = {}
+    series_by_sym: dict[str, dict[str, BarArraySeries]] = {}
 
-    if isinstance(data, ParquetDataCatalog):
-        series_by_sym, explicit_inst_map, precisions = _ingest_catalog(
-            data,
-            timeframe=timeframe,
-            instruments=instruments,
-        )
-    elif isinstance(data, str | Path):
-        path = Path(data)
-        if not path.exists():
-            raise CompilationError(f"Data path does not exist: {path}.")
-        if path.is_dir():
-            parquet_files = sorted(path.glob("*.parquet"))
-            if (path / "data").is_dir() or not parquet_files:
-                cat = ParquetDataCatalog(str(path))
-                series_by_sym, explicit_inst_map, precisions = _ingest_catalog(
-                    cat,
-                    timeframe=timeframe,
-                    instruments=instruments,
+    # 1. Normalize adapter-provided bar frames first
+    if adapter_bars:
+        for raw_sym, tf_map in adapter_bars.items():
+            sym_alias = validate_symbol(raw_sym)
+            norm_tfs: dict[str, BarArraySeries] = {}
+            for tf_key, tf_df in tf_map.items():
+                parse_timeframe_ns(tf_key)
+                norm_tfs[tf_key] = normalize_ohlcv_frame(
+                    tf_df,
+                    timeframe=tf_key,
+                    bar_timestamps=bar_timestamps,
                 )
+            series_by_sym[sym_alias] = norm_tfs
+
+    # 2. Merge explicit user `data` if supplied
+    if data is not None:
+        user_series: dict[str, dict[str, BarArraySeries]]
+        if isinstance(data, ParquetDataCatalog):
+            user_series, explicit_inst_map, precisions = _ingest_catalog(
+                data,
+                timeframe=timeframe,
+                instruments=instruments,
+            )
+        elif isinstance(data, str | Path):
+            path = Path(data)
+            if not path.exists():
+                raise CompilationError(f"Data path does not exist: {path}.")
+            if path.is_dir():
+                parquet_files = sorted(path.glob("*.parquet"))
+                if (path / "data").is_dir() or not parquet_files:
+                    cat = ParquetDataCatalog(str(path))
+                    user_series, explicit_inst_map, precisions = _ingest_catalog(
+                        cat,
+                        timeframe=timeframe,
+                        instruments=instruments,
+                    )
+                else:
+                    user_series = {
+                        validate_symbol(p.stem): {
+                            timeframe: normalize_ohlcv_frame(
+                                p,
+                                timeframe=timeframe,
+                                bar_timestamps=bar_timestamps,
+                            )
+                        }
+                        for p in parquet_files
+                    }
             else:
-                series_by_sym = {
-                    validate_symbol(p.stem): {
+                df = pl.read_parquet(path)
+                fallback_sym = (
+                    symbol
+                    if symbol is not None
+                    else (
+                        path.stem
+                        if instruments is None and not referenced_symbols
+                        else _default_single_alias(
+                            symbol=symbol,
+                            instruments=instruments,
+                            referenced_symbols=referenced_symbols,
+                            venue_spec=venue_spec,
+                        )
+                    )
+                )
+                user_series = _split_frame_or_single(
+                    df,
+                    default_alias=fallback_sym,
+                    timeframe=timeframe,
+                    bar_timestamps=bar_timestamps,
+                )
+        elif isinstance(data, pl.DataFrame | pd.DataFrame):
+            default_alias = _default_single_alias(
+                symbol=symbol,
+                instruments=instruments,
+                referenced_symbols=referenced_symbols,
+                venue_spec=venue_spec,
+            )
+            pl_df = _to_polars_frame(data)
+            user_series = _split_frame_or_single(
+                pl_df,
+                default_alias=default_alias,
+                timeframe=timeframe,
+                bar_timestamps=bar_timestamps,
+            )
+        elif isinstance(data, Mapping):
+            if not data:
+                raise CompilationError("data mapping cannot be empty.")
+            user_series = {}
+            for raw_sym, val in data.items():
+                sym_alias = validate_symbol(raw_sym)
+                if isinstance(val, Mapping):
+                    tf_map_u: dict[str, BarArraySeries] = {}
+                    for tf_key, tf_src in val.items():
+                        parse_timeframe_ns(tf_key)
+                        tf_map_u[tf_key] = normalize_ohlcv_frame(
+                            tf_src,
+                            timeframe=tf_key,
+                            bar_timestamps=bar_timestamps,
+                        )
+                    if timeframe not in tf_map_u and sym_alias not in reference_symbols:
+                        raise CompilationError(
+                            f"Nested timeframe mapping for {sym_alias!r} missing base timeframe "
+                            f"{timeframe!r}."
+                        )
+                    user_series[sym_alias] = tf_map_u
+                else:
+                    user_series[sym_alias] = {
                         timeframe: normalize_ohlcv_frame(
-                            p,
+                            val,
                             timeframe=timeframe,
                             bar_timestamps=bar_timestamps,
                         )
                     }
-                    for p in parquet_files
-                }
         else:
-            df = pl.read_parquet(path)
-            fallback_sym = (
-                symbol
-                if symbol is not None
-                else (
-                    path.stem
-                    if instruments is None and not referenced_symbols
-                    else _default_single_alias(
-                        symbol=symbol,
-                        instruments=instruments,
-                        referenced_symbols=referenced_symbols,
-                        venue_spec=venue_spec,
-                    )
-                )
-            )
-            series_by_sym = _split_frame_or_single(
-                df,
-                default_alias=fallback_sym,
-                timeframe=timeframe,
-                bar_timestamps=bar_timestamps,
-            )
-    elif isinstance(data, pl.DataFrame | pd.DataFrame):
-        default_alias = _default_single_alias(
-            symbol=symbol,
-            instruments=instruments,
-            referenced_symbols=referenced_symbols,
-            venue_spec=venue_spec,
-        )
-        pl_df = _to_polars_frame(data)
-        series_by_sym = _split_frame_or_single(
-            pl_df,
-            default_alias=default_alias,
-            timeframe=timeframe,
-            bar_timestamps=bar_timestamps,
-        )
-    elif isinstance(data, Mapping):
-        if not data:
-            raise CompilationError("data mapping cannot be empty.")
-        series_by_sym = {}
-        for raw_sym, val in data.items():
-            sym_alias = validate_symbol(raw_sym)
-            if isinstance(val, Mapping):
-                tf_map: dict[str, BarArraySeries] = {}
-                for tf_key, tf_src in val.items():
-                    parse_timeframe_ns(tf_key)
-                    tf_map[tf_key] = normalize_ohlcv_frame(
-                        tf_src,
-                        timeframe=tf_key,
-                        bar_timestamps=bar_timestamps,
-                    )
-                if timeframe not in tf_map:
-                    raise CompilationError(
-                        f"Nested timeframe mapping for {sym_alias!r} missing base timeframe "
-                        f"{timeframe!r}."
-                    )
-                series_by_sym[sym_alias] = tf_map
+            raise CompilationError(f"Unsupported data input type {type(data).__name__!r}.")
+
+        for sym_k, tf_dict in user_series.items():
+            if sym_k in series_by_sym:
+                series_by_sym[sym_k].update(tf_dict)
             else:
-                series_by_sym[sym_alias] = {
-                    timeframe: normalize_ohlcv_frame(
-                        val,
-                        timeframe=timeframe,
-                        bar_timestamps=bar_timestamps,
-                    )
-                }
-    else:
-        raise CompilationError(f"Unsupported data input type {type(data).__name__!r}.")
+                series_by_sym[sym_k] = dict(tf_dict)
+
+    if not series_by_sym:
+        raise CompilationError(
+            "No market data provided; pass data=... or attach data adapters via strategy.use(...)."
+        )
 
     if explicit_inst_map is not None:
         inst_map = explicit_inst_map
     elif instruments is not None:
         inst_map = resolve_instrument_map(instruments)
+        if adapter_instruments:
+            for alias, iid_str in adapter_instruments.items():
+                if alias not in inst_map and alias in series_by_sym:
+                    inst_map[alias] = InstrumentId.from_str(iid_str)
     else:
-        inst_map = {
-            sym_alias: InstrumentId.from_str(
-                f"{sym_alias}{venue_spec.symbol_suffix}.{venue_spec.name}"
-            )
-            for sym_alias in series_by_sym
-        }
+        inst_map = {}
+        for sym_alias in series_by_sym:
+            if adapter_instruments and sym_alias in adapter_instruments:
+                inst_map[sym_alias] = InstrumentId.from_str(adapter_instruments[sym_alias])
+            elif sym_alias in reference_symbols:
+                inst_map[sym_alias] = InstrumentId.from_str(f"{sym_alias}.TRADFI")
+            else:
+                inst_map[sym_alias] = InstrumentId.from_str(
+                    f"{sym_alias}{venue_spec.symbol_suffix}.{venue_spec.name}"
+                )
 
     missing_data = [alias for alias in inst_map if alias not in series_by_sym]
     if missing_data:
@@ -959,25 +1264,59 @@ def _prepare_dataset(
             f"available data aliases: {sorted(series_by_sym)}."
         )
 
-    # Auto-resample any higher timeframes not already provided
+    # Collect tradable base timestamps for causal backward-asof alignment of coarser reference feeds
+    tradable_ts_parts: list[np.ndarray] = [
+        series_by_sym[alias][timeframe].ts_event
+        for alias in inst_map
+        if alias not in reference_symbols and timeframe in series_by_sym[alias]
+    ]
+    base_ts_grid = (
+        np.unique(np.concatenate(tradable_ts_parts))
+        if tradable_ts_parts
+        else np.empty(0, dtype=np.int64)
+    )
+
+    # Auto-resample higher timeframes and causally align coarser reference feeds onto base tf
     all_tfs = tuple(dict.fromkeys([timeframe, *required_timeframes]))
     completed_series: dict[str, dict[str, BarArraySeries]] = {}
     for alias in inst_map:
         sym_tfs = dict(series_by_sym[alias])
+        if timeframe not in sym_tfs:
+            if sym_tfs and base_ts_grid.size > 0:
+                finest_tf = min(sym_tfs.keys(), key=parse_timeframe_ns)
+                sym_tfs[timeframe] = _align_reference_series_asof(
+                    sym_tfs[finest_tf], base_ts_grid
+                )
+            else:
+                raise CompilationError(
+                    f"Missing base timeframe ({timeframe!r}) bars for symbol {alias!r}."
+                )
         base_series = sym_tfs[timeframe]
         for tf in all_tfs:
             if tf not in sym_tfs:
+                # Resample from finest native timeframe <= tf if available, else base_series
+                finer_candidates = [
+                    k for k in sym_tfs if parse_timeframe_ns(k) <= parse_timeframe_ns(tf)
+                ]
+                src_tf = (
+                    max(finer_candidates, key=parse_timeframe_ns)
+                    if finer_candidates
+                    else timeframe
+                )
                 sym_tfs[tf] = resample_closed_bars(
-                    base_series,
-                    base_timeframe=timeframe,
+                    sym_tfs[src_tf],
+                    base_timeframe=src_tf,
                     target_timeframe=tf,
                 )
         completed_series[alias] = sym_tfs
         if alias not in precisions:
-            all_px = np.concatenate(
-                [base_series.open, base_series.high, base_series.low, base_series.close]
-            )
-            precisions[alias] = infer_price_precision(all_px)
+            if len(base_series) > 0:
+                all_px = np.concatenate(
+                    [base_series.open, base_series.high, base_series.low, base_series.close]
+                )
+                precisions[alias] = infer_price_precision(all_px)
+            else:
+                precisions[alias] = 4
 
     inst_id_strs = {alias: str(iid) for alias, iid in inst_map.items()}
     return _PreparedDataset(
@@ -986,6 +1325,9 @@ def _prepare_dataset(
         instrument_id_strs=inst_id_strs,
         price_precisions=precisions,
         bars_by_symbol_tf=completed_series,
+        reference_symbols=reference_symbols,
+        instrument_specs=dict(adapter_instrument_specs) if adapter_instrument_specs else {},
+        ticks_by_symbol=dict(ticks_by_symbol) if ticks_by_symbol else {},
     )
 
 
@@ -1006,6 +1348,15 @@ class BacktestResult:
     _equity_df: pl.DataFrame
     _trades_df: pl.DataFrame
     _watched_df: pl.DataFrame
+    _nautilus_stats_pnls: dict[str, Any] = field(default_factory=dict)
+    _nautilus_stats_returns: dict[str, Any] = field(default_factory=dict)
+    _nautilus_stats_general: dict[str, Any] = field(default_factory=dict)
+    _nautilus_returns_ts: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.int64)
+    )
+    _nautilus_returns_vals: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.float64)
+    )
 
     def equity_curve(self) -> pl.DataFrame:
         """Return aligned ``(ts_event, timestamp, equity, drawdown)`` Polars DataFrame."""
@@ -1018,6 +1369,143 @@ class BacktestResult:
     def watched(self) -> pl.DataFrame:
         """Return ``.watch(...)`` telemetry frame aligned by ``(ts_event, symbol)``."""
         return self._watched_df.clone()
+
+    def stats(self) -> dict[str, Any]:
+        """Return native Nautilus ``PortfolioAnalyzer`` stats alongside ``naughty`` metrics."""
+        return {
+            "metrics": dict(self.metrics),
+            "pnls": dict(self._nautilus_stats_pnls),
+            "returns": dict(self._nautilus_stats_returns),
+            "general": dict(self._nautilus_stats_general),
+        }
+
+    def monthly(self) -> pl.DataFrame:
+        """Return monthly breakdown ``(month, return_pct, net_pnl, trade_count, win_rate)``."""
+        schema = {
+            "month": pl.String,
+            "return_pct": pl.Float64,
+            "net_pnl": pl.Float64,
+            "trade_count": pl.Int64,
+            "win_rate": pl.Float64,
+        }
+        eq = self._equity_df
+        if eq.height == 0:
+            return pl.DataFrame(schema=schema)
+
+        eq_m = eq.with_columns(pl.col("timestamp").dt.strftime("%Y-%m").alias("month"))
+        months_ordered = eq_m.get_column("month").unique(maintain_order=True).to_list()
+        month_end_eq = (
+            eq_m.group_by("month", maintain_order=True)
+            .agg(pl.col("equity").last().alias("end_eq"))
+        )
+        end_eq_map = dict(
+            zip(
+                month_end_eq.get_column("month").to_list(),
+                month_end_eq.get_column("end_eq").to_list(),
+                strict=True,
+            )
+        )
+
+        # Group closed trades by close month
+        trade_stats: dict[str, tuple[float, int, int]] = {}
+        closed_trades = self._trades_df.filter(
+            pl.col("is_closed") & pl.col("ts_closed").is_not_null()
+        )
+        if closed_trades.height > 0:
+            t_m = closed_trades.with_columns(
+                pl.from_epoch(pl.col("ts_closed"), time_unit="ns")
+                .dt.replace_time_zone("UTC")
+                .dt.strftime("%Y-%m")
+                .alias("month")
+            )
+            agg_t = t_m.group_by("month").agg(
+                pl.col("realized_pnl").sum().alias("pnl_sum"),
+                pl.len().alias("cnt"),
+                (pl.col("realized_pnl") > 0.0).sum().alias("wins"),
+            )
+            for row in agg_t.iter_rows(named=True):
+                trade_stats[str(row["month"])] = (
+                    float(row["pnl_sum"]),
+                    int(row["cnt"]),
+                    int(row["wins"]),
+                )
+
+        rows: list[dict[str, Any]] = []
+        prev_eq = self.initial_capital
+        for m in months_ordered:
+            end_eq = float(end_eq_map[m])
+            ret_pct = ((end_eq / prev_eq) - 1.0) if prev_eq > 0.0 else 0.0
+            t_pnl, t_cnt, t_wins = trade_stats.get(m, (end_eq - prev_eq, 0, 0))
+            win_r = (t_wins / t_cnt) if t_cnt > 0 else 0.0
+            rows.append(
+                {
+                    "month": str(m),
+                    "return_pct": ret_pct,
+                    "net_pnl": t_pnl if t_cnt > 0 else (end_eq - prev_eq),
+                    "trade_count": t_cnt,
+                    "win_rate": win_r,
+                }
+            )
+            prev_eq = end_eq
+        return pl.DataFrame(rows, schema=schema)
+
+    def tearsheet(
+        self,
+        path: str | Path = "tearsheet.html",
+        *,
+        title: str | None = None,
+        theme: str = "nautilus_dark",
+    ) -> Path:
+        """Render interactive Nautilus v2 Plotly HTML tearsheet via ``nautilus_trader.analysis``."""
+        out_path = Path(path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        resolved_title = title or f"{self.strategy_name} ({self.timeframe})"
+        if self._nautilus_returns_ts.size > 0:
+            idx = pd.to_datetime(self._nautilus_returns_ts, unit="ns", utc=True)
+            ret_series = pd.Series(self._nautilus_returns_vals, index=idx, dtype=float)
+        else:
+            eq_ts = self._equity_df.get_column("ts_event").to_numpy()
+            eq_vals = self._equity_df.get_column("equity").to_numpy()
+            if eq_vals.size >= 2:
+                prev = np.concatenate(([self.initial_capital], eq_vals[:-1]))
+                rets = np.where(prev > 0.0, (eq_vals - prev) / np.where(prev > 0.0, prev, 1.0), 0.0)
+                idx = pd.to_datetime(eq_ts, unit="ns", utc=True)
+                ret_series = pd.Series(rets, index=idx, dtype=float)
+            else:
+                ret_series = pd.Series(
+                    [0.0],
+                    index=pd.to_datetime([0], unit="ns", utc=True),
+                    dtype=float,
+                )
+
+        stats_pnls = self._nautilus_stats_pnls or {
+            "USD": {
+                "PnL (total)": self.final_equity - self.initial_capital,
+                "PnL% (total)": float(self.metrics.get("total_return", 0.0)) * 100.0,
+                "Win Rate": float(self.metrics.get("win_rate", 0.0)),
+                "Expectancy": float(self.metrics.get("expectancy", 0.0)),
+            }
+        }
+        stats_returns = self._nautilus_stats_returns or {
+            "Sharpe Ratio (252 days)": float(self.metrics.get("sharpe", 0.0)),
+            "Sortino Ratio (252 days)": float(self.metrics.get("sortino", 0.0)),
+            "Profit Factor": float(self.metrics.get("profit_factor", 0.0)),
+        }
+        stats_general = self._nautilus_stats_general or {
+            "Win Rate": float(self.metrics.get("win_rate", 0.0)),
+            "Expectancy": float(self.metrics.get("expectancy", 0.0)),
+        }
+        cfg = TearsheetConfig(theme=theme, title=resolved_title)
+        create_tearsheet_from_stats(
+            stats_pnls=stats_pnls,
+            stats_returns=stats_returns,
+            stats_general=stats_general,
+            returns=ret_series,
+            output_path=str(out_path),
+            title=resolved_title,
+            config=cfg,
+        )
+        return out_path
 
     def diagnose(self) -> dict[str, Any]:
         """Return an LLM-friendly dictionary of risk/return ratios and execution diagnostics."""
@@ -1147,6 +1635,11 @@ def _compute_metrics_and_frames(
     orders: Sequence[Any],
     watched_records: list[dict[str, Any]],
     raw_diagnostics: Mapping[str, int],
+    nautilus_stats_pnls: Mapping[str, Any] | None = None,
+    nautilus_stats_returns: Mapping[str, Any] | None = None,
+    nautilus_stats_general: Mapping[str, Any] | None = None,
+    nautilus_returns_ts: np.ndarray | None = None,
+    nautilus_returns_vals: np.ndarray | None = None,
 ) -> BacktestResult:
     tf_ns = parse_timeframe_ns(timeframe)
     periods_per_year = _NS_PER_YEAR / float(tf_ns)
@@ -1225,10 +1718,17 @@ def _compute_metrics_and_frames(
         )
 
     trade_count = len(trade_rows)
+    expectancy = 0.0
+    t_stat = 0.0
     if closed_pnls:
         wins = [p for p in closed_pnls if p > 0.0]
         losses = [p for p in closed_pnls if p < 0.0]
         win_rate = len(wins) / len(closed_pnls)
+        expectancy = float(np.mean(closed_pnls))
+        if len(closed_pnls) >= 2:
+            pnl_std = float(np.std(closed_pnls, ddof=1))
+            if pnl_std > 1e-15:
+                t_stat = expectancy / (pnl_std / math.sqrt(len(closed_pnls)))
         gross_win = sum(wins)
         gross_loss = abs(sum(losses))
         if gross_loss > 1e-12:
@@ -1312,8 +1812,11 @@ def _compute_metrics_and_frames(
         "sharpe": sharpe,
         "sortino": sortino,
         "max_drawdown": max_dd,
+        "max_drawdown_pct": max_dd,
         "calmar": calmar,
         "win_rate": win_rate,
+        "expectancy": expectancy,
+        "t_stat": t_stat,
         "profit_factor": profit_factor,
         "trade_count": trade_count,
         "turnover": turnover,
@@ -1331,6 +1834,19 @@ def _compute_metrics_and_frames(
         _equity_df=equity_df,
         _trades_df=trades_df,
         _watched_df=watched_df,
+        _nautilus_stats_pnls=dict(nautilus_stats_pnls) if nautilus_stats_pnls else {},
+        _nautilus_stats_returns=dict(nautilus_stats_returns) if nautilus_stats_returns else {},
+        _nautilus_stats_general=dict(nautilus_stats_general) if nautilus_stats_general else {},
+        _nautilus_returns_ts=(
+            nautilus_returns_ts
+            if nautilus_returns_ts is not None
+            else np.empty(0, dtype=np.int64)
+        ),
+        _nautilus_returns_vals=(
+            nautilus_returns_vals
+            if nautilus_returns_vals is not None
+            else np.empty(0, dtype=np.float64)
+        ),
     )
 
 
@@ -1349,13 +1865,29 @@ def execute_nautilus_backtest(
     init_cap = float(capital)
 
     venue_spec = dataset.venue_spec
-    distinct_venues = list(
+    ref_set = dataset.reference_symbols
+    traded_venues = list(
         dict.fromkeys(
-            InstrumentId.from_str(iid_str).venue for iid_str in dataset.instrument_id_strs.values()
+            InstrumentId.from_str(iid_str).venue
+            for alias, iid_str in dataset.instrument_id_strs.items()
+            if alias not in ref_set
         )
     )
-    if not distinct_venues:
-        distinct_venues = [Venue(venue_spec.name)]
+    if not traded_venues:
+        traded_venues = [Venue(venue_spec.name)]
+    all_venues = list(
+        dict.fromkeys(
+            [
+                *traded_venues,
+                *(
+                    InstrumentId.from_str(iid_str).venue
+                    for iid_str in dataset.instrument_id_strs.values()
+                ),
+            ]
+        )
+    )
+    ref_only_venues = [v for v in all_venues if v not in traded_venues]
+
     base_ccy = Currency.from_str(venue_spec.base_currency)
     fee_model = MakerTakerFeeModel(
         Decimal(str(venue_spec.fees.maker)),
@@ -1365,11 +1897,11 @@ def execute_nautilus_backtest(
 
     engine = BacktestEngine(BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True)))
     try:
-        per_venue_cap = init_cap / float(len(distinct_venues))
+        per_venue_cap = init_cap / float(len(traded_venues))
         venue_base_ccy: Currency | None = (
             None if venue_spec.account_type is AccountType.CASH else base_ccy
         )
-        for v in distinct_venues:
+        for v in traded_venues:
             engine.add_venue(
                 venue=v,
                 oms_type=venue_spec.oms_type,
@@ -1380,35 +1912,67 @@ def execute_nautilus_backtest(
                 fee_model=fee_model,
                 allow_cash_borrowing=venue_spec.allow_cash_borrowing,
             )
+        usd_ccy = Currency.from_str("USD")
+        for rv in ref_only_venues:
+            engine.add_venue(
+                venue=rv,
+                oms_type=OmsType.NETTING,
+                account_type=AccountType.MARGIN,
+                starting_balances=[Money(1.0, usd_ccy)],
+                base_currency=usd_ccy,
+                fill_model=resolved_fill_model,
+                fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
+            )
 
         instruments_by_alias: dict[str, NautilusInstrument] = {}
         all_bars: list[Bar] = []
         base_ts_union: list[np.ndarray] = []
+        aux_payload: dict[tuple[str, str], tuple[np.ndarray, dict[str, np.ndarray]]] = {}
 
         for alias, iid_str in dataset.instrument_id_strs.items():
             iid = InstrumentId.from_str(iid_str)
-            inst = build_synthetic_instrument(
-                alias=alias,
-                instrument_id=iid,
-                venue_spec=venue_spec,
-                price_precision=dataset.price_precisions[alias],
-            )
+            if alias in dataset.instrument_specs:
+                inst = dataset.instrument_specs[alias]
+            else:
+                synth_vspec = PRESET_VENUES["EQUITY"] if alias in ref_set else venue_spec
+                inst = build_synthetic_instrument(
+                    alias=alias,
+                    instrument_id=iid,
+                    venue_spec=synth_vspec,
+                    price_precision=dataset.price_precisions[alias],
+                )
             instruments_by_alias[alias] = inst
             engine.add_instrument(inst)
             for tf_key, bar_series in dataset.bars_by_symbol_tf[alias].items():
-                if tf_key == dataset.timeframe:
+                if tf_key == dataset.timeframe and alias not in ref_set:
                     base_ts_union.append(bar_series.ts_event)
+                if bar_series.aux:
+                    aux_payload[(alias, tf_key)] = (bar_series.ts_event, bar_series.aux)
                 all_bars.extend(
                     series_to_nautilus_bars(bar_series, instrument=inst, timeframe=tf_key)
                 )
 
+        if aux_payload:
+            ingest_aux = getattr(nautilus_strategy, "naughty_ingest_aux_series", None)
+            if callable(ingest_aux):
+                ingest_aux(aux_payload)
+
         all_bars.sort(key=lambda b: (b.ts_event, str(b.bar_type)))
         engine.add_data(all_bars)
+
+        if dataset.ticks_by_symbol:
+            all_ticks: list[Any] = []
+            for tick_list in dataset.ticks_by_symbol.values():
+                all_ticks.extend(tick_list)
+            if all_ticks:
+                all_ticks.sort(key=lambda t: int(t.ts_event))
+                engine.add_data(all_ticks)
+
         engine.add_strategy(nautilus_strategy)
         engine.run()
 
         final_equity = 0.0
-        for v in distinct_venues:
+        for v in traded_venues:
             account = engine.portfolio.account(v)
             if account is None:
                 final_equity += per_venue_cap
@@ -1418,7 +1982,7 @@ def execute_nautilus_backtest(
             if bool(account.is_cash_account()):
                 holdings_val = 0.0
                 for alias, inst in instruments_by_alias.items():
-                    if inst.id.venue != v:
+                    if inst.id.venue != v or alias in ref_set:
                         continue
                     sqty = float(engine.portfolio.net_position(inst.id))
                     if abs(sqty) <= 1e-12:
@@ -1433,6 +1997,35 @@ def execute_nautilus_backtest(
                 unreal_money = unrealized_map.get(base_ccy) if unrealized_map else None
                 unreal_val = float(unreal_money.as_double()) if unreal_money is not None else 0.0
                 final_equity += cash_bal + unreal_val
+
+        # Extract native Nautilus PortfolioAnalyzer stats before engine disposal
+        n_stats_pnls: dict[str, Any] = {}
+        n_stats_returns: dict[str, Any] = {}
+        n_stats_general: dict[str, Any] = {}
+        n_ret_ts = np.empty(0, dtype=np.int64)
+        n_ret_vals = np.empty(0, dtype=np.float64)
+        try:
+            analyzer = engine.portfolio.analyzer
+            raw_pnls = analyzer.get_performance_stats_pnls(base_ccy)
+            if isinstance(raw_pnls, Mapping):
+                n_stats_pnls = {base_ccy.code: dict(raw_pnls)}
+            raw_rets = analyzer.get_performance_stats_returns()
+            if isinstance(raw_rets, Mapping):
+                n_stats_returns = dict(raw_rets)
+            raw_gen = analyzer.get_performance_stats_general()
+            if isinstance(raw_gen, Mapping):
+                n_stats_general = dict(raw_gen)
+            raw_ser = analyzer.returns()
+            if isinstance(raw_ser, pd.Series) and len(raw_ser) > 0:
+                n_ret_ts = (
+                    pd.to_datetime(raw_ser.index, utc=True)
+                    .as_unit("ns")
+                    .astype("int64")
+                    .to_numpy()
+                )
+                n_ret_vals = raw_ser.to_numpy(dtype=np.float64)
+        except Exception:
+            pass
 
         eq_fn = getattr(nautilus_strategy, "naughty_equity_points", None)
         equity_points: list[tuple[int, float]] = list(eq_fn()) if callable(eq_fn) else []
@@ -1470,6 +2063,11 @@ def execute_nautilus_backtest(
             orders=orders,
             watched_records=watched_records,
             raw_diagnostics=raw_diagnostics,
+            nautilus_stats_pnls=n_stats_pnls,
+            nautilus_stats_returns=n_stats_returns,
+            nautilus_stats_general=n_stats_general,
+            nautilus_returns_ts=n_ret_ts,
+            nautilus_returns_vals=n_ret_vals,
         )
     finally:
         engine.dispose()
@@ -1524,6 +2122,7 @@ def _run_prepared_strategy_task(
         missing_bar=missing_bar,
         sync_grace_ms=sync_grace_ms,
         rebalance_timeout_ms=rebalance_timeout_ms,
+        reference_only=tuple(sorted(dataset.reference_symbols)),
     )
     return execute_nautilus_backtest(
         compiled,
@@ -1537,13 +2136,16 @@ def _run_prepared_strategy_task(
 def run(
     strategy: Strategy,
     *,
-    data: DataInput,
+    data: DataInput | None = None,
     timeframe: str,
     instruments: InstrumentsInput | None = None,
     symbol: str | None = None,
+    symbols: Sequence[str] | None = None,
+    start: str | None = None,
+    end: str | None = None,
     missing_bar: MissingBarPolicy = "ffill",
     capital: float = 100_000.0,
-    venue: str | VenueSpec = "BINANCE_PERP",
+    venue: str | VenueSpec | None = None,
     fees: Fees | None = None,
     sync_grace_ms: int = 250,
     rebalance_timeout_ms: int = 5_000,
@@ -1561,8 +2163,44 @@ def run(
             f"run() expects a Strategy instance, got {type(strategy).__name__!r}."
         )
 
-    venue_spec = resolve_venue_spec(venue, fees=fees)
-    pre_plan = strategy.inspect(timeframe=timeframe)
+    pre_plan = strategy.inspect(timeframe=timeframe, symbol=symbol)
+    adapter_bars: dict[str, dict[str, pl.DataFrame]] | None = None
+    adapter_insts: dict[str, str] | None = None
+    adapter_specs: dict[str, Any] | None = None
+    ref_syms: frozenset[str] = frozenset(pre_plan.reference_symbols)
+    ticks_by_sym: dict[str, list[Any]] | None = None
+    adapter_venue: VenueSpec | None = None
+    adapter_fees: Fees | None = None
+
+    if strategy.adapters:
+        (
+            adapter_bars,
+            adapter_insts,
+            adapter_specs,
+            bundle_refs,
+            ticks_by_sym,
+            adapter_venue,
+            adapter_fees,
+        ) = _load_adapter_bundles(
+            strategy.adapters,
+            plan=pre_plan,
+            timeframe=timeframe,
+            symbol=symbol,
+            symbols=symbols,
+            instruments=instruments,
+            start=start,
+            end=end,
+        )
+        ref_syms = ref_syms | bundle_refs
+
+    effective_venue: str | VenueSpec = (
+        venue
+        if venue is not None
+        else (adapter_venue if adapter_venue is not None else "BINANCE_PERP")
+    )
+    effective_fees = fees if fees is not None else adapter_fees
+    venue_spec = resolve_venue_spec(effective_venue, fees=effective_fees)
+
     dataset = _prepare_dataset(
         data,
         timeframe=timeframe,
@@ -1572,15 +2210,27 @@ def run(
         symbol=symbol,
         referenced_symbols=pre_plan.referenced_symbols,
         bar_timestamps=bar_timestamps,
+        adapter_bars=adapter_bars,
+        adapter_instruments=adapter_insts,
+        adapter_instrument_specs=adapter_specs,
+        reference_symbols=ref_syms,
+        ticks_by_symbol=ticks_by_sym,
     )
     # Full context inspection with resolved instrument mapping
-    strategy.inspect(timeframe=timeframe, instruments=dataset.instrument_id_strs)
+    ref_tuple = tuple(sorted(dataset.reference_symbols))
+    strategy.inspect(
+        timeframe=timeframe,
+        instruments=dataset.instrument_id_strs,
+        symbol=symbol,
+        reference_only=ref_tuple,
+    )
     compiled = strategy.compile(
         instruments=dataset.instrument_id_strs,
         timeframe=timeframe,
         missing_bar=missing_bar,
         sync_grace_ms=sync_grace_ms,
         rebalance_timeout_ms=rebalance_timeout_ms,
+        reference_only=ref_tuple,
     )
     return execute_nautilus_backtest(
         compiled,
@@ -1595,15 +2245,18 @@ def run(
 def sweep[**P](
     template: StrategyTemplate[P],
     *,
-    data: DataInput,
+    data: DataInput | None = None,
     timeframe: str,
     where: Callable[[SimpleNamespace], bool] | None = None,
     max_workers: int | None = None,
     instruments: InstrumentsInput | None = None,
     symbol: str | None = None,
+    symbols: Sequence[str] | None = None,
+    start: str | None = None,
+    end: str | None = None,
     missing_bar: MissingBarPolicy = "ffill",
     capital: float = 100_000.0,
-    venue: str | VenueSpec = "BINANCE_PERP",
+    venue: str | VenueSpec | None = None,
     fees: Fees | None = None,
     sync_grace_ms: int = 250,
     rebalance_timeout_ms: int = 5_000,
@@ -1619,20 +2272,69 @@ def sweep[**P](
     ):
         raise InvalidExprError(f"max_workers must be an integer >= 1 or None, got {max_workers!r}.")
 
-    venue_spec = resolve_venue_spec(venue, fees=fees)
     grid = template.expand_grid(where=where)
     if not grid:
         return SweepResult(template_name=template.name, results=())
 
-    # Union all required timeframes & referenced symbols across every expanded strategy in parent
+    # Union all required timeframes, referenced symbols, and streams across every expanded strategy
     union_tfs: list[str] = []
     union_syms: set[str] = set()
+    union_streams: set[str] = set()
+    union_refs: set[str] = set()
+    first_plan: StrategyPlan | None = None
+    first_adapters = grid[0][1].adapters
     for _, strat in grid:
-        plan = strat.inspect(timeframe=timeframe)
+        plan = strat.inspect(timeframe=timeframe, symbol=symbol)
+        if first_plan is None:
+            first_plan = plan
         for tf in plan.timeframes:
             if tf not in union_tfs:
                 union_tfs.append(tf)
         union_syms.update(plan.referenced_symbols)
+        union_streams.update(plan.required_streams)
+        union_refs.update(plan.reference_symbols)
+
+    adapter_bars: dict[str, dict[str, pl.DataFrame]] | None = None
+    adapter_insts: dict[str, str] | None = None
+    adapter_specs: dict[str, Any] | None = None
+    ticks_by_sym: dict[str, list[Any]] | None = None
+    adapter_venue: VenueSpec | None = None
+    adapter_fees: Fees | None = None
+
+    if first_adapters and first_plan is not None:
+        union_plan = replace(
+            first_plan,
+            timeframes=tuple(union_tfs),
+            referenced_symbols=frozenset(union_syms),
+            required_streams=frozenset(union_streams),
+        )
+        (
+            adapter_bars,
+            adapter_insts,
+            adapter_specs,
+            bundle_refs,
+            ticks_by_sym,
+            adapter_venue,
+            adapter_fees,
+        ) = _load_adapter_bundles(
+            first_adapters,
+            plan=union_plan,
+            timeframe=timeframe,
+            symbol=symbol,
+            symbols=symbols,
+            instruments=instruments,
+            start=start,
+            end=end,
+        )
+        union_refs.update(bundle_refs)
+
+    effective_venue: str | VenueSpec = (
+        venue
+        if venue is not None
+        else (adapter_venue if adapter_venue is not None else "BINANCE_PERP")
+    )
+    effective_fees = fees if fees is not None else adapter_fees
+    venue_spec = resolve_venue_spec(effective_venue, fees=effective_fees)
 
     dataset = _prepare_dataset(
         data,
@@ -1643,10 +2345,21 @@ def sweep[**P](
         symbol=symbol,
         referenced_symbols=frozenset(union_syms),
         bar_timestamps=bar_timestamps,
+        adapter_bars=adapter_bars,
+        adapter_instruments=adapter_insts,
+        adapter_instrument_specs=adapter_specs,
+        reference_symbols=frozenset(union_refs),
+        ticks_by_symbol=ticks_by_sym,
     )
 
+    ref_tuple = tuple(sorted(dataset.reference_symbols))
     for _, strat in grid:
-        strat.inspect(timeframe=timeframe, instruments=dataset.instrument_id_strs)
+        strat.inspect(
+            timeframe=timeframe,
+            instruments=dataset.instrument_id_strs,
+            symbol=symbol,
+            reference_only=ref_tuple,
+        )
 
     tasks = [
         (
