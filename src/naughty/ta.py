@@ -17,6 +17,7 @@ from naughty.expr import (
     Expr,
     ExprDType,
     InvalidExprError,
+    TimeframeExpr,
     as_expr,
     close,
     high,
@@ -767,6 +768,35 @@ class OutputFieldExpr(Expr[float]):
         return type(self)(self.root.rebind_symbol(symbol), self.field_name)
 
 
+def _rebind_multi_output_fields(
+    exprs: tuple[Expr[float], ...],
+    symbol: str,
+) -> tuple[Expr[float], ...]:
+    """Rebind multi-output struct fields to ``symbol`` while preserving shared CSE roots."""
+    if all(isinstance(expr, OutputFieldExpr) for expr in exprs):
+        of_exprs = cast("tuple[OutputFieldExpr, ...]", exprs)
+        root = of_exprs[0].root
+        if all(expr.root is root for expr in of_exprs[1:]):
+            bound_root = root.on(symbol)
+            return tuple(OutputFieldExpr(bound_root, expr.field_name) for expr in of_exprs)
+    if all(isinstance(expr, TimeframeExpr) for expr in exprs):
+        tf_exprs = cast("tuple[TimeframeExpr[float], ...]", exprs)
+        tf_name = tf_exprs[0].timeframe
+        if all(
+            expr.timeframe == tf_name and isinstance(expr.operand, OutputFieldExpr)
+            for expr in tf_exprs
+        ):
+            of_ops = cast("tuple[OutputFieldExpr, ...]", tuple(expr.operand for expr in tf_exprs))
+            root = of_ops[0].root
+            if all(op.root is root for op in of_ops[1:]):
+                bound_root = root.on(symbol)
+                return tuple(
+                    TimeframeExpr(OutputFieldExpr(bound_root, op.field_name), tf_name)
+                    for op in of_ops
+                )
+    return tuple(expr.on(symbol) for expr in exprs)
+
+
 class BBandsOutput(NamedTuple):
     """Named multi-output struct ``(upper, mid, lower, width)`` for Bollinger Bands.
 
@@ -788,35 +818,31 @@ class BBandsOutput(NamedTuple):
     @property
     def pct_b(self) -> Expr[float]:
         """Normalized Bollinger %B ``(source - lower) / (upper - lower)``."""
-        src: Expr[float] = close
-        if isinstance(self.upper, OutputFieldExpr) and isinstance(self.upper.root, BBandsNode):
-            src = self.upper.root.source
+        tf_name: str | None = None
+        upper_node: Expr[float] = self.upper
+        if isinstance(upper_node, TimeframeExpr):
+            tf_name = upper_node.timeframe
+            upper_node = upper_node.operand
+
+        if isinstance(upper_node, OutputFieldExpr) and isinstance(upper_node.root, BBandsNode):
+            src: Expr[float] = upper_node.root.source
+        else:
+            src = close
+            if not upper_node.has_unbound_leaves():
+                syms = upper_node.referenced_symbols()
+                if len(syms) == 1:
+                    src = close.on(next(iter(syms)))
+
+        if tf_name is not None:
+            src = src.tf(tf_name)
         return (src - self.lower) / (self.upper - self.lower)
 
     def on(self, symbol: str) -> BBandsOutput:
         """Scope all unbound leaves in ``(upper, mid, lower, width)`` to ``symbol``."""
-        if (
-            isinstance(self.upper, OutputFieldExpr)
-            and isinstance(self.mid, OutputFieldExpr)
-            and isinstance(self.lower, OutputFieldExpr)
-            and isinstance(self.width, OutputFieldExpr)
-            and self.upper.root is self.mid.root
-            and self.mid.root is self.lower.root
-            and self.lower.root is self.width.root
-        ):
-            bound_root = self.upper.root.on(symbol)
-            return BBandsOutput(
-                upper=OutputFieldExpr(bound_root, "upper"),
-                mid=OutputFieldExpr(bound_root, "mid"),
-                lower=OutputFieldExpr(bound_root, "lower"),
-                width=OutputFieldExpr(bound_root, "width"),
-            )
-        return BBandsOutput(
-            upper=self.upper.on(symbol),
-            mid=self.mid.on(symbol),
-            lower=self.lower.on(symbol),
-            width=self.width.on(symbol),
+        u, m, lo, w = _rebind_multi_output_fields(
+            (self.upper, self.mid, self.lower, self.width), symbol
         )
+        return BBandsOutput(upper=u, mid=m, lower=lo, width=w)
 
     def tf(self, timeframe: str) -> BBandsOutput:
         """Evaluate all Bollinger Band outputs on closed ``timeframe`` bars."""
@@ -837,24 +863,8 @@ class MacdOutput(NamedTuple):
 
     def on(self, symbol: str) -> MacdOutput:
         """Scope all unbound leaves in ``(line, signal, hist)`` to ``symbol``."""
-        if (
-            isinstance(self.line, OutputFieldExpr)
-            and isinstance(self.signal, OutputFieldExpr)
-            and isinstance(self.hist, OutputFieldExpr)
-            and self.line.root is self.signal.root
-            and self.signal.root is self.hist.root
-        ):
-            bound_root = self.line.root.on(symbol)
-            return MacdOutput(
-                line=OutputFieldExpr(bound_root, "line"),
-                signal=OutputFieldExpr(bound_root, "signal"),
-                hist=OutputFieldExpr(bound_root, "hist"),
-            )
-        return MacdOutput(
-            line=self.line.on(symbol),
-            signal=self.signal.on(symbol),
-            hist=self.hist.on(symbol),
-        )
+        ln, sig, h = _rebind_multi_output_fields((self.line, self.signal, self.hist), symbol)
+        return MacdOutput(line=ln, signal=sig, hist=h)
 
     def tf(self, timeframe: str) -> MacdOutput:
         """Evaluate all MACD outputs on closed ``timeframe`` bars."""
@@ -873,17 +883,8 @@ class StochOutput(NamedTuple):
 
     def on(self, symbol: str) -> StochOutput:
         """Scope all unbound OHLC leaves in ``(k, d)`` to ``symbol``."""
-        if (
-            isinstance(self.k, OutputFieldExpr)
-            and isinstance(self.d, OutputFieldExpr)
-            and self.k.root is self.d.root
-        ):
-            bound_root = self.k.root.on(symbol)
-            return StochOutput(
-                k=OutputFieldExpr(bound_root, "k"),
-                d=OutputFieldExpr(bound_root, "d"),
-            )
-        return StochOutput(k=self.k.on(symbol), d=self.d.on(symbol))
+        k, d = _rebind_multi_output_fields((self.k, self.d), symbol)
+        return StochOutput(k=k, d=d)
 
     def tf(self, timeframe: str) -> StochOutput:
         """Evaluate all Stochastic outputs on closed ``timeframe`` bars."""
@@ -904,24 +905,8 @@ class KeltnerOutput(NamedTuple):
 
     def on(self, symbol: str) -> KeltnerOutput:
         """Scope all unbound leaves in ``(middle, upper, lower)`` to ``symbol``."""
-        if (
-            isinstance(self.middle, OutputFieldExpr)
-            and isinstance(self.upper, OutputFieldExpr)
-            and isinstance(self.lower, OutputFieldExpr)
-            and self.middle.root is self.upper.root
-            and self.upper.root is self.lower.root
-        ):
-            bound_root = self.middle.root.on(symbol)
-            return KeltnerOutput(
-                middle=OutputFieldExpr(bound_root, "middle"),
-                upper=OutputFieldExpr(bound_root, "upper"),
-                lower=OutputFieldExpr(bound_root, "lower"),
-            )
-        return KeltnerOutput(
-            middle=self.middle.on(symbol),
-            upper=self.upper.on(symbol),
-            lower=self.lower.on(symbol),
-        )
+        m, u, lo = _rebind_multi_output_fields((self.middle, self.upper, self.lower), symbol)
+        return KeltnerOutput(middle=m, upper=u, lower=lo)
 
     def tf(self, timeframe: str) -> KeltnerOutput:
         """Evaluate all Keltner Channel outputs on closed ``timeframe`` bars."""
@@ -946,24 +931,8 @@ class DonchianOutput(NamedTuple):
 
     def on(self, symbol: str) -> DonchianOutput:
         """Scope all unbound leaves in ``(middle, upper, lower)`` to ``symbol``."""
-        if (
-            isinstance(self.middle, OutputFieldExpr)
-            and isinstance(self.upper, OutputFieldExpr)
-            and isinstance(self.lower, OutputFieldExpr)
-            and self.middle.root is self.upper.root
-            and self.upper.root is self.lower.root
-        ):
-            bound_root = self.middle.root.on(symbol)
-            return DonchianOutput(
-                middle=OutputFieldExpr(bound_root, "middle"),
-                upper=OutputFieldExpr(bound_root, "upper"),
-                lower=OutputFieldExpr(bound_root, "lower"),
-            )
-        return DonchianOutput(
-            middle=self.middle.on(symbol),
-            upper=self.upper.on(symbol),
-            lower=self.lower.on(symbol),
-        )
+        m, u, lo = _rebind_multi_output_fields((self.middle, self.upper, self.lower), symbol)
+        return DonchianOutput(middle=m, upper=u, lower=lo)
 
     def tf(self, timeframe: str) -> DonchianOutput:
         """Evaluate all Donchian Channel outputs on closed ``timeframe`` bars."""
@@ -2334,23 +2303,6 @@ class StreamingRollingStats:
                 self._fstate[3] = out
                 return out
 
-            case StreamingStatOp.SUM:
-                evicted = self._buf.push(x)
-                run_sum = float(self._fstate[0]) + x - (evicted if math.isfinite(evicted) else 0.0)
-                self._fstate[0] = run_sum
-                if not self._buf.full:
-                    self._fstate[3] = math.nan
-                    return math.nan
-                resync_cnt = int(self._istate[1]) + 1
-                if resync_cnt >= max(256, 4 * self.window):
-                    run_sum = float(np.sum(self._buf.to_array(self._scratch)))
-                    self._fstate[0] = run_sum
-                    resync_cnt = 0
-                self._istate[1] = resync_cnt
-                self._istate[2] = 1
-                self._fstate[3] = run_sum
-                return run_sum
-
             case StreamingStatOp.MAX:
                 step = int(self._istate[0])
                 cutoff = step - self.window
@@ -2369,40 +2321,6 @@ class StreamingRollingStats:
                 out = dq[0][1]
                 self._fstate[3] = out
                 return out
-
-            case StreamingStatOp.MEDIAN:
-                self._buf.push(x)
-                if not self._buf.full:
-                    self._fstate[3] = math.nan
-                    return math.nan
-                arr = self._buf.to_array(self._scratch)
-                mid = self.window // 2
-                if self.window % 2 == 1:
-                    arr.partition(mid)
-                    out = float(arr[mid])
-                else:
-                    arr.partition((mid - 1, mid))
-                    out = 0.5 * (float(arr[mid - 1]) + float(arr[mid]))
-                self._istate[2] = 1
-                self._fstate[3] = out
-                return out
-
-            case StreamingStatOp.SUM:
-                evicted = self._buf.push(x)
-                run_sum = float(self._fstate[0]) + x - (evicted if math.isfinite(evicted) else 0.0)
-                self._fstate[0] = run_sum
-                if not self._buf.full:
-                    self._fstate[3] = math.nan
-                    return math.nan
-                resync_cnt = int(self._istate[1]) + 1
-                if resync_cnt >= max(256, 4 * self.window):
-                    run_sum = float(np.sum(self._buf.to_array(self._scratch)))
-                    self._fstate[0] = run_sum
-                    resync_cnt = 0
-                self._istate[1] = resync_cnt
-                self._istate[2] = 1
-                self._fstate[3] = run_sum
-                return run_sum
 
     def reset(self) -> None:
         """Reset all streaming buffers and running accumulators."""

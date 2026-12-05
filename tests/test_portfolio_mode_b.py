@@ -1,0 +1,759 @@
+"""Unit and BacktestEngine tests for PortfolioModel, hybrid drift, and ffill_limit."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from decimal import Decimal
+from typing import Any, cast
+
+import numpy as np
+import polars as pl
+import pytest
+from nautilus_trader.backtest import BacktestEngine
+from nautilus_trader.config import BacktestEngineConfig, LoggerConfig
+from nautilus_trader.execution import DefaultFillModel, MakerTakerFeeModel
+from nautilus_trader.model import (
+    AccountType,
+    AggregationSource,
+    Bar,
+    BarAggregation,
+    BarSpecification,
+    BarType,
+    CryptoPerpetual,
+    Currency,
+    InstrumentId,
+    Money,
+    OmsType,
+    Price,
+    PriceType,
+    Quantity,
+    Symbol,
+)
+
+from naughty import (
+    BarFreshness,
+    BarSnapshot,
+    PortfolioContext,
+    PortfolioModel,
+    Strategy,
+    WeightsSpec,
+    close,
+    compile_strategy,
+)
+from naughty.expr import CompilationError, InvalidExprError
+from naughty.strategy import DriftMode, StrategyMode
+from naughty.streams import AdapterCapabilities, AdapterDataBundle
+
+_T0_NS = 1_704_067_200_000_000_000  # 2024-01-01T00:00:00Z
+_HOUR_NS = 3_600_000_000_000
+
+
+def _bar_type(
+    inst_id: InstrumentId, step: int = 1, agg: BarAggregation = BarAggregation.HOUR
+) -> BarType:
+    return BarType(
+        inst_id,
+        BarSpecification(step, agg, PriceType.LAST),
+        AggregationSource.EXTERNAL,
+    )
+
+
+def _make_perp(
+    symbol: str,
+    venue_name: str = "BINANCE",
+    *,
+    min_qty: str = "0.001",
+    min_notional: float = 5.0,
+) -> CryptoPerpetual:
+    inst_id = InstrumentId.from_str(f"{symbol}.{venue_name}")
+    base_code = symbol[:-4] if symbol.endswith("USDT") else symbol
+    usdt = Currency.from_str("USDT")
+    return CryptoPerpetual(
+        instrument_id=inst_id,
+        raw_symbol=Symbol(symbol),
+        base_currency=Currency.from_str(base_code),
+        quote_currency=usdt,
+        settlement_currency=usdt,
+        is_inverse=False,
+        price_precision=2,
+        size_precision=3,
+        price_increment=Price.from_str("0.01"),
+        size_increment=Quantity.from_str("0.001"),
+        multiplier=Quantity.from_str("1"),
+        lot_size=Quantity.from_str("0.001"),
+        min_quantity=Quantity.from_str(min_qty),
+        min_notional=Money(min_notional, usdt),
+        margin_init=Decimal("0.1"),
+        margin_maint=Decimal("0.05"),
+        ts_event=0,
+        ts_init=0,
+    )
+
+
+def _make_bar(
+    bar_type: BarType,
+    ts_event: int,
+    close_px: float,
+    *,
+    volume: float = 100.0,
+) -> Bar:
+    return Bar(
+        bar_type=bar_type,
+        open=Price.from_str(f"{close_px:.2f}"),
+        high=Price.from_str(f"{close_px:.2f}"),
+        low=Price.from_str(f"{close_px:.2f}"),
+        close=Price.from_str(f"{close_px:.2f}"),
+        volume=Quantity.from_str(f"{volume:.3f}"),
+        ts_event=ts_event,
+        ts_init=ts_event,
+    )
+
+
+def _run_engine(
+    strat: Any,
+    instruments: Sequence[CryptoPerpetual],
+    bars: Sequence[Bar],
+    *,
+    capital: float = 100_000.0,
+) -> BacktestEngine:
+    engine = BacktestEngine(
+        BacktestEngineConfig(
+            logging=LoggerConfig(bypass_logging=True),
+        )
+    )
+    venue = instruments[0].id.venue
+    usdt = Currency.from_str("USDT")
+    engine.add_venue(
+        venue=venue,
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        starting_balances=[Money(capital, usdt)],
+        base_currency=usdt,
+        default_leverage=Decimal("10"),
+        fill_model=DefaultFillModel(prob_fill_on_limit=1.0, prob_slippage=0.0),
+        fee_model=MakerTakerFeeModel(Decimal("0.0"), Decimal("0.0")),
+    )
+    for inst in instruments:
+        engine.add_instrument(inst)
+    engine.add_data(sorted(bars, key=lambda b: int(b.ts_event)))
+    engine.add_strategy(strat)
+    engine.run()
+    return engine
+
+
+class _RecordingModel:
+    """Minimal strictly-causal PortfolioModel recording bar & rebalance calls."""
+
+    def __init__(
+        self,
+        weight_schedule: Sequence[Mapping[str, float]] | None = None,
+        *,
+        required_streams: frozenset[str] = frozenset(),
+        exclude_symbols: frozenset[str] = frozenset(),
+        warmup_bars: int = 0,
+        history_window: int = 0,
+    ) -> None:
+        self.required_streams = required_streams
+        self.exclude_symbols = exclude_symbols
+        self.warmup_bars = warmup_bars
+        self.history_window = history_window
+        self._schedule = list(weight_schedule or [])
+        self.bar_events: list[tuple[int, dict[str, BarSnapshot], dict[str, dict[str, float]]]] = []
+        self.contexts: list[PortfolioContext] = []
+        self.rebalance_count: int = 0
+        self.reset_count: int = 0
+        self.sum_close: dict[str, float] = {}
+
+    def on_bar(
+        self,
+        ts_event: int,
+        bars: Mapping[str, BarSnapshot],
+        aux: Mapping[str, Mapping[str, float]],
+    ) -> None:
+        self.bar_events.append(
+            (
+                ts_event,
+                dict(bars),
+                {sym: dict(vals) for sym, vals in aux.items()},
+            )
+        )
+        for sym, snap in bars.items():
+            if math.isfinite(snap.close):
+                self.sum_close[sym] = self.sum_close.get(sym, 0.0) + snap.close
+
+    def target_weights(self, ctx: PortfolioContext) -> Mapping[str, float]:
+        self.contexts.append(ctx)
+        idx = self.rebalance_count
+        self.rebalance_count += 1
+        if idx < len(self._schedule):
+            return dict(self._schedule[idx])
+        if self._schedule:
+            return dict(self._schedule[-1])
+        return {}
+
+    def save_state(self) -> dict[str, Any]:
+        return {
+            "rebalance_count": self.rebalance_count,
+            "sum_close": dict(self.sum_close),
+            "seen_timestamps": [ts for ts, _, _ in self.bar_events],
+        }
+
+    def load_state(self, state: Mapping[str, Any]) -> None:
+        self.rebalance_count = int(state.get("rebalance_count", 0))
+        raw_sums = state.get("sum_close", {})
+        self.sum_close = {str(k): float(v) for k, v in raw_sums.items()}
+
+    def reset(self) -> None:
+        self.bar_events.clear()
+        self.contexts.clear()
+        self.rebalance_count = 0
+        self.sum_close.clear()
+        self.reset_count += 1
+
+
+class _StubAdapter:
+    """Minimal AdapterProtocol stub to verify static required_streams validation."""
+
+    def __init__(self, name: str, provides_streams: frozenset[str]) -> None:
+        self._name = name
+        self._provides_streams = provides_streams
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def capabilities(self) -> AdapterCapabilities:
+        return AdapterCapabilities(
+            name=self._name,
+            provides_streams=self._provides_streams,
+            symbols=frozenset({"BTCUSDT", "ETHUSDT", "STABLEUSDT"}),
+        )
+
+    def can_provide_symbol(self, symbol: str) -> bool:
+        return symbol in {"BTCUSDT", "ETHUSDT", "STABLEUSDT"}
+
+    def load_backtest(
+        self,
+        plan: Any,
+        *,
+        timeframe: str,
+        symbols: Sequence[str] | None = None,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> AdapterDataBundle | None:
+        del plan, timeframe, symbols, start, end
+        return None
+
+
+# --- 1. DSL, Protocol & Strategy.inspect() Validation ---
+
+
+def test_portfolio_model_protocol_and_weights_validation() -> None:
+    model = _RecordingModel(
+        required_streams=frozenset({"qv", "funding"}),
+        exclude_symbols=frozenset({"STABLEUSDT"}),
+        warmup_bars=48,
+        history_window=5,
+    )
+    assert isinstance(model, PortfolioModel)
+    assert not isinstance(object(), PortfolioModel)
+
+    strat = Strategy("pm_test").weights(
+        model=model,
+        every="6h",
+        drift=0.0015,
+        rel_drift=0.20,
+        always_close_zero=True,
+    )
+    assert strat.weights_spec is not None
+    assert isinstance(strat.weights_spec, WeightsSpec)
+    assert strat.weights_spec.is_model is True
+    assert strat.weights_spec.is_dict is False
+    assert strat.weights_spec.drift == pytest.approx(0.0015)
+    assert strat.weights_spec.rel_drift == pytest.approx(0.20)
+    assert strat.weights_spec.always_close_zero is True
+    assert strat.weights_spec.drift_mode is DriftMode.PER_LEG
+
+    plan = strat.inspect(
+        timeframe="1h",
+        instruments=["BTCUSDT.BINANCE", "ETHUSDT.BINANCE", "STABLEUSDT.BINANCE"],
+    )
+    assert plan.mode is StrategyMode.MODE_B
+    assert plan.uses_portfolio_model is True
+    assert plan.required_streams == frozenset({"qv", "funding"})
+    assert plan.tradable_symbols == ("BTCUSDT", "ETHUSDT")
+    assert plan.warmup_by_tf["1h"] == 48
+    assert "uses_portfolio_model: True" in str(plan)
+
+    # Adapter missing required_streams -> static CompilationError
+    with pytest.raises(CompilationError, match="requires auxiliary stream"):
+        strat.use(_StubAdapter("no_qv", frozenset({"funding"}))).inspect(timeframe="1h")
+
+    # Adapter supplying all required_streams -> succeeds and honors exclude_symbols
+    ok_plan = strat.use(_StubAdapter("full", frozenset({"qv", "funding"}))).inspect(timeframe="1h")
+    assert ok_plan.tradable_symbols == ("BTCUSDT", "ETHUSDT")
+
+    # Mutually exclusive target vs model, invalid rel_drift/always_close_zero/ffill_limit
+    with pytest.raises(InvalidExprError, match="cannot combine"):
+        Strategy("bad").weights(close, model=cast("Any", model))
+    with pytest.raises(InvalidExprError, match="requires either"):
+        cast("Any", Strategy("bad")).weights()
+    with pytest.raises(InvalidExprError, match="weights\\(model="):
+        Strategy("bad").weights(cast("Any", model))
+    with pytest.raises(InvalidExprError, match="rel_drift"):
+        Strategy("bad").weights(model=model, rel_drift=-0.1)
+    with pytest.raises(InvalidExprError, match="always_close_zero"):
+        Strategy("bad").weights(model=model, always_close_zero=cast("Any", 1))
+    with pytest.raises(InvalidExprError, match="ffill_limit"):
+        strat.compile(
+            instruments=["BTCUSDT.BINANCE"],
+            timeframe="1h",
+            ffill_limit=-1,
+        )
+    with pytest.raises(InvalidExprError, match="ffill_limit"):
+        strat.compile(
+            instruments=["BTCUSDT.BINANCE"],
+            timeframe="1h",
+            ffill_limit=cast("Any", True),
+        )
+
+
+def test_portfolio_model_invalid_optional_metadata_rejected() -> None:
+    bad_streams = _RecordingModel()
+    bad_streams.required_streams = cast("Any", "qv")
+    with pytest.raises(InvalidExprError, match="required_streams"):
+        Strategy("bad").weights(model=bad_streams)
+
+    bad_excl = _RecordingModel()
+    bad_excl.exclude_symbols = cast("Any", "BTC")
+    with pytest.raises(InvalidExprError, match="exclude_symbols"):
+        Strategy("bad").weights(model=bad_excl)
+
+    bad_warmup = _RecordingModel()
+    bad_warmup.warmup_bars = -5
+    with pytest.raises(InvalidExprError, match="warmup_bars"):
+        Strategy("bad").weights(model=bad_warmup)
+
+    bad_hist = _RecordingModel()
+    bad_hist.history_window = cast("Any", True)
+    with pytest.raises(InvalidExprError, match="history_window"):
+        Strategy("bad").weights(model=bad_hist)
+
+
+# --- 2. PortfolioModel Backtest Execution, Aux Streams, Schedule & History ---
+
+
+def test_portfolio_model_bar_accumulation_aux_schedule_and_history() -> None:
+    btc = _make_perp("BTCUSDT")
+    eth = _make_perp("ETHUSDT")
+    bt_btc = _bar_type(btc.id)
+    bt_eth = _bar_type(eth.id)
+
+    model = _RecordingModel(
+        weight_schedule=[
+            {"BTCUSDT": 0.40, "ETHUSDT": -0.20},  # t=0h (boundary)
+            {"BTCUSDT": -0.30, "ETHUSDT": 0.30},  # t=4h (boundary)
+        ],
+        required_streams=frozenset({"qv", "funding"}),
+        history_window=3,
+    )
+    strat = compile_strategy(
+        Strategy("pm_sched").weights(model=model, every="4h"),
+        instruments=[btc.id, eth.id],
+        timeframe="1h",
+    )
+
+    ts_list = [_T0_NS + h * _HOUR_NS for h in range(5)]
+    strat.naughty_ingest_aux_series(
+        {
+            ("BTCUSDT", "1h"): (
+                np.array(ts_list, dtype=np.int64),
+                {
+                    "qv": np.array([10.0, 20.0, 30.0, 40.0, 50.0]),
+                    "funding": np.array([1e-4, 2e-4, 3e-4, 4e-4, 5e-4]),
+                },
+            ),
+            ("ETHUSDT", "1h"): (
+                np.array(ts_list, dtype=np.int64),
+                {"qv": np.array([5.0, 6.0, 7.0, 8.0, 9.0])},
+            ),
+        }
+    )
+
+    bars: list[Bar] = []
+    for h, ts in enumerate(ts_list):
+        bars.append(_make_bar(bt_btc, ts, 100.0 + h))
+        bars.append(_make_bar(bt_eth, ts, 50.0 + h))
+
+    engine = _run_engine(strat, [btc, eth], bars)
+
+    # on_bar called on EVERY 1h flushed bar (5 bars)
+    assert len(model.bar_events) == 5
+    assert [ts for ts, _, _ in model.bar_events] == ts_list
+    assert model.bar_events[2][1]["BTCUSDT"].close == pytest.approx(102.0)
+    assert model.bar_events[2][1]["BTCUSDT"].is_ffilled is False
+    assert model.bar_events[2][2]["BTCUSDT"] == {"qv": 30.0, "funding": 3e-4}
+    assert model.bar_events[2][2]["ETHUSDT"] == {"qv": 7.0}
+
+    # target_weights called ONLY on 4h boundaries (t=0h and t=4h)
+    assert len(model.contexts) == 2
+    ctx0, ctx1 = model.contexts
+    assert ctx0.ts_event == ts_list[0]
+    assert ctx0.symbols == ("BTCUSDT", "ETHUSDT")
+    assert ctx0.positions == {"BTCUSDT": 0.0, "ETHUSDT": 0.0}
+    assert len(ctx0.bar_history["BTCUSDT"]) == 1
+    assert ctx0.bar_history["BTCUSDT"][0].ts_event == ts_list[0]
+
+    # At t=4h: positions reflect the t=0h rebalance, and history is bounded to maxlen=3
+    assert ctx1.ts_event == ts_list[4]
+    assert ctx1.positions["BTCUSDT"] > 0.0
+    assert ctx1.positions["ETHUSDT"] < 0.0
+    assert ctx1.actual_weights["BTCUSDT"] == pytest.approx(0.40, abs=0.03)
+    assert ctx1.actual_weights["ETHUSDT"] == pytest.approx(-0.20, abs=0.03)
+    assert len(ctx1.bar_history["BTCUSDT"]) == 3
+    assert [e.ts_event for e in ctx1.bar_history["BTCUSDT"]] == ts_list[2:5]
+    assert ctx1.aux["BTCUSDT"] == {"qv": 50.0, "funding": 5e-4}
+
+    # Final positions flipped at t=4h to short BTC (-0.30) and long ETH (+0.30)
+    assert float(engine.portfolio.net_position(btc.id)) < 0.0
+    assert float(engine.portfolio.net_position(eth.id)) > 0.0
+
+    # on_reset invokes model.reset()
+    strat.on_reset()
+    assert model.reset_count == 1
+    assert model.bar_events == []
+    assert model.rebalance_count == 0
+
+
+# --- 3. Hybrid Drift Buffer & always_close_zero ---
+
+
+def test_hybrid_drift_and_always_close_zero_true_vs_false() -> None:
+    btc = _make_perp("BTCUSDT")
+    bt_btc = _bar_type(btc.id)
+
+    # Step 0: open +0.50
+    # Step 1: target +0.54 (|0.54 - 0.50| = 0.04 < max(0.02, 0.20 * 0.54 = 0.108)) -> SUPPRESSED!
+    # Step 2: target +0.65 (|0.65 - 0.50| = 0.15 >= max(0.02, 0.20 * 0.65 = 0.13)) -> EXECUTES!
+    # Step 3: target +0.01 (big trim to small position) -> EXECUTES!
+    # Step 4: target  0.00 (|0.0 - 0.01| = 0.01 < drift=0.02):
+    #   - always_close_zero=True  -> EXECUTES (flattens to 0.0!)
+    #   - always_close_zero=False -> SUPPRESSED (stays open at ~0.01!)
+    schedule = [
+        {"BTCUSDT": 0.50},
+        {"BTCUSDT": 0.54},
+        {"BTCUSDT": 0.65},
+        {"BTCUSDT": 0.01},
+        {"BTCUSDT": 0.00},
+    ]
+    bars = [_make_bar(bt_btc, _T0_NS + h * _HOUR_NS, 100.0) for h in range(5)]
+
+    model_close = _RecordingModel(weight_schedule=schedule)
+    strat_close = compile_strategy(
+        Strategy("hybrid_close").weights(
+            model=model_close,
+            drift=0.02,
+            rel_drift=0.20,
+            always_close_zero=True,
+        ),
+        instruments=[btc.id],
+        timeframe="1h",
+    )
+    eng_close = _run_engine(strat_close, [btc], bars)
+    # Rebalances on steps 0, 2, 3, 4 (step 1 suppressed by rel_drift=0.20!)
+    assert strat_close.naughty_diagnostics()["rebalances"] == 4
+    assert abs(float(eng_close.portfolio.net_position(btc.id))) <= 1e-12
+
+    model_keep = _RecordingModel(weight_schedule=schedule)
+    strat_keep = compile_strategy(
+        Strategy("hybrid_keep").weights(
+            model=model_keep,
+            drift=0.02,
+            rel_drift=0.20,
+            always_close_zero=False,
+        ),
+        instruments=[btc.id],
+        timeframe="1h",
+    )
+    eng_keep = _run_engine(strat_keep, [btc], bars)
+    # Rebalances on steps 0, 2, 3 only (step 1 suppressed by rel_drift, step 4 suppressed by drift!)
+    assert strat_keep.naughty_diagnostics()["rebalances"] == 3
+    assert float(eng_keep.portfolio.net_position(btc.id)) == pytest.approx(10.0, abs=0.1)
+
+
+# --- 4. ffill_limit Delisting Flatten & Recovery ---
+
+
+def test_ffill_limit_delisting_flatten_and_resume() -> None:
+    btc = _make_perp("BTCUSDT")
+    delist = _make_perp("DELISTUSDT")
+    bt_btc = _bar_type(btc.id)
+    bt_delist = _bar_type(delist.id)
+
+    # Model always asks for +0.40 in both symbols (even when DELIST is stale!)
+    model = _RecordingModel(
+        weight_schedule=[{"BTCUSDT": 0.40, "DELISTUSDT": 0.40}],
+    )
+    strat = compile_strategy(
+        Strategy("delist_test").weights(
+            model=model,
+            drift=0.05,
+            always_close_zero=False,  # Stale delist flatten must STILL execute!
+        ),
+        instruments=[btc.id, delist.id],
+        timeframe="1h",
+        missing_bar="ffill",
+        ffill_limit=2,
+    )
+
+    bars: list[Bar] = []
+    # 6 hourly bars for BTC; DELIST present on h=0 and h=5, missing on h=1,2,3,4
+    for h in range(6):
+        ts = _T0_NS + h * _HOUR_NS
+        bars.append(_make_bar(bt_btc, ts, 100.0))
+        if h in (0, 5):
+            bars.append(_make_bar(bt_delist, ts, 50.0))
+
+    engine = _run_engine(strat, [btc, delist], bars)
+
+    # h=0: FRESH both -> active_mask both True
+    assert model.contexts[0].active_mask == {"BTCUSDT": True, "DELISTUSDT": True}
+    assert model.bar_events[0][1]["DELISTUSDT"].is_ffilled is False
+
+    # h=1 (streak=1 <= 2) & h=2 (streak=2 <= 2): FFILLED -> active True, position held!
+    for h in (1, 2):
+        assert model.contexts[h].active_mask["DELISTUSDT"] is True
+        assert model.bar_events[h][1]["DELISTUSDT"].is_ffilled is True
+        assert model.contexts[h].positions["DELISTUSDT"] > 0.0
+
+    # h=3 (streak=3 > 2): STALE_EXPIRED -> NOT in on_bar, active_mask False, flattened!
+    assert "DELISTUSDT" not in model.bar_events[3][1]
+    assert model.contexts[3].active_mask["DELISTUSDT"] is False
+    assert model.contexts[3].positions["DELISTUSDT"] > 0.0  # pre-flatten on h=3
+
+    # h=4 (streak=4 > 2): already flat after h=3 flatten, stays flat!
+    assert "DELISTUSDT" not in model.bar_events[4][1]
+    assert model.contexts[4].active_mask["DELISTUSDT"] is False
+    assert abs(model.contexts[4].positions["DELISTUSDT"]) <= 1e-12
+
+    # h=5: DELIST resumes fresh bar -> active_mask True, streak resets to 0, re-opens!
+    assert model.bar_events[5][1]["DELISTUSDT"].is_ffilled is False
+    assert model.contexts[5].active_mask["DELISTUSDT"] is True
+    assert float(engine.portfolio.net_position(delist.id)) > 0.0
+    assert int(strat._tape.missing_streak[0, 1]) == 0
+    assert bool(strat._tape.stale_expired[0, 1]) is False
+
+
+def test_ffill_limit_none_preserves_indefinite_ffill_and_expr_mode_b_flatten() -> None:
+    btc = _make_perp("BTCUSDT")
+    alt = _make_perp("ALTUSDT")
+    bt_btc = _bar_type(btc.id)
+    bt_alt = _bar_type(alt.id)
+
+    bars: list[Bar] = []
+    for h in range(5):
+        ts = _T0_NS + h * _HOUR_NS
+        bars.append(_make_bar(bt_btc, ts, 100.0))
+        if h == 0:
+            bars.append(_make_bar(bt_alt, ts, 50.0))
+
+    # Default ffill_limit=None -> ALT stays ffilled and position stays open
+    strat_default = compile_strategy(
+        Strategy("expr_default").weights(close * 0.0 + 0.30),
+        instruments=[btc.id, alt.id],
+        timeframe="1h",
+        missing_bar="ffill",
+    )
+    eng_default = _run_engine(strat_default, [btc, alt], bars)
+    assert float(eng_default.portfolio.net_position(alt.id)) > 0.0
+
+    # ffill_limit=1 -> ALT expires on h=2 and Mode B expr flattens it cleanly
+    strat_limited = compile_strategy(
+        Strategy("expr_limited").weights(close * 0.0 + 0.30),
+        instruments=[btc.id, alt.id],
+        timeframe="1h",
+        missing_bar="ffill",
+        ffill_limit=1,
+    )
+    eng_limited = _run_engine(strat_limited, [btc, alt], bars)
+    assert abs(float(eng_limited.portfolio.net_position(alt.id))) <= 1e-12
+    assert float(eng_limited.portfolio.net_position(btc.id)) > 0.0
+
+
+# --- 5. on_save / on_load Round-Trip & Bulk Cross-Sectional Warmup ---
+
+
+def test_portfolio_model_save_load_round_trip_and_bulk_warmup() -> None:
+    btc = _make_perp("BTCUSDT")
+    eth = _make_perp("ETHUSDT")
+    bt_btc = _bar_type(btc.id)
+    bt_eth = _bar_type(eth.id)
+
+    # Part A: Run 3 bars, save state (including missing_streak + PortfolioModel state)
+    model_a = _RecordingModel(
+        weight_schedule=[{"BTCUSDT": 0.25, "ETHUSDT": 0.25}],
+        required_streams=frozenset({"qv"}),
+    )
+    strat_a = compile_strategy(
+        Strategy("save_load").weights(model=model_a),
+        instruments=[btc.id, eth.id],
+        timeframe="1h",
+        missing_bar="ffill",
+        ffill_limit=2,
+    )
+    bars_a = [
+        _make_bar(bt_btc, _T0_NS, 100.0),
+        _make_bar(bt_eth, _T0_NS, 50.0),
+        _make_bar(bt_btc, _T0_NS + _HOUR_NS, 101.0),
+        # ETH misses h=1 -> missing_streak = 1
+        _make_bar(bt_btc, _T0_NS + 2 * _HOUR_NS, 102.0),
+        # ETH misses h=2 -> missing_streak = 2
+    ]
+    _run_engine(strat_a, [btc, eth], bars_a)
+    blob = strat_a.on_save()
+
+    # Part B: Restore into fresh strategy + fresh model
+    model_b = _RecordingModel(required_streams=frozenset({"qv"}))
+    strat_b = compile_strategy(
+        Strategy("save_load").weights(model=model_b),
+        instruments=[btc.id, eth.id],
+        timeframe="1h",
+        missing_bar="ffill",
+        ffill_limit=2,
+    )
+    strat_b.on_load(blob)
+    # h=0 and h=1 flushed during run; h=2 flushed in on_stop (allow_orders=False)
+    assert len(model_a.bar_events) == 3
+    assert model_b.rebalance_count == model_a.rebalance_count == 2
+    assert model_b.sum_close == pytest.approx(model_a.sum_close)
+    assert int(strat_b._tape.missing_streak[0, 1]) == 2
+    assert bool(strat_b._tape.stale_expired[0, 1]) is False
+
+    # Part C: Bulk warmup hydration after on_load must SKIP ts <= last_flushed_ts
+    # for model.on_bar, and ONLY feed strictly newer bars (h=3)!
+    ts_ms = [(_T0_NS + h * _HOUR_NS) // 1_000_000 for h in range(4)]
+    df_btc = pl.DataFrame(
+        {
+            "timestamp": ts_ms,
+            "open": [100.0, 101.0, 102.0, 103.0],
+            "high": [100.0, 101.0, 102.0, 103.0],
+            "low": [100.0, 101.0, 102.0, 103.0],
+            "close": [100.0, 101.0, 102.0, 103.0],
+            "volume": [10.0, 10.0, 10.0, 10.0],
+            "qv": [1000.0, 1010.0, 1020.0, 1030.0],
+        }
+    )
+    df_eth = pl.DataFrame(
+        {
+            "timestamp": [ts_ms[0], ts_ms[3]],
+            "open": [50.0, 53.0],
+            "high": [50.0, 53.0],
+            "low": [50.0, 53.0],
+            "close": [50.0, 53.0],
+            "volume": [10.0, 10.0],
+            "qv": [500.0, 530.0],
+        }
+    )
+    hydrated = strat_b.naughty_hydrate_warmup_frames(
+        {"BTCUSDT": df_btc, "ETHUSDT": df_eth},
+        base_timeframe="1h",
+    )
+    assert hydrated == 6
+    # Model only received the single strictly-newer timestamp h=3 (no double-feeding!)
+    assert [ts for ts, _, _ in model_b.bar_events] == [_T0_NS + 3 * _HOUR_NS]
+    assert set(model_b.bar_events[0][1]) == {"BTCUSDT", "ETHUSDT"}
+    assert model_b.bar_events[0][2]["BTCUSDT"] == {"qv": 1030.0}
+    assert model_b.bar_events[0][2]["ETHUSDT"] == {"qv": 530.0}
+
+    # Part D: Fresh (non-loaded) bulk warmup feeds ALL 4 timestamps cross-sectionally
+    model_c = _RecordingModel(required_streams=frozenset({"qv"}))
+    strat_c = compile_strategy(
+        Strategy("bulk_fresh").weights(model=model_c),
+        instruments=[btc.id, eth.id],
+        timeframe="1h",
+        missing_bar="ffill",
+        ffill_limit=1,
+    )
+    strat_c.naughty_hydrate_warmup_frames(
+        {"BTCUSDT": df_btc, "ETHUSDT": df_eth},
+        base_timeframe="1h",
+    )
+    assert [ts for ts, _, _ in model_c.bar_events] == [_T0_NS + h * _HOUR_NS for h in range(4)]
+    # h=0 fresh, h=1 ffilled (within ffill_limit=1), h=2 stale-expired (omitted!), h=3 fresh
+    assert model_c.bar_events[0][1]["ETHUSDT"].is_ffilled is False
+    assert model_c.bar_events[1][1]["ETHUSDT"].is_ffilled is True
+    assert "ETHUSDT" not in model_c.bar_events[2][1]
+    assert model_c.bar_events[3][1]["ETHUSDT"].is_ffilled is False
+
+
+def test_bar_freshness_enum_classification() -> None:
+    btc = _make_perp("BTCUSDT")
+    strat = compile_strategy(
+        Strategy("fresh_check").weights(close * 0.0),
+        instruments=[btc.id],
+        timeframe="1h",
+        missing_bar="ffill",
+        ffill_limit=2,
+    )
+    assert strat._classify_bar_freshness(has_bar=True, has_init=False, prev_streak=0) == (
+        BarFreshness.FRESH,
+        0,
+    )
+    assert strat._classify_bar_freshness(has_bar=False, has_init=False, prev_streak=0) == (
+        BarFreshness.UNINITIALIZED,
+        0,
+    )
+    assert strat._classify_bar_freshness(has_bar=False, has_init=True, prev_streak=0) == (
+        BarFreshness.FFILLED,
+        1,
+    )
+    assert strat._classify_bar_freshness(has_bar=False, has_init=True, prev_streak=1) == (
+        BarFreshness.FFILLED,
+        2,
+    )
+    assert strat._classify_bar_freshness(has_bar=False, has_init=True, prev_streak=2) == (
+        BarFreshness.STALE_EXPIRED,
+        3,
+    )
+
+
+def test_basket_drift_modes_rel_drift_and_always_close_zero() -> None:
+    btc = _make_perp("BTCUSDT")
+    eth = _make_perp("ETHUSDT")
+    bt_btc = _bar_type(btc.id)
+    bt_eth = _bar_type(eth.id)
+
+    # h=0: open +0.40 BTC, -0.40 ETH
+    # h=1: target +0.43 BTC, -0.43 ETH -> delta=0.03 each, L1=0.06 < max(0.02, 0.20*0.86=0.172)
+    #      suppressed under both BASKET_MAX and BASKET_L1!
+    # h=2: target 0.0 BTC, 0.0 ETH -> always_close_zero closes both cleanly!
+    schedule = [
+        {"BTCUSDT": 0.40, "ETHUSDT": -0.40},
+        {"BTCUSDT": 0.43, "ETHUSDT": -0.43},
+        {"BTCUSDT": 0.0, "ETHUSDT": 0.0},
+    ]
+    bars: list[Bar] = []
+    for h in range(3):
+        ts = _T0_NS + h * _HOUR_NS
+        bars.append(_make_bar(bt_btc, ts, 100.0))
+        bars.append(_make_bar(bt_eth, ts, 50.0))
+
+    for dmode in (DriftMode.BASKET_MAX, DriftMode.BASKET_L1):
+        model = _RecordingModel(weight_schedule=schedule)
+        strat = compile_strategy(
+            Strategy(f"basket_{dmode.value}").weights(
+                model=model,
+                drift=0.02,
+                rel_drift=0.20,
+                always_close_zero=True,
+                drift_mode=dmode,
+            ),
+            instruments=[btc.id, eth.id],
+            timeframe="1h",
+        )
+        eng = _run_engine(strat, [btc, eth], bars)
+        assert strat.naughty_diagnostics()["rebalances"] == 2
+        assert abs(float(eng.portfolio.net_position(btc.id))) <= 1e-12
+        assert abs(float(eng.portfolio.net_position(eth.id))) <= 1e-12
+

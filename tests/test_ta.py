@@ -1062,3 +1062,217 @@ def test_strategy_inspect_cse_integration_across_ta_nodes() -> None:
     assert plan.warmup_by_tf["1h"] == 28  # adx(14) -> 28 bars on 1h
     assert plan.warmup_by_tf["4h"] == 40  # hurst_udf(period=40) -> 40 bars on 4h
     assert "BTCUSDT" in plan.referenced_symbols
+
+
+def test_bbands_pct_b_preserves_source_and_tf_on_wrappers() -> None:
+    from naughty.strategy import Strategy
+
+    bb_vol = bbands(volume, 20)
+    bb_vol_tf = bb_vol.tf("1h")
+    bb_vol_on = bb_vol.on("ETH")
+    bb_vol_on_tf = bb_vol.on("ETH").tf("1h")
+    bb_vol_tf_on = bb_vol.tf("1h").on("ETH")
+
+    # 1. .tf("1h").pct_b wraps custom source (volume) in .tf("1h"), never falling back to close
+    expected_tf = (volume.tf("1h") - bb_vol_tf.lower) / (bb_vol_tf.upper - bb_vol_tf.lower)
+    assert bb_vol_tf.pct_b.structural_eq(expected_tf)
+    assert bb_vol_tf.pct_b.has_tf_node() is True
+    assert bb_vol_tf.pct_b.has_unbound_leaves() is True
+    assert bb_vol_tf.pct_b.referenced_symbols() == frozenset()
+
+    # 2. .on("ETH").pct_b binds custom source to ETH
+    expected_on = (volume["ETH"] - bb_vol_on.lower) / (bb_vol_on.upper - bb_vol_on.lower)
+    assert bb_vol_on.pct_b.structural_eq(expected_on)
+    assert bb_vol_on.pct_b.has_tf_node() is False
+    assert bb_vol_on.pct_b.has_unbound_leaves() is False
+    assert bb_vol_on.pct_b.referenced_symbols() == frozenset({"ETH"})
+
+    # 3. .on("ETH").tf("1h").pct_b and .tf("1h").on("ETH").pct_b are structurally identical
+    expected_eth_tf = (volume["ETH"].tf("1h") - bb_vol_on_tf.lower) / (
+        bb_vol_on_tf.upper - bb_vol_on_tf.lower
+    )
+    assert bb_vol_on_tf.pct_b.structural_eq(expected_eth_tf)
+    assert bb_vol_tf_on.pct_b.structural_eq(expected_eth_tf)
+    assert bb_vol_tf.pct_b.on("ETH").structural_eq(expected_eth_tf)
+    for expr in (bb_vol_on_tf.pct_b, bb_vol_tf_on.pct_b):
+        assert expr.has_tf_node() is True
+        assert expr.has_unbound_leaves() is False
+        assert expr.referenced_symbols() == frozenset({"ETH"})
+
+    # 4. Shared CSE root identity preserved across .tf("1h").on("ETH") for all multi-output structs
+    assert isinstance(bb_vol_tf_on.upper, TimeframeExpr)
+    assert isinstance(bb_vol_tf_on.lower, TimeframeExpr)
+    assert isinstance(bb_vol_tf_on.upper.operand, OutputFieldExpr)
+    assert isinstance(bb_vol_tf_on.lower.operand, OutputFieldExpr)
+    assert bb_vol_tf_on.upper.operand.root is bb_vol_tf_on.lower.operand.root
+
+    m_tf_on = macd().tf("1h").on("ETH")
+    assert isinstance(m_tf_on.line, TimeframeExpr) and isinstance(m_tf_on.hist, TimeframeExpr)
+    assert isinstance(m_tf_on.line.operand, OutputFieldExpr)
+    assert isinstance(m_tf_on.hist.operand, OutputFieldExpr)
+    assert m_tf_on.line.operand.root is m_tf_on.hist.operand.root
+
+    st_tf_on = stoch().tf("1h").on("ETH")
+    assert isinstance(st_tf_on.k, TimeframeExpr) and isinstance(st_tf_on.d, TimeframeExpr)
+    assert isinstance(st_tf_on.k.operand, OutputFieldExpr)
+    assert isinstance(st_tf_on.d.operand, OutputFieldExpr)
+    assert st_tf_on.k.operand.root is st_tf_on.d.operand.root
+
+    kc_tf_on = keltner().tf("1h").on("ETH")
+    assert isinstance(kc_tf_on.upper, TimeframeExpr) and isinstance(kc_tf_on.lower, TimeframeExpr)
+    assert isinstance(kc_tf_on.upper.operand, OutputFieldExpr)
+    assert isinstance(kc_tf_on.lower.operand, OutputFieldExpr)
+    assert kc_tf_on.upper.operand.root is kc_tf_on.lower.operand.root
+
+    dc_tf_on = donchian().tf("1h").on("ETH")
+    assert isinstance(dc_tf_on.upper, TimeframeExpr) and isinstance(dc_tf_on.lower, TimeframeExpr)
+    assert isinstance(dc_tf_on.upper.operand, OutputFieldExpr)
+    assert isinstance(dc_tf_on.lower.operand, OutputFieldExpr)
+    assert dc_tf_on.upper.operand.root is dc_tf_on.lower.operand.root
+
+    # 5. Default close source with .tf("1h") also wraps close in .tf("1h")
+    bb_close_tf = bbands(20).tf("1h")
+    assert bb_close_tf.pct_b.structural_eq(
+        (close.tf("1h") - bb_close_tf.lower) / (bb_close_tf.upper - bb_close_tf.lower)
+    )
+
+    # 6. Manual BBandsOutput (non-OutputFieldExpr) preserves single-symbol binding and .tf()
+    manual_mid = close.sma(10)
+    manual_bb = BBandsOutput(
+        upper=manual_mid + 2.0,
+        mid=manual_mid,
+        lower=manual_mid - 2.0,
+        width=(4.0 / manual_mid),
+    )
+    manual_eth_tf = manual_bb.on("ETH").tf("1h")
+    assert manual_eth_tf.pct_b.structural_eq(
+        (close["ETH"].tf("1h") - manual_eth_tf.lower) / (manual_eth_tf.upper - manual_eth_tf.lower)
+    )
+
+    # 7. Strategy.inspect CSE: single BBandsNode slot on 1h, no spurious base-tf close slot
+    strat = (
+        Strategy("bb_pct_b_cse")
+        .long(enter=bb_vol_tf.pct_b > 0.8, exit=bb_vol_tf.pct_b < 0.2)
+        .size(pct_equity=0.1)
+        .watch(
+            u=bb_vol_tf.upper,
+            lo=bb_vol_tf.lower,
+            eth_a=bb_vol_on_tf.pct_b,
+            eth_b=bb_vol_tf_on.pct_b,
+        )
+    )
+    plan = strat.inspect(timeframe="15m")
+    bb_slots = [s for s in plan.slots if isinstance(s.expr, BBandsNode)]
+    assert len(bb_slots) == 2  # 1 unbound (volume@1h) + 1 deduplicated ETH (volume[ETH]@1h)
+    assert all(s.tf_scope == "1h" for s in bb_slots)
+    assert not any(isinstance(s.expr, BarField) and s.expr.field == "close" for s in plan.slots)
+    vol_slots = [s for s in plan.slots if isinstance(s.expr, BarField) and s.expr.field == "volume"]
+    assert vol_slots and all(s.tf_scope == "1h" for s in vol_slots)
+    assert plan.referenced_symbols == frozenset({"ETH"})
+    assert plan.warmup_by_tf["1h"] == 20
+    assert plan.warmup_by_tf["15m"] == 0
+
+
+def test_bbands_pct_b_tf_and_on_numerical_evaluation() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    import polars as pl
+
+    import naughty as nt
+
+    n_bars = 40  # 40 x 15m = 10 closed 1h bars
+    t0 = datetime(2025, 1, 1, 0, 0, tzinfo=UTC)
+    ts = [t0 + timedelta(minutes=15 * i) for i in range(n_bars)]
+
+    # Keep close around ~100 / ~50 while volume varies sharply around ~1000..5000 so any fallback
+    # to close would produce wildly different %B values.
+    btc_vol = [1000.0 + 150.0 * (i % 7) + 40.0 * (i // 4) for i in range(n_bars)]
+    eth_vol = [2500.0 + 220.0 * ((i + 3) % 5) + 80.0 * (i // 4) for i in range(n_bars)]
+    btc_close = [100.0 + 0.1 * i for i in range(n_bars)]
+    eth_close = [50.0 + 0.05 * i for i in range(n_bars)]
+
+    def _make_df(closes: list[float], vols: list[float]) -> pl.DataFrame:
+        return pl.DataFrame(
+            {
+                "timestamp": ts,
+                "open": closes,
+                "high": [c + 1.0 for c in closes],
+                "low": [c - 1.0 for c in closes],
+                "close": closes,
+                "volume": vols,
+            }
+        )
+
+    bb_vol_1h = bbands(volume, 3).tf("1h")
+    bb_eth_on = bbands(volume, 3).on("ETH")
+    bb_eth_on_tf = bbands(volume, 3).on("ETH").tf("1h")
+    bb_eth_tf_on = bbands(volume, 3).tf("1h").on("ETH")
+
+    strat = (
+        nt.Strategy("bb_pct_b_eval")
+        .long(enter=bb_vol_1h.pct_b > 10.0, exit=bb_vol_1h.pct_b < -10.0)
+        .size(pct_equity=0.1)
+        .watch(
+            vol_1h=volume.tf("1h"),
+            u_1h=bb_vol_1h.upper,
+            lo_1h=bb_vol_1h.lower,
+            pct_b_1h=bb_vol_1h.pct_b,
+            eth_vol=volume["ETH"],
+            eth_u=bb_eth_on.upper,
+            eth_lo=bb_eth_on.lower,
+            eth_pct_b=bb_eth_on.pct_b,
+            eth_vol_1h=volume["ETH"].tf("1h"),
+            eth_u_1h=bb_eth_on_tf.upper,
+            eth_lo_1h=bb_eth_on_tf.lower,
+            eth_pct_b_on_tf=bb_eth_on_tf.pct_b,
+            eth_pct_b_tf_on=bb_eth_tf_on.pct_b,
+        )
+    )
+
+    res = nt.run(
+        strat,
+        data={"BTC": _make_df(btc_close, btc_vol), "ETH": _make_df(eth_close, eth_vol)},
+        timeframe="15m",
+    )
+    watched = res.watched()
+    btc_rows = watched.filter(pl.col("symbol") == "BTC")
+    assert btc_rows.height == n_bars
+
+    # Verify unbound .tf("1h").pct_b matches (volume.tf("1h") - lower) / (upper - lower)
+    v1h = btc_rows["vol_1h"].to_numpy()
+    u1h = btc_rows["u_1h"].to_numpy()
+    lo1h = btc_rows["lo_1h"].to_numpy()
+    got_1h = btc_rows["pct_b_1h"].to_numpy()
+    exp_1h = (v1h - lo1h) / (u1h - lo1h)
+    finite_1h = np.isfinite(exp_1h)
+    assert int(np.sum(finite_1h)) > 0
+    np.testing.assert_allclose(got_1h[finite_1h], exp_1h[finite_1h], rtol=1e-12, atol=1e-12)
+    # Must NOT match close-based fallback
+    bad_close_pct_b = (np.array(btc_close) - lo1h) / (u1h - lo1h)
+    assert not np.allclose(got_1h[finite_1h], bad_close_pct_b[finite_1h])
+
+    # Verify .on("ETH").pct_b matches ETH base-timeframe volume
+    ev = btc_rows["eth_vol"].to_numpy()
+    eu = btc_rows["eth_u"].to_numpy()
+    elo = btc_rows["eth_lo"].to_numpy()
+    got_eth = btc_rows["eth_pct_b"].to_numpy()
+    exp_eth = (ev - elo) / (eu - elo)
+    finite_eth = np.isfinite(exp_eth)
+    assert int(np.sum(finite_eth)) > 0
+    np.testing.assert_allclose(got_eth[finite_eth], exp_eth[finite_eth], rtol=1e-12, atol=1e-12)
+
+    # Verify .on("ETH").tf("1h").pct_b and .tf("1h").on("ETH").pct_b match ETH 1h volume exactly
+    ev1h = btc_rows["eth_vol_1h"].to_numpy()
+    eu1h = btc_rows["eth_u_1h"].to_numpy()
+    elo1h = btc_rows["eth_lo_1h"].to_numpy()
+    got_on_tf = btc_rows["eth_pct_b_on_tf"].to_numpy()
+    got_tf_on = btc_rows["eth_pct_b_tf_on"].to_numpy()
+    exp_eth_1h = (ev1h - elo1h) / (eu1h - elo1h)
+    finite_eth_1h = np.isfinite(exp_eth_1h)
+    assert int(np.sum(finite_eth_1h)) > 0
+    np.testing.assert_allclose(
+        got_on_tf[finite_eth_1h], exp_eth_1h[finite_eth_1h], rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        got_tf_on[finite_eth_1h], exp_eth_1h[finite_eth_1h], rtol=1e-12, atol=1e-12
+    )

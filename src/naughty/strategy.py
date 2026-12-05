@@ -43,6 +43,13 @@ from naughty.expr import (
     resolve_zoneinfo,
     validate_symbol,
 )
+from naughty.portfolio import (
+    PortfolioModel,
+    model_exclude_symbols,
+    model_history_window,
+    model_required_streams,
+    model_warmup_bars,
+)
 from naughty.streams import AdapterProtocol, ResolutionLiteral
 
 type ReenterLiteral = Literal["on_reset", "immediate"]
@@ -850,13 +857,21 @@ class WeightsSpec:
 
     expr: Expr[float] | None = None
     legs: tuple[tuple[str, Expr[float]], ...] | None = None
+    model: PortfolioModel | None = None
     every: str | None = None
     drift: float = 0.0
+    rel_drift: float = 0.0
+    always_close_zero: bool = True
     drift_mode: DriftMode = DriftMode.PER_LEG
 
     def __post_init__(self) -> None:
-        if (self.expr is None) == (self.legs is None):
-            raise InvalidExprError("WeightsSpec requires exactly one of expr or legs.")
+        active_sources = (
+            int(self.expr is not None)
+            + int(self.legs is not None)
+            + int(self.model is not None)
+        )
+        if active_sources != 1:
+            raise InvalidExprError("WeightsSpec requires exactly one of expr, legs, or model.")
         if self.expr is not None and (
             not isinstance(self.expr, Expr) or self.expr.dtype is not ExprDType.FLOAT
         ):
@@ -874,12 +889,33 @@ class WeightsSpec:
                     raise InvalidExprError(
                         f"Mode B weight for {sym!r} must be Expr[float], got {leg_expr!r}."
                     )
+        if self.model is not None:
+            if not isinstance(self.model, PortfolioModel):
+                raise InvalidExprError(
+                    "WeightsSpec.model must implement the PortfolioModel protocol "
+                    "(on_bar, target_weights, save_state, load_state, reset), "
+                    f"got {type(self.model).__name__!r}."
+                )
+            model_required_streams(self.model)
+            model_exclude_symbols(self.model)
+            model_warmup_bars(self.model)
+            model_history_window(self.model)
         if self.every is not None:
             parse_timeframe_ns(self.every)
         drift_num = _validate_finite_number(self.drift, "weights(drift=...)")
         if drift_num < 0.0:
             raise InvalidExprError(f"weights(drift=...) must be >= 0.0, got {drift_num}.")
         object.__setattr__(self, "drift", float(drift_num))
+        rel_drift_num = _validate_finite_number(self.rel_drift, "weights(rel_drift=...)")
+        if rel_drift_num < 0.0:
+            raise InvalidExprError(
+                f"weights(rel_drift=...) must be >= 0.0, got {rel_drift_num}."
+            )
+        object.__setattr__(self, "rel_drift", float(rel_drift_num))
+        if not isinstance(self.always_close_zero, bool):
+            raise InvalidExprError(
+                f"weights(always_close_zero=...) must be a bool, got {self.always_close_zero!r}."
+            )
         if not isinstance(self.drift_mode, DriftMode):
             raise InvalidExprError(f"Expected DriftMode, got {self.drift_mode!r}.")
 
@@ -887,6 +923,11 @@ class WeightsSpec:
     def is_dict(self) -> bool:
         """Return ``True`` when weights were specified as an explicit ``{symbol: expr}`` mapping."""
         return self.legs is not None
+
+    @property
+    def is_model(self) -> bool:
+        """Return ``True`` when weights are driven by a stateful ``PortfolioModel``."""
+        return self.model is not None
 
 
 # --- 4. Instrument Alias Resolution & Flat-Slot CSE IR ---
@@ -995,6 +1036,7 @@ class StrategyPlan:
     required_streams: frozenset[str] = frozenset()
     min_resolution: ResolutionLiteral = "bar"
     adapter_names: tuple[str, ...] = ()
+    uses_portfolio_model: bool = False
     # Root slot indices into `slots`
     universe_where_slot: int | None = None
     long_enter_slot: int | None = None
@@ -1047,6 +1089,8 @@ class StrategyPlan:
         ]
         if self.adapter_names:
             lines.append(f"  adapters: [{', '.join(self.adapter_names)}]")
+        if self.uses_portfolio_model:
+            lines.append("  uses_portfolio_model: True")
         if self.tradable_symbols is not None:
             lines.append(f"  tradable_symbols: [{', '.join(self.tradable_symbols)}]")
         if self.reference_only_symbols:
@@ -1474,16 +1518,72 @@ class Strategy:
             )
         return replace(self, size_spec=spec)
 
+    @overload
     def weights(
         self,
         target: Expr[float] | Mapping[str, Expr[float] | float | int],
         *,
+        model: None = None,
         every: str | None = None,
         drift: float = 0.0,
+        rel_drift: float = 0.0,
+        always_close_zero: bool = True,
+        drift_mode: DriftModeLiteral | DriftMode | None = None,
+    ) -> Strategy: ...
+
+    @overload
+    def weights(
+        self,
+        target: None = None,
+        *,
+        model: PortfolioModel,
+        every: str | None = None,
+        drift: float = 0.0,
+        rel_drift: float = 0.0,
+        always_close_zero: bool = True,
+        drift_mode: DriftModeLiteral | DriftMode | None = None,
+    ) -> Strategy: ...
+
+    def weights(
+        self,
+        target: Expr[float] | Mapping[str, Expr[float] | float | int] | None = None,
+        *,
+        model: PortfolioModel | None = None,
+        every: str | None = None,
+        drift: float = 0.0,
+        rel_drift: float = 0.0,
+        always_close_zero: bool = True,
         drift_mode: DriftModeLiteral | DriftMode | None = None,
     ) -> Strategy:
         """Return a new ``Strategy`` with Mode B continuous target portfolio weights."""
-        if isinstance(target, Mapping):
+        if target is not None and model is not None:
+            raise InvalidExprError(
+                "weights() cannot combine positional target with keyword model=."
+            )
+        if target is None and model is None:
+            raise InvalidExprError("weights() requires either target or model=.")
+
+        if model is not None:
+            if not isinstance(model, PortfolioModel):
+                raise InvalidExprError(
+                    "weights(model=...) requires an instance implementing PortfolioModel "
+                    "(on_bar, target_weights, save_state, load_state, reset), "
+                    f"got {type(model).__name__!r}."
+                )
+            resolved_mode = (
+                _parse_drift_mode(drift_mode) if drift_mode is not None else DriftMode.PER_LEG
+            )
+            w_spec = WeightsSpec(
+                expr=None,
+                legs=None,
+                model=model,
+                every=every,
+                drift=drift,
+                rel_drift=rel_drift,
+                always_close_zero=always_close_zero,
+                drift_mode=resolved_mode,
+            )
+        elif isinstance(target, Mapping):
             if not target:
                 raise InvalidExprError("weights() target dict cannot be empty.")
             legs_list: list[tuple[str, Expr[float]]] = []
@@ -1498,8 +1598,11 @@ class Strategy:
             w_spec = WeightsSpec(
                 expr=None,
                 legs=tuple(legs_list),
+                model=None,
                 every=every,
                 drift=drift,
+                rel_drift=rel_drift,
+                always_close_zero=always_close_zero,
                 drift_mode=resolved_mode,
             )
         elif isinstance(target, Expr):
@@ -1513,9 +1616,16 @@ class Strategy:
             w_spec = WeightsSpec(
                 expr=cast("Expr[float]", target),
                 legs=None,
+                model=None,
                 every=every,
                 drift=drift,
+                rel_drift=rel_drift,
+                always_close_zero=always_close_zero,
                 drift_mode=resolved_mode,
+            )
+        elif isinstance(target, PortfolioModel):
+            raise InvalidExprError(
+                "Pass a PortfolioModel via weights(model=...), not as a positional target."
             )
         else:
             raise InvalidExprError(
@@ -1772,7 +1882,11 @@ class Strategy:
             )
 
         mode = StrategyMode.MODE_A if has_mode_a else StrategyMode.MODE_B
+        model_obj = self.weights_spec.model if self.weights_spec is not None else None
+        uses_portfolio_model = model_obj is not None
         excluded_set = frozenset(self.universe_spec.exclude)
+        if model_obj is not None:
+            excluded_set = excluded_set | model_exclude_symbols(model_obj)
         warnings: list[str] = []
 
         if mode is StrategyMode.MODE_A:
@@ -1877,6 +1991,8 @@ class Strategy:
 
         ref_symbols = builder.referenced_symbols
         required_streams = builder.required_streams
+        if model_obj is not None:
+            required_streams = required_streams | model_required_streams(model_obj)
         adapter_names = tuple(a.name for a in self.adapters)
 
         # Compute min_resolution statically from AST order specs + explicit resolution override
@@ -1999,6 +2115,11 @@ class Strategy:
             )
 
         timeframes, warmup_by_tf = builder.build_timeframes_and_warmup()
+        if model_obj is not None:
+            m_warmup = model_warmup_bars(model_obj)
+            if m_warmup > 0:
+                tf_key = timeframe if timeframe is not None else "base"
+                warmup_by_tf[tf_key] = max(warmup_by_tf.get(tf_key, 0), m_warmup)
         return StrategyPlan(
             strategy_name=self.name,
             mode=mode,
@@ -2014,6 +2135,7 @@ class Strategy:
             required_streams=required_streams,
             min_resolution=min_resolution,
             adapter_names=adapter_names,
+            uses_portfolio_model=uses_portfolio_model,
             universe_where_slot=universe_where_slot,
             long_enter_slot=long_enter_slot,
             long_exit_slot=long_exit_slot,
@@ -2143,6 +2265,7 @@ class Strategy:
         instruments: InstrumentsInput,
         timeframe: str,
         missing_bar: MissingBarPolicy = "ffill",
+        ffill_limit: int | None = None,
         sync_grace_ms: int = 250,
         rebalance_timeout_ms: int = 5_000,
         strategy_id: str | None = None,
@@ -2156,6 +2279,7 @@ class Strategy:
             instruments=instruments,
             timeframe=timeframe,
             missing_bar=missing_bar,
+            ffill_limit=ffill_limit,
             sync_grace_ms=sync_grace_ms,
             rebalance_timeout_ms=rebalance_timeout_ms,
             strategy_id=strategy_id,

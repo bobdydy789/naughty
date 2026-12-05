@@ -9,6 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from enum import Enum
+from operator import attrgetter
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeIs
@@ -51,6 +52,7 @@ from naughty.expr import (
     parse_timeframe_spec,
     validate_symbol,
 )
+from naughty.funding import InstrumentFundingSeries, PerpFundingModule
 from naughty.strategy import (
     InstrumentsInput,
     MissingBarPolicy,
@@ -555,10 +557,13 @@ def normalize_ohlcv_frame(
     if np.any(v_arr < 0.0):
         raise CompilationError("Volume column cannot contain negative values.")
 
-    order = np.argsort(ts, kind="mergesort")
-    ts = ts[order]
-    if ts.size > 1 and np.any(np.diff(ts) <= 0):
-        raise CompilationError("Duplicate timestamps detected in single-symbol OHLCV series.")
+    if ts.size <= 1 or bool(np.all(ts[1:] > ts[:-1])):
+        order: np.ndarray | None = None
+    else:
+        order = np.argsort(ts, kind="mergesort")
+        ts = ts[order]
+        if ts.size > 1 and np.any(np.diff(ts) <= 0):
+            raise CompilationError("Duplicate timestamps detected in single-symbol OHLCV series.")
 
     skip_lower = set(_TIMESTAMP_CANDIDATES) | set(_REQUIRED_OHLCV) | {"symbol"}
     aux_cols: dict[str, np.ndarray] = {}
@@ -568,15 +573,16 @@ def normalize_ohlcv_frame(
         col_s = df.get_column(raw_col)
         if col_s.dtype.is_numeric():
             arr = col_s.cast(pl.Float64).fill_null(math.nan).to_numpy()
-            aux_cols[raw_col] = np.ascontiguousarray(arr[order], dtype=np.float64)
+            arr_ordered = arr if order is None else arr[order]
+            aux_cols[raw_col] = np.ascontiguousarray(arr_ordered, dtype=np.float64)
 
     return BarArraySeries(
         ts_event=np.ascontiguousarray(ts, dtype=np.int64),
-        open=np.ascontiguousarray(o_arr[order], dtype=np.float64),
-        high=np.ascontiguousarray(h_arr[order], dtype=np.float64),
-        low=np.ascontiguousarray(l_arr[order], dtype=np.float64),
-        close=np.ascontiguousarray(c_arr[order], dtype=np.float64),
-        volume=np.ascontiguousarray(v_arr[order], dtype=np.float64),
+        open=np.ascontiguousarray(o_arr if order is None else o_arr[order], dtype=np.float64),
+        high=np.ascontiguousarray(h_arr if order is None else h_arr[order], dtype=np.float64),
+        low=np.ascontiguousarray(l_arr if order is None else l_arr[order], dtype=np.float64),
+        close=np.ascontiguousarray(c_arr if order is None else c_arr[order], dtype=np.float64),
+        volume=np.ascontiguousarray(v_arr if order is None else v_arr[order], dtype=np.float64),
         aux=aux_cols,
     )
 
@@ -820,35 +826,58 @@ def series_to_nautilus_bars(
     timeframe: str,
 ) -> list[Bar]:
     """Convert a ``BarArraySeries`` into quantized ``nautilus_trader.model.Bar`` objects."""
+    if len(series) == 0:
+        return []
     bar_type = make_bar_type(instrument.id, timeframe)
-    make_px = instrument.make_price
-    make_qty = instrument.make_qty
-    bars: list[Bar] = []
-    for ts, o_val, h_val, l_val, c_val, v_val in zip(
-        series.ts_event.tolist(),
-        series.open.tolist(),
-        series.high.tolist(),
-        series.low.tolist(),
-        series.close.tolist(),
-        series.volume.tolist(),
-        strict=True,
-    ):
-        hi = max(h_val, o_val, c_val)
-        lo = min(l_val, o_val, c_val)
-        ts_i = int(ts)
-        bars.append(
+    hi_arr = np.maximum(np.maximum(series.high, series.open), series.close)
+    lo_arr = np.minimum(np.minimum(series.low, series.open), series.close)
+    ts_list = series.ts_event.tolist()
+    o_list = series.open.tolist()
+    h_list = hi_arr.tolist()
+    l_list = lo_arr.tolist()
+    c_list = series.close.tolist()
+    v_list = series.volume.tolist()
+
+    p_prec = int(instrument.price_precision)
+    s_prec = int(instrument.size_precision)
+    use_direct_ctor = (
+        Decimal(str(instrument.price_increment)) == (Decimal(10) ** (-p_prec))
+        and Decimal(str(instrument.size_increment)) == (Decimal(10) ** (-s_prec))
+    )
+    if use_direct_ctor:
+        return [
             Bar(
                 bar_type,
-                make_px(o_val),
-                make_px(hi),
-                make_px(lo),
-                make_px(c_val),
-                make_qty(v_val),
+                Price(o_val, p_prec),
+                Price(h_val, p_prec),
+                Price(l_val, p_prec),
+                Price(c_val, p_prec),
+                Quantity(v_val, s_prec),
                 ts_i,
                 ts_i,
             )
+            for ts_i, o_val, h_val, l_val, c_val, v_val in zip(
+                ts_list, o_list, h_list, l_list, c_list, v_list, strict=True
+            )
+        ]
+
+    make_px = instrument.make_price
+    make_qty = instrument.make_qty
+    return [
+        Bar(
+            bar_type,
+            make_px(o_val),
+            make_px(h_val),
+            make_px(l_val),
+            make_px(c_val),
+            make_qty(v_val),
+            ts_i,
+            ts_i,
         )
-    return bars
+        for ts_i, o_val, h_val, l_val, c_val, v_val in zip(
+            ts_list, o_list, h_list, l_list, c_list, v_list, strict=True
+        )
+    ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1679,6 +1708,7 @@ def _compute_metrics_and_frames(
     nautilus_stats_general: Mapping[str, Any] | None = None,
     nautilus_returns_ts: np.ndarray | None = None,
     nautilus_returns_vals: np.ndarray | None = None,
+    total_funding_pnl: float = 0.0,
 ) -> BacktestResult:
     tf_ns = parse_timeframe_ns(timeframe)
     periods_per_year = _NS_PER_YEAR / float(tf_ns)
@@ -1861,6 +1891,7 @@ def _compute_metrics_and_frames(
         "turnover": turnover,
         "fee_drag_pct": fee_drag_pct,
         "stop_hit_rate": stop_hit_rate,
+        "total_funding_pnl": float(total_funding_pnl),
     }
     return BacktestResult(
         strategy_name=strategy_name,
@@ -1973,10 +2004,14 @@ def execute_nautilus_backtest(
     strategy_name: str = "strategy",
     params: Mapping[str, Any] | None = None,
     fill_model: FillModel | None = None,
+    fee_model: FeeModel | None = None,
+    settle_funding: bool = True,
 ) -> BacktestResult:
     """Execute a compiled or native ``NautilusStrategy`` inside ``BacktestEngine`` safely."""
     if isinstance(capital, bool) or not isinstance(capital, int | float) or capital <= 0.0:
         raise InvalidExprError(f"capital must be a positive number > 0, got {capital!r}.")
+    if fee_model is not None and not isinstance(fee_model, FeeModel):
+        raise InvalidExprError(f"fee_model must be a Nautilus FeeModel, got {type(fee_model)!r}.")
     init_cap = float(capital)
 
     venue_spec = dataset.venue_spec
@@ -2004,32 +2039,62 @@ def execute_nautilus_backtest(
     ref_only_venues = [v for v in all_venues if v not in traded_venues]
 
     base_ccy = Currency.from_str(venue_spec.base_currency)
-    spread_series_by_inst: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    quote_tick_insts: set[str] = set()
-    if venue_spec.fees.include_spread:
-        for alias, iid_str in dataset.instrument_id_strs.items():
-            base_s = dataset.bars_by_symbol_tf.get(alias, {}).get(dataset.timeframe)
-            if base_s is not None and "spread" in base_s.aux:
-                spread_series_by_inst[iid_str] = (base_s.ts_event, base_s.aux["spread"])
-            if dataset.ticks_by_symbol.get(alias):
-                quote_tick_insts.add(iid_str)
-
-    if venue_spec.fees.include_spread or venue_spec.fees.stop_slip_offset > 0.0:
-        fee_model: FeeModel = _SpreadSlipFeeModel(
-            maker=venue_spec.fees.maker,
-            taker=venue_spec.fees.taker,
-            include_spread=venue_spec.fees.include_spread,
-            stop_slip_offset=venue_spec.fees.stop_slip_offset,
-            spread_series_by_inst=spread_series_by_inst,
-            quote_tick_insts=frozenset(quote_tick_insts),
-        )
+    resolved_fee_model: FeeModel
+    if fee_model is not None:
+        resolved_fee_model = fee_model
     else:
-        fee_model = MakerTakerFeeModel(
-            Decimal(str(venue_spec.fees.maker)),
-            Decimal(str(venue_spec.fees.taker)),
-        )
+        spread_series_by_inst: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        quote_tick_insts: set[str] = set()
+        if venue_spec.fees.include_spread:
+            for alias, iid_str in dataset.instrument_id_strs.items():
+                base_s = dataset.bars_by_symbol_tf.get(alias, {}).get(dataset.timeframe)
+                if base_s is not None and "spread" in base_s.aux:
+                    spread_series_by_inst[iid_str] = (base_s.ts_event, base_s.aux["spread"])
+                if dataset.ticks_by_symbol.get(alias):
+                    quote_tick_insts.add(iid_str)
+
+        if venue_spec.fees.include_spread or venue_spec.fees.stop_slip_offset > 0.0:
+            resolved_fee_model = _SpreadSlipFeeModel(
+                maker=venue_spec.fees.maker,
+                taker=venue_spec.fees.taker,
+                include_spread=venue_spec.fees.include_spread,
+                stop_slip_offset=venue_spec.fees.stop_slip_offset,
+                spread_series_by_inst=spread_series_by_inst,
+                quote_tick_insts=frozenset(quote_tick_insts),
+            )
+        else:
+            resolved_fee_model = MakerTakerFeeModel(
+                Decimal(str(venue_spec.fees.maker)),
+                Decimal(str(venue_spec.fees.taker)),
+            )
     resolved_fill_model = fill_model if fill_model is not None else DefaultFillModel(1.0, 0.0)
 
+    # Pre-index per-venue perpetual funding series when settle_funding=True on CRYPTO_PERP venues.
+    funding_series_by_venue: dict[Venue, dict[InstrumentId, InstrumentFundingSeries]] = {}
+    if settle_funding and venue_spec.asset_class is AssetClass.CRYPTO_PERP:
+        for alias, iid_str in dataset.instrument_id_strs.items():
+            if alias in ref_set:
+                continue
+            base_s = dataset.bars_by_symbol_tf.get(alias, {}).get(dataset.timeframe)
+            if base_s is None or "funding" not in base_s.aux:
+                continue
+            rates = base_s.aux["funding"]
+            if not bool(np.any(np.isfinite(rates) & (rates != 0.0))):
+                continue
+            raw_mark = base_s.aux.get("mark_px")
+            if raw_mark is not None:
+                marks = np.where(np.isfinite(raw_mark) & (raw_mark > 0.0), raw_mark, base_s.close)
+            else:
+                marks = base_s.close
+            iid = InstrumentId.from_str(iid_str)
+            funding_series_by_venue.setdefault(iid.venue, {})[iid] = InstrumentFundingSeries(
+                instrument_id=iid,
+                ts_event=base_s.ts_event,
+                funding_rate=rates,
+                mark_price=marks,
+            )
+
+    funding_modules: list[PerpFundingModule] = []
     engine = BacktestEngine(BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True)))
     try:
         per_venue_cap = init_cap / float(len(traded_venues))
@@ -2037,6 +2102,12 @@ def execute_nautilus_backtest(
             None if venue_spec.account_type is AccountType.CASH else base_ccy
         )
         for v in traded_venues:
+            v_modules: list[Any] | None = None
+            v_funding = funding_series_by_venue.get(v)
+            if v_funding:
+                f_mod = PerpFundingModule(v_funding, settlement_currency=base_ccy)
+                funding_modules.append(f_mod)
+                v_modules = [f_mod]
             engine.add_venue(
                 venue=v,
                 oms_type=venue_spec.oms_type,
@@ -2044,7 +2115,8 @@ def execute_nautilus_backtest(
                 starting_balances=[Money(per_venue_cap, base_ccy)],
                 base_currency=venue_base_ccy,
                 fill_model=resolved_fill_model,
-                fee_model=fee_model,
+                fee_model=resolved_fee_model,
+                modules=v_modules,
                 allow_cash_borrowing=venue_spec.allow_cash_borrowing,
             )
         usd_ccy = Currency.from_str("USD")
@@ -2060,7 +2132,7 @@ def execute_nautilus_backtest(
             )
 
         instruments_by_alias: dict[str, NautilusInstrument] = {}
-        all_bars: list[Bar] = []
+        bar_groups: list[tuple[str, list[Bar]]] = []
         base_ts_union: list[np.ndarray] = []
         aux_payload: dict[tuple[str, str], tuple[np.ndarray, dict[str, np.ndarray]]] = {}
 
@@ -2083,16 +2155,22 @@ def execute_nautilus_backtest(
                     base_ts_union.append(bar_series.ts_event)
                 if bar_series.aux:
                     aux_payload[(alias, tf_key)] = (bar_series.ts_event, bar_series.aux)
-                all_bars.extend(
-                    series_to_nautilus_bars(bar_series, instrument=inst, timeframe=tf_key)
-                )
+                bars_chunk = series_to_nautilus_bars(bar_series, instrument=inst, timeframe=tf_key)
+                if bars_chunk:
+                    bar_groups.append((str(bars_chunk[0].bar_type), bars_chunk))
 
         if aux_payload:
             ingest_aux = getattr(nautilus_strategy, "naughty_ingest_aux_series", None)
             if callable(ingest_aux):
                 ingest_aux(aux_payload)
 
-        all_bars.sort(key=lambda b: (b.ts_event, str(b.bar_type)))
+        # Sort bar groups by str(bar_type) once, flatten, then use C-speed stable Timsort on
+        # ts_event alone so tie-breaking matches (ts_event, str(bar_type)) without per-bar str().
+        bar_groups.sort(key=lambda item: item[0])
+        all_bars: list[Bar] = []
+        for _bt_key, chunk in bar_groups:
+            all_bars.extend(chunk)
+        all_bars.sort(key=attrgetter("ts_event"))
         engine.add_data(all_bars)
 
         if dataset.ticks_by_symbol:
@@ -2140,31 +2218,34 @@ def execute_nautilus_backtest(
         n_ret_ts = np.empty(0, dtype=np.int64)
         n_ret_vals = np.empty(0, dtype=np.float64)
         try:
-            analyzer = engine.portfolio.analyzer
-            raw_pnls = analyzer.get_performance_stats_pnls(base_ccy)
+            nt_res = engine.get_result()
+            raw_pnls = getattr(nt_res, "stats_pnls", None)
             if isinstance(raw_pnls, Mapping):
-                n_stats_pnls = {base_ccy.code: dict(raw_pnls)}
-            raw_rets = analyzer.get_performance_stats_returns()
+                n_stats_pnls = {
+                    str(k): dict(v) for k, v in raw_pnls.items() if isinstance(v, Mapping)
+                }
+            raw_rets = getattr(nt_res, "stats_returns", None)
             if isinstance(raw_rets, Mapping):
                 n_stats_returns = dict(raw_rets)
-            raw_gen = analyzer.get_performance_stats_general()
+            raw_gen = getattr(nt_res, "stats_general", None)
             if isinstance(raw_gen, Mapping):
                 n_stats_general = dict(raw_gen)
-            raw_ser = analyzer.returns()
-            if _is_pandas_series(raw_ser) and len(raw_ser) > 0:
-                pd = _require_pandas("PortfolioAnalyzer.returns()")
-                n_ret_ts = (
-                    pd.to_datetime(raw_ser.index, utc=True)
-                    .as_unit("ns")
-                    .astype("int64")
-                    .to_numpy()
-                )
-                n_ret_vals = raw_ser.to_numpy(dtype=np.float64)
+            raw_ret_map = getattr(nt_res, "returns_series", None)
+            if isinstance(raw_ret_map, Mapping) and raw_ret_map:
+                sorted_rets = sorted(raw_ret_map.items(), key=lambda kv: int(kv[0]))
+                n_ret_ts = np.asarray([int(k) for k, _ in sorted_rets], dtype=np.int64)
+                n_ret_vals = np.asarray([float(v) for _, v in sorted_rets], dtype=np.float64)
         except Exception:
             pass
 
+        total_funding_pnl = sum(mod.total_funding_pnl for mod in funding_modules)
         eq_fn = getattr(nautilus_strategy, "naughty_equity_points", None)
         equity_points: list[tuple[int, float]] = list(eq_fn()) if callable(eq_fn) else []
+        if equity_points and any(
+            mod.last_settled_ts_ns == equity_points[-1][0] for mod in funding_modules
+        ):
+            # PerpFundingModule settles after strategy.on_bar() at ts_now; align final MTM point.
+            equity_points[-1] = (equity_points[-1][0], final_equity)
         if not equity_points and base_ts_union:
             merged_ts = np.unique(np.concatenate(base_ts_union))
             if merged_ts.size == 1:
@@ -2204,6 +2285,7 @@ def execute_nautilus_backtest(
             nautilus_stats_general=n_stats_general,
             nautilus_returns_ts=n_ret_ts,
             nautilus_returns_vals=n_ret_vals,
+            total_funding_pnl=total_funding_pnl,
         )
     finally:
         engine.dispose()
@@ -2249,13 +2331,38 @@ def _reconstruct_fallback_equity(
 
 
 def _run_prepared_strategy_task(
-    task: tuple[dict[str, Any], Strategy, _PreparedDataset, float, MissingBarPolicy, int, int],
+    task: tuple[
+        dict[str, Any],
+        Strategy,
+        _PreparedDataset,
+        float,
+        MissingBarPolicy,
+        int | None,
+        int,
+        int,
+        FillModel | None,
+        FeeModel | None,
+        bool,
+    ],
 ) -> BacktestResult:
-    params, strat, dataset, capital, missing_bar, sync_grace_ms, rebalance_timeout_ms = task
+    (
+        params,
+        strat,
+        dataset,
+        capital,
+        missing_bar,
+        ffill_limit,
+        sync_grace_ms,
+        rebalance_timeout_ms,
+        fill_model,
+        fee_model,
+        settle_funding,
+    ) = task
     compiled = strat.compile(
         instruments=dataset.instrument_id_strs,
         timeframe=dataset.timeframe,
         missing_bar=missing_bar,
+        ffill_limit=ffill_limit,
         sync_grace_ms=sync_grace_ms,
         rebalance_timeout_ms=rebalance_timeout_ms,
         reference_only=tuple(sorted(dataset.reference_symbols)),
@@ -2266,6 +2373,9 @@ def _run_prepared_strategy_task(
         capital=capital,
         strategy_name=strat.name,
         params=params,
+        fill_model=fill_model,
+        fee_model=fee_model,
+        settle_funding=settle_funding,
     )
 
 
@@ -2280,9 +2390,12 @@ def run(
     start: str | None = None,
     end: str | None = None,
     missing_bar: MissingBarPolicy = "ffill",
+    ffill_limit: int | None = None,
     capital: float = 100_000.0,
     venue: str | VenueSpec | None = None,
     fees: Fees | None = None,
+    fee_model: FeeModel | None = None,
+    settle_funding: bool = True,
     sync_grace_ms: int = 250,
     rebalance_timeout_ms: int = 5_000,
     bar_timestamps: BarTimestampAlignment = "close",
@@ -2364,6 +2477,7 @@ def run(
         instruments=dataset.instrument_id_strs,
         timeframe=timeframe,
         missing_bar=missing_bar,
+        ffill_limit=ffill_limit,
         sync_grace_ms=sync_grace_ms,
         rebalance_timeout_ms=rebalance_timeout_ms,
         reference_only=ref_tuple,
@@ -2375,6 +2489,8 @@ def run(
         strategy_name=strategy.name,
         params={},
         fill_model=fill_model,
+        fee_model=fee_model,
+        settle_funding=settle_funding,
     )
 
 
@@ -2391,12 +2507,16 @@ def sweep[**P](
     start: str | None = None,
     end: str | None = None,
     missing_bar: MissingBarPolicy = "ffill",
+    ffill_limit: int | None = None,
     capital: float = 100_000.0,
     venue: str | VenueSpec | None = None,
     fees: Fees | None = None,
+    fee_model: FeeModel | None = None,
+    settle_funding: bool = True,
     sync_grace_ms: int = 250,
     rebalance_timeout_ms: int = 5_000,
     bar_timestamps: BarTimestampAlignment = "close",
+    fill_model: FillModel | None = None,
 ) -> SweepResult:
     """Expand parameter grid + ``where`` in parent process and execute backtests."""
     if not isinstance(template, StrategyTemplate):
@@ -2504,8 +2624,12 @@ def sweep[**P](
             dataset,
             float(capital),
             missing_bar,
+            ffill_limit,
             sync_grace_ms,
             rebalance_timeout_ms,
+            fill_model,
+            fee_model,
+            settle_funding,
         )
         for params, strat in grid
     ]

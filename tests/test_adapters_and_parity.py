@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
@@ -668,6 +669,166 @@ def test_oxarchive_local_cache_legacy_scaling_and_warmup_fallback(tmp_path: Path
     warm = ox.hydrate_warmup("xyz:XYZ100", lookback_minutes=6, timeframe="3m")
     assert len(warm) >= 1
     assert "oi" in warm.columns
+
+
+def test_adapters_load_backtest_handles_empty_traded_and_none_tradable_plan(
+    tmp_path: Path,
+) -> None:
+    """Regression: traded_symbols=() with tradable_symbols=None must not raise TypeError."""
+    plan = SimpleNamespace(
+        traded_symbols=(),
+        tradable_symbols=None,
+        required_streams=frozenset(),
+        min_resolution="bar",
+    )
+
+    hl_bundle = Hyperliquid(hip3=True).load_backtest(plan, timeframe="1m")
+    assert hl_bundle is not None
+    assert hl_bundle.instruments == {}
+    assert hl_bundle.tradeable_symbols is None
+
+    bars_dir = tmp_path / "bars_1m"
+    bars_dir.mkdir()
+    base_ms = 1_780_000_000_000
+    pl.DataFrame(
+        {
+            "ts_close_ms": [base_ms + (i + 1) * 60_000 for i in range(3)],
+            "open": [100.0, 101.0, 102.0],
+            "high": [101.0, 102.0, 103.0],
+            "low": [99.0, 100.0, 101.0],
+            "close": [101.0, 102.0, 103.0],
+            "volume": [10.0, 10.0, 10.0],
+        }
+    ).write_parquet(bars_dir / "XYZ100_20260601.parquet")
+
+    ox_bundle = OxArchive(cache_dir=tmp_path).load_backtest(plan, timeframe="1m")
+    assert ox_bundle is not None
+    assert ox_bundle.instruments == {"xyz:XYZ100": "xyz:XYZ100-USD-PERP.HYPERLIQUID"}
+    assert "xyz:XYZ100" in ox_bundle.bars
+    assert len(ox_bundle.bars["xyz:XYZ100"]["1m"]) == 3
+
+
+def test_oxarchive_preserves_zero_numeric_values_and_empty_oi_rows() -> None:
+    """Regression: 0.0 deriv values stay 0.0 (not NaN); empty oi_rows keeps requested cols."""
+    t0_ms = 1_700_000_100_000
+
+    def _ob_resp() -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "timestamp": t0_ms + 59_000,
+                        "bids": [{"px": 100.0, "sz": 4.0}],
+                        "asks": [{"px": 101.0, "sz": 6.0}],
+                    },
+                    {
+                        "timestamp": t0_ms + 119_000,
+                        "bids": [{"px": 102.0, "sz": 5.0}],
+                        "asks": [{"px": 103.0, "sz": 5.0}],
+                    },
+                ]
+            },
+        )
+
+    # 1. Valid numeric 0.0 (and None->fallback 0.0) across all deriv fields must NOT become NaN
+    def _zero_values_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if "/orderbook/" in path:
+            return _ob_resp()
+        if "/openinterest/" in path:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "timestamp": t0_ms + 30_000,
+                            "open_interest": 0.0,
+                            "oracle_price": 0.0,
+                            "mark_price": 0.0,
+                        },
+                        {
+                            "timestamp": t0_ms + 90_000,
+                            "open_interest": None,
+                            "oi": 0.0,
+                            "oracle_price": "",
+                            "oracle": 0.0,
+                            "mark_price": None,
+                            "mark": 0.0,
+                        },
+                    ]
+                },
+            )
+        if "/funding/" in path:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "timestamp": t0_ms + 30_000,
+                            "premium": 0.0,
+                            "funding_rate": 0.0,
+                        },
+                        {
+                            "timestamp": t0_ms + 90_000,
+                            "premium": 0.0,
+                            "funding_rate": None,
+                            "funding": 0.0,
+                        },
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"data": []})
+
+    with OxArchiveClient(
+        api_key="test-key",
+        transport=httpx.MockTransport(_zero_values_handler),
+    ) as client:
+        df_zero = client.fetch_enriched_window(
+            "xyz:XYZ100",
+            t0_ms,
+            t0_ms + 120_000,
+            required_streams=frozenset({"oi", "oracle_px", "mark_px", "premium", "funding"}),
+        )
+        assert len(df_zero) == 2
+        for col in ("oi", "oracle_px", "mark_px", "premium", "funding"):
+            vals = df_zero[col].to_list()
+            assert all(np.isfinite(v) for v in vals), f"{col} unexpectedly non-finite: {vals}"
+            assert vals == pytest.approx([0.0, 0.0])
+
+    # 2. Empty oi_rows when oracle_px & mark_px are requested must keep those columns (NaN-filled)
+    def _empty_deriv_handler(request: httpx.Request) -> httpx.Response:
+        if "/orderbook/" in request.url.path:
+            return _ob_resp()
+        return httpx.Response(200, json={"data": []})
+
+    with OxArchiveClient(
+        api_key="test-key",
+        transport=httpx.MockTransport(_empty_deriv_handler),
+    ) as client:
+        df_px_only = client.fetch_enriched_window(
+            "xyz:XYZ100",
+            t0_ms,
+            t0_ms + 120_000,
+            required_streams=frozenset({"oracle_px", "mark_px"}),
+        )
+        assert len(df_px_only) == 2
+        assert "oracle_px" in df_px_only.columns
+        assert "mark_px" in df_px_only.columns
+        assert "oi" not in df_px_only.columns
+        assert all(np.isnan(v) for v in df_px_only["oracle_px"].to_list())
+        assert all(np.isnan(v) for v in df_px_only["mark_px"].to_list())
+
+        df_all_deriv = client.fetch_enriched_window(
+            "xyz:XYZ100",
+            t0_ms,
+            t0_ms + 120_000,
+            required_streams=frozenset({"oi", "oracle_px", "mark_px", "premium", "funding"}),
+        )
+        assert len(df_all_deriv) == 2
+        for col in ("oi", "oracle_px", "mark_px", "premium", "funding"):
+            assert col in df_all_deriv.columns
+            assert all(np.isnan(v) for v in df_all_deriv[col].to_list())
 
 
 # ---------------------------------------------------------------------------

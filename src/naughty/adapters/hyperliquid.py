@@ -13,7 +13,7 @@ Supports both standard Hyperliquid perps and HIP-3 perpetuals (e.g. ``xyz:XYZ100
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -27,7 +27,7 @@ from nautilus_trader.adapters.hyperliquid import (
     HyperliquidProductType,
 )
 from nautilus_trader.adapters.sandbox import SandboxExecutionClientConfig
-from nautilus_trader.execution import MakerTakerFeeModel
+from nautilus_trader.execution import FeeModel, MakerTakerFeeModel
 from nautilus_trader.model import AccountType, Money, OmsType
 
 from naughty.adapters.base import BaseAdapter, load_env_secret
@@ -147,7 +147,8 @@ class Hyperliquid(BaseAdapter):
         environment: ``"mainnet"`` or ``"testnet"``.
         fee_preset: Preset name (``"retail_tt"``, ``"median_tt"``, ``"conserv_tm"``, ``"vip_tt"``)
             or an explicit ``nt.Fees(...)`` instance.
-        dex: HIP-3 dex prefix for ``metaAndAssetCtxs`` companion polling (default ``"xyz"``).
+        dex: Optional HIP-3 dex prefix for ``metaAndAssetCtxs`` companion polling
+            (defaults to ``"xyz"`` when ``hip3=True``, ``""`` when ``hip3=False``).
         symbols: Optional explicit symbol allowlist.
         private_key: Optional wallet private key (used ONLY in ``nt.live()``, never logged).
         account_address: Optional Hyperliquid account address (live execution).
@@ -163,7 +164,7 @@ class Hyperliquid(BaseAdapter):
         hip3: bool = True,
         environment: HLEnvironmentLiteral = "mainnet",
         fee_preset: HLFeePresetLiteral | Fees = "retail_tt",
-        dex: str = "xyz",
+        dex: str | None = None,
         symbols: Sequence[str] | None = None,
         private_key: str | None = None,
         account_address: str | None = None,
@@ -176,7 +177,7 @@ class Hyperliquid(BaseAdapter):
             raise ValueError(f"environment must be 'mainnet' or 'testnet', got {environment!r}")
         self.hip3 = bool(hip3)
         self.environment: HLEnvironmentLiteral = "mainnet" if env_low == "mainnet" else "testnet"
-        self.dex = dex.strip()
+        self.dex = dex.strip() if dex is not None else ("xyz" if self.hip3 else "")
         self._private_key = private_key
         self._account_address = account_address
         self._vault_address = vault_address
@@ -262,17 +263,24 @@ class Hyperliquid(BaseAdapter):
         *,
         capital: float = 100_000.0,
         fees: Fees | None = None,
+        fee_model: FeeModel | None = None,
     ) -> SandboxExecutionClientConfig:
         """Build Nautilus v2 ``SandboxExecutionClientConfig`` for paper trading on HYPERLIQUID."""
-        active_fees = fees if fees is not None else self.fees
-        maker_dec = Decimal(f"{active_fees.maker:.8f}")
-        taker_dec = Decimal(f"{active_fees.taker:.8f}")
+        if fee_model is not None:
+            if not isinstance(fee_model, FeeModel):
+                raise TypeError(f"fee_model must be a Nautilus FeeModel, got {type(fee_model)!r}")
+            resolved_fee_model: FeeModel = fee_model
+        else:
+            active_fees = fees if fees is not None else self.fees
+            maker_dec = Decimal(f"{active_fees.maker:.8f}")
+            taker_dec = Decimal(f"{active_fees.taker:.8f}")
+            resolved_fee_model = MakerTakerFeeModel(maker_dec, taker_dec)
         return SandboxExecutionClientConfig(
             venue=HYPERLIQUID_VENUE,
             starting_balances=[Money.from_str(f"{float(capital):.2f} USD")],
             oms_type=OmsType.NETTING,
             account_type=AccountType.MARGIN,
-            fee_model=MakerTakerFeeModel(maker_dec, taker_dec),
+            fee_model=resolved_fee_model,
         )
 
     def build_live_exec_config(
@@ -316,7 +324,7 @@ class Hyperliquid(BaseAdapter):
             if ":" in coin:
                 dexes.add(coin.split(":", 1)[0])
             else:
-                dexes.add(self.dex if self.hip3 else None)
+                dexes.add(self.dex if (self.hip3 and self.dex) else None)
 
         out: dict[str, dict[str, float]] = {}
         with httpx.Client(http2=False, timeout=timeout) as client:
@@ -341,6 +349,38 @@ class Hyperliquid(BaseAdapter):
                         out[wanted_by_coin[name]] = parse_asset_ctx_entry(ctx)
         return out
 
+    def fetch_perp_universe(
+        self,
+        *,
+        exclude: Collection[str] = (),
+        timeout: float = 6.0,
+    ) -> list[str]:
+        """Discover active Hyperliquid perpetual symbols via ``/info`` ``meta`` endpoint."""
+        excluded = {str(s).strip() for s in exclude}
+        payload: dict[str, Any] = {"type": "meta"}
+        if self.hip3 and self.dex:
+            payload["dex"] = self.dex
+        with httpx.Client(http2=False, timeout=timeout) as client:
+            resp = client.post(self.info_url, json=payload)
+            resp.raise_for_status()
+            body = resp.json()
+        universe = body.get("universe") if isinstance(body, dict) else []
+        if not isinstance(universe, list):
+            return []
+        active: list[str] = []
+        for entry in universe:
+            if not isinstance(entry, dict):
+                continue
+            if bool(entry.get("isDelisted", False)):
+                continue
+            name = str(entry.get("name", "")).strip()
+            if not name or name in excluded:
+                continue
+            if self._symbols is not None and name not in self._symbols:
+                continue
+            active.append(name)
+        return active
+
     def load_backtest(
         self,
         plan: Any,
@@ -354,7 +394,11 @@ class Hyperliquid(BaseAdapter):
         traded = list(
             symbols
             if symbols is not None
-            else (getattr(plan, "traded_symbols", ()) or getattr(plan, "tradable_symbols", ()))
+            else (
+                getattr(plan, "traded_symbols", ())
+                or getattr(plan, "tradable_symbols", ())
+                or ()
+            )
         )
         matched = [s for s in traded if self.can_provide_symbol(s)]
         instruments = {s: self.resolve_instrument_id(s) for s in matched}

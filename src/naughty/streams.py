@@ -128,6 +128,24 @@ class AdapterProtocol(Protocol):
     ) -> AdapterDataBundle | None: ...
 
 
+@runtime_checkable
+class WarmupAdapterProtocol(Protocol):
+    """Optional bulk multi-symbol warmup hydration protocol for fast live/paper startup.
+
+    Adapters implementing this protocol (such as parquet/archive-backed adapters)
+    can hydrate hundreds of symbols in seconds instead of issuing per-symbol REST calls.
+    """
+
+    def hydrate_warmup_bulk(
+        self,
+        symbols: Sequence[str],
+        *,
+        timeframe: str,
+        lookback_bars: int,
+        required_streams: frozenset[str] = frozenset(),
+    ) -> Mapping[str, pl.DataFrame]: ...
+
+
 __all__ = [
     "AUX_RESAMPLE_AGG",
     "OHLCV_STREAMS",
@@ -139,6 +157,7 @@ __all__ = [
     "AuxStreamUpdate",
     "ResolutionLiteral",
     "StreamField",
+    "WarmupAdapterProtocol",
     "ask_sz",
     "bid_sz",
     "buy_vol",

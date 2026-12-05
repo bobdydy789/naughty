@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from naughty import adapters, cs, streams, ta
+from naughty import adapters, cs, portfolio, streams, ta
 from naughty.adapters import Hyperliquid, OxArchive, ParquetTradFi, TradFi, YahooTradFi
-from naughty.compiler import NaughtyStrategy, NaughtyStrategyConfig, compile_strategy
+from naughty.compiler import BarFreshness, NaughtyStrategy, NaughtyStrategyConfig, compile_strategy
 from naughty.expr import (
     CompilationError,
     Expr,
@@ -27,7 +27,25 @@ from naughty.expr import (
     volume,
     when,
 )
+from naughty.funding import (
+    AdvanceClockEvent,
+    FundingLedgerFSM,
+    FundingLedgerPhase,
+    FundingLedgerSnapshot,
+    FundingSettlementEvent,
+    FundingSettlementRecord,
+    InstrumentFundingSeries,
+    PendingPositionSnapshot,
+    PerpFundingModule,
+    RebalanceCutoffEvent,
+)
 from naughty.live import LiveResult, live, paper
+from naughty.portfolio import (
+    BarHistoryEntry,
+    BarSnapshot,
+    PortfolioContext,
+    PortfolioModel,
+)
 from naughty.runner import (
     PRESET_VENUES,
     AssetClass,
@@ -60,6 +78,7 @@ from naughty.strategy import (
     StrategyMode,
     StrategyPlan,
     StrategyTemplate,
+    WeightsSpec,
     parse_duration,
     resolve_instrument_map,
     strategy,
@@ -69,6 +88,7 @@ from naughty.streams import (
     AdapterDataBundle,
     AdapterProtocol,
     AuxStreamUpdate,
+    WarmupAdapterProtocol,
     ask_sz,
     bid_sz,
     buy_vol,
@@ -92,9 +112,13 @@ __all__ = [
     "AdapterCapabilities",
     "AdapterDataBundle",
     "AdapterProtocol",
+    "AdvanceClockEvent",
     "AssetClass",
     "AuxStreamUpdate",
     "BacktestResult",
+    "BarFreshness",
+    "BarHistoryEntry",
+    "BarSnapshot",
     "Choice",
     "CompilationError",
     "DriftMode",
@@ -103,7 +127,13 @@ __all__ = [
     "Expr",
     "ExprDType",
     "Fees",
+    "FundingLedgerFSM",
+    "FundingLedgerPhase",
+    "FundingLedgerSnapshot",
+    "FundingSettlementEvent",
+    "FundingSettlementRecord",
     "Hyperliquid",
+    "InstrumentFundingSeries",
     "InvalidExprError",
     "LiveResult",
     "NaughtyError",
@@ -115,9 +145,14 @@ __all__ = [
     "OxArchive",
     "ParamSpec",
     "ParquetTradFi",
+    "PendingPositionSnapshot",
+    "PerpFundingModule",
+    "PortfolioContext",
+    "PortfolioModel",
     "PriceRule",
     "PriceRuleKind",
     "Range",
+    "RebalanceCutoffEvent",
     "ScaleOutSpec",
     "SessionClockExpr",
     "SessionFlattenSpec",
@@ -133,6 +168,8 @@ __all__ = [
     "SweepResult",
     "TradFi",
     "VenueSpec",
+    "WarmupAdapterProtocol",
+    "WeightsSpec",
     "YahooTradFi",
     "__version__",
     "adapters",
@@ -162,6 +199,7 @@ __all__ = [
     "oracle_px",
     "paper",
     "parse_duration",
+    "portfolio",
     "premium",
     "resolve_instrument_map",
     "run",

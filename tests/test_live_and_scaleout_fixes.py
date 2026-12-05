@@ -191,6 +191,47 @@ def test_live_safety_guards_and_instrument_map_resolution() -> None:
     assert res_explicit["^VIX"] == "VIX.TRADFI"
 
 
+def test_build_live_instrument_map_handles_empty_traded_and_none_tradable_symbols() -> None:
+    """Regression: traded_symbols=() + tradable_symbols=None must hit fallback, not TypeError."""
+    # 1. Real single-asset strategy with no explicit symbol or instruments
+    plain_strat = (
+        nt.Strategy("plain_fallback").long(enter=close > sma(5), exit=close < sma(5)).size(qty=1.0)
+    )
+    plain_plan = plain_strat.inspect(timeframe="1m")
+    assert plain_plan.traded_symbols == ()
+
+    res_hip3, traded_hip3, refs_hip3 = _build_live_instrument_map(
+        plain_strat, Hyperliquid(hip3=True), None, None
+    )
+    assert traded_hip3 == ("xyz:XYZ100",)
+    assert refs_hip3 == ()
+    assert res_hip3 == {"xyz:XYZ100": "xyz:XYZ100-USD-PERP.HYPERLIQUID"}
+
+    res_perp, traded_perp, refs_perp = _build_live_instrument_map(
+        plain_strat, Hyperliquid(hip3=False), None, None
+    )
+    assert traded_perp == ("BTC",)
+    assert refs_perp == ()
+    assert res_perp == {"BTC": "BTC-USD-PERP.HYPERLIQUID"}
+
+    # 2. Explicit stub plan with traded_symbols=() and tradable_symbols=None
+    class _StubStrategy:
+        def inspect(self, *, timeframe: str = "1m") -> Any:
+            del timeframe
+            return SimpleNamespace(
+                traded_symbols=(),
+                tradable_symbols=None,
+                reference_symbols=(),
+            )
+
+    res_stub, traded_stub, refs_stub = _build_live_instrument_map(
+        cast(Any, _StubStrategy()), Hyperliquid(hip3=True), None, None
+    )
+    assert traded_stub == ("xyz:XYZ100",)
+    assert refs_stub == ()
+    assert res_stub == {"xyz:XYZ100": "xyz:XYZ100-USD-PERP.HYPERLIQUID"}
+
+
 def test_atomic_live_state_and_jsonl_event_logger(tmp_path: Path) -> None:
     assert load_live_state(tmp_path / "missing_dir") is None
 

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import math
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
 from decimal import ROUND_DOWN, Decimal
 from enum import Enum
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, Self
 
 import numpy as np
@@ -95,6 +97,13 @@ from naughty.expr import (
     parse_timeframe_ns,
     parse_timeframe_spec,
     resolve_zoneinfo,
+)
+from naughty.portfolio import (
+    BarHistoryEntry,
+    BarSnapshot,
+    PortfolioContext,
+    PortfolioModel,
+    model_history_window,
 )
 from naughty.strategy import (
     DriftMode,
@@ -187,6 +196,8 @@ _DIAGNOSTIC_KEYS: Final[tuple[str, ...]] = (
 )
 
 _STATE_BLOB_KEY: Final[str] = "naughty_state_v1"
+_EMPTY_FLOAT_MAP: Final[Mapping[str, float]] = MappingProxyType({})
+_EMPTY_HISTORY_MAP: Final[Mapping[str, tuple[BarHistoryEntry, ...]]] = MappingProxyType({})
 _DAY_NS: Final[int] = 86_400_000_000_000
 _WEEK_NS: Final[int] = 7 * _DAY_NS
 _MONDAY_EPOCH_OFFSET_NS: Final[int] = 4 * _DAY_NS  # 1970-01-05T00:00:00Z (ISO Monday)
@@ -1568,6 +1579,16 @@ class CompiledSubTape:
             ex.step(fbuf, bbuf, ohlcv_tf, step_active_tf)
 
 
+class BarFreshness(Enum):
+    """Explicit bar availability state for a ``(timeframe, symbol)`` lane on a step."""
+
+    UNINITIALIZED = "uninitialized"
+    FRESH = "fresh"
+    FFILLED = "ffilled"
+    STALE_EXPIRED = "stale_expired"
+    SKIPPED = "skipped"
+
+
 @dataclass(slots=True)
 class CompiledTape:
     """Flat array-indexed execution tape over contiguous float64/bool_ buffers."""
@@ -1589,6 +1610,9 @@ class CompiledTape:
     prev_close: np.ndarray
     has_init_bar: np.ndarray
     step_active: np.ndarray
+    missing_streak: np.ndarray
+    bar_is_ffilled: np.ndarray
+    stale_expired: np.ndarray
     ts_box: np.ndarray
 
     def reset(self) -> None:
@@ -1598,6 +1622,9 @@ class CompiledTape:
         self.prev_close.fill(math.nan)
         self.has_init_bar.fill(False)
         self.step_active.fill(False)
+        self.missing_streak.fill(0)
+        self.bar_is_ffilled.fill(False)
+        self.stale_expired.fill(False)
         self.ts_box[0] = 0
         for sub in self.sub_tapes:
             for ex in sub.executors:
@@ -2061,6 +2088,9 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
     prev_close = np.full((num_tfs, num_all_syms), math.nan, dtype=np.float64)
     has_init_bar = np.zeros((num_tfs, num_all_syms), dtype=np.bool_)
     step_active = np.zeros((num_tfs, num_all_syms), dtype=np.bool_)
+    missing_streak = np.zeros((num_tfs, num_all_syms), dtype=np.int64)
+    bar_is_ffilled = np.zeros((num_tfs, num_all_syms), dtype=np.bool_)
+    stale_expired = np.zeros((num_tfs, num_all_syms), dtype=np.bool_)
     ts_box = np.zeros(1, dtype=np.int64)
 
     multi_buffers: dict[int, np.ndarray] = {}
@@ -2125,6 +2155,9 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
         prev_close=prev_close,
         has_init_bar=has_init_bar,
         step_active=step_active,
+        missing_streak=missing_streak,
+        bar_is_ffilled=bar_is_ffilled,
+        stale_expired=stale_expired,
         ts_box=ts_box,
     )
 
@@ -3160,6 +3193,7 @@ class NaughtyStrategyConfig(StrategyConfig):
 
     timeframe: str
     missing_bar: MissingBarPolicy
+    ffill_limit: int | None
     sync_grace_ms: int
     rebalance_timeout_ms: int
     is_live: bool | None
@@ -3168,6 +3202,7 @@ class NaughtyStrategyConfig(StrategyConfig):
         cls,
         timeframe: str = "1h",
         missing_bar: MissingBarPolicy = "ffill",
+        ffill_limit: int | None = None,
         sync_grace_ms: int = 250,
         rebalance_timeout_ms: int = 5_000,
         is_live: bool | None = None,
@@ -3177,7 +3212,7 @@ class NaughtyStrategyConfig(StrategyConfig):
         manage_contingent_orders: bool = False,
         manage_gtd_expiry: bool = False,
     ) -> Self:
-        del timeframe, missing_bar, sync_grace_ms, rebalance_timeout_ms, is_live
+        del timeframe, missing_bar, ffill_limit, sync_grace_ms, rebalance_timeout_ms, is_live
         return StrategyConfig.__new__(
             cls,
             strategy_id=strategy_id,  # ty: ignore[unknown-argument]
@@ -3191,6 +3226,7 @@ class NaughtyStrategyConfig(StrategyConfig):
         self,
         timeframe: str = "1h",
         missing_bar: MissingBarPolicy = "ffill",
+        ffill_limit: int | None = None,
         sync_grace_ms: int = 250,
         rebalance_timeout_ms: int = 5_000,
         is_live: bool | None = None,
@@ -3203,6 +3239,7 @@ class NaughtyStrategyConfig(StrategyConfig):
         del strategy_id, order_id_tag, oms_type, manage_contingent_orders, manage_gtd_expiry
         self.timeframe = timeframe
         self.missing_bar = missing_bar
+        self.ffill_limit = ffill_limit
         self.sync_grace_ms = sync_grace_ms
         self.rebalance_timeout_ms = rebalance_timeout_ms
         self.is_live = is_live
@@ -3239,7 +3276,16 @@ class NaughtyStrategy(NautilusStrategy):
         self._spec = strategy_spec
         self._plan = plan
         self._missing_bar: MissingBarPolicy = config.missing_bar
+        self._ffill_limit: int | None = config.ffill_limit
         self._rebalance_timeout_ns = config.rebalance_timeout_ms * 1_000_000
+        self._portfolio_model: PortfolioModel | None = (
+            strategy_spec.weights_spec.model if strategy_spec.weights_spec is not None else None
+        )
+        self._model_history_window: int = (
+            model_history_window(self._portfolio_model)
+            if self._portfolio_model is not None
+            else 0
+        )
 
         self._inst_map: dict[str, InstrumentId] = dict(plan.instrument_map)
         self._tradable_symbols: tuple[str, ...] = plan.tradable_symbols
@@ -3325,7 +3371,13 @@ class NaughtyStrategy(NautilusStrategy):
             (name, sid, plan.slots[sid].dtype is ExprDType.BOOL)
             for name, sid in plan.watch_slots.items()
         )
+        self._bar_history: dict[str, deque[BarHistoryEntry]] = (
+            {sym: deque(maxlen=self._model_history_window) for sym in self._tape.all_symbols}
+            if self._model_history_window > 0
+            else {}
+        )
         self._loaded_from_state = False
+        self._loaded_last_flushed_ts = -1
 
     # --- Public Introspection & Telemetry Hooks ---
 
@@ -3348,6 +3400,11 @@ class NaughtyStrategy(NautilusStrategy):
     def rebalancer_fsm(self) -> RebalancerFSM:
         """Expose Mode B ``RebalancerFSM`` instance."""
         return self._rebalancer
+
+    @property
+    def portfolio_model(self) -> PortfolioModel | None:
+        """Expose optional Mode B stateful ``PortfolioModel`` instance."""
+        return self._portfolio_model
 
     def naughty_watched_records(self) -> list[dict[str, Any]]:
         """Return aligned ``.watch(...)`` records collected across base-timeframe flushes."""
@@ -3526,22 +3583,51 @@ class NaughtyStrategy(NautilusStrategy):
             ohlcv_tf[sym_idx, 3] = c_v
             ohlcv_tf[sym_idx, 4] = v_v
 
+            sym_aux: dict[str, float] = {}
             for col_i, arr in mapped_aux:
                 a_v = float(arr[row_i])
                 ohlcv_tf[sym_idx, col_i] = a_v
-                if math.isfinite(a_v) and (
-                    tf_idx == tape.base_tf_idx or col_i not in latest_finite_aux
-                ):
-                    latest_finite_aux[col_i] = a_v
+                if math.isfinite(a_v):
+                    if tf_idx == tape.base_tf_idx or col_i not in latest_finite_aux:
+                        latest_finite_aux[col_i] = a_v
+                    if tf_idx == tape.base_tf_idx:
+                        sym_aux[tape.aux_names[col_i - 5]] = a_v
 
             if math.isfinite(c_v):
                 tape.prev_close[tf_idx, sym_idx] = c_v
                 tape.has_init_bar[tf_idx, sym_idx] = True
+            tape.missing_streak[tf_idx, sym_idx] = 0
+            tape.bar_is_ffilled[tf_idx, sym_idx] = False
+            tape.stale_expired[tf_idx, sym_idx] = False
 
             active_tf.fill(False)
             active_tf[sym_idx] = True
             tape.ts_box[0] = ts_ev
             sub.step(tape.fbuf, tape.bbuf, ohlcv_tf, active_tf)
+
+            if (
+                self._portfolio_model is not None
+                and tf_idx == tape.base_tf_idx
+                and (not self._loaded_from_state or ts_ev > self._loaded_last_flushed_ts)
+            ):
+                snap = BarSnapshot(
+                    open=o_v,
+                    high=h_v,
+                    low=l_v,
+                    close=c_v,
+                    volume=v_v,
+                    is_ffilled=False,
+                )
+                aux_proxy = MappingProxyType(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP
+                if self._model_history_window > 0:
+                    self._bar_history[symbol].append(
+                        BarHistoryEntry(ts_event=ts_ev, bar=snap, aux=aux_proxy)
+                    )
+                self._portfolio_model.on_bar(
+                    ts_ev,
+                    MappingProxyType({symbol: snap}),
+                    MappingProxyType({symbol: aux_proxy}),
+                )
 
             if ts_ev > max_ts_by_tf.get(tf_idx, -1):
                 max_ts_by_tf[tf_idx] = ts_ev
@@ -3573,6 +3659,189 @@ class NaughtyStrategy(NautilusStrategy):
 
         self._sync_timeframe_bridges()
         return len(base_series)
+
+    def naughty_hydrate_warmup_frames(
+        self,
+        frames: Mapping[str, pl.DataFrame],
+        *,
+        base_timeframe: str,
+    ) -> int:
+        """Chronologically hydrate multi-symbol OHLCV + aux warmup bars in cross-sectional order.
+
+        Merges all symbols in ``frames`` by ``(ts_event, -tf_ns)``, steps ``CompiledTape``
+        once per coincident ``(ts_event, tf_idx)`` batch using the same ``ffill_limit``
+        semantics as live/backtest, and invokes ``PortfolioModel.on_bar(...)`` once per
+        base-timeframe timestamp (skipping ``ts_event <= saved_last_flushed_ts`` when
+        restored via ``on_load`` to avoid double-feeding state).
+        """
+        if not frames:
+            return 0
+
+        from naughty.runner import normalize_ohlcv_frame, resample_closed_bars
+
+        tape = self._tape
+        base_ns = parse_timeframe_ns(base_timeframe)
+        tf_series_list: list[tuple[CompiledSubTape, int, Any, list[tuple[int, np.ndarray]]]] = []
+        events: list[tuple[int, int, int, int, int, int]] = []
+        total_base_bars = 0
+
+        for symbol, df in frames.items():
+            if df.is_empty():
+                continue
+            sym_idx = tape.sym_to_idx.get(symbol)
+            if sym_idx is None:
+                continue
+            base_series = normalize_ohlcv_frame(df, timeframe=base_timeframe)
+            if len(base_series) == 0:
+                continue
+            total_base_bars += len(base_series)
+
+            for sub in tape.sub_tapes:
+                if sym_idx not in sub.sym_indices:
+                    continue
+                if sub.tf_ns <= base_ns:
+                    series_tf = base_series
+                else:
+                    series_tf = resample_closed_bars(
+                        base_series,
+                        base_timeframe=base_timeframe,
+                        target_timeframe=sub.timeframe,
+                    )
+                if len(series_tf) == 0:
+                    continue
+                mapped_aux: list[tuple[int, np.ndarray]] = []
+                for sname, arr in series_tf.aux.items():
+                    col_i = tape.aux_name_to_col.get(sname)
+                    if col_i is not None:
+                        mapped_aux.append((col_i, arr))
+                list_idx = len(tf_series_list)
+                tf_series_list.append((sub, sym_idx, series_tf, mapped_aux))
+                ts_arr = series_tf.ts_event
+                neg_tf_ns = -sub.tf_ns
+                tf_idx = sub.tf_idx
+                events.extend(
+                    (int(ts_arr[row_i]), neg_tf_ns, tf_idx, sym_idx, list_idx, row_i)
+                    for row_i in range(len(series_tf))
+                )
+
+        if not events:
+            return 0
+
+        events.sort()
+        saved_latches = tape.dump_hold_state() if self._loaded_from_state else None
+        max_ts_by_tf_sym: dict[tuple[int, int], int] = {}
+        latest_finite_aux_by_sym: dict[int, dict[int, float]] = {}
+        max_tradable_ts = -1
+
+        n_events = len(events)
+        pos = 0
+        while pos < n_events:
+            ts_ev, _neg_tf_ns, tf_idx, _sym_i, _l_idx, _r_i = events[pos]
+            present_by_sym: dict[int, tuple[int, int]] = {}
+            while pos < n_events and events[pos][0] == ts_ev and events[pos][2] == tf_idx:
+                _, _, _, e_sym, e_list_idx, e_row_i = events[pos]
+                present_by_sym[e_sym] = (e_list_idx, e_row_i)
+                pos += 1
+
+            sub = tape.sub_tapes[tf_idx]
+            ohlcv_tf = tape.ohlcv[tf_idx]
+            active_tf = tape.step_active[tf_idx]
+            prev_c_tf = tape.prev_close[tf_idx]
+            init_tf = tape.has_init_bar[tf_idx]
+            streak_tf = tape.missing_streak[tf_idx]
+            ffilled_tf = tape.bar_is_ffilled[tf_idx]
+            stale_tf = tape.stale_expired[tf_idx]
+
+            ohlcv_tf.fill(math.nan)
+            active_tf.fill(False)
+            ffilled_tf.fill(False)
+            stale_tf.fill(False)
+            tape.ts_box[0] = ts_ev
+
+            for sym_i in sub.sym_indices:
+                item = present_by_sym.get(sym_i)
+                freshness, new_streak = self._classify_bar_freshness(
+                    has_bar=item is not None,
+                    has_init=bool(init_tf[sym_i]),
+                    prev_streak=int(streak_tf[sym_i]),
+                )
+                streak_tf[sym_i] = new_streak
+                match freshness:
+                    case BarFreshness.FRESH:
+                        assert item is not None
+                        l_idx, row_i = item
+                        _, _, series_tf, mapped_aux = tf_series_list[l_idx]
+                        o_v = float(series_tf.open[row_i])
+                        h_v = float(series_tf.high[row_i])
+                        l_v = float(series_tf.low[row_i])
+                        c_v = float(series_tf.close[row_i])
+                        v_v = float(series_tf.volume[row_i])
+                        ohlcv_tf[sym_i, 0] = o_v
+                        ohlcv_tf[sym_i, 1] = h_v
+                        ohlcv_tf[sym_i, 2] = l_v
+                        ohlcv_tf[sym_i, 3] = c_v
+                        ohlcv_tf[sym_i, 4] = v_v
+                        sym_aux_latest = latest_finite_aux_by_sym.setdefault(sym_i, {})
+                        for col_i, arr in mapped_aux:
+                            a_v = float(arr[row_i])
+                            ohlcv_tf[sym_i, col_i] = a_v
+                            if math.isfinite(a_v) and (
+                                tf_idx == tape.base_tf_idx or col_i not in sym_aux_latest
+                            ):
+                                sym_aux_latest[col_i] = a_v
+                        if math.isfinite(c_v):
+                            prev_c_tf[sym_i] = c_v
+                            init_tf[sym_i] = True
+                        active_tf[sym_i] = True
+                        key = (tf_idx, sym_i)
+                        if ts_ev > max_ts_by_tf_sym.get(key, -1):
+                            max_ts_by_tf_sym[key] = ts_ev
+                        if sym_i < tape.num_tradable and ts_ev > max_tradable_ts:
+                            max_tradable_ts = ts_ev
+                    case BarFreshness.FFILLED:
+                        c_prev = float(prev_c_tf[sym_i])
+                        ohlcv_tf[sym_i, 0] = c_prev
+                        ohlcv_tf[sym_i, 1] = c_prev
+                        ohlcv_tf[sym_i, 2] = c_prev
+                        ohlcv_tf[sym_i, 3] = c_prev
+                        ohlcv_tf[sym_i, 4] = 0.0
+                        active_tf[sym_i] = True
+                        ffilled_tf[sym_i] = True
+                    case BarFreshness.STALE_EXPIRED:
+                        stale_tf[sym_i] = True
+                    case BarFreshness.UNINITIALIZED | BarFreshness.SKIPPED:
+                        pass
+
+            sub.step(tape.fbuf, tape.bbuf, ohlcv_tf, active_tf)
+            if (
+                self._portfolio_model is not None
+                and tf_idx == tape.base_tf_idx
+                and (not self._loaded_from_state or ts_ev > self._loaded_last_flushed_ts)
+            ):
+                self._notify_portfolio_model_bar(ts_ev)
+
+        if saved_latches is not None:
+            tape.load_hold_state(saved_latches)
+
+        for sym_i, aux_vals in latest_finite_aux_by_sym.items():
+            if aux_vals:
+                live_slot_map = self._live_aux_by_tf_sym.setdefault((None, sym_i), {})
+                live_slot_map.update(aux_vals)
+
+        for key, max_tf_ts in max_ts_by_tf_sym.items():
+            if max_tf_ts > self._last_ref_bar_ts.get(key, -1):
+                self._last_ref_bar_ts[key] = max_tf_ts
+            bt = self._feed_to_bar_type.get(key)
+            if bt is not None:
+                self._pre_hydrated_bar_types.add(bt)
+
+        if max_tradable_ts > self._barrier.ctx.last_flushed_ts_event:
+            self._barrier.ctx.last_flushed_ts_event = max_tradable_ts
+            if self._barrier.ctx.phase is BarrierPhase.IDLE:
+                self._barrier.ctx.phase = BarrierPhase.FLUSHED
+
+        self._sync_timeframe_bridges()
+        return total_base_bars
 
     def naughty_update_reference_bar(
         self,
@@ -3709,7 +3978,34 @@ class NaughtyStrategy(NautilusStrategy):
             return
         saved_latches = self._tape.dump_hold_state() if self._loaded_from_state else None
         tape = self._tape
-        for bar in sorted(bars, key=lambda b: int(b.ts_event)):
+        sorted_bars = sorted(bars, key=lambda b: int(b.ts_event))
+        pending_model_ts: int | None = None
+        pending_model_bars: dict[str, BarSnapshot] = {}
+        pending_model_aux: dict[str, Mapping[str, float]] = {}
+
+        def _flush_pending_model() -> None:
+            nonlocal pending_model_ts
+            if self._portfolio_model is not None and pending_model_ts is not None:
+                if not self._loaded_from_state or pending_model_ts > self._loaded_last_flushed_ts:
+                    if self._model_history_window > 0:
+                        for m_sym, m_snap in pending_model_bars.items():
+                            self._bar_history[m_sym].append(
+                                BarHistoryEntry(
+                                    ts_event=pending_model_ts,
+                                    bar=m_snap,
+                                    aux=pending_model_aux[m_sym],
+                                )
+                            )
+                    self._portfolio_model.on_bar(
+                        pending_model_ts,
+                        MappingProxyType(dict(pending_model_bars)),
+                        MappingProxyType(dict(pending_model_aux)),
+                    )
+                pending_model_bars.clear()
+                pending_model_aux.clear()
+                pending_model_ts = None
+
+        for bar in sorted_bars:
             if bar.bar_type in self._pre_hydrated_bar_types:
                 continue
             feed = self._bar_type_to_feed.get(bar.bar_type)
@@ -3720,23 +4016,46 @@ class NaughtyStrategy(NautilusStrategy):
             last_ts = self._last_ref_bar_ts.get((tf_idx, sym_idx))
             if last_ts is not None and bar_ts <= last_ts:
                 continue
+            if pending_model_ts is not None and bar_ts != pending_model_ts:
+                _flush_pending_model()
             ohlcv_tf = tape.ohlcv[tf_idx]
             active_tf = tape.step_active[tf_idx]
+            o_v = float(bar.open.as_double())
+            h_v = float(bar.high.as_double())
+            l_v = float(bar.low.as_double())
             c_v = float(bar.close.as_double())
-            ohlcv_tf[sym_idx, 0] = float(bar.open.as_double())
-            ohlcv_tf[sym_idx, 1] = float(bar.high.as_double())
-            ohlcv_tf[sym_idx, 2] = float(bar.low.as_double())
+            v_v = float(bar.volume.as_double())
+            ohlcv_tf[sym_idx, 0] = o_v
+            ohlcv_tf[sym_idx, 1] = h_v
+            ohlcv_tf[sym_idx, 2] = l_v
             ohlcv_tf[sym_idx, 3] = c_v
-            ohlcv_tf[sym_idx, 4] = float(bar.volume.as_double())
+            ohlcv_tf[sym_idx, 4] = v_v
             if math.isfinite(c_v):
                 tape.prev_close[tf_idx, sym_idx] = c_v
                 tape.has_init_bar[tf_idx, sym_idx] = True
+            tape.missing_streak[tf_idx, sym_idx] = 0
+            tape.bar_is_ffilled[tf_idx, sym_idx] = False
+            tape.stale_expired[tf_idx, sym_idx] = False
             active_tf.fill(False)
             active_tf[sym_idx] = True
             tape.ts_box[0] = bar_ts
             self._populate_aux_for_step(tf_idx, sym_idx, bar_ts, ohlcv_tf)
             tape.sub_tapes[tf_idx].step(tape.fbuf, tape.bbuf, ohlcv_tf, active_tf)
             self._last_ref_bar_ts[(tf_idx, sym_idx)] = bar_ts
+            if self._portfolio_model is not None and tf_idx == tape.base_tf_idx:
+                pending_model_ts = bar_ts
+                sym = tape.all_symbols[sym_idx]
+                pending_model_bars[sym] = BarSnapshot(
+                    open=o_v,
+                    high=h_v,
+                    low=l_v,
+                    close=c_v,
+                    volume=v_v,
+                    is_ffilled=False,
+                )
+                sym_aux = self._extract_sym_aux(ohlcv_tf, sym_idx)
+                pending_model_aux[sym] = MappingProxyType(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP
+        _flush_pending_model()
         if saved_latches is not None:
             tape.load_hold_state(saved_latches)
 
@@ -3773,8 +4092,13 @@ class NaughtyStrategy(NautilusStrategy):
         self._last_ref_bar_ts.clear()
         for key, (ts_arr, col_map, _) in list(self._aux_series.items()):
             self._aux_series[key] = (ts_arr, col_map, 0)
+        for hist in self._bar_history.values():
+            hist.clear()
+        if self._portfolio_model is not None:
+            self._portfolio_model.reset()
         self._mode_b_next_flatten_ns = None
         self._loaded_from_state = False
+        self._loaded_last_flushed_ts = -1
 
     def on_save(self) -> dict[str, bytes]:
         payload: dict[str, Any] = {
@@ -3785,6 +4109,8 @@ class NaughtyStrategy(NautilusStrategy):
                 [_encode_opt_float(float(v)) for v in row] for row in self._tape.prev_close.tolist()
             ],
             "has_init_bar": self._tape.has_init_bar.tolist(),
+            "missing_streak": self._tape.missing_streak.tolist(),
+            "stale_expired": self._tape.stale_expired.tolist(),
             "hold_latches": self._tape.dump_hold_state(),
             "lifecycles": {
                 sym: lfsm.ctx.to_dict()
@@ -3796,6 +4122,8 @@ class NaughtyStrategy(NautilusStrategy):
             },
             "diagnostics": self.naughty_diagnostics(),
         }
+        if self._portfolio_model is not None:
+            payload["portfolio_model"] = self._portfolio_model.save_state()
         return {_STATE_BLOB_KEY: json.dumps(payload, allow_nan=False).encode("utf-8")}
 
     def on_load(self, state: dict[str, bytes]) -> None:
@@ -3808,6 +4136,7 @@ class NaughtyStrategy(NautilusStrategy):
 
         last_ts = int(payload.get("last_flushed_ts_event", -1))
         self._barrier.ctx.last_flushed_ts_event = last_ts
+        self._loaded_last_flushed_ts = last_ts
         if last_ts >= 0:
             self._barrier.ctx.phase = BarrierPhase.FLUSHED
 
@@ -3824,6 +4153,20 @@ class NaughtyStrategy(NautilusStrategy):
                 if isinstance(row, list) and len(row) == self._tape.has_init_bar.shape[1]:
                     for c_i, v in enumerate(row):
                         self._tape.has_init_bar[r_i, c_i] = bool(v)
+
+        streak_raw = payload.get("missing_streak")
+        if isinstance(streak_raw, list) and len(streak_raw) == self._tape.missing_streak.shape[0]:
+            for r_i, row in enumerate(streak_raw):
+                if isinstance(row, list) and len(row) == self._tape.missing_streak.shape[1]:
+                    for c_i, v in enumerate(row):
+                        self._tape.missing_streak[r_i, c_i] = int(v)
+
+        stale_raw = payload.get("stale_expired")
+        if isinstance(stale_raw, list) and len(stale_raw) == self._tape.stale_expired.shape[0]:
+            for r_i, row in enumerate(stale_raw):
+                if isinstance(row, list) and len(row) == self._tape.stale_expired.shape[1]:
+                    for c_i, v in enumerate(row):
+                        self._tape.stale_expired[r_i, c_i] = bool(v)
 
         hold_raw = payload.get("hold_latches")
         if isinstance(hold_raw, dict):
@@ -3865,6 +4208,11 @@ class NaughtyStrategy(NautilusStrategy):
                 if k in diag_raw:
                     self._diagnostics[k] = int(diag_raw[k])
             self._barrier.late_bars = self._diagnostics["late_bars"]
+
+        if self._portfolio_model is not None:
+            pm_raw = payload.get("portfolio_model")
+            if isinstance(pm_raw, Mapping):
+                self._portfolio_model.load_state(pm_raw)
 
         self._loaded_from_state = True
 
@@ -3979,39 +4327,120 @@ class NaughtyStrategy(NautilusStrategy):
             for col_i, val in tf_vals.items():
                 ohlcv_tf[sym_i, col_i] = val
 
+    def _classify_bar_freshness(
+        self,
+        *,
+        has_bar: bool,
+        has_init: bool,
+        prev_streak: int,
+    ) -> tuple[BarFreshness, int]:
+        """Pure algebraic transition for per-(tf, sym) bar freshness and missing streak."""
+        if has_bar:
+            return BarFreshness.FRESH, 0
+        if not has_init:
+            return BarFreshness.UNINITIALIZED, 0
+        next_streak = prev_streak + 1
+        if self._missing_bar == "skip":
+            return BarFreshness.SKIPPED, next_streak
+        if self._ffill_limit is not None and next_streak > self._ffill_limit:
+            return BarFreshness.STALE_EXPIRED, next_streak
+        return BarFreshness.FFILLED, next_streak
+
+    def _extract_sym_aux(self, ohlcv_tf: np.ndarray, sym_i: int) -> dict[str, float]:
+        if not self._tape.aux_name_to_col:
+            return {}
+        out: dict[str, float] = {}
+        for sname, col_i in self._tape.aux_name_to_col.items():
+            val = float(ohlcv_tf[sym_i, col_i])
+            if math.isfinite(val):
+                out[sname] = val
+        return out
+
+    def _notify_portfolio_model_bar(self, ts_event: int) -> None:
+        model = self._portfolio_model
+        if model is None:
+            return
+        tape = self._tape
+        base_idx = tape.base_tf_idx
+        ohlcv_base = tape.ohlcv[base_idx]
+        active_base = tape.step_active[base_idx]
+        ffilled_base = tape.bar_is_ffilled[base_idx]
+
+        bars_snap: dict[str, BarSnapshot] = {}
+        aux_snap: dict[str, Mapping[str, float]] = {}
+        for sym_i in tape.sub_tapes[base_idx].sym_indices:
+            if not bool(active_base[sym_i]):
+                continue
+            sym = tape.all_symbols[sym_i]
+            snap = BarSnapshot(
+                open=float(ohlcv_base[sym_i, 0]),
+                high=float(ohlcv_base[sym_i, 1]),
+                low=float(ohlcv_base[sym_i, 2]),
+                close=float(ohlcv_base[sym_i, 3]),
+                volume=float(ohlcv_base[sym_i, 4]),
+                is_ffilled=bool(ffilled_base[sym_i]),
+            )
+            sym_aux = self._extract_sym_aux(ohlcv_base, sym_i)
+            aux_proxy = MappingProxyType(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP
+            bars_snap[sym] = snap
+            aux_snap[sym] = aux_proxy
+            if self._model_history_window > 0:
+                self._bar_history[sym].append(
+                    BarHistoryEntry(ts_event=ts_event, bar=snap, aux=aux_proxy)
+                )
+        model.on_bar(ts_event, MappingProxyType(bars_snap), MappingProxyType(aux_snap))
+
     def _step_timeframe_sub_tape(self, tf_idx: int, batch: FlushBatch) -> None:
         tape = self._tape
         ohlcv_tf = tape.ohlcv[tf_idx]
         active_tf = tape.step_active[tf_idx]
         prev_c_tf = tape.prev_close[tf_idx]
         init_tf = tape.has_init_bar[tf_idx]
+        streak_tf = tape.missing_streak[tf_idx]
+        ffilled_tf = tape.bar_is_ffilled[tf_idx]
+        stale_tf = tape.stale_expired[tf_idx]
         ohlcv_tf.fill(math.nan)
         active_tf.fill(False)
+        ffilled_tf.fill(False)
+        stale_tf.fill(False)
         tape.ts_box[0] = batch.ts_event
 
         for sym_i in tape.sub_tapes[tf_idx].sym_indices:
             bar_vals = batch.bars.get((tf_idx, sym_i))
-            if bar_vals is not None:
-                o_v, h_v, l_v, c_v, vol_v = bar_vals
-                ohlcv_tf[sym_i, 0] = o_v
-                ohlcv_tf[sym_i, 1] = h_v
-                ohlcv_tf[sym_i, 2] = l_v
-                ohlcv_tf[sym_i, 3] = c_v
-                ohlcv_tf[sym_i, 4] = vol_v
-                if math.isfinite(c_v):
-                    prev_c_tf[sym_i] = c_v
-                    init_tf[sym_i] = True
-                active_tf[sym_i] = True
-                self._populate_aux_for_step(tf_idx, sym_i, batch.ts_event, ohlcv_tf)
-            elif self._missing_bar == "ffill" and bool(init_tf[sym_i]):
-                c_prev = float(prev_c_tf[sym_i])
-                ohlcv_tf[sym_i, 0] = c_prev
-                ohlcv_tf[sym_i, 1] = c_prev
-                ohlcv_tf[sym_i, 2] = c_prev
-                ohlcv_tf[sym_i, 3] = c_prev
-                ohlcv_tf[sym_i, 4] = 0.0
-                active_tf[sym_i] = True
-                self._populate_aux_for_step(tf_idx, sym_i, batch.ts_event, ohlcv_tf)
+            freshness, new_streak = self._classify_bar_freshness(
+                has_bar=bar_vals is not None,
+                has_init=bool(init_tf[sym_i]),
+                prev_streak=int(streak_tf[sym_i]),
+            )
+            streak_tf[sym_i] = new_streak
+            match freshness:
+                case BarFreshness.FRESH:
+                    assert bar_vals is not None
+                    o_v, h_v, l_v, c_v, vol_v = bar_vals
+                    ohlcv_tf[sym_i, 0] = o_v
+                    ohlcv_tf[sym_i, 1] = h_v
+                    ohlcv_tf[sym_i, 2] = l_v
+                    ohlcv_tf[sym_i, 3] = c_v
+                    ohlcv_tf[sym_i, 4] = vol_v
+                    if math.isfinite(c_v):
+                        prev_c_tf[sym_i] = c_v
+                        init_tf[sym_i] = True
+                    active_tf[sym_i] = True
+                    self._populate_aux_for_step(tf_idx, sym_i, batch.ts_event, ohlcv_tf)
+                case BarFreshness.FFILLED:
+                    c_prev = float(prev_c_tf[sym_i])
+                    ohlcv_tf[sym_i, 0] = c_prev
+                    ohlcv_tf[sym_i, 1] = c_prev
+                    ohlcv_tf[sym_i, 2] = c_prev
+                    ohlcv_tf[sym_i, 3] = c_prev
+                    ohlcv_tf[sym_i, 4] = 0.0
+                    active_tf[sym_i] = True
+                    ffilled_tf[sym_i] = True
+                    self._populate_aux_for_step(tf_idx, sym_i, batch.ts_event, ohlcv_tf)
+                case BarFreshness.STALE_EXPIRED:
+                    stale_tf[sym_i] = True
+                case BarFreshness.UNINITIALIZED | BarFreshness.SKIPPED:
+                    pass
 
         tape.sub_tapes[tf_idx].step(tape.fbuf, tape.bbuf, ohlcv_tf, active_tf)
 
@@ -4034,6 +4463,10 @@ class NaughtyStrategy(NautilusStrategy):
         if not self._is_tf_coincident(base_idx, batch):
             return
         self._step_timeframe_sub_tape(base_idx, batch)
+
+        # 2b. Notify stateful Mode B PortfolioModel on every flushed base bar
+        if self._portfolio_model is not None:
+            self._notify_portfolio_model_bar(batch.ts_event)
 
         # 3. Record .watch(...) telemetry
         self._record_watched(batch.ts_event)
@@ -5066,39 +5499,25 @@ class NaughtyStrategy(NautilusStrategy):
         w_spec = self._spec.weights_spec
         assert w_spec is not None
         plan = self._plan
-        base_active = self._tape.step_active[self._tape.base_tf_idx]
+        base_idx = self._tape.base_tf_idx
+        ohlcv_base = self._tape.ohlcv[base_idx]
+        base_active = self._tape.step_active[base_idx]
+        base_ffilled = self._tape.bar_is_ffilled[base_idx]
+        base_stale = self._tape.stale_expired[base_idx]
         num_legs = len(self._tradable_symbols)
 
         # Suppress dict basket rebalance if any referenced symbol missed a bar under 'skip'
         if w_spec.is_dict:
             for ref_sym in plan.referenced_symbols:
                 ref_idx = self._tape.sym_to_idx[ref_sym]
-                if not bool(base_active[ref_idx]):
+                if not bool(base_active[ref_idx]) and not bool(base_stale[ref_idx]):
                     return
-
-        raw_weights = np.zeros(num_legs, dtype=np.float64)
-        skip_leg = np.zeros(num_legs, dtype=np.bool_)
-
-        if w_spec.is_dict:
             for idx, sym in enumerate(self._tradable_symbols):
+                if bool(base_stale[idx]):
+                    continue
                 sid = plan.leg_weight_slots[sym]
-                val = self._read_float_signal(sid, idx)
-                if not math.isfinite(val):
+                if not math.isfinite(self._read_float_signal(sid, idx)):
                     return
-                raw_weights[idx] = val
-        else:
-            assert plan.weights_slot is not None
-            for idx in range(num_legs):
-                if not bool(base_active[idx]):
-                    skip_leg[idx] = True
-                    continue
-                if plan.universe_where_slot is not None and not self._read_bool_signal(
-                    plan.universe_where_slot, idx
-                ):
-                    raw_weights[idx] = 0.0
-                    continue
-                val = self._read_float_signal(plan.weights_slot, idx)
-                raw_weights[idx] = val if math.isfinite(val) else 0.0
 
         # Cancel stale orders if a previous rebalance cycle is still in-flight
         if self._rebalancer.ctx.phase is not RebalancePhase.IDLE:
@@ -5113,21 +5532,10 @@ class NaughtyStrategy(NautilusStrategy):
         if equity <= 0.0:
             return
 
-        eff_weights = np.zeros(num_legs, dtype=np.float64)
         actual_weights = np.zeros(num_legs, dtype=np.float64)
         signed_qtys = np.zeros(num_legs, dtype=np.float64)
         mark_prices = np.full(num_legs, math.nan, dtype=np.float64)
-
         for idx, iid in enumerate(self._tradable_inst_ids):
-            if self._rebalancer.ctx.legs[idx].stop_close_order_id is not None:
-                skip_leg[idx] = True
-            if bool(skip_leg[idx]):
-                continue
-            eff_weights[idx] = self._rebalancer.resolve_effective_weight(
-                leg_idx=idx,
-                raw_weight=float(raw_weights[idx]),
-                ts_event=ts_event,
-            )
             px = self._latest_mark_price(idx)
             mark_prices[idx] = px
             inst = self.cache.instrument(iid)
@@ -5136,29 +5544,191 @@ class NaughtyStrategy(NautilusStrategy):
             if inst is not None and math.isfinite(px) and px > 0.0 and abs(sqty) > 1e-12:
                 actual_weights[idx] = (sqty * _unit_notional(inst, px)) / equity
 
-        # Apply DriftMode filter
+        raw_weights = np.zeros(num_legs, dtype=np.float64)
+        skip_leg = np.zeros(num_legs, dtype=np.bool_)
+        force_flatten = np.zeros(num_legs, dtype=np.bool_)
+
+        if w_spec.is_dict:
+            for idx, sym in enumerate(self._tradable_symbols):
+                if bool(base_stale[idx]):
+                    if abs(float(signed_qtys[idx])) > 1e-12:
+                        raw_weights[idx] = 0.0
+                        force_flatten[idx] = True
+                    else:
+                        skip_leg[idx] = True
+                    continue
+                sid = plan.leg_weight_slots[sym]
+                raw_weights[idx] = self._read_float_signal(sid, idx)
+        elif w_spec.is_model:
+            assert self._portfolio_model is not None
+            close_map: dict[str, float] = {}
+            vol_map: dict[str, float] = {}
+            aux_map: dict[str, Mapping[str, float]] = {}
+            pos_map: dict[str, float] = {}
+            act_w_map: dict[str, float] = {}
+            active_map: dict[str, bool] = {}
+            bars_map: dict[str, BarSnapshot] = {}
+
+            for idx, sym in enumerate(self._tradable_symbols):
+                is_act = bool(base_active[idx])
+                active_map[sym] = is_act
+                pos_map[sym] = float(signed_qtys[idx])
+                act_w_map[sym] = float(actual_weights[idx])
+                if is_act:
+                    o_v = float(ohlcv_base[idx, 0])
+                    h_v = float(ohlcv_base[idx, 1])
+                    l_v = float(ohlcv_base[idx, 2])
+                    c_v = float(ohlcv_base[idx, 3])
+                    v_v = float(ohlcv_base[idx, 4])
+                    close_map[sym] = c_v
+                    vol_map[sym] = v_v
+                    bars_map[sym] = BarSnapshot(
+                        open=o_v,
+                        high=h_v,
+                        low=l_v,
+                        close=c_v,
+                        volume=v_v,
+                        is_ffilled=bool(base_ffilled[idx]),
+                    )
+                    sym_aux = self._extract_sym_aux(ohlcv_base, idx)
+                    aux_map[sym] = MappingProxyType(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP
+                else:
+                    close_map[sym] = math.nan
+                    vol_map[sym] = 0.0
+                    aux_map[sym] = _EMPTY_FLOAT_MAP
+
+            hist_proxy: Mapping[str, tuple[BarHistoryEntry, ...]]
+            if self._model_history_window > 0:
+                hist_proxy = MappingProxyType(
+                    {sym: tuple(self._bar_history[sym]) for sym in self._tradable_symbols}
+                )
+            else:
+                hist_proxy = _EMPTY_HISTORY_MAP
+
+            ctx = PortfolioContext(
+                ts_event=ts_event,
+                symbols=self._tradable_symbols,
+                close=MappingProxyType(close_map),
+                volume=MappingProxyType(vol_map),
+                aux=MappingProxyType(aux_map),
+                positions=MappingProxyType(pos_map),
+                actual_weights=MappingProxyType(act_w_map),
+                equity=equity,
+                active_mask=MappingProxyType(active_map),
+                bars=MappingProxyType(bars_map),
+                bar_history=hist_proxy,
+            )
+            model_targets = self._portfolio_model.target_weights(ctx)
+            for idx, sym in enumerate(self._tradable_symbols):
+                if bool(base_stale[idx]):
+                    if abs(float(signed_qtys[idx])) > 1e-12:
+                        raw_weights[idx] = 0.0
+                        force_flatten[idx] = True
+                    else:
+                        skip_leg[idx] = True
+                    continue
+                if not bool(base_active[idx]):
+                    skip_leg[idx] = True
+                    continue
+                if plan.universe_where_slot is not None and not self._read_bool_signal(
+                    plan.universe_where_slot, idx
+                ):
+                    raw_weights[idx] = 0.0
+                    continue
+                raw_val = model_targets.get(sym, 0.0)
+                val = float(raw_val)
+                raw_weights[idx] = val if math.isfinite(val) else 0.0
+        else:
+            assert plan.weights_slot is not None
+            for idx in range(num_legs):
+                if bool(base_stale[idx]):
+                    if abs(float(signed_qtys[idx])) > 1e-12:
+                        raw_weights[idx] = 0.0
+                        force_flatten[idx] = True
+                    else:
+                        skip_leg[idx] = True
+                    continue
+                if not bool(base_active[idx]):
+                    skip_leg[idx] = True
+                    continue
+                if plan.universe_where_slot is not None and not self._read_bool_signal(
+                    plan.universe_where_slot, idx
+                ):
+                    raw_weights[idx] = 0.0
+                    continue
+                val = self._read_float_signal(plan.weights_slot, idx)
+                raw_weights[idx] = val if math.isfinite(val) else 0.0
+
+        eff_weights = np.zeros(num_legs, dtype=np.float64)
+        for idx in range(num_legs):
+            if self._rebalancer.ctx.legs[idx].stop_close_order_id is not None:
+                skip_leg[idx] = True
+            if bool(skip_leg[idx]):
+                continue
+            if bool(force_flatten[idx]):
+                eff_weights[idx] = 0.0
+                continue
+            eff_weights[idx] = self._rebalancer.resolve_effective_weight(
+                leg_idx=idx,
+                raw_weight=float(raw_weights[idx]),
+                ts_event=ts_event,
+            )
+
+        # Apply DriftMode filter with hybrid relative band and always_close_zero override
         deltas = np.abs(eff_weights - actual_weights)
         rebal_mask = np.zeros(num_legs, dtype=np.bool_)
+        zero_close_mask = np.zeros(num_legs, dtype=np.bool_)
+        if w_spec.always_close_zero:
+            for idx in range(num_legs):
+                if (
+                    not bool(skip_leg[idx])
+                    and abs(float(eff_weights[idx])) <= 1e-12
+                    and abs(float(actual_weights[idx])) > 1e-12
+                ):
+                    zero_close_mask[idx] = True
+
         match w_spec.drift_mode:
             case DriftMode.PER_LEG:
                 for idx in range(num_legs):
-                    if (
-                        not bool(skip_leg[idx])
-                        and deltas[idx] >= w_spec.drift
-                        and deltas[idx] > 1e-12
-                    ):
+                    if bool(skip_leg[idx]):
+                        continue
+                    if bool(force_flatten[idx]) or bool(zero_close_mask[idx]):
+                        rebal_mask[idx] = True
+                        continue
+                    leg_thresh = max(
+                        w_spec.drift,
+                        w_spec.rel_drift * abs(float(eff_weights[idx])),
+                    )
+                    if deltas[idx] >= leg_thresh and deltas[idx] > 1e-12:
                         rebal_mask[idx] = True
             case DriftMode.BASKET_MAX:
-                max_d = max(
-                    (float(deltas[i]) for i in range(num_legs) if not bool(skip_leg[i])),
-                    default=0.0,
-                )
-                if max_d >= w_spec.drift and max_d > 1e-12:
+                triggered = False
+                for idx in range(num_legs):
+                    if bool(skip_leg[idx]):
+                        continue
+                    leg_thresh = max(
+                        w_spec.drift,
+                        w_spec.rel_drift * abs(float(eff_weights[idx])),
+                    )
+                    if deltas[idx] >= leg_thresh and deltas[idx] > 1e-12:
+                        triggered = True
+                        break
+                if triggered:
                     rebal_mask[:] = ~skip_leg
+                else:
+                    rebal_mask[:] = (~skip_leg) & (force_flatten | zero_close_mask)
             case DriftMode.BASKET_L1:
                 l1_d = sum(float(deltas[i]) for i in range(num_legs) if not bool(skip_leg[i]))
-                if l1_d >= w_spec.drift and l1_d > 1e-12:
+                l1_tgt = sum(
+                    abs(float(eff_weights[i]))
+                    for i in range(num_legs)
+                    if not bool(skip_leg[i])
+                )
+                l1_thresh = max(w_spec.drift, w_spec.rel_drift * l1_tgt)
+                if l1_d >= l1_thresh and l1_d > 1e-12:
                     rebal_mask[:] = ~skip_leg
+                else:
+                    rebal_mask[:] = (~skip_leg) & (force_flatten | zero_close_mask)
 
         if not bool(np.any(rebal_mask)):
             return
@@ -5598,6 +6168,7 @@ def compile_strategy(
     instruments: InstrumentsInput,
     timeframe: str,
     missing_bar: MissingBarPolicy = "ffill",
+    ffill_limit: int | None = None,
     sync_grace_ms: int = 250,
     rebalance_timeout_ms: int = 5_000,
     strategy_id: str | None = None,
@@ -5611,6 +6182,12 @@ def compile_strategy(
         )
     if missing_bar not in ("ffill", "skip"):
         raise InvalidExprError(f"missing_bar must be 'ffill' or 'skip', got {missing_bar!r}.")
+    if ffill_limit is not None and (
+        isinstance(ffill_limit, bool) or not isinstance(ffill_limit, int) or ffill_limit < 0
+    ):
+        raise InvalidExprError(
+            f"ffill_limit must be a non-negative integer or None, got {ffill_limit!r}."
+        )
     if isinstance(sync_grace_ms, bool) or not isinstance(sync_grace_ms, int) or sync_grace_ms < 0:
         raise InvalidExprError(
             f"sync_grace_ms must be a non-negative integer, got {sync_grace_ms!r}."
@@ -5642,6 +6219,7 @@ def compile_strategy(
     cfg = NaughtyStrategyConfig(
         timeframe=timeframe,
         missing_bar=missing_bar,
+        ffill_limit=ffill_limit,
         sync_grace_ms=sync_grace_ms,
         rebalance_timeout_ms=rebalance_timeout_ms,
         is_live=is_live,
@@ -5654,6 +6232,7 @@ def compile_strategy(
 
 
 __all__ = [
+    "BarFreshness",
     "BarrierContext",
     "BarrierFSM",
     "BarrierPhase",

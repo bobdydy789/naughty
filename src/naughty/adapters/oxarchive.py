@@ -82,6 +82,16 @@ _DERIV_STREAMS: frozenset[str] = frozenset(
 _DATE_RE = re.compile(r"(\d{8})")
 
 
+def _first_float(row: Mapping[str, Any], *keys: str) -> float:
+    """Return the first present non-empty numeric value for ``keys``, preserving ``0.0``."""
+    for key in keys:
+        val = row.get(key)
+        if val is None or (isinstance(val, str) and not val.strip()):
+            continue
+        return float(val)
+    return float(np.nan)
+
+
 class OxArchiveClient:
     """Thread-safe pooled HTTP/1.1 cursor-paginated client for 0xArchive HIP-3 endpoints."""
 
@@ -368,28 +378,31 @@ class OxArchiveClient:
             oi_rows = self.fetch_open_interest_raw(symbol, start_aligned - 600_000, end_aligned)
             if oi_rows:
                 ts_oi = np.array([parse_ts_ms(r["timestamp"]) for r in oi_rows], dtype=np.int64)
-                oi_vals = np.array(
-                    [float(r.get("open_interest") or r.get("oi") or np.nan) for r in oi_rows],
-                    dtype=np.float64,
-                )
-                cols["oi"] = align_series_backward(ts_oi, oi_vals, boundaries_ms)
+                if "oi" in required_streams:
+                    oi_vals = np.array(
+                        [_first_float(r, "open_interest", "oi") for r in oi_rows],
+                        dtype=np.float64,
+                    )
+                    cols["oi"] = align_series_backward(ts_oi, oi_vals, boundaries_ms)
                 if "oracle_px" in required_streams:
                     ora_vals = np.array(
-                        [
-                            float(r.get("oracle_price") or r.get("oracle") or np.nan)
-                            for r in oi_rows
-                        ],
+                        [_first_float(r, "oracle_price", "oracle", "oracle_px") for r in oi_rows],
                         dtype=np.float64,
                     )
                     cols["oracle_px"] = align_series_backward(ts_oi, ora_vals, boundaries_ms)
                 if "mark_px" in required_streams:
                     mrk_vals = np.array(
-                        [float(r.get("mark_price") or r.get("mark") or np.nan) for r in oi_rows],
+                        [_first_float(r, "mark_price", "mark", "mark_px") for r in oi_rows],
                         dtype=np.float64,
                     )
                     cols["mark_px"] = align_series_backward(ts_oi, mrk_vals, boundaries_ms)
             else:
-                cols["oi"] = np.full(n_minutes, np.nan, dtype=np.float64)
+                if "oi" in required_streams:
+                    cols["oi"] = np.full(n_minutes, np.nan, dtype=np.float64)
+                if "oracle_px" in required_streams:
+                    cols["oracle_px"] = np.full(n_minutes, np.nan, dtype=np.float64)
+                if "mark_px" in required_streams:
+                    cols["mark_px"] = np.full(n_minutes, np.nan, dtype=np.float64)
 
         if "premium" in required_streams or "funding" in required_streams:
             fr_rows = self.fetch_funding_raw(symbol, start_aligned - 600_000, end_aligned)
@@ -397,19 +410,13 @@ class OxArchiveClient:
                 ts_fr = np.array([parse_ts_ms(r["timestamp"]) for r in fr_rows], dtype=np.int64)
                 if "premium" in required_streams:
                     prem_vals = np.array(
-                        [
-                            float(v) if (v := r.get("premium")) is not None else np.nan
-                            for r in fr_rows
-                        ],
+                        [_first_float(r, "premium") for r in fr_rows],
                         dtype=np.float64,
                     )
                     cols["premium"] = align_series_backward(ts_fr, prem_vals, boundaries_ms)
                 if "funding" in required_streams:
                     fr_vals = np.array(
-                        [
-                            float(r.get("funding_rate") or r.get("funding") or np.nan)
-                            for r in fr_rows
-                        ],
+                        [_first_float(r, "funding_rate", "funding") for r in fr_rows],
                         dtype=np.float64,
                     )
                     cols["funding"] = align_series_backward(ts_fr, fr_vals, boundaries_ms)
@@ -787,15 +794,17 @@ class OxArchive(BaseAdapter):
         start: str | None = None,
         end: str | None = None,
     ) -> AdapterDataBundle | None:
-        required_streams: frozenset[str] = frozenset(getattr(plan, "required_streams", frozenset()))
-        min_resolution: str = str(getattr(plan, "min_resolution", "bar"))
+        required_streams: frozenset[str] = frozenset(
+            getattr(plan, "required_streams", frozenset()) or frozenset()
+        )
+        min_resolution: str = str(getattr(plan, "min_resolution", "bar") or "bar")
 
         candidate_syms: list[str]
         if symbols is not None:
             candidate_syms = [s for s in symbols if self.can_provide_symbol(s)]
         else:
             traded = list(
-                getattr(plan, "traded_symbols", ()) or getattr(plan, "tradable_symbols", ())
+                getattr(plan, "traded_symbols", ()) or getattr(plan, "tradable_symbols", ()) or ()
             )
             candidate_syms = [s for s in traded if self.can_provide_symbol(s)]
             if not candidate_syms:
