@@ -693,11 +693,17 @@ class ScaleOutSpec:
     """Mode A 2-leg partial scale-out + breakeven move + runner target/max-hold spec."""
 
     fraction: float
-    target: PriceRule
+    target: PriceRule | None = None
     be_trigger: Expr[float] | None = None
     be_offset: float = 0.0
     runner_target: PriceRule | None = None
     runner_max_hold: DurationSpec | None = None
+    long_target: PriceRule | None = None
+    short_target: PriceRule | None = None
+    long_be_trigger: Expr[float] | None = None
+    short_be_trigger: Expr[float] | None = None
+    long_runner_target: PriceRule | None = None
+    short_runner_target: PriceRule | None = None
 
     def __post_init__(self) -> None:
         frac = float(_validate_finite_number(self.fraction, "scale_out(fraction=...)"))
@@ -706,18 +712,60 @@ class ScaleOutSpec:
                 f"scale_out(fraction=...) must be strictly in (0.0, 1.0), got {frac}."
             )
         object.__setattr__(self, "fraction", frac)
-        if not isinstance(self.target, PriceRule):
-            raise InvalidExprError(f"scale_out.target must be a PriceRule, got {self.target!r}.")
-        if self.be_trigger is not None and (
-            not isinstance(self.be_trigger, Expr) or self.be_trigger.dtype is not ExprDType.FLOAT
+
+        has_dir_target = self.long_target is not None or self.short_target is not None
+        if self.target is not None and has_dir_target:
+            raise InvalidExprError(
+                "scale_out() cannot combine target= with long_target= or short_target=."
+            )
+        if self.target is None and not has_dir_target:
+            raise InvalidExprError(
+                "scale_out() requires target= (or pct=/offset=/at=) or directional "
+                "long_target=/short_target=."
+            )
+        for label, rule in (
+            ("target", self.target),
+            ("long_target", self.long_target),
+            ("short_target", self.short_target),
         ):
-            raise InvalidExprError("scale_out.be_trigger must be Expr[float] or None.")
+            if rule is not None and not isinstance(rule, PriceRule):
+                raise InvalidExprError(f"scale_out.{label} must be a PriceRule, got {rule!r}.")
+
+        has_dir_be = self.long_be_trigger is not None or self.short_be_trigger is not None
+        if self.be_trigger is not None and has_dir_be:
+            raise InvalidExprError(
+                "scale_out() cannot combine be_trigger= with long_be_trigger= or short_be_trigger=."
+            )
+        for label, trig in (
+            ("be_trigger", self.be_trigger),
+            ("long_be_trigger", self.long_be_trigger),
+            ("short_be_trigger", self.short_be_trigger),
+        ):
+            if trig is not None and (
+                not isinstance(trig, Expr) or trig.dtype is not ExprDType.FLOAT
+            ):
+                raise InvalidExprError(f"scale_out.{label} must be Expr[float] or None.")
+
         be_off = float(_validate_finite_number(self.be_offset, "scale_out(be_offset=...)"))
         object.__setattr__(self, "be_offset", be_off)
-        if self.runner_target is not None and not isinstance(self.runner_target, PriceRule):
+
+        has_dir_runner = (
+            self.long_runner_target is not None or self.short_runner_target is not None
+        )
+        if self.runner_target is not None and has_dir_runner:
             raise InvalidExprError(
-                f"scale_out.runner_target must be PriceRule or None, got {self.runner_target!r}."
+                "scale_out() cannot combine runner_target= with long_runner_target= or "
+                "short_runner_target=."
             )
+        for label, r_rule in (
+            ("runner_target", self.runner_target),
+            ("long_runner_target", self.long_runner_target),
+            ("short_runner_target", self.short_runner_target),
+        ):
+            if r_rule is not None and not isinstance(r_rule, PriceRule):
+                raise InvalidExprError(
+                    f"scale_out.{label} must be PriceRule or None, got {r_rule!r}."
+                )
         if self.runner_max_hold is not None and not isinstance(self.runner_max_hold, DurationSpec):
             raise InvalidExprError(
                 "scale_out.runner_max_hold must be DurationSpec or None, "
@@ -963,8 +1011,14 @@ class StrategyPlan:
     take_profit_slot: int | None = None
     trailing_stop_slot: int | None = None
     scale_out_target_slot: int | None = None
+    scale_out_long_target_slot: int | None = None
+    scale_out_short_target_slot: int | None = None
     scale_out_be_trigger_slot: int | None = None
+    scale_out_long_be_trigger_slot: int | None = None
+    scale_out_short_be_trigger_slot: int | None = None
     scale_out_runner_target_slot: int | None = None
+    scale_out_long_runner_target_slot: int | None = None
+    scale_out_short_runner_target_slot: int | None = None
     watch_slots: dict[str, int] = field(default_factory=dict)
 
     @property
@@ -1031,8 +1085,14 @@ class StrategyPlan:
             ("take_profit", self.take_profit_slot),
             ("trailing_stop", self.trailing_stop_slot),
             ("scale_out.target", self.scale_out_target_slot),
+            ("scale_out.long_target", self.scale_out_long_target_slot),
+            ("scale_out.short_target", self.scale_out_short_target_slot),
             ("scale_out.be_trigger", self.scale_out_be_trigger_slot),
+            ("scale_out.long_be_trigger", self.scale_out_long_be_trigger_slot),
+            ("scale_out.short_be_trigger", self.scale_out_short_be_trigger_slot),
             ("scale_out.runner_target", self.scale_out_runner_target_slot),
+            ("scale_out.long_runner_target", self.scale_out_long_runner_target_slot),
+            ("scale_out.short_runner_target", self.scale_out_short_runner_target_slot),
         )
         for label, sid in root_pairs:
             if sid is not None:
@@ -1540,27 +1600,56 @@ class Strategy:
         fraction: float = 0.5,
         *,
         target: PriceRule | Expr[float] | float | int | None = None,
+        long_target: PriceRule | Expr[float] | float | int | None = None,
+        short_target: PriceRule | Expr[float] | float | int | None = None,
         pct: Expr[float] | float | int | None = None,
         offset: Expr[float] | float | int | None = None,
         at: Expr[float] | float | int | None = None,
         be_trigger: Expr[float] | float | int | None = None,
+        long_be_trigger: Expr[float] | float | int | None = None,
+        short_be_trigger: Expr[float] | float | int | None = None,
         be_offset: float = 0.0,
         runner_target: PriceRule | Expr[float] | float | int | None = None,
+        long_runner_target: PriceRule | Expr[float] | float | int | None = None,
+        short_runner_target: PriceRule | Expr[float] | float | int | None = None,
         runner_max_hold: str | DurationSpec | None = None,
     ) -> Strategy:
         """Configure optional 2-leg Mode A partial scale-out + breakeven + runner target."""
-        if target is not None:
+
+        def _coerce_price_rule(
+            raw: PriceRule | Expr[float] | float | int,
+            context: str,
+        ) -> PriceRule:
+            if isinstance(raw, PriceRule):
+                return raw
+            return PriceRule(PriceRuleKind.AT, _coerce_float_expr(raw, context))
+
+        has_dir_target = long_target is not None or short_target is not None
+        if has_dir_target:
+            if target is not None or pct is not None or offset is not None or at is not None:
+                raise InvalidExprError(
+                    "scale_out() cannot combine long_target=/short_target= with "
+                    "target=, pct=, offset=, or at=."
+                )
+            target_rule: PriceRule | None = None
+            long_target_rule: PriceRule | None = (
+                _coerce_price_rule(long_target, "scale_out(long_target=...)")
+                if long_target is not None
+                else None
+            )
+            short_target_rule: PriceRule | None = (
+                _coerce_price_rule(short_target, "scale_out(short_target=...)")
+                if short_target is not None
+                else None
+            )
+        elif target is not None:
             if pct is not None or offset is not None or at is not None:
                 raise InvalidExprError(
                     "scale_out() cannot combine target= with pct=, offset=, or at=."
                 )
-            target_rule = (
-                target
-                if isinstance(target, PriceRule)
-                else PriceRule(
-                    PriceRuleKind.AT, _coerce_float_expr(target, "scale_out(target=...)")
-                )
-            )
+            target_rule = _coerce_price_rule(target, "scale_out(target=...)")
+            long_target_rule = None
+            short_target_rule = None
         else:
             target_rule = PriceRule.from_kwargs(
                 pct=pct,
@@ -1569,21 +1658,53 @@ class Strategy:
                 allow_at=True,
                 context="scale_out",
             )
+            long_target_rule = None
+            short_target_rule = None
 
+        if be_trigger is not None and (
+            long_be_trigger is not None or short_be_trigger is not None
+        ):
+            raise InvalidExprError(
+                "scale_out() cannot combine be_trigger= with long_be_trigger= or short_be_trigger=."
+            )
         be_trig_expr = (
             _coerce_float_expr(be_trigger, "scale_out(be_trigger=...)")
             if be_trigger is not None
             else None
         )
-        if runner_target is None:
-            runner_rule: PriceRule | None = None
-        elif isinstance(runner_target, PriceRule):
-            runner_rule = runner_target
-        else:
-            runner_rule = PriceRule(
-                PriceRuleKind.AT,
-                _coerce_float_expr(runner_target, "scale_out(runner_target=...)"),
+        long_be_trig_expr = (
+            _coerce_float_expr(long_be_trigger, "scale_out(long_be_trigger=...)")
+            if long_be_trigger is not None
+            else None
+        )
+        short_be_trig_expr = (
+            _coerce_float_expr(short_be_trigger, "scale_out(short_be_trigger=...)")
+            if short_be_trigger is not None
+            else None
+        )
+
+        if runner_target is not None and (
+            long_runner_target is not None or short_runner_target is not None
+        ):
+            raise InvalidExprError(
+                "scale_out() cannot combine runner_target= with long_runner_target= or "
+                "short_runner_target=."
             )
+        runner_rule: PriceRule | None = (
+            _coerce_price_rule(runner_target, "scale_out(runner_target=...)")
+            if runner_target is not None
+            else None
+        )
+        long_runner_rule: PriceRule | None = (
+            _coerce_price_rule(long_runner_target, "scale_out(long_runner_target=...)")
+            if long_runner_target is not None
+            else None
+        )
+        short_runner_rule: PriceRule | None = (
+            _coerce_price_rule(short_runner_target, "scale_out(short_runner_target=...)")
+            if short_runner_target is not None
+            else None
+        )
 
         runner_mh = (
             runner_max_hold
@@ -1597,6 +1718,12 @@ class Strategy:
             be_offset=be_offset,
             runner_target=runner_rule,
             runner_max_hold=runner_mh,
+            long_target=long_target_rule,
+            short_target=short_target_rule,
+            long_be_trigger=long_be_trig_expr,
+            short_be_trigger=short_be_trig_expr,
+            long_runner_target=long_runner_rule,
+            short_runner_target=short_runner_rule,
         )
         return replace(self, scale_out_spec=spec)
 
@@ -1713,15 +1840,35 @@ class Strategy:
             else None
         )
         scale_out_target_slot: int | None = None
+        scale_out_long_target_slot: int | None = None
+        scale_out_short_target_slot: int | None = None
         scale_out_be_trigger_slot: int | None = None
+        scale_out_long_be_trigger_slot: int | None = None
+        scale_out_short_be_trigger_slot: int | None = None
         scale_out_runner_target_slot: int | None = None
+        scale_out_long_runner_target_slot: int | None = None
+        scale_out_short_runner_target_slot: int | None = None
         if self.scale_out_spec is not None:
-            scale_out_target_slot = builder.intern_root(self.scale_out_spec.target.expr)
-            if self.scale_out_spec.be_trigger is not None:
-                scale_out_be_trigger_slot = builder.intern_root(self.scale_out_spec.be_trigger)
-            if self.scale_out_spec.runner_target is not None:
-                scale_out_runner_target_slot = builder.intern_root(
-                    self.scale_out_spec.runner_target.expr
+            so = self.scale_out_spec
+            if so.target is not None:
+                scale_out_target_slot = builder.intern_root(so.target.expr)
+            if so.long_target is not None:
+                scale_out_long_target_slot = builder.intern_root(so.long_target.expr)
+            if so.short_target is not None:
+                scale_out_short_target_slot = builder.intern_root(so.short_target.expr)
+            if so.be_trigger is not None:
+                scale_out_be_trigger_slot = builder.intern_root(so.be_trigger)
+            if so.long_be_trigger is not None:
+                scale_out_long_be_trigger_slot = builder.intern_root(so.long_be_trigger)
+            if so.short_be_trigger is not None:
+                scale_out_short_be_trigger_slot = builder.intern_root(so.short_be_trigger)
+            if so.runner_target is not None:
+                scale_out_runner_target_slot = builder.intern_root(so.runner_target.expr)
+            if so.long_runner_target is not None:
+                scale_out_long_runner_target_slot = builder.intern_root(so.long_runner_target.expr)
+            if so.short_runner_target is not None:
+                scale_out_short_runner_target_slot = builder.intern_root(
+                    so.short_runner_target.expr
                 )
 
         watch_slots = {
@@ -1882,8 +2029,14 @@ class Strategy:
             take_profit_slot=take_profit_slot,
             trailing_stop_slot=trailing_stop_slot,
             scale_out_target_slot=scale_out_target_slot,
+            scale_out_long_target_slot=scale_out_long_target_slot,
+            scale_out_short_target_slot=scale_out_short_target_slot,
             scale_out_be_trigger_slot=scale_out_be_trigger_slot,
+            scale_out_long_be_trigger_slot=scale_out_long_be_trigger_slot,
+            scale_out_short_be_trigger_slot=scale_out_short_be_trigger_slot,
             scale_out_runner_target_slot=scale_out_runner_target_slot,
+            scale_out_long_runner_target_slot=scale_out_long_runner_target_slot,
+            scale_out_short_runner_target_slot=scale_out_short_runner_target_slot,
             watch_slots=watch_slots,
         )
 

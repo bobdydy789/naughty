@@ -108,8 +108,9 @@ When adapters are attached via `.use(...)`, if a strategy references an auxiliar
 - `.size(pct_equity=..., risk_pct=..., equal_weight=..., qty=...)`: `qty=` sizes fixed contract/coin units (e.g. `qty=20.0`).
 - `.stop_loss(pct=|offset=|at=...)`
 - `.take_profit(pct=|offset=|at=..., dynamic=False)`: `dynamic=True` re-evaluates the TP expression on each bar while open.
-- `.scale_out(fraction=0.5, *, target=None, pct=None, offset=None, at=None, be_trigger=None, be_offset=0.0, runner_target=None, runner_max_hold=None)`:
-  - Exits `fraction` (e.g. `0.5`) at core `target` (or `max_hold`), ratchets the runner stop to `entry +/- be_offset` once price crosses `be_trigger`, and exits the remaining `1 - fraction` runner at `runner_target`, ratcheted stop, or `runner_max_hold`.
+- `.scale_out(fraction=0.5, *, target=None, long_target=None, short_target=None, pct=None, offset=None, at=None, be_trigger=None, long_be_trigger=None, short_be_trigger=None, be_offset=0.0, runner_target=None, long_runner_target=None, short_runner_target=None, runner_max_hold=None)`:
+  - Exits `fraction` (e.g. `0.5`) at core `target` (or side-specific `long_target`/`short_target`), ratchets the runner stop to `entry +/- be_offset` once price crosses `be_trigger` (or `long_be_trigger`/`short_be_trigger`), and exits the remaining `1 - fraction` runner at `runner_target` (or `long_runner_target`/`short_runner_target`), ratcheted stop, or `runner_max_hold`.
+  - Directional kwargs (`long_target`/`short_target`, `long_be_trigger`/`short_be_trigger`, `long_runner_target`/`short_runner_target`) are mutually exclusive with their symmetric counterparts (`target`/`pct`/`offset`/`at`, `be_trigger`, `runner_target`) and compile to separate slots selected automatically from the open position's side (`OrderSide.BUY` vs `OrderSide.SELL`) without requiring `nt.hold(...)`.
 
 ### Complete TA Suite (`naughty.ta` & `Expr.*`)
 - **Moving Averages (Rust-backed where native in Nautilus):** `sma(x, n)`, `ema(x, n)`, `ewma(x, *, alpha=None, span=None, halflife=None, com=None)`, `rma(x, n)`, `wma(x, n)`, `dema(x, n)`, `hma(x, n)`, `kama(x, n)`, `vwma(price, n)`.
@@ -141,7 +142,9 @@ When adapters are attached via `.use(...)`, if a strategy references an auxiliar
 
 - `nt.paper(strat, *, timeframe="1m", instruments=None, symbol=None, capital=100_000.0, fees=None, state_dir=None, max_seconds=None, hydrate_warmup=False, warmup_minutes=90, trader_id="NAUGHTY-PAPER") -> LiveResult`
   - Builds a Nautilus v2 `LiveNode` (`Environment.SANDBOX`) with native Rust `HyperliquidDataClient` + `SandboxExecutionClient`.
-  - Streams live quotes (`spread`, `bid_sz`, `ask_sz`, `l1_depth_usd`), trades (`buy_vol`, `sell_vol`), mark/index prices (`mark_px`, `oracle_px`, derived `premium`), funding rates (`funding`), and companion-polled HIP-3 `metaAndAssetCtxs` (`oi`, `premium`) + optional `YahooTradFi` reference series directly into `CompiledTape` via `naughty_set_aux(...)`.
+  - Streams live quotes (`spread`, `bid_sz`, `ask_sz`, `l1_depth_usd`), timeframe-aligned trade aggressor flow (`buy_vol`, `sell_vol`), mark/index prices (`mark_px`, `oracle_px`, derived `premium`), funding rates (`funding`), and companion-polled HIP-3 `metaAndAssetCtxs` (`oi`, `premium`) directly into `CompiledTape` via `naughty_set_aux(...)`.
+  - When `hydrate_warmup=True` with an attached `OxArchive`, chronologically hydrates closed historical bars + aux streams (and resampled higher timeframes) into `CompiledTape` via `naughty_hydrate_warmup_frame(...)` and skips duplicate `request_bars(...)` on startup.
+  - Pre-seeds attached `ParquetTradFi` / `YahooTradFi` reference symbols via `naughty_hydrate_warmup_frame(...)` before startup and periodically refreshes `YahooTradFi.fetch_latest()` via idempotent `naughty_update_reference_bar(...)`.
   - When `max_seconds` is set, stops cleanly via `node.handle().stop()` on a timer thread.
   - Writes atomic `state.json` (temp file + `os.replace`) and structured `events.jsonl` inside `state_dir`.
 - `nt.live(strat, *, confirm_live=True, private_key=None, ...) -> LiveResult`

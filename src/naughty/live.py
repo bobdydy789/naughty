@@ -25,6 +25,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
@@ -47,11 +48,34 @@ from nautilus_trader.trading import StrategyConfig as NautilusStrategyConfig
 from naughty.adapters.hyperliquid import Hyperliquid, canonical_hl_coin
 from naughty.adapters.oxarchive import OxArchive
 from naughty.adapters.tradfi import ParquetTradFi, YahooTradFi
-from naughty.expr import CompilationError
+from naughty.expr import CompilationError, parse_timeframe_ns
 from naughty.runner import Fees
 from naughty.strategy import InstrumentsInput, Strategy, resolve_instrument_map
 
 type LiveModeLiteral = Literal["paper", "live"]
+
+
+class _PollPayloadKind(Enum):
+    """Discriminant for background poller queue items delivered to the Nautilus event loop."""
+
+    AUX = "aux"
+    REF_BAR = "ref_bar"
+
+
+@dataclass(frozen=True, slots=True)
+class _PollQueueItem:
+    """Typed queue message bridging background REST pollers to ``_LiveAuxBridgeStrategy``."""
+
+    kind: _PollPayloadKind
+    symbol: str
+    ts_event: int
+    aux_values: dict[str, float] = field(default_factory=dict)
+    open: float = math.nan
+    high: float = math.nan
+    low: float = math.nan
+    close: float = math.nan
+    volume: float = 0.0
+    timeframe: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,8 +175,12 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
         self._strategy_name: str = ""
         self._trader_id: str = ""
         self._timeframe: str = "1m"
+        self._tf_ns: int = parse_timeframe_ns(self._timeframe)
         self._traded_symbols: tuple[str, ...] = ()
         self._reference_symbols: tuple[str, ...] = ()
+        self._subscribe_bar_types: tuple[Any, ...] = ()
+        self._bar_type_to_tf: dict[Any, str] = {}
+        self._htf_tf_specs: tuple[tuple[str, int], ...] = ()
 
         self.quotes_received: int = 0
         self.trades_received: int = 0
@@ -164,11 +192,10 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
 
         self.last_prices: dict[str, float] = {}
         self.last_aux: dict[str, dict[str, float]] = {}
-        self._flow_minute: dict[str, int] = {}
-        self._flow_buy: dict[str, float] = {}
-        self._flow_sell: dict[str, float] = {}
+        self._flow_buckets: dict[str, dict[int, tuple[float, float]]] = {}
+        self._htf_flow_buckets: dict[tuple[str, str], dict[int, tuple[float, float]]] = {}
 
-        self._poll_queue: queue.Queue[tuple[str, dict[str, float], int]] = queue.Queue()
+        self._poll_queue: queue.Queue[_PollQueueItem] = queue.Queue()
         self._stop_event = threading.Event()
         self._poller_thread: threading.Thread | None = None
 
@@ -198,8 +225,26 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
         self._strategy_name = strategy_name
         self._trader_id = trader_id
         self._timeframe = timeframe
+        self._tf_ns = parse_timeframe_ns(timeframe)
         self._traded_symbols = traded_symbols
         self._reference_symbols = reference_symbols
+        self._subscribe_bar_types = tuple(getattr(compiled_strategy, "_subscribe_bar_types", ()))
+        self._bar_type_to_tf = {}
+        htf_specs: list[tuple[str, int]] = []
+        tape = getattr(compiled_strategy, "_tape", None)
+        bt_to_feed = getattr(compiled_strategy, "_bar_type_to_feed", None)
+        if tape is not None:
+            htf_specs.extend(
+                (str(sub.timeframe), int(sub.tf_ns))
+                for sub in getattr(tape, "sub_tapes", ())
+                if int(sub.tf_ns) != self._tf_ns
+            )
+            if isinstance(bt_to_feed, Mapping):
+                sub_tapes = getattr(tape, "sub_tapes", ())
+                for bt, (tf_idx, _sym_idx) in bt_to_feed.items():
+                    if 0 <= int(tf_idx) < len(sub_tapes):
+                        self._bar_type_to_tf[bt] = str(sub_tapes[int(tf_idx)].timeframe)
+        self._htf_tf_specs = tuple(htf_specs)
 
     def _emit_aux(
         self, symbol: str, values: dict[str, float], *, ts_event: int | None = None
@@ -224,38 +269,96 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
     def _drain_poll_queue(self) -> None:
         while True:
             try:
-                sym, vals, ts_ns = self._poll_queue.get_nowait()
+                item = self._poll_queue.get_nowait()
             except queue.Empty:
                 break
-            self._emit_aux(sym, vals, ts_event=ts_ns)
-            self._logger.log("aux_poll", symbol=sym, values=vals)
+            match item.kind:
+                case _PollPayloadKind.AUX:
+                    self._emit_aux(item.symbol, item.aux_values, ts_event=item.ts_event)
+                    self._logger.log("aux_poll", symbol=item.symbol, values=item.aux_values)
+                case _PollPayloadKind.REF_BAR:
+                    updated = False
+                    if hasattr(self._compiled, "naughty_update_reference_bar"):
+                        updated = bool(
+                            self._compiled.naughty_update_reference_bar(
+                                item.symbol,
+                                open=item.open,
+                                high=item.high,
+                                low=item.low,
+                                close=item.close,
+                                volume=item.volume,
+                                ts_event=item.ts_event,
+                                timeframe=item.timeframe,
+                            )
+                        )
+                    if math.isfinite(item.close):
+                        self.last_prices[item.symbol] = item.close
+                    if updated:
+                        self.aux_updates += 1
+                        self._logger.log(
+                            "ref_bar_poll",
+                            symbol=item.symbol,
+                            close=item.close,
+                            ts_event=item.ts_event,
+                            timeframe=item.timeframe,
+                        )
 
     def _poll_loop(self) -> None:
         """Background daemon polling HIP-3 asset contexts (oi/premium) and TradFi feeds."""
         if self._hl is None:
             return
         interval = self._hl.poll_asset_ctx_secs
-        tradfi_refreshed = False
+        tradfi_interval = max(60.0, interval)
+        last_tradfi_poll_mono: float | None = None
         while not self._stop_event.is_set():
             ts_ns = time.time_ns()
             try:
                 ctxs = self._hl.fetch_asset_ctxs(self._traded_symbols, timeout=4.0)
                 for sym, vals in ctxs.items():
                     if vals:
-                        self._poll_queue.put((sym, vals, ts_ns))
+                        self._poll_queue.put(
+                            _PollQueueItem(
+                                kind=_PollPayloadKind.AUX,
+                                symbol=sym,
+                                ts_event=ts_ns,
+                                aux_values=dict(vals),
+                            )
+                        )
             except Exception as exc:
                 self._logger.log("poll_warning", source="hyperliquid_ctx", error=str(exc))
 
-            if not tradfi_refreshed and self._tradfi_adapters:
+            now_mono = time.monotonic()
+            if self._tradfi_adapters and (
+                last_tradfi_poll_mono is None
+                or (now_mono - last_tradfi_poll_mono) >= tradfi_interval
+            ):
                 for tf_ad in self._tradfi_adapters:
                     if isinstance(tf_ad, YahooTradFi):
                         try:
                             latest = tf_ad.fetch_latest()
+                            tf_iv = getattr(tf_ad, "_interval", None)
                             for sym, vals in latest.items():
-                                self._poll_queue.put((sym, vals, ts_ns))
+                                raw_close = vals.get("close")
+                                if raw_close is None or not math.isfinite(float(raw_close)):
+                                    continue
+                                close_v = float(raw_close)
+                                bar_ts = int(vals.get("ts_event", ts_ns))
+                                self._poll_queue.put(
+                                    _PollQueueItem(
+                                        kind=_PollPayloadKind.REF_BAR,
+                                        symbol=sym,
+                                        ts_event=bar_ts,
+                                        open=float(vals.get("open", close_v)),
+                                        high=float(vals.get("high", close_v)),
+                                        low=float(vals.get("low", close_v)),
+                                        close=close_v,
+                                        volume=float(vals.get("volume", 0.0)),
+                                        timeframe=tf_iv,
+                                    )
+                                )
                         except Exception as exc:
                             self._logger.log("poll_warning", source="yahoo_tradfi", error=str(exc))
-                tradfi_refreshed = True
+                last_tradfi_poll_mono = now_mono
 
             self._stop_event.wait(interval)
 
@@ -278,6 +381,8 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
             self.subscribe_mark_prices(inst_id)
             self.subscribe_index_prices(inst_id)
             self.subscribe_funding_rates(inst_id)
+        for bt in self._subscribe_bar_types:
+            self.subscribe_bars(bt)
 
         self._poller_thread = threading.Thread(
             target=self._poll_loop,
@@ -316,6 +421,24 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
                 l1_depth_usd=vals["l1_depth_usd"],
             )
 
+    @staticmethod
+    def _record_flow_bucket(
+        buckets: dict[int, tuple[float, float]],
+        *,
+        ts_ns: int,
+        tf_ns: int,
+        size: float,
+        is_buy: bool,
+    ) -> tuple[float, float]:
+        bucket_close_ns = ((max(1, ts_ns) - 1) // tf_ns + 1) * tf_ns
+        prev_buy, prev_sell = buckets.get(bucket_close_ns, (0.0, 0.0))
+        updated = (prev_buy + size, prev_sell) if is_buy else (prev_buy, prev_sell + size)
+        buckets[bucket_close_ns] = updated
+        if len(buckets) > 4:
+            for old_key in sorted(buckets)[:-4]:
+                del buckets[old_key]
+        return updated
+
     def on_trade(self, trade: Any) -> None:
         self._drain_poll_queue()
         sym = self._symbol_by_inst_id.get(trade.instrument_id)
@@ -325,21 +448,30 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
         px = float(trade.price.as_double())
         sz = float(trade.size.as_double())
         ts_ns = int(trade.ts_event)
-        minute_bucket = ts_ns // 60_000_000_000
-        if self._flow_minute.get(sym) != minute_bucket:
-            self._flow_minute[sym] = minute_bucket
-            self._flow_buy[sym] = 0.0
-            self._flow_sell[sym] = 0.0
-        if trade.aggressor_side == AggressorSide.BUY:
-            self._flow_buy[sym] = self._flow_buy.get(sym, 0.0) + sz
-        else:
-            self._flow_sell[sym] = self._flow_sell.get(sym, 0.0) + sz
+        is_buy = trade.aggressor_side == AggressorSide.BUY
+        sym_buckets = self._flow_buckets.setdefault(sym, {})
+        cur_buy, cur_sell = self._record_flow_bucket(
+            sym_buckets,
+            ts_ns=ts_ns,
+            tf_ns=self._tf_ns,
+            size=sz,
+            is_buy=is_buy,
+        )
+        for htf_str, htf_ns in self._htf_tf_specs:
+            htf_buckets = self._htf_flow_buckets.setdefault((sym, htf_str), {})
+            self._record_flow_bucket(
+                htf_buckets,
+                ts_ns=ts_ns,
+                tf_ns=htf_ns,
+                size=sz,
+                is_buy=is_buy,
+            )
         self.last_prices[sym] = px
         self._emit_aux(
             sym,
             {
-                "buy_vol": self._flow_buy[sym],
-                "sell_vol": self._flow_sell[sym],
+                "buy_vol": cur_buy,
+                "sell_vol": cur_sell,
             },
             ts_event=ts_ns,
         )
@@ -377,6 +509,30 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
     def on_bar(self, bar: Any) -> None:
         self._drain_poll_queue()
         self.bars_received += 1
+        bar_type = getattr(bar, "bar_type", None)
+        inst_id = bar_type.instrument_id if bar_type is not None else None
+        sym = self._symbol_by_inst_id.get(inst_id) if inst_id is not None else None
+        if sym is None:
+            return
+        bar_ts = int(bar.ts_event)
+        bar_tf = self._bar_type_to_tf.get(bar_type)
+        if bar_tf is not None and bar_tf != self._timeframe:
+            b_buy, b_sell = self._htf_flow_buckets.get((sym, bar_tf), {}).get(bar_ts, (0.0, 0.0))
+            if hasattr(self._compiled, "naughty_set_aux"):
+                self._compiled.naughty_set_aux(
+                    sym,
+                    {"buy_vol": b_buy, "sell_vol": b_sell},
+                    timeframe=bar_tf,
+                    ts_event=bar_ts,
+                )
+            self.aux_updates += 1
+            return
+        b_buy, b_sell = self._flow_buckets.get(sym, {}).get(bar_ts, (0.0, 0.0))
+        self._emit_aux(
+            sym,
+            {"buy_vol": b_buy, "sell_vol": b_sell},
+            ts_event=bar_ts,
+        )
 
     def on_stop(self) -> None:
         self._stop_event.set()
@@ -514,17 +670,22 @@ def _run_node(
         reference_only=ref_syms,
     )
 
-    # Filter compiled._subscribe_bar_types so Nautilus LiveNode never tries to subscribe
-    # to a non-existent TRADFI venue data client; TradFi ref symbols arrive via bridge.
+    # Filter subscribed bar types so Nautilus LiveNode never tries to subscribe to a
+    # non-existent TRADFI venue data client and BarrierFSM does not wait for ref feeds.
     raw_sub_bts = getattr(compiled, "_subscribe_bar_types", None)
     if raw_sub_bts is not None:
-        compiled._subscribe_bar_types = tuple(
+        hl_sub_bts = tuple(
             bt for bt in raw_sub_bts if str(bt.instrument_id).endswith(".HYPERLIQUID")
         )
+        if hasattr(compiled, "naughty_set_subscribed_bar_types"):
+            compiled.naughty_set_subscribed_bar_types(hl_sub_bts)
+        else:
+            compiled._subscribe_bar_types = hl_sub_bts
 
     # Optional historical warmup hydration from OxArchive before LiveNode starts.
     warmup_bars_loaded = 0
     seeded_aux: dict[str, dict[str, float]] = {}
+    seeded_ref_prices: dict[str, float] = {}
     if hydrate_warmup and ox_adapter is not None:
         for sym in traded_syms:
             wdf = ox_adapter.hydrate_warmup(
@@ -535,7 +696,16 @@ def _run_node(
                 or frozenset({"oi", "premium", "l1_depth_usd"}),
             )
             if not wdf.is_empty():
-                warmup_bars_loaded += len(wdf)
+                if hasattr(compiled, "naughty_hydrate_warmup_frame"):
+                    warmup_bars_loaded += int(
+                        compiled.naughty_hydrate_warmup_frame(
+                            sym,
+                            wdf,
+                            base_timeframe=timeframe,
+                        )
+                    )
+                else:
+                    warmup_bars_loaded += len(wdf)
                 last_row = wdf.row(-1, named=True)
                 aux_vals = {
                     k: float(v)
@@ -546,8 +716,44 @@ def _run_node(
                 }
                 if aux_vals:
                     seeded_aux[sym] = aux_vals
-                    if hasattr(compiled, "naughty_set_aux"):
+                    if not hasattr(compiled, "naughty_hydrate_warmup_frame") and hasattr(
+                        compiled, "naughty_set_aux"
+                    ):
                         compiled.naughty_set_aux(sym, aux_vals, ts_event=int(last_row["ts_event"]))
+
+    # Seed TradFi / data-only reference symbols before LiveNode starts so indicators like
+    # close["^VIX"] / close["^VXN"] and ema(close["NQ=F"], 10) are warm immediately.
+    if ref_syms and tradfi_adapters and hasattr(compiled, "naughty_hydrate_warmup_frame"):
+        for tf_ad in tradfi_adapters:
+            try:
+                bundle = tf_ad.load_backtest(plan, timeframe=timeframe, symbols=ref_syms)
+            except Exception as exc:
+                event_logger.log(
+                    "warmup_warning",
+                    source=getattr(tf_ad, "name", type(tf_ad).__name__),
+                    error=str(exc),
+                )
+                continue
+            if bundle is None or not bundle.bars:
+                continue
+            for r_sym, tf_frames in bundle.bars.items():
+                if r_sym not in ref_syms:
+                    continue
+                for r_tf, r_df in tf_frames.items():
+                    if r_df.is_empty():
+                        continue
+                    n_loaded = int(
+                        compiled.naughty_hydrate_warmup_frame(
+                            r_sym,
+                            r_df,
+                            base_timeframe=r_tf,
+                        )
+                    )
+                    if n_loaded > 0:
+                        warmup_bars_loaded += n_loaded
+                        last_c = float(r_df["close"][-1])
+                        if math.isfinite(last_c):
+                            seeded_ref_prices[r_sym] = last_c
 
     # Build Nautilus v2 LiveNode.
     env = Environment.SANDBOX if mode == "paper" else Environment.LIVE
@@ -597,9 +803,13 @@ def _run_node(
     )
     for sym, vals in seeded_aux.items():
         bridge.last_aux[sym] = dict(vals)
+    for r_sym, r_px in seeded_ref_prices.items():
+        bridge.last_prices[r_sym] = r_px
 
-    node.add_strategy(compiled)
+    # Register bridge BEFORE compiled so MessageBus dispatches bridge.on_bar() before
+    # compiled.on_bar() (draining queued polls and pinning timeframe-aligned flow buckets).
     node.add_strategy(bridge)
+    node.add_strategy(compiled)
 
     handle = node.handle()
     timer: threading.Timer | None = None

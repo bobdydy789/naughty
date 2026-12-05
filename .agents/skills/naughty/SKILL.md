@@ -53,7 +53,7 @@ description: >-
 | **Core Streams & Logic** (`nt.*` / `naughty.streams`) | OHLCV leaves: `open_`, `high`, `low`, `close`, `volume`. Auxiliary stream leaves: `oi`, `premium`, `funding`, `oracle_px`, `mark_px`, `spread`, `buy_vol`, `sell_vol`, `bid_sz`, `ask_sz`, `l1_depth_usd`, `liq_buy_usd`, `liq_sell_usd`, plus custom `nt.stream("name")`. Logic: `nt.all_of(*c)`, `nt.any_of(*c)`, `nt.not_(c)`, `nt.when(c, v).when(...).otherwise(d)`, `nt.hold(enter, exit, *, on_conflict="exit"\|"enter")`, `nt.bps(x)`. |
 | **Session Clock** (`nt.*`) | `nt.in_session(tz="America/New_York", start="17:00", end="09:24", *, exclude=(), sunday_start=None, skip_half_hour=False, weekdays=None) -> Expr[bool]`. `exclude` accepts `["02:00-05:00"]` or `[("02:00", "05:00")]`. Strategy method: `.session_flatten("09:30", tz="America/New_York")`. |
 | **TA Suite** (`from naughty.ta import ...` & `Expr.*` methods) | Rust-backed MAs: `sma(x, n)`, `ema(x, n)`, `ewma(x, *, alpha=None, span=None, halflife=None, com=None)`, `rma(x, n)`, `wma(x, n)`, `dema(x, n)`, `hma(x, n)`, `kama(x, n)`, `vwma(price, n)`. Volatility & channels: `bbands(x, period=20, k=2.0, *, ddof=1, ma="sma"\|"ema")` (returns 4-tuple `BBandsOutput(upper, mid, lower, width)` + `.middle`/`.pct_b`; **prefer attribute access** `bb.middle, bb.upper, bb.lower`), `std(x, period, *, ddof=1)`, `atr(period=14, *, method="wilder"\|"sma"\|"ema")`, `sma_atr(period=14)`, `keltner(period=20, mult=2.0, atr_period=14)` (3-tuple `(middle, upper, lower)`), `donchian(period=20)` (3-tuple `(middle, upper, lower)`). Rolling: `median(x, n)` / `.median(n)`, `sum_(x, n)` / `.sum(n)`, `rsi(14)`, `adx(14)`, `ret(n)`, `zscore(n)`, `rolling_beta(other, n)`. |
-| **Mode A Exits & Sizing** (`nt.Strategy`) | `.long(enter=..., exit=False, order=..., reenter=..., on_opposite=...)`, `.short(enter=..., exit=False, ...)`, `.size(pct_equity=\|risk_pct=\|equal_weight=\|qty=...)`, `.stop_loss(pct=\|offset=\|at=...)`, `.take_profit(pct=\|offset=\|at=..., dynamic=False)`, `.trailing_stop(pct=\|offset=...)`, `.scale_out(fraction=0.5, *, target=None, pct=None, offset=None, at=None, be_trigger=None, be_offset=0.0, runner_target=None, runner_max_hold=None)`, `.max_hold("30b")`, `.session_flatten("09:30", tz="America/New_York")`, `.resolution("auto"\|"bar"\|"tick")`, `.use(*adapters)`, `.watch(**exprs)`. |
+| **Mode A Exits & Sizing** (`nt.Strategy`) | `.long(enter=..., exit=False, order=..., reenter=..., on_opposite=...)`, `.short(enter=..., exit=False, ...)`, `.size(pct_equity=\|risk_pct=\|equal_weight=\|qty=...)`, `.stop_loss(pct=\|offset=\|at=...)`, `.take_profit(pct=\|offset=\|at=..., dynamic=False)`, `.trailing_stop(pct=\|offset=...)`, `.scale_out(fraction=0.5, *, target=None, long_target=None, short_target=None, pct=None, offset=None, at=None, be_trigger=None, long_be_trigger=None, short_be_trigger=None, be_offset=0.0, runner_target=None, long_runner_target=None, short_runner_target=None, runner_max_hold=None)`, `.max_hold("30b")`, `.session_flatten("09:30", tz="America/New_York")`, `.resolution("auto"\|"bar"\|"tick")`, `.use(*adapters)`, `.watch(**exprs)`. |
 | **Pluggable Adapters** (`nt.*` / `naughty.adapters`) | `nt.Hyperliquid(hip3=True, environment="mainnet"\|"testnet", fee_preset="retail_tt"\|"median_tt"\|"conserv_tm"\|"vip_tt")`, `nt.OxArchive(api_key=None, cache_dir=None, legacy_nq_dir=None, *, bars_dir=None, deriv_dir=None, symbols=None)`, `nt.ParquetTradFi(dir_or_map, *, symbols=None, default_tf="1d")`, `nt.YahooTradFi(symbols, *, cache_dir=None, interval="1d")`, `nt.TradFi(...)` (smart factory: path/map -> `ParquetTradFi`, `symbols=` -> `YahooTradFi`). |
 | **Backtest, Sweep & Tearsheets** (`nt.*`) | `nt.run(strat, *, data=None, timeframe, symbol=None, symbols=None, instruments=None, start=None, end=None, capital=100_000.0, venue=None, fees=None, ...) -> BacktestResult`. `nt.sweep(template, *, data=None, timeframe, where=None, ...) -> SweepResult`. `BacktestResult`: `.summary()`, `.diagnose()` (includes `net_pnl`, `sharpe`, `win_rate`, `max_drawdown`, OMS counts), `.stats()`, `.monthly()`, `.trades()`, `.equity_curve()`, `.watched()`, `.tearsheet(path="tearsheet.html", *, title=None, theme="nautilus_dark")`. Venue presets: `"HYPERLIQUID_HIP3"`, `"HYPERLIQUID_PERP"`, `"BINANCE_PERP"`, `"BINANCE_SPOT"`, `"BYBIT_PERP"`, `"EQUITY"`. |
 | **Paper & Live** (`nt.*` / `naughty.live`) | `nt.paper(strat, *, timeframe="1m", instruments=None, symbol=None, capital=100_000.0, fees=None, state_dir=None, max_seconds=None, hydrate_warmup=False, warmup_minutes=90) -> LiveResult`. `nt.live(strat, *, confirm_live=True, private_key=None, ...) -> LiveResult`. |
@@ -124,8 +124,7 @@ strat_v1a = (
 )
 
 # v1B: 50/50 scale-out (+0.25*sd core, BE+2 runner to +1.0*sd)
-# Latch active side so target/runner_target never flip mid-trade when close crosses mean!
-is_long_side = nt.hold(enter=enter_long, exit=enter_short)
+# First-class directional scale_out selects long vs short slots directly from the open position side!
 strat_v1b = (
     nt.Strategy("xyz100_fade_v1b")
     .use(*adapters)
@@ -135,10 +134,12 @@ strat_v1b = (
     .stop_loss(offset=60.0)
     .scale_out(
         fraction=0.5,
-        target=nt.when(is_long_side, mean + 0.25 * sd).otherwise(mean - 0.25 * sd),
+        long_target=mean + 0.25 * sd,
+        short_target=mean - 0.25 * sd,
         be_trigger=mean,
         be_offset=2.0,
-        runner_target=nt.when(is_long_side, mean + 1.0 * sd).otherwise(mean - 1.0 * sd),
+        long_runner_target=mean + 1.0 * sd,
+        short_runner_target=mean - 1.0 * sd,
         runner_max_hold="50b",
     )
     .max_hold("30b")
