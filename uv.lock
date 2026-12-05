@@ -112,15 +112,23 @@ dependencies = [
     { name = "httpx" },
     { name = "nautilus-trader" },
     { name = "numpy" },
-    { name = "pandas" },
     { name = "plotly" },
     { name = "polars" },
     { name = "pyarrow" },
     { name = "websockets" },
 ]
 
+[package.optional-dependencies]
+pandas = [
+    { name = "pandas" },
+]
+tearsheet = [
+    { name = "pandas" },
+]
+
 [package.dev-dependencies]
 dev = [
+    { name = "pandas" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "ruff" },
@@ -132,16 +140,18 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.28.1,<1.0" },
     { name = "nautilus-trader", specifier = ">=2.0.0rc10" },
     { name = "numpy", specifier = ">=2.5.5" },
-    { name = "pandas", specifier = ">=3.1.2" },
+    { name = "pandas", marker = "extra == 'pandas'", specifier = ">=3.1.2" },
+    { name = "pandas", marker = "extra == 'tearsheet'", specifier = ">=3.1.2" },
     { name = "plotly", specifier = ">=5.24.0" },
     { name = "polars", specifier = ">=2.2.0" },
     { name = "pyarrow", specifier = ">=20.0" },
     { name = "websockets", specifier = ">=15.0" },
 ]
-provides-extras = ["adapters"]
+provides-extras = ["adapters", "pandas", "tearsheet"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "pandas", specifier = ">=3.1.2" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-asyncio", specifier = ">=1.3.0,<2.0" },
     { name = "ruff", specifier = ">=0.17.6" },

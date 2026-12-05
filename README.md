@@ -22,6 +22,8 @@ Requires **Python `>= 3.15`** and **[`uv`](https://docs.astral.sh/uv/)**.
 uv sync --all-extras
 ```
 
+`pandas` is optional and lazily imported; install the `pandas` (or `tearsheet`) extra only if you pass `pandas.DataFrame` inputs or call `res.tearsheet()`.
+
 To add `naughty` to a Python `>= 3.15` project managed by `uv`:
 
 ```toml

@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any, Final, Literal
+from types import ModuleType, SimpleNamespace
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeIs
 
 import numpy as np
-import pandas as pd
 import polars as pl
 from nautilus_trader.analysis import TearsheetConfig, create_tearsheet_from_stats
 from nautilus_trader.backtest import BacktestEngine
@@ -60,6 +60,9 @@ from naughty.strategy import (
     resolve_instrument_map,
 )
 from naughty.streams import AUX_RESAMPLE_AGG, AdapterDataBundle
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 type BarTimestampAlignment = Literal["close", "open"]
 type NautilusInstrument = CryptoPerpetual | CurrencyPair | Equity
@@ -438,7 +441,37 @@ def _extract_timestamps_ns(df: pl.DataFrame) -> np.ndarray:
     raise CompilationError(f"Unsupported timestamp column dtype {dtype} for column {ts_col!r}.")
 
 
+def _get_loaded_pandas() -> ModuleType | None:
+    """Return already-imported ``pandas`` without triggering an import."""
+    mod = sys.modules.get("pandas")
+    return mod if isinstance(mod, ModuleType) else None
+
+
+def _require_pandas(feature: str) -> Any:
+    """Lazily import ``pandas`` when a pandas-only feature is invoked."""
+    try:
+        import pandas as pd
+    except ImportError as exc:
+        raise ImportError(
+            f"pandas is required for {feature}. "
+            "Install optional support with `pip install 'naughty[pandas]'` "
+            "(or `pip install 'naughty[tearsheet]'`)."
+        ) from exc
+    return pd
+
+
+def _is_pandas_dataframe(obj: object) -> TypeIs[pd.DataFrame]:
+    pd = _get_loaded_pandas()
+    return pd is not None and isinstance(obj, pd.DataFrame)
+
+
+def _is_pandas_series(obj: object) -> TypeIs[pd.Series]:
+    pd = _get_loaded_pandas()
+    return pd is not None and isinstance(obj, pd.Series)
+
+
 def _pandas_to_polars_no_pyarrow(pdf: pd.DataFrame) -> pl.DataFrame:
+    pd = _require_pandas("pandas DataFrame ingestion")
     lower_cols = {str(c).lower() for c in pdf.columns}
     if not any(c in lower_cols for c in _TIMESTAMP_CANDIDATES) and isinstance(
         pdf.index, pd.DatetimeIndex
@@ -470,7 +503,7 @@ def _pandas_to_polars_no_pyarrow(pdf: pd.DataFrame) -> pl.DataFrame:
 def _to_polars_frame(source: SingleDataSource) -> pl.DataFrame:
     if isinstance(source, pl.DataFrame):
         return source
-    if isinstance(source, pd.DataFrame):
+    if _is_pandas_dataframe(source):
         return _pandas_to_polars_no_pyarrow(source)
     if isinstance(source, str | Path):
         path = Path(source)
@@ -1182,7 +1215,7 @@ def _prepare_dataset(
                     timeframe=timeframe,
                     bar_timestamps=bar_timestamps,
                 )
-        elif isinstance(data, pl.DataFrame | pd.DataFrame):
+        elif isinstance(data, pl.DataFrame) or _is_pandas_dataframe(data):
             default_alias = _default_single_alias(
                 symbol=symbol,
                 instruments=instruments,
@@ -1461,6 +1494,7 @@ class BacktestResult:
         theme: str = "nautilus_dark",
     ) -> Path:
         """Render interactive Nautilus v2 Plotly HTML tearsheet via ``nautilus_trader.analysis``."""
+        pd = _require_pandas("BacktestResult.tearsheet()")
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         resolved_title = title or f"{self.strategy_name} ({self.timeframe})"
@@ -2117,7 +2151,8 @@ def execute_nautilus_backtest(
             if isinstance(raw_gen, Mapping):
                 n_stats_general = dict(raw_gen)
             raw_ser = analyzer.returns()
-            if isinstance(raw_ser, pd.Series) and len(raw_ser) > 0:
+            if _is_pandas_series(raw_ser) and len(raw_ser) > 0:
+                pd = _require_pandas("PortfolioAnalyzer.returns()")
                 n_ret_ts = (
                     pd.to_datetime(raw_ser.index, utc=True)
                     .as_unit("ns")

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import pickle
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, cast
@@ -641,3 +643,60 @@ def test_weekly_1w_resampling_aligns_to_iso_monday_utc() -> None:
     assert weekly.volume[0] == pytest.approx(float(np.sum(base_1d.volume[0:7])))
     assert weekly.open[1] == pytest.approx(float(base_1d.open[7]))
     assert weekly.close[1] == pytest.approx(float(base_1d.close[13]))
+
+
+def test_pandas_is_optional_and_lazy_imported(tmp_path: Path) -> None:
+    tearsheet_path = tmp_path / "blocked_tearsheet.html"
+    script = f"""
+import sys
+from datetime import UTC, datetime, timedelta
+from importlib.abc import MetaPathFinder
+
+class BlockPandas(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "pandas" or fullname.startswith("pandas."):
+            raise ModuleNotFoundError("No module named 'pandas'", name="pandas")
+        return None
+
+sys.meta_path.insert(0, BlockPandas())
+
+import polars as pl
+import naughty as nt
+from naughty.ta import close
+
+assert "pandas" not in sys.modules
+
+start = datetime(2025, 1, 1, 0, 0, tzinfo=UTC)
+prices = [100.0, 99.0, 102.0, 105.0, 103.0, 101.0, 106.0]
+df = pl.DataFrame({{
+    "timestamp": [start + timedelta(hours=i) for i in range(len(prices))],
+    "open": prices,
+    "high": [p + 1.0 for p in prices],
+    "low": [p - 1.0 for p in prices],
+    "close": prices,
+    "volume": [10.0] * len(prices),
+}})
+strat = (
+    nt.Strategy("no_pandas_test")
+    .long(enter=close > close.lag(1), exit=close < close.lag(1))
+    .size(pct_equity=0.5)
+)
+res = nt.run(strat, data=df, timeframe="1h", capital=10_000.0)
+assert res.summary()
+assert res.monthly().height >= 1
+assert "pandas" not in sys.modules
+
+try:
+    res.tearsheet({str(tearsheet_path)!r})
+except ImportError as exc:
+    assert "naughty[pandas]" in str(exc)
+else:
+    raise AssertionError("Expected ImportError when pandas is unavailable")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
