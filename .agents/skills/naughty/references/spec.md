@@ -72,7 +72,7 @@ Every adapter passed to `strat.use(*adapters)` implements:
 - `adapter_names: tuple[str, ...]` — attached adapter names.
 - `timeframes`, `warmup_by_tf`, `warnings`.
 
-If a strategy references an auxiliary stream (e.g. `oi` or `premium`) or requests `"tick"` resolution and NO attached adapter provides it (and no explicit `data=` frame supplies it), `strat.inspect(...)` raises `CompilationError` with an actionable message naming the missing streams and recommended adapters.
+When adapters are attached via `.use(...)`, if a strategy references an auxiliary stream (e.g. `oi` or `premium`) or requests `"tick"` resolution and NO attached adapter provides it, `strat.inspect(...)` raises `CompilationError` with an actionable message naming the missing capability and recommended adapters. When zero adapters are attached (e.g. raw DataFrame `data=` mode) and `required_streams` is non-empty, `strat.inspect(...)` emits a reminder in `plan.warnings`.
 
 ### Built-In Adapters
 1. **`Hyperliquid(hip3=True, environment="mainnet", fee_preset="retail_tt", *, dex="xyz", symbols=None, private_key=None, account_address=None, vault_address=None, poll_asset_ctx_secs=2.0)`**
@@ -114,7 +114,7 @@ If a strategy references an auxiliary stream (e.g. `oi` or `premium`) or request
 ### Complete TA Suite (`naughty.ta` & `Expr.*`)
 - **Moving Averages (Rust-backed where native in Nautilus):** `sma(x, n)`, `ema(x, n)`, `ewma(x, *, alpha=None, span=None, halflife=None, com=None)`, `rma(x, n)`, `wma(x, n)`, `dema(x, n)`, `hma(x, n)`, `kama(x, n)`, `vwma(price, n)`.
 - **Volatility & Channels:**
-  - `bbands(x, period=20, k=2.0, *, ddof=1, ma="sma"|"ema")`: unpackable `(middle, upper, lower)` with attributes `.middle`, `.upper`, `.lower`, `.width`, `.pct_b`.
+  - `bbands(x, period=20, k=2.0, *, ddof=1, ma="sma"|"ema")`: returns 4-tuple `BBandsOutput(upper, mid, lower, width)` with properties `.middle` (alias for `.mid`) and `.pct_b`; **prefer attribute access** (`bb = bbands(...); mean, upper, lower = bb.middle, bb.upper, bb.lower`) rather than 3-tuple unpacking.
   - `std(x, period, *, ddof=1)`
   - `atr(period=14, *, method="wilder"|"sma"|"ema")` (Rust `AverageTrueRange`)
   - `keltner(period=20, mult=2.0, atr_period=14)` (Rust `KeltnerChannel`)
@@ -127,7 +127,7 @@ If a strategy references an auxiliary stream (e.g. `oi` or `premium`) or request
 
 `BacktestResult` (returned by `nt.run(...)`):
 - `.summary() -> str`: formatted performance overview.
-- `.diagnose() -> dict[str, Any]`: structured metrics + OMS counters (`sharpe`, `sortino`, `calmar`, `profit_factor`, `win_rate`, `expectancy`, `max_drawdown`, `max_drawdown_pct`, `t_stat`, `fee_drag_pct`, `stop_hits`, `tp_hits`, `max_hold_exits`, `signal_exits`, etc.).
+- `.diagnose() -> dict[str, Any]`: structured metrics + OMS counters (`net_pnl`, `initial_capital`, `final_equity`, `sharpe`, `sortino`, `calmar`, `profit_factor`, `win_rate`, `expectancy`, `max_drawdown`, `max_drawdown_pct`, `t_stat`, `fee_drag_pct`, `stop_hits`, `tp_hits`, `scale_outs`, `session_flattens`, `max_hold_exits`, `signal_exits`, etc.).
 - `.stats() -> dict[str, Any]`: full Nautilus Rust `PortfolioAnalyzer` statistics dictionary.
 - `.monthly() -> pl.DataFrame`: monthly returns, net P&L, trade count, and win rate.
 - `.trades() -> pl.DataFrame`: closed trade ledger.

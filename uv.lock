@@ -109,16 +109,12 @@ name = "naughty"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "httpx" },
     { name = "nautilus-trader" },
     { name = "numpy" },
     { name = "pandas" },
     { name = "plotly" },
     { name = "polars" },
-]
-
-[package.optional-dependencies]
-adapters = [
-    { name = "httpx" },
     { name = "pyarrow" },
     { name = "websockets" },
 ]
@@ -133,14 +129,14 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "httpx", marker = "extra == 'adapters'", specifier = ">=0.28.1,<1.0" },
+    { name = "httpx", specifier = ">=0.28.1,<1.0" },
     { name = "nautilus-trader", specifier = ">=2.0.0rc10" },
     { name = "numpy", specifier = ">=2.5.5" },
     { name = "pandas", specifier = ">=3.1.2" },
     { name = "plotly", specifier = ">=5.24.0" },
     { name = "polars", specifier = ">=2.2.0" },
-    { name = "pyarrow", marker = "extra == 'adapters'", specifier = ">=20.0" },
-    { name = "websockets", marker = "extra == 'adapters'", specifier = ">=15.0" },
+    { name = "pyarrow", specifier = ">=20.0" },
+    { name = "websockets", specifier = ">=15.0" },
 ]
 provides-extras = ["adapters"]
 

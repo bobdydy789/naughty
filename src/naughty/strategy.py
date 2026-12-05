@@ -1751,13 +1751,18 @@ class Strategy:
             caps = [a.capabilities() for a in self.adapters]
             provided_streams: set[str] = set()
             supported_res: set[str] = set()
+            tradable_res: set[str] = set()
+            has_tradable_adapter = False
             for cap in caps:
                 provided_streams.update(cap.provides_streams)
                 supported_res.update(cap.resolutions)
-                if cap.tradeable and cap.symbols is not None:
-                    for s in sorted(cap.symbols):
-                        if s not in excluded_set and s not in adapter_tradable_syms:
-                            adapter_tradable_syms.append(s)
+                if cap.tradeable:
+                    has_tradable_adapter = True
+                    tradable_res.update(cap.resolutions)
+                    if cap.symbols is not None:
+                        for s in sorted(cap.symbols):
+                            if s not in excluded_set and s not in adapter_tradable_syms:
+                                adapter_tradable_syms.append(s)
 
             missing_streams = sorted(required_streams - provided_streams)
             if missing_streams:
@@ -1769,12 +1774,13 @@ class Strategy:
                     "Hyperliquid()) or pass pre-enriched DataFrames."
                 )
 
-            if min_resolution == "tick" and "tick" not in supported_res:
+            effective_tick_res = tradable_res if has_tradable_adapter else supported_res
+            if min_resolution == "tick" and "tick" not in effective_tick_res:
                 raise CompilationError(
                     f"Strategy {self.name!r} requires min_resolution='tick', but attached "
                     f"adapters {list(adapter_names)} only support resolutions "
-                    f"{sorted(supported_res)}. Attach a tick-capable adapter (e.g. OxArchive() "
-                    "or Hyperliquid())."
+                    f"{sorted(effective_tick_res)}. Attach a tick-capable adapter (e.g. "
+                    "OxArchive() or Hyperliquid())."
                 )
 
             for sym in ref_symbols:
@@ -1785,6 +1791,13 @@ class Strategy:
                 claimed_tradable = sym in adapter_tradable_syms
                 if claimed_ref and not claimed_tradable:
                     adapter_ref_syms.add(sym)
+        elif required_streams:
+            warnings.append(
+                f"Strategy {self.name!r} references auxiliary stream(s) "
+                f"{sorted(required_streams)} without attached .use(...) adapters; "
+                "ensure these columns are present in data= or attach an adapter "
+                "(e.g. OxArchive() or Hyperliquid())."
+            )
 
         inst_map: dict[str, InstrumentId] | None = None
         tradable_symbols: tuple[str, ...] | None = None

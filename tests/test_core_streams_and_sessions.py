@@ -633,3 +633,57 @@ def test_cross_venue_tradfi_to_hl_asof_alignment_sweep_and_tearsheet(tmp_path: P
     html_text = ts_path.read_text(encoding="utf-8")
     assert len(html_text) > 1000
     assert "plotly" in html_text.lower()
+
+    # Compact BacktestResult.__repr__ (private DataFrames/arrays hidden) & net_pnl in diagnose()
+    assert len(repr(res)) < 1500
+    assert res.diagnose()["net_pnl"] == pytest.approx(res.final_equity - res.initial_capital)
+
+
+def test_zero_adapter_aux_warning_and_spread_stop_slip_fees() -> None:
+    # Zero adapters + aux stream emits concise reminder warning in plan.warnings
+    strat_no_adapter = nt.Strategy("raw_aux").long(enter=nt.oi > 0.0).size(qty=1.0)
+    plan = strat_no_adapter.inspect(timeframe="3m")
+    assert any("oi" in w for w in plan.warnings)
+
+    # Spread + stop_slip_offset execution cost wiring
+    start = datetime(2026, 3, 2, 0, 0, tzinfo=UTC)
+    # Bar 2 enters long @ 100, bar 5 drops to 85 hitting SL @ 95
+    prices = [100.0, 100.0, 100.0, 100.0, 99.0, 85.0, 85.0]
+    df = _make_bar_df(
+        start, len(prices), step_minutes=3, prices=prices, aux_cols={"spread": [2.0] * len(prices)}
+    )
+
+    s = (
+        nt.Strategy("spread_slip_check")
+        .long(enter=nt.close == 100.0)
+        .size(qty=10.0)
+        .stop_loss(offset=5.0)
+    )
+    res_base = nt.run(
+        s,
+        data=df,
+        timeframe="3m",
+        symbol="XYZ100",
+        venue="HYPERLIQUID_HIP3",
+        fees=Fees(maker=0.0, taker=0.0, include_spread=False, stop_slip_offset=0.0),
+    )
+    res_spread = nt.run(
+        s,
+        data=df,
+        timeframe="3m",
+        symbol="XYZ100",
+        venue="HYPERLIQUID_HIP3",
+        fees=Fees(maker=0.0, taker=0.0, include_spread=True, stop_slip_offset=0.0),
+    )
+    res_both = nt.run(
+        s,
+        data=df,
+        timeframe="3m",
+        symbol="XYZ100",
+        venue="HYPERLIQUID_HIP3",
+        fees=Fees(maker=0.0, taker=0.0, include_spread=True, stop_slip_offset=1.5),
+    )
+    # 2 taker legs (entry + SL exit) * 0.5 * spread(2.0) * qty(10.0) = 20.0 extra cost
+    assert (res_base.final_equity - res_spread.final_equity) == pytest.approx(20.0, abs=1e-6)
+    # Plus 1 stop-loss fill * stop_slip_offset(1.5) * qty(10.0) = 15.0 extra cost
+    assert (res_spread.final_equity - res_both.final_equity) == pytest.approx(15.0, abs=1e-6)

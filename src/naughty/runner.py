@@ -18,7 +18,7 @@ import polars as pl
 from nautilus_trader.analysis import TearsheetConfig, create_tearsheet_from_stats
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.config import BacktestEngineConfig, LoggerConfig
-from nautilus_trader.execution import DefaultFillModel, FillModel, MakerTakerFeeModel
+from nautilus_trader.execution import DefaultFillModel, FeeModel, FillModel, MakerTakerFeeModel
 from nautilus_trader.model import (
     AccountType,
     AggregationSource,
@@ -31,8 +31,10 @@ from nautilus_trader.model import (
     CurrencyPair,
     Equity,
     InstrumentId,
+    LiquiditySide,
     Money,
     OmsType,
+    OrderType,
     Price,
     PriceType,
     Quantity,
@@ -1345,17 +1347,19 @@ class BacktestResult:
     final_equity: float
     metrics: dict[str, float | int]
     compiler_diagnostics: dict[str, int]
-    _equity_df: pl.DataFrame
-    _trades_df: pl.DataFrame
-    _watched_df: pl.DataFrame
-    _nautilus_stats_pnls: dict[str, Any] = field(default_factory=dict)
-    _nautilus_stats_returns: dict[str, Any] = field(default_factory=dict)
-    _nautilus_stats_general: dict[str, Any] = field(default_factory=dict)
+    _equity_df: pl.DataFrame = field(repr=False)
+    _trades_df: pl.DataFrame = field(repr=False)
+    _watched_df: pl.DataFrame = field(repr=False)
+    _nautilus_stats_pnls: dict[str, Any] = field(default_factory=dict, repr=False)
+    _nautilus_stats_returns: dict[str, Any] = field(default_factory=dict, repr=False)
+    _nautilus_stats_general: dict[str, Any] = field(default_factory=dict, repr=False)
     _nautilus_returns_ts: np.ndarray = field(
-        default_factory=lambda: np.empty(0, dtype=np.int64)
+        default_factory=lambda: np.empty(0, dtype=np.int64),
+        repr=False,
     )
     _nautilus_returns_vals: np.ndarray = field(
-        default_factory=lambda: np.empty(0, dtype=np.float64)
+        default_factory=lambda: np.empty(0, dtype=np.float64),
+        repr=False,
     )
 
     def equity_curve(self) -> pl.DataFrame:
@@ -1515,6 +1519,7 @@ class BacktestResult:
             "timeframe": self.timeframe,
             "initial_capital": self.initial_capital,
             "final_equity": self.final_equity,
+            "net_pnl": self.final_equity - self.initial_capital,
             **self.metrics,
             **self.compiler_diagnostics,
             "diagnostics": dict(self.compiler_diagnostics),
@@ -1850,6 +1855,82 @@ def _compute_metrics_and_frames(
     )
 
 
+class _SpreadSlipFeeModel(FeeModel):
+    """Maker/taker fee model adding causal half-spread taker cost and stop-loss slippage."""
+
+    def __init__(
+        self,
+        *,
+        maker: float,
+        taker: float,
+        include_spread: bool,
+        stop_slip_offset: float,
+        spread_series_by_inst: Mapping[str, tuple[np.ndarray, np.ndarray]],
+        quote_tick_insts: frozenset[str],
+    ) -> None:
+        super().__init__()
+        self._maker = float(maker)
+        self._taker = float(taker)
+        self._include_spread = bool(include_spread)
+        self._stop_slip_offset = float(stop_slip_offset)
+        self._spread_series = dict(spread_series_by_inst)
+        self._quote_tick_insts = quote_tick_insts
+
+    def _lookup_spread(self, iid_str: str, ts_ns: int) -> float:
+        entry = self._spread_series.get(iid_str)
+        if entry is None:
+            return 0.0
+        ts_arr, sp_arr = entry
+        if ts_arr.size == 0:
+            return 0.0
+        idx = int(np.searchsorted(ts_arr, ts_ns, side="right")) - 1
+        if idx < 0:
+            return 0.0
+        val = float(sp_arr[idx])
+        return val if (math.isfinite(val) and val > 0.0) else 0.0
+
+    def get_commission(
+        self,
+        _order: Any,
+        _fill_quantity: Any,
+        _fill_px: Any,
+        _instrument: Any,
+    ) -> Money:
+        qty_f = (
+            float(_fill_quantity.as_double())
+            if hasattr(_fill_quantity, "as_double")
+            else float(_fill_quantity)
+        )
+        px_f = float(_fill_px.as_double()) if hasattr(_fill_px, "as_double") else float(_fill_px)
+        mult = (
+            float(_instrument.multiplier.as_double())
+            if getattr(_instrument, "multiplier", None) is not None
+            else 1.0
+        )
+        is_maker = getattr(_order, "liquidity_side", None) == LiquiditySide.MAKER
+        rate = self._maker if is_maker else self._taker
+        comm = qty_f * px_f * mult * rate
+
+        iid_str = str(_instrument.id)
+        if self._include_spread and not is_maker and iid_str not in self._quote_tick_insts:
+            ts_ns = int(getattr(_order, "ts_last", 0))
+            sp = self._lookup_spread(iid_str, ts_ns)
+            if sp > 0.0:
+                comm += 0.5 * sp * qty_f * mult
+
+        if self._stop_slip_offset > 0.0 and getattr(_order, "order_type", None) in (
+            OrderType.STOP_MARKET,
+            OrderType.TRAILING_STOP_MARKET,
+        ):
+            comm += self._stop_slip_offset * qty_f * mult
+
+        raw_ccy = getattr(_instrument, "quote_currency", None) or getattr(
+            _instrument, "currency", None
+        )
+        q_ccy: Currency = raw_ccy if isinstance(raw_ccy, Currency) else Currency.from_str("USD")
+        return Money(comm, q_ccy)
+
+
 def execute_nautilus_backtest(
     nautilus_strategy: NautilusStrategy,
     *,
@@ -1889,10 +1970,30 @@ def execute_nautilus_backtest(
     ref_only_venues = [v for v in all_venues if v not in traded_venues]
 
     base_ccy = Currency.from_str(venue_spec.base_currency)
-    fee_model = MakerTakerFeeModel(
-        Decimal(str(venue_spec.fees.maker)),
-        Decimal(str(venue_spec.fees.taker)),
-    )
+    spread_series_by_inst: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    quote_tick_insts: set[str] = set()
+    if venue_spec.fees.include_spread:
+        for alias, iid_str in dataset.instrument_id_strs.items():
+            base_s = dataset.bars_by_symbol_tf.get(alias, {}).get(dataset.timeframe)
+            if base_s is not None and "spread" in base_s.aux:
+                spread_series_by_inst[iid_str] = (base_s.ts_event, base_s.aux["spread"])
+            if dataset.ticks_by_symbol.get(alias):
+                quote_tick_insts.add(iid_str)
+
+    if venue_spec.fees.include_spread or venue_spec.fees.stop_slip_offset > 0.0:
+        fee_model: FeeModel = _SpreadSlipFeeModel(
+            maker=venue_spec.fees.maker,
+            taker=venue_spec.fees.taker,
+            include_spread=venue_spec.fees.include_spread,
+            stop_slip_offset=venue_spec.fees.stop_slip_offset,
+            spread_series_by_inst=spread_series_by_inst,
+            quote_tick_insts=frozenset(quote_tick_insts),
+        )
+    else:
+        fee_model = MakerTakerFeeModel(
+            Decimal(str(venue_spec.fees.maker)),
+            Decimal(str(venue_spec.fees.taker)),
+        )
     resolved_fill_model = fill_model if fill_model is not None else DefaultFillModel(1.0, 0.0)
 
     engine = BacktestEngine(BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True)))

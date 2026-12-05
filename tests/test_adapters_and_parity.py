@@ -33,7 +33,7 @@ from naughty.adapters.hyperliquid import (
 )
 from naughty.expr import CompilationError
 from naughty.live import load_live_state
-from naughty.streams import ask_sz, bid_sz, buy_vol, l1_depth_usd, oi, premium, sell_vol
+from naughty.streams import ask_sz, bid_sz, buy_vol, oi, premium, sell_vol
 from naughty.ta import atr, bbands, close, ema, high, low, sma
 
 LEGACY_DATA_DIR = Path("/home/this_pc/nq-absorption-fade/data")
@@ -243,14 +243,28 @@ def test_live_requires_explicit_confirm_live() -> None:
 
 
 def test_inspect_raises_clear_error_when_aux_stream_uncovered() -> None:
+    tradfi = ParquetTradFi(TRADFI_2026_DIR) if HAS_LEGACY_DATA else YahooTradFi(["^VIX"])
+    assert tradfi.capabilities().resolutions == frozenset({"bar"})
+
     strat_missing = (
         nt.Strategy("missing_oi_adapter")
-        .use(ParquetTradFi(TRADFI_2026_DIR) if HAS_LEGACY_DATA else YahooTradFi(["^VIX"]))
+        .use(tradfi)
         .long(enter=oi > oi.lag(1), exit=oi < oi.lag(1))
         .size(qty=1.0)
     )
     with pytest.raises(CompilationError, match="oi"):
         strat_missing.inspect(timeframe="3m")
+
+    # Requesting tick resolution when only a bar-only TradFi adapter is attached must raise
+    strat_tick_missing = (
+        nt.Strategy("missing_tick_adapter")
+        .use(tradfi)
+        .resolution("tick")
+        .long(enter=close > sma(5), exit=close < sma(5))
+        .size(qty=1.0)
+    )
+    with pytest.raises(CompilationError, match="tick"):
+        strat_tick_missing.inspect(timeframe="3m")
 
 
 @pytest.mark.skipif(not HAS_LEGACY_DATA, reason="Local nq-absorption-fade/data cache not present")
@@ -345,8 +359,11 @@ def _build_hl_xyz100_fade(*, exit_mode: str = "v1a") -> nt.Strategy:
     mean, upper, lower = bb.middle, bb.upper, bb.lower
     sd = (upper - mean) / 3.0
 
-    poke_up = nt.all_of(high.lag(1) > upper.lag(1), high.lag(2) <= upper.lag(2), high <= upper)
-    poke_dn = nt.all_of(low.lag(1) < lower.lag(1), low.lag(2) >= lower.lag(2), low >= lower)
+    # Outside-bar precedence matching hl-xyz100-sniper: upper poke takes precedence over lower
+    st_up = high > upper
+    st_dn = nt.all_of(low < lower, nt.not_(st_up))
+    poke_up = nt.all_of(st_up.lag(1), nt.not_(st_up.lag(2)), nt.not_(st_up))
+    poke_dn = nt.all_of(st_dn.lag(1), nt.not_(st_dn.lag(2)), nt.not_(st_dn))
 
     span_prev = (high.lag(1) - low.lag(1)).clip(lower=1e-9)
     vol_prev = (buy_vol.lag(1) + sell_vol.lag(1)).clip(lower=1e-9)
@@ -359,9 +376,6 @@ def _build_hl_xyz100_fade(*, exit_mode: str = "v1a") -> nt.Strategy:
     book_short = (ask_sz - bid_sz) / tot_book >= -0.35
     book_long = (bid_sz - ask_sz) / tot_book >= -0.35
 
-    doi_6m_ok = (oi - oi.lag(2)) / oi.lag(2).clip(lower=1e-9) >= 0.0
-    l1_ok = l1_depth_usd.median(20) >= 100_000.0
-    vix_ok = (close["^VIX"] / close["^VXN"]) <= 0.78
     sess_ok = nt.in_session(
         tz="America/New_York",
         start="17:00",
@@ -371,20 +385,18 @@ def _build_hl_xyz100_fade(*, exit_mode: str = "v1a") -> nt.Strategy:
         skip_half_hour=True,
     )
 
-    enter_short = nt.all_of(
-        poke_up,
-        wick_short,
-        push_short,
-        book_short,
-        doi_6m_ok,
-        premium > 0.0,
-        l1_ok,
-        vix_ok,
-        sess_ok,
-    )
-    enter_long = nt.all_of(
-        poke_dn, wick_long, push_long, book_long, doi_6m_ok, premium < 0.0, l1_ok, vix_ok, sess_ok
-    )
+    # Exact 1m + .tf("3m") parity: 3m BBands gated to 3m bar close + exact 61m L1 & 6m dOI
+    core_short_3m = nt.all_of(poke_up, wick_short, push_short, book_short, sess_ok).tf("3m")
+    core_long_3m = nt.all_of(poke_dn, wick_long, push_long, book_long, sess_ok).tf("3m")
+    short_3m_close = nt.all_of(core_short_3m, nt.not_(core_short_3m.lag(1)))
+    long_3m_close = nt.all_of(core_long_3m, nt.not_(core_long_3m.lag(1)))
+
+    doi_6m_ok = (oi - oi.lag(6)) / oi.lag(6).clip(lower=1e-9) >= 0.0
+    l1_60m_ok = ((bid_sz + ask_sz).median(61) * close) >= 100_000.0
+    vix_ok = (close["^VIX"] / close["^VXN"]) <= 0.78
+
+    enter_short = nt.all_of(short_3m_close, doi_6m_ok, premium > 0.0, l1_60m_ok, vix_ok)
+    enter_long = nt.all_of(long_3m_close, doi_6m_ok, premium < 0.0, l1_60m_ok, vix_ok)
 
     adapters = (
         Hyperliquid(hip3=True, fee_preset="retail_tt"),
@@ -396,15 +408,17 @@ def _build_hl_xyz100_fade(*, exit_mode: str = "v1a") -> nt.Strategy:
         return (
             nt.Strategy("hl_xyz100_fade_v1a")
             .use(*adapters)
-            .short(enter=enter_short, exit=close <= mean - 0.25 * sd)
-            .long(enter=enter_long, exit=close >= mean + 0.25 * sd)
+            .short(enter=enter_short, exit=(close <= mean - 0.25 * sd).tf("3m"))
+            .long(enter=enter_long, exit=(close >= mean + 0.25 * sd).tf("3m"))
             .size(qty=20.0)
             .stop_loss(offset=60.0)
-            .max_hold("30b")
+            .max_hold("90b")
             .session_flatten("09:30", tz="America/New_York")
         )
 
     is_long_side = nt.hold(enter=enter_long, exit=enter_short)
+    mean_3m = mean.tf("3m")
+    sd_3m = sd.tf("3m")
     return (
         nt.Strategy("hl_xyz100_fade_v1b")
         .use(*adapters)
@@ -414,13 +428,15 @@ def _build_hl_xyz100_fade(*, exit_mode: str = "v1a") -> nt.Strategy:
         .stop_loss(offset=60.0)
         .scale_out(
             fraction=0.5,
-            target=nt.when(is_long_side, mean + 0.25 * sd).otherwise(mean - 0.25 * sd),
-            be_trigger=mean,
+            target=nt.when(is_long_side, mean_3m + 0.25 * sd_3m).otherwise(mean_3m - 0.25 * sd_3m),
+            be_trigger=mean_3m,
             be_offset=2.0,
-            runner_target=nt.when(is_long_side, mean + 1.0 * sd).otherwise(mean - 1.0 * sd),
-            runner_max_hold="50b",
+            runner_target=nt.when(is_long_side, mean_3m + 1.0 * sd_3m).otherwise(
+                mean_3m - 1.0 * sd_3m
+            ),
+            runner_max_hold="150b",
         )
-        .max_hold("30b")
+        .max_hold("90b")
         .session_flatten("09:30", tz="America/New_York")
     )
 
@@ -428,22 +444,15 @@ def _build_hl_xyz100_fade(*, exit_mode: str = "v1a") -> nt.Strategy:
 @pytest.mark.skipif(not HAS_LEGACY_DATA, reason="Local nq-absorption-fade/data cache not present")
 def test_188_night_hl_xyz100_fade_v1a_and_v1b(tmp_path: Path) -> None:
     strat_a = _build_hl_xyz100_fade(exit_mode="v1a")
-    plan_a = strat_a.inspect(timeframe="3m")
-    assert {
-        "oi",
-        "premium",
-        "buy_vol",
-        "sell_vol",
-        "bid_sz",
-        "ask_sz",
-        "l1_depth_usd",
-    } <= plan_a.required_streams
+    plan_a = strat_a.inspect(timeframe="1m")
+    assert {"oi", "premium", "buy_vol", "sell_vol", "bid_sz", "ask_sz"} <= plan_a.required_streams
     assert set(plan_a.reference_symbols) == {"^VIX", "^VXN"}
 
-    res_a = nt.run(strat_a, timeframe="3m", symbol="xyz:XYZ100")
+    res_a = nt.run(strat_a, timeframe="1m", symbol="xyz:XYZ100")
     diag_a = res_a.diagnose()
     assert diag_a["trade_count"] == 20
-    assert diag_a["final_equity"] - diag_a["initial_capital"] > 10_000.0
+    assert diag_a["win_rate"] == pytest.approx(0.95, abs=1e-6)
+    assert diag_a["net_pnl"] == pytest.approx(13_927.80, abs=200.0)
     stats_a = res_a.stats()
     assert isinstance(stats_a, dict)
     monthly_a = res_a.monthly()
@@ -455,10 +464,11 @@ def test_188_night_hl_xyz100_fade_v1a_and_v1b(tmp_path: Path) -> None:
     assert ts_path.stat().st_size > 1_000
 
     strat_b = _build_hl_xyz100_fade(exit_mode="v1b")
-    res_b = nt.run(strat_b, timeframe="3m", symbol="xyz:XYZ100")
+    res_b = nt.run(strat_b, timeframe="1m", symbol="xyz:XYZ100")
     diag_b = res_b.diagnose()
     assert diag_b["trade_count"] == 20
-    assert diag_b["final_equity"] - diag_b["initial_capital"] > 10_000.0
+    assert diag_b["win_rate"] == pytest.approx(0.85, abs=1e-6)
+    assert diag_b["net_pnl"] > 12_500.0
 
 
 # ---------------------------------------------------------------------------
