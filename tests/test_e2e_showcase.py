@@ -1,15 +1,19 @@
-"""End-to-end showcase tests exercising the full naughty DSL, compiler, and runner."""
+"""End-to-end integration tests exercising the full naughty DSL, adapters, compiler, and runner."""
 
 from __future__ import annotations
 
 import math
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Annotated
 
 import numpy as np
 import polars as pl
+import pytest
 
 import naughty as nt
+from naughty.adapters import Hyperliquid, OxArchive, ParquetTradFi
+from naughty.streams import oi
 from naughty.ta import atr, close, ema, rsi, sma, volume
 
 
@@ -42,36 +46,6 @@ def _make_wave_ohlcv(
             "volume": vols,
         }
     )
-
-
-def test_e2e_original_sma_crossover_momentum_with_brackets() -> None:
-    bars = _make_wave_ohlcv(220, base_price=120.0, trend_per_bar=0.05, amp=18.0, period=55.0)
-    fast = sma(20)
-    slow = sma(50)
-    strat = (
-        nt.Strategy("sma_crossover_momentum")
-        .long(enter=fast.crosses_above(slow), exit=fast.crosses_below(slow))
-        .size(pct_equity=0.25)
-        .stop_loss(pct=0.03)
-        .take_profit(pct=0.08)
-    )
-
-    res = nt.run(
-        strat,
-        data=bars,
-        timeframe="1h",
-        capital=100_000.0,
-        venue="BINANCE_PERP",
-        fees=nt.Fees(maker=nt.bps(2), taker=nt.bps(4)),
-    )
-    diag = res.diagnose()
-    assert diag["strategy_name"] == "sma_crossover_momentum"
-    assert diag["trade_count"] >= 2
-    assert math.isfinite(float(diag["sharpe"]))
-    assert float(diag["final_equity"]) > 0.0
-    assert "sma_crossover_momentum" in res.summary()
-    assert res.trades().height == diag["trade_count"]
-    assert res.equity_curve().height == 220
 
 
 @nt.strategy
@@ -108,9 +82,16 @@ def test_e2e_mode_a_momentum_pullback_watch_sweep_and_live_compile() -> None:
         missing_bar="ffill",
         capital=100_000.0,
         venue="BINANCE_PERP",
+        fees=nt.Fees(maker=nt.bps(2), taker=nt.bps(4)),
     )
     diag = single.diagnose()
+    assert diag["strategy_name"] == "momentum_pullback"
     assert diag["trade_count"] >= 1
+    assert math.isfinite(float(diag["sharpe"]))
+    assert float(diag["final_equity"]) > 0.0
+    assert "momentum_pullback" in single.summary()
+    assert single.trades().height == diag["trade_count"]
+    assert single.equity_curve().height == 260
     watched = single.watched()
     assert watched.height == 260
     assert {"ts_event", "symbol", "fast", "slow"}.issubset(set(watched.columns))
@@ -125,8 +106,7 @@ def test_e2e_mode_a_momentum_pullback_watch_sweep_and_live_compile() -> None:
         max_workers=2,
     )
     assert len(grid) == 3
-    df_grid = grid.to_polars()
-    assert df_grid.height == 3
+    assert grid.to_polars().height == 3
     best = grid.best(metric="sharpe")
     assert best.params["fast_n"] < best.params["slow_n"]
 
@@ -188,7 +168,6 @@ def test_e2e_mode_b_eth_btc_dynamic_beta_stat_arb() -> None:
     idx = np.arange(n_bars, dtype=np.float64)
 
     btc_close = 1000.0 * np.exp(0.0005 * idx + 0.02 * np.sin(2.0 * np.pi * idx / 30.0))
-    # Mean-reverting log-spread oscillating +/- 4% around 0.65 * ln(BTC)
     spread_osc = 0.045 * np.sin(2.0 * np.pi * idx / 24.0)
     eth_close = np.exp(0.65 * np.log(btc_close) + spread_osc)
 
@@ -239,3 +218,144 @@ def test_e2e_mode_b_eth_btc_dynamic_beta_stat_arb() -> None:
     traded_ids = set(res.trades().get_column("instrument_id").to_list())
     assert traded_ids == {"ETHUSDT-PERP.BINANCE", "BTCUSDT-PERP.BINANCE"}
     assert res.watched().height > 0
+
+
+def test_e2e_cross_venue_adapters_bar_vs_tick_sweep_and_tearsheet(tmp_path: Path) -> None:
+    """Self-contained E2E across real OxArchive, ParquetTradFi, and Hyperliquid adapters."""
+    bars_dir = tmp_path / "bars_1m"
+    deriv_dir = tmp_path / "deriv"
+    tradfi_dir = tmp_path / "tradfi"
+    bars_dir.mkdir()
+    deriv_dir.mkdir()
+    tradfi_dir.mkdir()
+
+    # 90 minutes (30 x 3m bars) on 2026-06-02 starting 00:00 UTC (after 2026-06-01 16:00 EDT close)
+    n_min = 90
+    t0 = datetime(2026, 6, 2, 0, 0, tzinfo=UTC)
+    ts_ms = [int((t0 + timedelta(minutes=i + 1)).timestamp() * 1000) for i in range(n_min)]
+    idx = np.arange(n_min, dtype=np.float64)
+    closes = 20_000.0 + 40.0 * np.sin(2.0 * np.pi * idx / 30.0) + 0.5 * idx
+    opens = np.concatenate(([closes[0]], closes[:-1]))
+    highs = np.maximum(opens, closes) + 5.0
+    lows = np.minimum(opens, closes) - 5.0
+
+    pl.DataFrame(
+        {
+            "ts_close_ms": ts_ms,
+            "open": opens,
+            "high": highs,
+            "low": lows,
+            "close": closes,
+            "volume": np.full(n_min, 25.0),
+            "spread": np.full(n_min, 1.0),
+            "bid_sz": np.full(n_min, 10.0),
+            "ask_sz": np.full(n_min, 10.0),
+            "buy_vol": np.full(n_min, 15.0),
+            "sell_vol": np.full(n_min, 10.0),
+        }
+    ).write_parquet(bars_dir / "XYZ100_20260602.parquet")
+
+    pl.DataFrame(
+        {
+            "close_ms": ts_ms,
+            "in_session": [True] * n_min,
+            "oi": [5_000.0 + 2.0 * i for i in range(n_min)],
+            "premium": [0.0005] * n_min,
+        }
+    ).write_parquet(deriv_dir / "deriv_20260602.parquet")
+
+    # Daily ^VIX/^VXN: 2026-06-01 ratio = 0.75; 2026-06-02 close is 16:00 EDT (AFTER session)
+    pl.DataFrame({"date": ["2026-06-01", "2026-06-02"], "close": [18.0, 30.0]}).write_parquet(
+        tradfi_dir / "vix_1d.parquet"
+    )
+    pl.DataFrame({"date": ["2026-06-01", "2026-06-02"], "close": [24.0, 30.0]}).write_parquet(
+        tradfi_dir / "vxn_1d.parquet"
+    )
+
+    adapters = (
+        Hyperliquid(hip3=True, fee_preset="retail_tt"),
+        OxArchive(bars_dir=bars_dir, deriv_dir=deriv_dir),
+        ParquetTradFi(tradfi_dir),
+    )
+
+    @nt.strategy
+    def cme_lead_hl(
+        fast_n: Annotated[int, nt.Choice(3, 5)] = 3,
+        vix_cap: Annotated[float, nt.Choice(0.70, 0.80)] = 0.80,
+    ) -> nt.Strategy:
+        ratio = close["^VIX"] / close["^VXN"]
+        return (
+            nt.Strategy("cme_lead_hl")
+            .use(*adapters)
+            .long(
+                enter=nt.all_of(close > sma(fast_n), ratio <= vix_cap, oi > oi.lag(1)),
+                exit=close < sma(fast_n),
+            )
+            .size(qty=2.0)
+            .stop_loss(offset=80.0)
+            .watch(vix_ratio=ratio)
+        )
+
+    bar_strat = cme_lead_hl()
+    plan_bar = bar_strat.inspect(timeframe="3m")
+    assert plan_bar.min_resolution == "bar"
+    assert "xyz:XYZ100" not in plan_bar.reference_symbols
+    assert set(plan_bar.reference_symbols) == {"^VIX", "^VXN"}
+
+    res_bar = nt.run(
+        bar_strat, timeframe="3m", symbol="xyz:XYZ100", start="2026-06-02", end="2026-06-02"
+    )
+    watched = res_bar.watched()
+    # Causal backward alignment sees 2026-06-01 close (0.75), NEVER 2026-06-02 close (1.0)!
+    assert float(watched["vix_ratio"][0]) == pytest.approx(0.75)
+    assert float(watched["vix_ratio"][-1]) == pytest.approx(0.75)
+
+    trades_df = res_bar.trades()
+    assert trades_df.height >= 1
+    assert set(trades_df["instrument_id"].to_list()) == {"xyz:XYZ100-USD-PERP.HYPERLIQUID"}
+    assert {"metrics", "pnls", "returns", "general"} <= set(res_bar.stats())
+    diag_bar = res_bar.diagnose()
+    assert "expectancy" in diag_bar and "t_stat" in diag_bar
+    assert diag_bar["net_pnl"] == pytest.approx(res_bar.final_equity - res_bar.initial_capital)
+    monthly_df = res_bar.monthly()
+    assert monthly_df.columns == ["month", "return_pct", "net_pnl", "trade_count", "win_rate"]
+    assert monthly_df.height >= 1
+    ts_path = res_bar.tearsheet(tmp_path / "adapter_e2e_tearsheet.html", theme="nautilus_dark")
+    html_text = ts_path.read_text(encoding="utf-8")
+    assert len(html_text) > 1_000 and "plotly" in html_text.lower()
+    assert len(repr(res_bar)) < 1_500
+
+    # Tick-resolution switching via post_only limit order synthesizes causal ticks via OxArchive
+    tick_strat = (
+        nt.Strategy("cme_lead_hl_tick")
+        .use(*adapters)
+        .long(
+            enter=close > sma(3),
+            exit=close < sma(3),
+            order=nt.Order.limit(
+                at=close - 0.1 * atr(5, method="sma"), post_only=True, expire="3b"
+            ),
+        )
+        .size(qty=2.0)
+        .stop_loss(offset=80.0)
+    )
+    assert tick_strat.inspect(timeframe="3m").min_resolution == "tick"
+    res_tick = nt.run(
+        tick_strat, timeframe="3m", symbol="xyz:XYZ100", start="2026-06-02", end="2026-06-02"
+    )
+    assert res_tick.diagnose()["strategy_name"] == "cme_lead_hl_tick"
+
+    # Parameter sweep auto-loads via real adapters: vix_cap=0.70 blocks trades, 0.80 trades
+    grid = nt.sweep(
+        cme_lead_hl,
+        timeframe="3m",
+        symbol="xyz:XYZ100",
+        start="2026-06-02",
+        end="2026-06-02",
+        max_workers=1,
+    )
+    df_grid = grid.to_polars()
+    assert len(df_grid) == 4
+    by_cap = {float(r["vix_cap"]): int(r["trade_count"]) for r in df_grid.iter_rows(named=True)}
+    assert by_cap[0.70] == 0
+    assert by_cap[0.80] >= 1

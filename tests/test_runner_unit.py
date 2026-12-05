@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import pickle
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Annotated, Any, cast
 
 import numpy as np
@@ -21,23 +23,26 @@ from nautilus_trader.model import (
     CurrencyPair,
     Equity,
     InstrumentId,
-    OmsType,
+    LiquiditySide,
     OrderSide,
+    OrderType,
     Venue,
 )
 from nautilus_trader.persistence import ParquetDataCatalog
 from nautilus_trader.trading import Strategy as NautilusStrategy
 
-import naughty.compiler
-from naughty.expr import CompilationError, InvalidExprError, close, open_
+from naughty.expr import CompilationError, InvalidExprError, close
 from naughty.runner import (
     PRESET_VENUES,
     AssetClass,
     BacktestResult,
+    BarArraySeries,
     Fees,
     SweepResult,
     VenueSpec,
+    _align_reference_series_asof,
     _prepare_dataset,
+    _SpreadSlipFeeModel,
     build_synthetic_instrument,
     execute_nautilus_backtest,
     infer_price_precision,
@@ -50,6 +55,7 @@ from naughty.runner import (
     sweep,
 )
 from naughty.strategy import Range, Strategy, strategy
+from naughty.ta import sma
 
 _HOUR_NS = 3_600 * 1_000_000_000
 
@@ -87,6 +93,10 @@ def test_fees_ratio_scale_validation() -> None:
     assert f.maker == 0.0002
     assert f.taker == 0.0004
     assert Fees() == Fees(0.0, 0.0)
+    # Maker permits rebates down to -5bps (-0.0005), rejects below -0.0005
+    assert Fees(maker=-0.0005, taker=0.0001).maker == -0.0005
+    with pytest.raises(InvalidExprError, match="maker"):
+        Fees(maker=-0.0006)
 
     for bad in (-0.001, 1.0, 3.0, float("nan"), float("inf"), True):
         with pytest.raises(InvalidExprError):
@@ -94,16 +104,21 @@ def test_fees_ratio_scale_validation() -> None:
         with pytest.raises(InvalidExprError):
             Fees(taker=cast("Any", bad))
 
+    with pytest.raises(InvalidExprError, match="include_spread"):
+        Fees(include_spread=cast("Any", 1))
+    for bad_slip in (-0.1, float("nan"), float("inf"), True):
+        with pytest.raises(InvalidExprError, match="stop_slip_offset"):
+            Fees(stop_slip_offset=cast("Any", bad_slip))
 
-def test_resolve_venue_presets_and_fee_override() -> None:
+
+def test_resolve_venue_presets_validation_and_pickle_roundtrip() -> None:
     perp = resolve_venue_spec("binance_perp")
     assert perp.name == "BINANCE"
     assert perp.asset_class is AssetClass.CRYPTO_PERP
     assert perp.account_type is AccountType.MARGIN
-    assert perp.oms_type is OmsType.NETTING
-    assert perp.base_currency == "USDT"
     assert perp.symbol_suffix == "-PERP"
     assert perp.fees == Fees(0.0002, 0.0004)
+    assert pickle.loads(pickle.dumps(perp)) == perp
 
     spot = resolve_venue_spec("BINANCE_SPOT", fees=Fees(0.0, 0.0005))
     assert spot.asset_class is AssetClass.CRYPTO_SPOT
@@ -114,18 +129,39 @@ def test_resolve_venue_presets_and_fee_override() -> None:
     assert nasdaq.asset_class is AssetClass.EQUITY
     assert nasdaq.base_currency == "USD"
 
+    hl_perp = resolve_venue_spec("HYPERLIQUID_PERP")
+    hl_hip3 = resolve_venue_spec("HYPERLIQUID_HIP3")
+    assert hl_perp.base_currency == "USDC"
+    assert hl_hip3.fees.maker < 0.0
+    assert hl_hip3.symbol_suffix == "-USD-PERP"
+
     custom = VenueSpec(name="CUSTOM", asset_class=AssetClass.CRYPTO_PERP, fees=Fees(0.0001, 0.0003))
     assert resolve_venue_spec(custom) == custom
 
     with pytest.raises(CompilationError, match="Unknown venue preset"):
         resolve_venue_spec("UNKNOWN_EXCHANGE")
+    with pytest.raises(CompilationError, match="str or VenueSpec"):
+        resolve_venue_spec(cast("Any", 123))
+    with pytest.raises(InvalidExprError, match="Fees instance"):
+        resolve_venue_spec("BINANCE_PERP", fees=cast("Any", 0.001))
+
+    with pytest.raises(InvalidExprError, match="name"):
+        VenueSpec(name="  ", asset_class=AssetClass.CRYPTO_PERP)
+    with pytest.raises(InvalidExprError, match="base_currency"):
+        VenueSpec(name="X", asset_class=AssetClass.CRYPTO_PERP, base_currency="")
+    with pytest.raises(InvalidExprError, match="margin"):
+        VenueSpec(name="X", asset_class=AssetClass.CRYPTO_PERP, margin_init=0.0)
+    with pytest.raises(InvalidExprError, match="margin"):
+        VenueSpec(name="X", asset_class=AssetClass.CRYPTO_PERP, margin_maint=1.5)
 
 
 def test_infer_price_precision_and_synthetic_instruments() -> None:
     assert infer_price_precision(np.array([50_000.0, 50_100.25])) == 2
+    assert infer_price_precision(np.array([150.1234, 150.5])) == 4  # preserves finer ticks
     assert infer_price_precision(np.array([12.345, 12.500])) == 4
     assert infer_price_precision(np.array([0.054321, 0.06])) == 6
     assert infer_price_precision(np.array([0.00001234, 0.00001500])) == 8
+    assert infer_price_precision(np.array([], dtype=np.float64)) == 4
 
     perp_inst = build_synthetic_instrument(
         alias="BTCUSDT",
@@ -140,9 +176,10 @@ def test_infer_price_precision_and_synthetic_instruments() -> None:
         alias="ETHUSDT",
         instrument_id=InstrumentId.from_str("ETHUSDT.BINANCE"),
         venue_spec=PRESET_VENUES["BINANCE_SPOT"],
-        price_precision=2,
+        price_precision=0,
     )
     assert isinstance(spot_inst, CurrencyPair)
+    assert spot_inst.price_precision == 0
 
     eq_inst = build_synthetic_instrument(
         alias="AAPL",
@@ -178,28 +215,64 @@ def test_normalize_polars_and_pandas_datetime_and_epoch_formats() -> None:
     np.testing.assert_array_equal(s_pl.ts_event, s_pd.ts_event)
     np.testing.assert_allclose(s_pl.close, s_pd.close)
 
-    # ISO string timestamps & millisecond integer timestamps
+    # ISO string, Date, and numeric epoch (s / ms / us / ns) timestamps
     iso_df = pl_df.with_columns(
         pl.col("timestamp").dt.strftime("%Y-%m-%dT%H:%M:%SZ").alias("timestamp")
     )
-    s_iso = normalize_ohlcv_frame(iso_df, timeframe="1h")
-    np.testing.assert_array_equal(s_pl.ts_event, s_iso.ts_event)
+    np.testing.assert_array_equal(
+        s_pl.ts_event, normalize_ohlcv_frame(iso_df, timeframe="1h").ts_event
+    )
 
-    ms_df = pl_df.with_columns((pl.col("timestamp").dt.epoch("ms")).alias("timestamp"))
-    s_ms = normalize_ohlcv_frame(ms_df, timeframe="1h")
-    np.testing.assert_array_equal(s_pl.ts_event, s_ms.ts_event)
+    for unit in ("s", "ms", "us", "ns"):
+        ep_df = pl_df.with_columns(pl.col("timestamp").dt.epoch(unit).alias("timestamp"))
+        np.testing.assert_array_equal(
+            s_pl.ts_event, normalize_ohlcv_frame(ep_df, timeframe="1h").ts_event
+        )
+
+    date_df = pl.DataFrame(
+        {
+            "date": [
+                datetime(2025, 1, 1, tzinfo=UTC).date(),
+                datetime(2025, 1, 2, tzinfo=UTC).date(),
+            ],
+            "open": [100.0, 101.0],
+            "high": [102.0, 103.0],
+            "low": [99.0, 100.0],
+            "close": [101.0, 102.0],
+            "volume": [10.0, 20.0],
+        }
+    )
+    s_date = normalize_ohlcv_frame(date_df, timeframe="1d")
+    assert int(s_date.ts_event[1] - s_date.ts_event[0]) == 24 * _HOUR_NS
+
+    # Unsorted rows auto-sort monotonically, and numeric aux columns preserve nulls as NaN
+    rev_aux_df = pl_df.with_columns(
+        pl.Series("oi", [100.0, None, 300.0, 400.0], dtype=pl.Float64)
+    ).reverse()
+    s_sorted = normalize_ohlcv_frame(rev_aux_df, timeframe="1h")
+    np.testing.assert_array_equal(s_sorted.ts_event, s_pl.ts_event)
+    assert s_sorted.aux["oi"][0] == pytest.approx(100.0)
+    assert math.isnan(float(s_sorted.aux["oi"][1]))
+    assert s_sorted.aux["oi"][3] == pytest.approx(400.0)
 
     # Open-stamped alignment shifts timestamps +1h to bar close
     s_open = normalize_ohlcv_frame(pl_df, timeframe="1h", bar_timestamps="open")
     np.testing.assert_array_equal(s_open.ts_event, s_pl.ts_event + _HOUR_NS)
 
 
-def test_closed_bar_htf_resampling_zero_lookahead() -> None:
+def test_closed_bar_htf_resampling_zero_lookahead_and_aux_aggs() -> None:
     # 10 x 1h bars with close timestamps 01:00 .. 10:00 UTC:
     # Bucket 1: (00:00, 04:00] -> bars 0..3 -> closes at 04:00
     # Bucket 2: (04:00, 08:00] -> bars 4..7 -> closes at 08:00
     # Bucket 3: (08:00, 12:00] -> bars 8..9 (09:00, 10:00) -> INCOMPLETE, must NOT be emitted!
-    df_1h = _make_1h_polars_df(10, start_hour=1)
+    df_1h = _make_1h_polars_df(10, start_hour=1).with_columns(
+        pl.Series("buy_vol", [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]),
+        pl.Series("spread", [2.0, 4.0, 6.0, 8.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
+        pl.Series(
+            "oi",
+            [10.0, 20.0, 30.0, 40.0, math.nan, math.nan, math.nan, math.nan, 90.0, 100.0],
+        ),
+    )
     base = normalize_ohlcv_frame(df_1h, timeframe="1h")
     htf_4h = resample_closed_bars(base, base_timeframe="1h", target_timeframe="4h")
 
@@ -213,9 +286,29 @@ def test_closed_bar_htf_resampling_zero_lookahead() -> None:
     assert htf_4h.low[0] == pytest.approx(float(np.min(base.low[0:4])))
     assert htf_4h.close[0] == pytest.approx(float(base.close[3]))
     assert htf_4h.volume[0] == pytest.approx(float(np.sum(base.volume[0:4])))
-
     assert htf_4h.open[1] == pytest.approx(float(base.open[4]))
     assert htf_4h.close[1] == pytest.approx(float(base.close[7]))
+
+    # Aux resampling rules: buy_vol=sum, spread/oi=last (all-NaN bucket -> NaN)
+    assert htf_4h.aux["buy_vol"][0] == pytest.approx(10.0)
+    assert htf_4h.aux["spread"][0] == pytest.approx(8.0)
+    assert htf_4h.aux["oi"][0] == pytest.approx(40.0)
+    assert math.isnan(float(htf_4h.aux["oi"][1]))
+
+    # Leading partial bucket (starts at 02:00 UTC -> bucket (00:00, 04:00] missing 01:00) dropped!
+    lead_df = _make_1h_polars_df(7, start_hour=2)  # 02:00..08:00 -> only (04:00, 08:00] complete!
+    lead_4h = resample_closed_bars(
+        normalize_ohlcv_frame(lead_df, timeframe="1h"),
+        base_timeframe="1h",
+        target_timeframe="4h",
+    )
+    assert len(lead_4h) == 1
+    assert int(lead_4h.ts_event[0]) == expected_t1
+
+    # Same timeframe returns identity; finer target raises InvalidExprError
+    assert resample_closed_bars(base, base_timeframe="1h", target_timeframe="1h") is base
+    with pytest.raises(InvalidExprError, match="finer timeframe"):
+        resample_closed_bars(base, base_timeframe="4h", target_timeframe="1h")
 
 
 def test_prepare_dataset_multi_symbol_parquet_and_catalog(tmp_path: Path) -> None:
@@ -278,6 +371,17 @@ def test_prepare_dataset_multi_symbol_parquet_and_catalog(tmp_path: Path) -> Non
     assert ds_cat.instrument_id_strs == {"BTCUSDT": "BTCUSDT-PERP.BINANCE"}
     assert len(ds_cat.bars_by_symbol_tf["BTCUSDT"]["1h"]) == 8
     assert len(ds_cat.bars_by_symbol_tf["BTCUSDT"]["4h"]) == 2
+
+    # 4. Single Parquet file resolves stem as symbol alias
+    single_pq = tmp_path / "SOLUSDT.parquet"
+    df_btc.write_parquet(single_pq)
+    ds_single = _prepare_dataset(
+        single_pq,
+        timeframe="1h",
+        required_timeframes=("1h",),
+        venue_spec=PRESET_VENUES["BINANCE_PERP"],
+    )
+    assert ds_single.instrument_id_strs == {"SOLUSDT": "SOLUSDT-PERP.BINANCE"}
 
 
 # --- 3. Real BacktestEngine Execution, Diagnostics, Watched & Sweep Tests ---
@@ -414,64 +518,108 @@ def test_execute_nautilus_backtest_metrics_summary_diagnose_and_frames() -> None
     assert "Profit Factor" in summary_text
 
 
-def test_run_and_sweep_parent_filtered_pipeline_with_stubbed_compiler(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    prices = [100.0, 108.0, 118.0, 115.0, 112.0, 108.0, 110.0, 112.0]
+@strategy
+def _sweep_ma_template(
+    fast_n: Annotated[int, Range(2, 3, 1)] = 2,
+    slow_n: Annotated[int, Range(4, 5, 1)] = 4,
+    pct_sz: Annotated[float, Range(0.2, 0.4, 0.2)] = 0.2,
+) -> Strategy:
+    f, s = sma(fast_n), sma(slow_n)
+    return (
+        Strategy(f"ma_{fast_n}_{slow_n}")
+        .long(enter=f > s, exit=f < s)
+        .size(pct_equity=pct_sz)
+        .watch(fast=f, slow=s)
+    )
+
+
+def test_run_and_sweep_real_compilation_multiprocessing_and_validation() -> None:
+    prices = [
+        100.0,
+        101.0,
+        102.0,
+        104.0,
+        107.0,
+        110.0,
+        109.0,
+        105.0,
+        101.0,
+        98.0,
+        103.0,
+        108.0,
+    ]
     df = _make_1h_polars_df(len(prices), prices=prices)
 
-    @strategy
-    def sized_template(
-        qty_scale: Annotated[int, Range(5, 15, 5)] = 10,
-        cap_limit: Annotated[int, Range(10, 20, 10)] = 20,
-    ) -> Strategy:
-        # Encode qty_scale into strategy name so stub compiler varies sizing deterministically
-        return (
-            Strategy(f"scaled_{qty_scale}_{cap_limit}")
-            .long(enter=close > open_, exit=close < open_)
-            .size(pct_equity=0.5)
-        )
+    single_res = run(_sweep_ma_template(2, 4, 0.2), data=df, timeframe="1h", capital=10_000.0)
+    assert single_res.diagnose()["trade_count"] >= 1
+    assert single_res.watched().height == len(prices)
+    assert single_res.equity_curve().height == len(prices)
 
-    def _fake_compile(strat: Strategy, *, instruments: Any, timeframe: str, **_: Any) -> Any:
-        qty_val = float(strat.name.split("_")[1])
-        iid = InstrumentId.from_str(next(iter(instruments.values())))
-        return _MockTwoTradeNautilusStrategy(iid, timeframe=timeframe, qty_units=qty_val)
-
-    monkeypatch.setattr(naughty.compiler, "compile_strategy", _fake_compile)
-
-    single_res = run(sized_template(10, 20), data=df, timeframe="1h", capital=10_000.0)
-    assert single_res.diagnose()["trade_count"] == 2
-
-    # Passing unbuilt StrategyTemplate directly to run() gives clear guidance error
+    # Input validation on run() and sweep()
     with pytest.raises(InvalidExprError, match="StrategyTemplate"):
-        run(cast("Any", sized_template), data=df, timeframe="1h")
+        run(cast("Any", _sweep_ma_template), data=df, timeframe="1h")
+    with pytest.raises(InvalidExprError, match="Strategy instance"):
+        run(cast("Any", "bad"), data=df, timeframe="1h")
+    with pytest.raises(InvalidExprError, match="capital"):
+        run(_sweep_ma_template(), data=df, timeframe="1h", capital=0.0)
+    with pytest.raises(InvalidExprError, match="capital"):
+        run(_sweep_ma_template(), data=df, timeframe="1h", capital=cast("Any", True))
+    with pytest.raises(InvalidExprError, match="StrategyTemplate"):
+        sweep(cast("Any", _sweep_ma_template()), data=df, timeframe="1h")
+    for bad_w in (0, -1, True):
+        with pytest.raises(InvalidExprError, match="max_workers"):
+            sweep(_sweep_ma_template, data=df, timeframe="1h", max_workers=cast("Any", bad_w))
 
-    sweep_res = sweep(
-        sized_template,
+    # Compare sequential (max_workers=1) vs ProcessPoolExecutor (max_workers=2) on filtered grid
+    def _filter(p: Any) -> bool:
+        return bool(p.fast_n == 2 and p.slow_n in (4, 5))
+
+    seq_res = sweep(
+        _sweep_ma_template,
         data=df,
         timeframe="1h",
         capital=10_000.0,
-        where=lambda p: p.qty_scale < p.cap_limit,
+        where=_filter,
         max_workers=1,
     )
-    assert isinstance(sweep_res, SweepResult)
-    # Valid combos with qty_scale < cap_limit: (5,10), (5,20), (10,20), (15,20) = 4
-    assert len(sweep_res) == 4
+    par_res = sweep(
+        _sweep_ma_template,
+        data=df,
+        timeframe="1h",
+        capital=10_000.0,
+        where=_filter,
+        max_workers=2,
+    )
+    assert isinstance(seq_res, SweepResult)
+    assert len(seq_res) == 4
+    assert len(par_res) == 4
 
-    table = sweep_res.to_polars(sort_by="total_return", descending=True)
-    assert table.height == 4
-    assert int(table.row(0, named=True)["qty_scale"]) == 15
+    seq_tbl = seq_res.to_polars(sort_by="total_return", descending=True)
+    par_tbl = par_res.to_polars(sort_by="total_return", descending=True)
+    assert seq_tbl.height == 4
+    np.testing.assert_allclose(
+        seq_tbl.get_column("final_equity").to_numpy(),
+        par_tbl.get_column("final_equity").to_numpy(),
+    )
 
-    best_ret = sweep_res.best(metric="total_return")
-    assert best_ret.params["qty_scale"] == 15
-
+    best_ret = seq_res.best(metric="total_return")
+    assert best_ret.diagnose()["total_return"] == pytest.approx(
+        float(seq_tbl.row(0, named=True)["total_return"])
+    )
     # max_drawdown defaults to minimization (`maximize=False`)
-    best_dd = sweep_res.best(metric="max_drawdown")
-    assert best_dd.params["qty_scale"] == 5
+    best_dd = seq_res.best(metric="max_drawdown")
+    assert best_dd.diagnose()["max_drawdown"] == pytest.approx(
+        min(r.diagnose()["max_drawdown"] for r in seq_res.results)
+    )
+
+    with pytest.raises(InvalidExprError, match="unknown column"):
+        seq_res.to_polars(sort_by="nonexistent")
+    with pytest.raises(InvalidExprError, match="Unknown sweep metric"):
+        seq_res.best(metric="nonexistent")
 
     # Empty grid (where filters out everything) returns empty SweepResult cleanly
     empty_sweep = sweep(
-        sized_template,
+        _sweep_ma_template,
         data=df,
         timeframe="1h",
         where=lambda _: False,
@@ -529,34 +677,54 @@ def test_fallback_equity_curve_and_custom_instrument_venue_registration() -> Non
     assert res.watched().height == 0
 
 
-def test_data_validation_rejects_nan_duplicates_and_missing_columns(tmp_path: Path) -> None:
+def test_data_validation_rejects_invalid_frames_and_mappings() -> None:
     df = _make_1h_polars_df(4)
 
-    # Duplicate timestamps rejected
-    dup_df = pl.concat([df, df.head(1)])
     with pytest.raises(CompilationError, match="Duplicate timestamps"):
-        normalize_ohlcv_frame(dup_df, timeframe="1h")
+        normalize_ohlcv_frame(pl.concat([df, df.head(1)]), timeframe="1h")
 
-    # NaN price rejected
-    nan_df = df.with_columns(pl.lit(float("nan")).alias("close"))
     with pytest.raises(CompilationError, match="NaN"):
-        normalize_ohlcv_frame(nan_df, timeframe="1h")
+        normalize_ohlcv_frame(df.with_columns(pl.lit(float("nan")).alias("close")), timeframe="1h")
 
-    # Missing required column rejected
-    bad_cols = df.drop("volume")
+    with pytest.raises(CompilationError, match="negative"):
+        normalize_ohlcv_frame(df.with_columns(pl.lit(-1.0).alias("volume")), timeframe="1h")
+
+    with pytest.raises(CompilationError, match="empty"):
+        normalize_ohlcv_frame(df.head(0), timeframe="1h")
+
     with pytest.raises(CompilationError, match="volume"):
-        normalize_ohlcv_frame(bad_cols, timeframe="1h")
+        normalize_ohlcv_frame(df.drop("volume"), timeframe="1h")
 
-    # Single Parquet file ingestion resolves stem as symbol alias
-    single_pq = tmp_path / "SOLUSDT.parquet"
-    df.write_parquet(single_pq)
-    ds_single = _prepare_dataset(
-        single_pq,
-        timeframe="1h",
-        required_timeframes=("1h",),
-        venue_spec=PRESET_VENUES["BINANCE_PERP"],
-    )
-    assert ds_single.instrument_id_strs == {"SOLUSDT": "SOLUSDT-PERP.BINANCE"}
+    with pytest.raises(CompilationError, match="timestamp column"):
+        normalize_ohlcv_frame(df.drop("timestamp"), timeframe="1h")
+
+    with pytest.raises(InvalidExprError, match="bar_timestamps"):
+        normalize_ohlcv_frame(df, timeframe="1h", bar_timestamps=cast("Any", "mid"))
+
+    with pytest.raises(CompilationError, match="empty"):
+        _prepare_dataset(
+            {},
+            timeframe="1h",
+            required_timeframes=("1h",),
+            venue_spec=PRESET_VENUES["BINANCE_PERP"],
+        )
+
+    with pytest.raises(CompilationError, match="Missing market data"):
+        _prepare_dataset(
+            {"BTCUSDT": df},
+            timeframe="1h",
+            required_timeframes=("1h",),
+            venue_spec=PRESET_VENUES["BINANCE_PERP"],
+            instruments={"BTCUSDT": "BTCUSDT-PERP.BINANCE", "ETHUSDT": "ETHUSDT-PERP.BINANCE"},
+        )
+
+    with pytest.raises(CompilationError, match="missing base timeframe"):
+        _prepare_dataset(
+            {"BTCUSDT": {"4h": df}},
+            timeframe="1h",
+            required_timeframes=("1h", "4h"),
+            venue_spec=PRESET_VENUES["BINANCE_PERP"],
+        )
 
 
 def test_binance_spot_multi_currency_cash_venue_and_mtm_equity() -> None:
@@ -700,3 +868,155 @@ else:
         check=False,
     )
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+
+def test_monthly_multi_month_breakdown_and_empty_equity_edge_case() -> None:
+    ts_jan = int(datetime(2025, 1, 15, 0, 0, tzinfo=UTC).timestamp() * 1e9)
+    ts_feb = int(datetime(2025, 2, 15, 0, 0, tzinfo=UTC).timestamp() * 1e9)
+    ts_mar = int(datetime(2025, 3, 15, 0, 0, tzinfo=UTC).timestamp() * 1e9)
+
+    eq_df = pl.DataFrame(
+        {
+            "ts_event": [ts_jan, ts_feb, ts_mar],
+            "timestamp": [
+                datetime(2025, 1, 15, 0, 0, tzinfo=UTC),
+                datetime(2025, 2, 15, 0, 0, tzinfo=UTC),
+                datetime(2025, 3, 15, 0, 0, tzinfo=UTC),
+            ],
+            "equity": [11_000.0, 11_000.0, 9_900.0],
+            "drawdown": [0.0, 0.0, 0.1],
+        }
+    )
+    trades_df = pl.DataFrame(
+        {
+            "position_id": ["P1", "P2"],
+            "instrument_id": ["BTCUSDT-PERP.BINANCE", "BTCUSDT-PERP.BINANCE"],
+            "side": ["BUY", "BUY"],
+            "qty": [1.0, 1.0],
+            "avg_px_open": [100.0, 100.0],
+            "avg_px_close": [110.0, 90.0],
+            "realized_pnl": [1_000.0, -1_100.0],
+            "commission": [0.0, 0.0],
+            "ts_opened": [ts_jan - _HOUR_NS, ts_mar - _HOUR_NS],
+            "ts_closed": [ts_jan, ts_mar],
+            "duration_ns": [_HOUR_NS, _HOUR_NS],
+            "is_closed": [True, True],
+        }
+    )
+    res = BacktestResult(
+        strategy_name="multi_month",
+        params={},
+        timeframe="1d",
+        initial_capital=10_000.0,
+        final_equity=9_900.0,
+        metrics={"total_return": -0.01},
+        compiler_diagnostics={},
+        _equity_df=eq_df,
+        _trades_df=trades_df,
+        _watched_df=pl.DataFrame(schema={"ts_event": pl.Int64, "symbol": pl.String}),
+    )
+    m = res.monthly()
+    assert m.get_column("month").to_list() == ["2025-01", "2025-02", "2025-03"]
+    assert m.get_column("return_pct").to_list() == pytest.approx([0.10, 0.0, -0.10])
+    assert m.get_column("net_pnl").to_list() == pytest.approx([1_000.0, 0.0, -1_100.0])
+    assert m.get_column("trade_count").to_list() == [1, 0, 1]
+    assert m.get_column("win_rate").to_list() == pytest.approx([1.0, 0.0, 0.0])
+
+    # Empty equity curve returns empty monthly DataFrame with canonical schema
+    empty_res = BacktestResult(
+        strategy_name="empty",
+        params={},
+        timeframe="1d",
+        initial_capital=10_000.0,
+        final_equity=10_000.0,
+        metrics={},
+        compiler_diagnostics={},
+        _equity_df=eq_df.head(0),
+        _trades_df=trades_df.head(0),
+        _watched_df=pl.DataFrame(schema={"ts_event": pl.Int64, "symbol": pl.String}),
+    )
+    m_empty = empty_res.monthly()
+    assert m_empty.height == 0
+    assert m_empty.columns == ["month", "return_pct", "net_pnl", "trade_count", "win_rate"]
+
+
+def test_spread_slip_fee_model_maker_rebate_quote_tick_guard_and_stop_slip() -> None:
+    inst = build_synthetic_instrument(
+        alias="BTCUSDT",
+        instrument_id=InstrumentId.from_str("BTCUSDT-PERP.BINANCE"),
+        venue_spec=PRESET_VENUES["BINANCE_PERP"],
+        price_precision=2,
+    )
+    iid_str = str(inst.id)
+    ts_arr = np.array([1_000, 2_000], dtype=np.int64)
+    sp_arr = np.array([4.0, 6.0], dtype=np.float64)
+
+    model = _SpreadSlipFeeModel(
+        maker=-0.0001,
+        taker=0.0005,
+        include_spread=True,
+        stop_slip_offset=1.5,
+        spread_series_by_inst={iid_str: (ts_arr, sp_arr)},
+        quote_tick_insts=frozenset(),
+    )
+
+    # 1. Maker order receives negative rebate credit and NO half-spread or stop-slip surcharge
+    maker_ord = SimpleNamespace(
+        liquidity_side=LiquiditySide.MAKER, order_type=OrderType.LIMIT, ts_last=2_500
+    )
+    maker_comm = model.get_commission(maker_ord, 10.0, 100.0, inst)
+    assert float(maker_comm.as_double()) == pytest.approx(-0.10)
+
+    # 2. Taker MARKET order at ts=2500 uses causal latest spread (6.0 -> half=3.0 * 10 = 30.0)
+    #    plus taker fee (0.0005 * 1000 = 0.50), NO stop_slip_offset
+    mkt_ord = SimpleNamespace(
+        liquidity_side=LiquiditySide.TAKER, order_type=OrderType.MARKET, ts_last=2_500
+    )
+    assert float(model.get_commission(mkt_ord, 10.0, 100.0, inst).as_double()) == pytest.approx(
+        30.50
+    )
+
+    # 3. Taker STOP_MARKET adds stop_slip_offset (1.5 * 10 = 15.0) on top of taker + half-spread
+    sl_ord = SimpleNamespace(
+        liquidity_side=LiquiditySide.TAKER, order_type=OrderType.STOP_MARKET, ts_last=1_500
+    )
+    # At ts=1500 causal spread is 4.0 (half=2.0 * 10 = 20.0) + 0.50 fee + 15.0 slip = 35.50
+    assert float(model.get_commission(sl_ord, 10.0, 100.0, inst).as_double()) == pytest.approx(
+        35.50
+    )
+
+    # 4. Quote-tick guard suppresses bar half-spread surcharge to prevent double-charging
+    model_ticks = _SpreadSlipFeeModel(
+        maker=0.0,
+        taker=0.0005,
+        include_spread=True,
+        stop_slip_offset=0.0,
+        spread_series_by_inst={iid_str: (ts_arr, sp_arr)},
+        quote_tick_insts=frozenset({iid_str}),
+    )
+    assert float(
+        model_ticks.get_commission(mkt_ord, 10.0, 100.0, inst).as_double()
+    ) == pytest.approx(0.50)
+
+
+def test_align_reference_series_asof_causal_boundary_and_empty() -> None:
+    src = BarArraySeries(
+        ts_event=np.array([100, 300], dtype=np.int64),
+        open=np.array([10.0, 20.0]),
+        high=np.array([11.0, 21.0]),
+        low=np.array([9.0, 19.0]),
+        close=np.array([10.5, 20.5]),
+        volume=np.array([1.0, 2.0]),
+        aux={"vix": np.array([15.0, 25.0])},
+    )
+    # Target ts=50 is strictly before first ref bar (100) -> omitted;
+    # ts=100, 299 -> see 10.5 (never peeks at 300!); ts=300, 400 -> see 20.5!
+    aligned = _align_reference_series_asof(src, np.array([50, 100, 299, 300, 400], dtype=np.int64))
+    np.testing.assert_array_equal(aligned.ts_event, np.array([100, 299, 300, 400], dtype=np.int64))
+    np.testing.assert_allclose(aligned.close, np.array([10.5, 10.5, 20.5, 20.5]))
+    np.testing.assert_allclose(aligned.aux["vix"], np.array([15.0, 15.0, 25.0, 25.0]))
+
+    # Targets strictly before any source bar return empty series with preserved aux keys
+    before = _align_reference_series_asof(src, np.array([10, 50], dtype=np.int64))
+    assert len(before) == 0
+    assert "vix" in before.aux and before.aux["vix"].size == 0

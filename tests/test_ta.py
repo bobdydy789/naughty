@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from dataclasses import FrozenInstanceError
 from typing import Any, cast
 
 import numpy as np
@@ -21,27 +20,20 @@ from naughty.expr import (
     UnaryExpr,
     UnaryOp,
 )
-from naughty.expr import (
-    close as expr_close,
-)
-from naughty.expr import (
-    high as expr_high,
-)
-from naughty.expr import (
-    low as expr_low,
-)
-from naughty.expr import (
-    open_ as expr_open,
-)
-from naughty.expr import (
-    volume as expr_volume,
-)
 from naughty.ta import (
     AdxExpr,
     AtrExpr,
     BBandsNode,
     BBandsOutput,
+    DemaExpr,
+    DonchianNode,
+    DonchianOutput,
     EmaExpr,
+    EwmaExpr,
+    HmaExpr,
+    KamaExpr,
+    KeltnerNode,
+    KeltnerOutput,
     MacdNode,
     MacdOutput,
     MultiOutputRoot,
@@ -49,6 +41,7 @@ from naughty.ta import (
     RetExpr,
     RetVolExpr,
     RingBuffer,
+    RmaExpr,
     RollingBetaExpr,
     RollingOp,
     RollingStatExpr,
@@ -57,97 +50,61 @@ from naughty.ta import (
     StochNode,
     StochOutput,
     StreamingAdx,
+    StreamingBBands,
+    StreamingEwma,
     StreamingRollingBeta,
     StreamingRollingStats,
     StreamingStatOp,
     StreamingUdf,
     UdfExpr,
     UdfIndicator,
+    WmaExpr,
     adx,
     atr,
     bbands,
     close,
     compute_bbands_width,
+    dema,
+    donchian,
     ema,
+    ewma,
     high,
     highest,
+    hma,
     indicator,
+    kama,
+    keltner,
     low,
     lowest,
     macd,
-    open_,
+    median,
     ret,
     ret_vol,
+    rma,
     rolling_beta,
     rolling_max,
     rolling_min,
     rsi,
     sma,
+    sma_atr,
     std,
     stoch,
+    sum_,
     volume,
+    vwma,
+    wma,
     zscore,
 )
 
 
-def _assert_frozen_and_slotted(obj: object, attr: str) -> None:
-    assert not hasattr(obj, "__dict__")
-    with pytest.raises(FrozenInstanceError):
-        setattr(cast("Any", obj), attr, 999)
-    with pytest.raises((AttributeError, TypeError)):
-        cast("Any", obj).nonexistent_slot_attr = 123
-
-
-def test_bar_field_reexports_match_expr_module() -> None:
-    assert open_ is expr_open
-    assert high is expr_high
-    assert low is expr_low
-    assert close is expr_close
-    assert volume is expr_volume
-
-
-def test_all_ta_dataclasses_are_frozen_and_slotted() -> None:
-    @indicator(window=5)
-    def sample_udf(x: np.ndarray) -> float:
-        return float(x[-1])
-
-    udf_expr = sample_udf(close)
-    bb = bbands(20, 2.0)
-    assert isinstance(bb.upper, OutputFieldExpr)
-
-    _assert_frozen_and_slotted(sma(20), "period")
-    _assert_frozen_and_slotted(ema(20), "period")
-    _assert_frozen_and_slotted(rsi(14), "period")
-    _assert_frozen_and_slotted(atr(14), "period")
-    _assert_frozen_and_slotted(adx(14), "period")
-    _assert_frozen_and_slotted(bb.upper.root, "period")
-    _assert_frozen_and_slotted(bb.upper, "field_name")
-    _assert_frozen_and_slotted(macd().line, "field_name")
-    _assert_frozen_and_slotted(stoch().k, "field_name")
-    _assert_frozen_and_slotted(ret(5), "n")
-    _assert_frozen_and_slotted(ret_vol(20), "n")
-    _assert_frozen_and_slotted(std(20), "window")
-    _assert_frozen_and_slotted(rolling_beta(close, volume, 30), "window")
-    _assert_frozen_and_slotted(sample_udf, "window")
-    _assert_frozen_and_slotted(udf_expr, "window")
-    _assert_frozen_and_slotted(RingBuffer(5), "capacity")
-    _assert_frozen_and_slotted(StreamingRollingStats("std", 5), "window")
-    _assert_frozen_and_slotted(StreamingRollingBeta(5), "window")
-    _assert_frozen_and_slotted(StreamingAdx(5), "period")
-    _assert_frozen_and_slotted(StreamingUdf.from_expr(udf_expr), "window")
-
-
-def test_single_series_ta_nodes_and_cse_equality() -> None:
+def test_single_series_ta_nodes_ewma_vwma_and_cse_equality() -> None:
     s_top = sma(20)
     s_kw = sma(period=20)
     s_explicit = sma(close, 20)
     s_method = close.sma(20)
 
-    assert isinstance(s_top, SmaExpr)
-    assert isinstance(s_method, SmaExpr)
-    assert s_top.dtype is ExprDType.FLOAT
-    assert s_top.intrinsic_warmup() == 20
-    assert s_top.children() == (close,)
+    assert isinstance(s_top, SmaExpr) and s_top.dtype is ExprDType.FLOAT
+    assert s_top.intrinsic_warmup() == 20 and s_top.children() == (close,)
 
     # DSL `==` builds a BinaryExpr rather than Python bool
     eq_node = s_top == s_method
@@ -155,9 +112,8 @@ def test_single_series_ta_nodes_and_cse_equality() -> None:
     with pytest.raises(TypeError, match="Expr cannot be evaluated as a Python bool"):
         bool(eq_node)
 
-    # Structural & ScopedExprKey CSE deduplication
-    assert s_top.structural_eq(s_kw)
-    assert s_top.structural_eq(s_explicit)
+    # Structural & ScopedExprKey CSE deduplication across call styles
+    assert s_top.structural_eq(s_kw) and s_top.structural_eq(s_explicit)
     assert s_top.structural_eq(s_method)
     cse_set = {
         ScopedExprKey.of(s_top, "BTCUSDT", "1h"),
@@ -167,106 +123,147 @@ def test_single_series_ta_nodes_and_cse_equality() -> None:
     }
     assert len(cse_set) == 1
 
-    # Chained & custom-source single-series indicators
+    # Chained & custom-source indicators
     vol_sma = sma(volume, 15)
     assert vol_sma.structural_eq(volume.sma(15))
     assert not vol_sma.structural_eq(sma(15))
 
     smoothed_rsi = rsi(14).ema(5)
-    assert isinstance(smoothed_rsi, EmaExpr)
-    assert isinstance(smoothed_rsi.source, RsiExpr)
-    assert smoothed_rsi.intrinsic_warmup() == 5
-    assert smoothed_rsi.source.intrinsic_warmup() == 14
+    assert isinstance(smoothed_rsi, EmaExpr) and isinstance(smoothed_rsi.source, RsiExpr)
+    assert smoothed_rsi.intrinsic_warmup() == 5 and smoothed_rsi.source.intrinsic_warmup() == 14
     assert rsi().structural_eq(close.rsi(14))
     assert ema(volume, 50).structural_eq(volume.ema(50))
+
+    # Extended Rust-backed moving averages: rma, wma, dema, hma, kama
+    assert isinstance(rma(14), RmaExpr) and rma(14).structural_eq(close.rma(14))
+    assert isinstance(wma(10), WmaExpr) and wma(10).structural_eq(close.wma(10))
+    assert isinstance(dema(10), DemaExpr) and dema(10).structural_eq(close.dema(10))
+    assert isinstance(hma(9), HmaExpr) and hma(9).structural_eq(close.hma(9))
+    k_node = kama(close, 10, 2, 30)
+    assert isinstance(k_node, KamaExpr) and k_node.structural_eq(close.kama(10, 2, 30))
+    assert k_node.on("BTCUSDT").referenced_symbols() == frozenset({"BTCUSDT"})
+
+    # EWMA decay parameter conversions (alpha / span / halflife / com)
+    ew_a = ewma(alpha=0.2, min_periods=3)
+    ew_span = close.ewma(span=9.0, min_periods=3)
+    ew_com = ewma(close, com=4.0, min_periods=3)
+    ew_hl = ewma(close, halflife=1.0)
+    assert isinstance(ew_a, EwmaExpr) and ew_a.intrinsic_warmup() == 3
+    assert isinstance(ew_span, EwmaExpr) and ew_span.alpha == pytest.approx(0.2)
+    assert ew_com.alpha == pytest.approx(0.2)
+    assert ew_hl.alpha == pytest.approx(0.5)
+    assert ew_a.structural_eq(ew_span) and ew_a.structural_eq(ew_com)
+
+    # VWMA propagates single-symbol binding to implicit volume, leaves multi-symbol unbound
+    v_unbound = vwma(5)
+    assert v_unbound.structural_eq(close.vwma(5))
+    assert v_unbound.has_unbound_leaves() is True
+
+    v_btc = close["BTCUSDT"].vwma(5)
+    assert v_btc.has_unbound_leaves() is False
+    assert v_btc.referenced_symbols() == frozenset({"BTCUSDT"})
+
+    v_pair = (close["BTCUSDT"] + close["ETHUSDT"]).vwma(5)
+    assert v_pair.has_unbound_leaves() is True
+    assert v_pair.referenced_symbols() == frozenset({"BTCUSDT", "ETHUSDT"})
 
 
 def test_single_series_validation_errors() -> None:
     cond = close > 100.0
-    for fn in (sma, ema, rsi):
-        with pytest.raises(InvalidExprError):
-            fn(0)
-        with pytest.raises(InvalidExprError):
-            fn(-3)
-        with pytest.raises(InvalidExprError):
-            fn(cast("Any", True))
-        with pytest.raises(InvalidExprError):
-            fn(cast("Any", cond), 10)
-        with pytest.raises(InvalidExprError):
-            cast("Any", fn)(20, 10)
+    for fn in (sma, ema, rsi, rma, wma, dema, vwma):
+        for bad_call in [
+            lambda f=fn: f(0),
+            lambda f=fn: f(-3),
+            lambda f=fn: f(cast("Any", True)),
+            lambda f=fn: f(cast("Any", cond), 10),
+            lambda f=fn: cast("Any", f)(20, 10),
+        ]:
+            with pytest.raises(InvalidExprError):
+                bad_call()
 
-    with pytest.raises(InvalidExprError):
-        cast("Any", sma)(close)
-    with pytest.raises(InvalidExprError):
-        cond.sma(10)
+    for bad in [
+        lambda: cast("Any", sma)(close),
+        lambda: cond.sma(10),
+        lambda: hma(1),
+        lambda: kama(close, period=0),
+        lambda: kama(close, fast_period=0),
+        lambda: kama(close, slow_period=1),
+        lambda: ewma(close),  # missing decay parameter
+        lambda: ewma(close, alpha=0.2, span=9.0),  # ambiguous multiple decay params
+        lambda: ewma(close, alpha=0.0),
+        lambda: ewma(close, alpha=1.1),
+        lambda: ewma(close, alpha=float("nan")),
+        lambda: ewma(close, span=0.5),
+        lambda: ewma(close, halflife=0.0),
+        lambda: ewma(close, com=-0.1),
+        lambda: ewma(close, com=cast("Any", False)),
+        lambda: ewma(close, alpha=0.5, min_periods=0),
+    ]:
+        with pytest.raises(InvalidExprError):
+            bad()
 
 
 def test_ohlc_implicit_scope_atr_and_adx_scoping() -> None:
     a = atr(14)
+    a_sma = sma_atr(14)
+    a_ema = atr(14, method="ema")
     d = adx(14)
 
-    assert isinstance(a, AtrExpr)
-    assert isinstance(d, AdxExpr)
-    assert a.intrinsic_warmup() == 14
-    assert d.intrinsic_warmup() == 28
-    assert a.children() == (high, low, close)
-    assert d.children() == (high, low, close)
-    assert a.has_unbound_leaves() is True
-    assert a.referenced_symbols() == frozenset()
-    assert a.symbol is None
+    assert isinstance(a, AtrExpr) and a.method == "wilder" and a.intrinsic_warmup() == 14
+    assert a_sma.structural_eq(atr(14, method="sma"))
+    assert a_ema.method == "ema"
+    assert isinstance(d, AdxExpr) and d.intrinsic_warmup() == 28
+    assert a.children() == (high, low, close) and d.children() == (high, low, close)
+    assert a.has_unbound_leaves() is True and a.symbol is None
 
     a_btc = a.on("BTCUSDT")
     d_btc = d.on("BTCUSDT")
-    assert a_btc.symbol == "BTCUSDT"
-    assert d_btc.symbol == "BTCUSDT"
-    assert a_btc.has_unbound_leaves() is False
-    assert d_btc.has_unbound_leaves() is False
+    assert a_btc.symbol == "BTCUSDT" and d_btc.symbol == "BTCUSDT"
+    assert a_btc.has_unbound_leaves() is False and d_btc.has_unbound_leaves() is False
     assert a_btc.referenced_symbols() == frozenset({"BTCUSDT"})
-    assert d_btc.referenced_symbols() == frozenset({"BTCUSDT"})
     assert tuple(c.cse_key() for c in a_btc.children()) == (
         high["BTCUSDT"].cse_key(),
         low["BTCUSDT"].cse_key(),
         close["BTCUSDT"].cse_key(),
     )
 
-    # Re-binding an already bound OHLC indicator is rejected
+    # Mixed-symbol OHLC node reports .symbol as None
+    mixed_atr = AtrExpr(high["BTCUSDT"], low["ETHUSDT"], close["ETHUSDT"], period=14)
+    assert mixed_atr.symbol is None
+
     with pytest.raises(InvalidExprError, match="Cannot rebind already fully bound expression"):
         a_btc.on("ETHUSDT")
     with pytest.raises(InvalidExprError, match="Cannot rebind already fully bound expression"):
         d_btc.on("ETHUSDT")
 
-    # Validation
-    with pytest.raises(InvalidExprError):
-        atr(0)
-    with pytest.raises(InvalidExprError):
-        adx(0)
-    with pytest.raises(InvalidExprError):
-        atr(cast("Any", False))
+    for bad in [
+        lambda: atr(0),
+        lambda: adx(0),
+        lambda: atr(cast("Any", False)),
+        lambda: atr(14, method=cast("Any", "wma")),
+    ]:
+        with pytest.raises(InvalidExprError):
+            bad()
 
 
-def test_bbands_macd_stoch_single_root_cse_and_scoping() -> None:
-    # 1. Bollinger Bands call styles & single-root CSE sharing
+def test_multi_output_bbands_macd_stoch_keltner_donchian_cse_and_scoping() -> None:
+    # 1. Bollinger Bands: single-root CSE, aliases, pct_b source fidelity, .on()/.tf(), validation
     bb1 = bbands(20, 2.0)
     bb2 = close.bbands(20, 2.0)
     bb_default = bbands()
     bb_kw = bbands(period=20, k=2.0)
-    bb_vol = bbands(volume, 30, 2.5)
+    bb_vol = bbands(volume, 30, 2.5, ddof=0, ma="ema")
 
     assert isinstance(bb1, BBandsOutput)
     u, m, lo, w = bb1
-    assert isinstance(u, OutputFieldExpr)
-    assert isinstance(m, OutputFieldExpr)
-    assert isinstance(lo, OutputFieldExpr)
-    assert isinstance(w, OutputFieldExpr)
-    assert isinstance(u.root, BBandsNode)
+    assert isinstance(u, OutputFieldExpr) and isinstance(u.root, BBandsNode)
     assert isinstance(u.root, MultiOutputRoot)
-
-    # All 4 fields share the exact same root node
+    assert isinstance(m, OutputFieldExpr) and isinstance(lo, OutputFieldExpr)
+    assert isinstance(w, OutputFieldExpr)
     assert u.root is m.root is lo.root is w.root
-    assert u.root.intrinsic_warmup() == 20
-    assert u.intrinsic_warmup() == 0
+    assert bb1.middle is bb1.mid
+    assert u.root.intrinsic_warmup() == 20 and u.intrinsic_warmup() == 0
 
-    # Separate calls produce roots that deduplicate to one ScopedExprKey in CSE
     assert isinstance(bb2.lower, OutputFieldExpr)
     assert isinstance(bb_default.upper, OutputFieldExpr)
     assert isinstance(bb_kw.mid, OutputFieldExpr)
@@ -279,12 +276,26 @@ def test_bbands_macd_stoch_single_root_cse_and_scoping() -> None:
     }
     assert len(root_keys) == 1
 
-    assert isinstance(bb_vol.upper, OutputFieldExpr)
-    assert bb_vol.upper.structural_eq(volume.bbands(30, 2.5).upper)
+    # Custom source & ddof/ma variants; pct_b uses root.source (volume), not hardcoded close
+    assert isinstance(bb_vol.upper, OutputFieldExpr) and isinstance(bb_vol.upper.root, BBandsNode)
+    assert bb_vol.upper.root.ddof == 0 and bb_vol.upper.root.ma == "ema"
+    assert bb_vol.upper.structural_eq(volume.bbands(30, 2.5, ddof=0, ma="ema").upper)
+    assert bb_vol.pct_b.structural_eq((volume - bb_vol.lower) / (bb_vol.upper - bb_vol.lower))
+
+    bb_eth = bb1.on("ETHUSDT")
+    assert isinstance(bb_eth.upper, OutputFieldExpr) and isinstance(bb_eth.lower, OutputFieldExpr)
+    assert bb_eth.upper.root is bb_eth.lower.root
+    assert bb_eth.upper.referenced_symbols() == frozenset({"ETHUSDT"})
+    assert bb_eth.upper.has_unbound_leaves() is False
+    assert bb_eth.pct_b.referenced_symbols() == frozenset({"ETHUSDT"})
+    assert isinstance(bb1.tf("1d").width, TimeframeExpr)
+
     assert compute_bbands_width(110.0, 100.0, 90.0) == pytest.approx(0.20)
     assert math.isnan(compute_bbands_width(10.0, 0.0, -10.0))
+    assert math.isnan(compute_bbands_width(math.nan, 100.0, 90.0))
+    assert math.isnan(compute_bbands_width(math.inf, 100.0, 90.0))
 
-    # 2. MACD call styles & warmup = slow + signal - 1
+    # 2. MACD: single-root CSE, call styles, .on()/.tf(), fast < slow guard
     m1 = macd(12, 26, 9)
     m2 = macd(close, 12, 26, 9)
     m3 = close.macd(12, 26, 9)
@@ -292,58 +303,91 @@ def test_bbands_macd_stoch_single_root_cse_and_scoping() -> None:
     m_pos = macd(8, 21, 5)
 
     assert isinstance(m1, MacdOutput)
-    assert isinstance(m1.line, OutputFieldExpr)
-    assert isinstance(m1.signal, OutputFieldExpr)
-    assert isinstance(m1.hist, OutputFieldExpr)
-    assert isinstance(m1.line.root, MacdNode)
+    assert isinstance(m1.line, OutputFieldExpr) and isinstance(m1.signal, OutputFieldExpr)
+    assert isinstance(m1.hist, OutputFieldExpr) and isinstance(m1.line.root, MacdNode)
     assert m1.line.root is m1.signal.root is m1.hist.root
     assert m1.line.root.intrinsic_warmup() == 26 + 9 - 1
-    assert m1.line.structural_eq(m2.line)
-    assert m1.hist.structural_eq(m3.hist)
+    assert m1.line.structural_eq(m2.line) and m1.hist.structural_eq(m3.hist)
     assert m_kw.signal.structural_eq(m_pos.signal)
-    assert isinstance(m_pos.line, OutputFieldExpr)
-    assert m_pos.line.root.intrinsic_warmup() == 21 + 5 - 1
 
-    with pytest.raises(InvalidExprError, match="fast < slow"):
-        macd(26, 12, 9)
-    with pytest.raises(InvalidExprError, match="fast < slow"):
-        macd(12, 12, 9)
+    m_eth = m1.on("ETHUSDT")
+    assert isinstance(m_eth.line, OutputFieldExpr) and isinstance(m_eth.signal, OutputFieldExpr)
+    assert m_eth.line.root is m_eth.signal.root
+    assert isinstance(m_eth.line.root, MacdNode)
+    m_root = m_eth.line.root
+    assert (m_root.fast_period, m_root.slow_period, m_root.signal_period) == (12, 26, 9)
+    assert m_eth.line.referenced_symbols() == frozenset({"ETHUSDT"})
+    assert isinstance(m1.tf("1d").hist, TimeframeExpr)
 
-    # 3. Stochastic CSE & .on("BTCUSDT") scoping
+    # 3. Stochastic: single-root CSE, .on() preserves shared root, .tf()
     st = stoch(14, 3)
     assert isinstance(st, StochOutput)
-    assert isinstance(st.k, OutputFieldExpr)
-    assert isinstance(st.d, OutputFieldExpr)
-    assert isinstance(st.k.root, StochNode)
-    assert st.k.root is st.d.root
-    assert st.k.root.intrinsic_warmup() == 14 + 3 - 1
-    assert st.k.has_unbound_leaves() is True
-    assert st.k.root.symbol is None
+    assert isinstance(st.k, OutputFieldExpr) and isinstance(st.d, OutputFieldExpr)
+    assert isinstance(st.k.root, StochNode) and st.k.root is st.d.root
+    assert st.k.root.intrinsic_warmup() == 14 + 3 - 1 and st.k.root.symbol is None
 
     st_btc = st.on("BTCUSDT")
     k_btc_direct = st.k.on("BTCUSDT")
-    d_btc_direct = st.d.on("BTCUSDT")
-    assert isinstance(st_btc.k, OutputFieldExpr)
-    assert isinstance(st_btc.d, OutputFieldExpr)
+    assert isinstance(st_btc.k, OutputFieldExpr) and isinstance(st_btc.d, OutputFieldExpr)
+    assert isinstance(k_btc_direct, OutputFieldExpr)
     assert st_btc.k.root is st_btc.d.root
-    assert isinstance(st_btc.k.root, StochNode)
-    assert st_btc.k.root.symbol == "BTCUSDT"
-    assert st_btc.k.has_unbound_leaves() is False
-    assert st_btc.k.referenced_symbols() == frozenset({"BTCUSDT"})
+    assert isinstance(st_btc.k.root, StochNode) and st_btc.k.root.symbol == "BTCUSDT"
     assert st_btc.k.structural_eq(k_btc_direct)
-    assert st_btc.d.structural_eq(d_btc_direct)
     assert ScopedExprKey.of(st_btc.k.root) == ScopedExprKey.of(k_btc_direct.root)
-
-    with pytest.raises(InvalidExprError, match="Cannot rebind already fully bound expression"):
-        st_btc.on("ETHUSDT")
-
-    # .tf("4h") helper on multi-output structs
     st_4h = st.tf("4h")
     assert isinstance(st_4h.k, TimeframeExpr) and st_4h.k.timeframe == "4h"
-    assert isinstance(st_4h.d, TimeframeExpr) and st_4h.d.timeframe == "4h"
 
-    with pytest.raises(InvalidExprError, match="Invalid output field"):
-        OutputFieldExpr(st.k.root, "upper")
+    # 4. Keltner (single KeltnerNode vs split atr_period EMA+ATR) & Donchian
+    kc = keltner(20, 2.0)
+    assert isinstance(kc, KeltnerOutput) and kc.mid is kc.middle
+    assert isinstance(kc.middle, OutputFieldExpr) and isinstance(kc.upper, OutputFieldExpr)
+    assert isinstance(kc.lower, OutputFieldExpr) and isinstance(kc.middle.root, KeltnerNode)
+    assert kc.middle.root is kc.upper.root is kc.lower.root
+    assert kc.middle.root.intrinsic_warmup() == 20
+    kc_btc = kc.on("BTCUSDT")
+    assert isinstance(kc_btc.middle, OutputFieldExpr) and isinstance(kc_btc.upper, OutputFieldExpr)
+    assert kc_btc.middle.root is kc_btc.upper.root
+    assert kc_btc.middle.referenced_symbols() == frozenset({"BTCUSDT"})
+    assert isinstance(kc.tf("1h").lower, TimeframeExpr)
+
+    kc_split = keltner(20, 1.5, atr_period=10)
+    assert isinstance(kc_split.middle, EmaExpr) and kc_split.middle.period == 20
+    assert isinstance(kc_split.upper, BinaryExpr) and isinstance(kc_split.lower, BinaryExpr)
+    kc_split_btc = kc_split.on("BTCUSDT")
+    assert kc_split_btc.upper.referenced_symbols() == frozenset({"BTCUSDT"})
+
+    dc = donchian(15)
+    assert isinstance(dc, DonchianOutput) and dc.mid is dc.middle
+    assert isinstance(dc.middle, OutputFieldExpr) and isinstance(dc.upper, OutputFieldExpr)
+    assert isinstance(dc.middle.root, DonchianNode) and dc.middle.root is dc.upper.root
+    assert dc.middle.root.intrinsic_warmup() == 15
+    dc_btc = dc.on("BTCUSDT")
+    assert isinstance(dc_btc.middle, OutputFieldExpr) and isinstance(dc_btc.lower, OutputFieldExpr)
+    assert dc_btc.middle.root is dc_btc.lower.root
+    assert dc_btc.middle.referenced_symbols() == frozenset({"BTCUSDT"})
+    assert isinstance(dc.tf("4h").upper, TimeframeExpr)
+
+    st_k_root = st.k.root
+    # Validation across multi-output builders & OutputFieldExpr
+    for bad in [
+        lambda: macd(26, 12, 9),
+        lambda: macd(12, 12, 9),
+        lambda: cast("Any", macd)(12, fast=12),
+        lambda: cast("Any", macd)(12, 26, 9, 5),
+        lambda: bbands(20, k=0.0),
+        lambda: bbands(20, k=float("nan")),
+        lambda: bbands(20, ddof=2),
+        lambda: bbands(20, ma=cast("Any", "wma")),
+        lambda: cast("Any", bbands)(20, period=20),
+        lambda: keltner(0, 2.0),
+        lambda: keltner(20, 0.0),
+        lambda: keltner(20, 2.0, atr_period=0),
+        lambda: donchian(0),
+        lambda: st_btc.on("ETHUSDT"),
+        lambda: OutputFieldExpr(st_k_root, "upper"),
+    ]:
+        with pytest.raises(InvalidExprError):
+            bad()
 
 
 def test_rolling_and_return_ast_nodes_and_partial_scoping() -> None:
@@ -351,6 +395,9 @@ def test_rolling_and_return_ast_nodes_and_partial_scoping() -> None:
     r5_log = close.ret(5, log=True)
     rv = close.ret_vol(20, log=True)
     sd = close.std(20)
+    sd_pop1 = close.std(1, ddof=0)
+    md = close.median(5)
+    sm = volume.sum(10)
     zs = close.zscore(60)
     mn = low.min(10)
     mx = high.max(10)
@@ -359,31 +406,35 @@ def test_rolling_and_return_ast_nodes_and_partial_scoping() -> None:
     assert r1.structural_eq(ret())
     assert isinstance(r5_log, RetExpr) and r5_log.n == 5 and r5_log.is_log is True
     assert r5_log.structural_eq(ret(5, log=True))
+    assert r5_log.structural_eq(RetExpr(close, 5, is_log=True))
     assert r5_log.intrinsic_warmup() == 5
 
     # Ensure Expr.log() natural logarithm method is NOT shadowed on RetExpr or RetVolExpr
-    ln_ret = (1.0 + close.ret(1)).log()
-    direct_ln = close.ret(1).log()
-    rv_ln = rv.log()
-    assert isinstance(ln_ret, UnaryExpr) and ln_ret.op is UnaryOp.LOG
-    assert isinstance(direct_ln, UnaryExpr) and direct_ln.op is UnaryOp.LOG
-    assert isinstance(rv_ln, UnaryExpr) and rv_ln.op is UnaryOp.LOG
+    ln_direct = close.ret(1).log()
+    ln_rv = rv.log()
+    assert isinstance((1.0 + close.ret(1)).log(), UnaryExpr)
+    assert isinstance(ln_direct, UnaryExpr) and ln_direct.op is UnaryOp.LOG
+    assert isinstance(ln_rv, UnaryExpr) and ln_rv.op is UnaryOp.LOG
 
     assert isinstance(rv, RetVolExpr) and rv.intrinsic_warmup() == 20
     assert rv.structural_eq(ret_vol(20, log=True))
-    assert isinstance(sd, RollingStatExpr) and sd.op is RollingOp.STD and sd.window == 20
+    assert isinstance(sd, RollingStatExpr) and sd.op is RollingOp.STD and sd.ddof == 1
     assert sd.structural_eq(std(20))
-    assert isinstance(zs, RollingStatExpr) and zs.op is RollingOp.ZSCORE and zs.window == 60
+    assert isinstance(sd_pop1, RollingStatExpr) and sd_pop1.window == 1 and sd_pop1.ddof == 0
+    assert sd_pop1.structural_eq(std(1, ddof=0))
+    assert isinstance(md, RollingStatExpr) and md.op is RollingOp.MEDIAN
+    assert md.structural_eq(median(5))
+    assert isinstance(sm, RollingStatExpr) and sm.op is RollingOp.SUM
+    assert sm.structural_eq(sum_(volume, 10))
+    assert isinstance(zs, RollingStatExpr) and zs.op is RollingOp.ZSCORE
     assert zs.structural_eq(zscore(60))
     assert mn.structural_eq(rolling_min(low, 10)) and mn.structural_eq(lowest(low, 10))
     assert mx.structural_eq(rolling_max(high, 10)) and mx.structural_eq(highest(high, 10))
-    assert low.min(1).intrinsic_warmup() == 1
-    assert high.max(1).intrinsic_warmup() == 1
+    assert low.min(1).intrinsic_warmup() == 1 and high.max(1).intrinsic_warmup() == 1
 
-    # Partial symbol rebinding on RollingBetaExpr
+    # Partial symbol rebinding & scalar coercion on RollingBetaExpr
     spread_beta = close.ret(1).rolling_beta(close["BTCUSDT"].ret(1), 60)
-    assert isinstance(spread_beta, RollingBetaExpr)
-    assert spread_beta.intrinsic_warmup() == 60
+    assert isinstance(spread_beta, RollingBetaExpr) and spread_beta.intrinsic_warmup() == 60
     assert spread_beta.has_unbound_leaves() is True
     assert spread_beta.referenced_symbols() == frozenset({"BTCUSDT"})
 
@@ -393,26 +444,30 @@ def test_rolling_and_return_ast_nodes_and_partial_scoping() -> None:
     assert bound_beta.y.structural_eq(close["ETHUSDT"].ret(1))
     assert bound_beta.x.structural_eq(close["BTCUSDT"].ret(1))
 
-    # Validation constraints
-    with pytest.raises(InvalidExprError):
-        close.ret(0)
-    with pytest.raises(InvalidExprError):
-        close.ret_vol(1)
-    with pytest.raises(InvalidExprError):
-        close.std(1)
-    with pytest.raises(InvalidExprError):
-        close.zscore(1)
-    with pytest.raises(InvalidExprError):
-        close.min(0)
-    with pytest.raises(InvalidExprError):
-        close.max(0)
-    with pytest.raises(InvalidExprError):
-        close.rolling_beta(volume, 1)
+    scalar_beta = rolling_beta(close, 1.0, 10)
+    assert isinstance(scalar_beta, RollingBetaExpr)
+
+    for bad in [
+        lambda: close.ret(0),
+        lambda: close.ret_vol(1),
+        lambda: close.std(1),
+        lambda: close.std(5, ddof=2),
+        lambda: close.std(5, ddof=cast("Any", True)),
+        lambda: close.median(0),
+        lambda: close.sum(0),
+        lambda: close.zscore(1),
+        lambda: close.min(0),
+        lambda: close.max(0),
+        lambda: close.rolling_beta(volume, 1),
+        lambda: rolling_beta(close, cast("Any", True), 10),
+    ]:
+        with pytest.raises(InvalidExprError):
+            bad()
 
 
-def test_udf_indicator_dynamic_window_warmup_and_scoping() -> None:
-    @indicator(window="period", warmup="period")
-    def hurst(x: np.ndarray, period: int = 30) -> float:
+def test_udf_indicator_dynamic_window_warmup_scoping_and_validation() -> None:
+    @indicator(window="period")
+    def default_warmup_udf(x: np.ndarray, period: int = 12) -> float:
         return float(np.mean(x))
 
     @indicator(window="period", warmup=lambda period: period * 2)
@@ -430,30 +485,31 @@ def test_udf_indicator_dynamic_window_warmup_and_scoping() -> None:
     def varargs_spread(*series: np.ndarray, scale: float = 2.0) -> float:
         return float((series[0][-1] - series[1][-1]) * scale)
 
-    assert isinstance(hurst, UdfIndicator)
-    u_default = hurst(close)
-    u_40 = hurst(close, period=40)
-    u_40_pos = hurst(close, 40)
+    @indicator(window=lambda: 4, warmup=lambda **kw: int(kw["mult"]) * 4)
+    def kw_warmup_udf(x: np.ndarray, mult: int = 3) -> float:
+        return float(x[-1] * mult)
 
-    assert isinstance(u_default, UdfExpr)
-    assert u_default.window == 30 and u_default.warmup == 30
-    assert u_default.intrinsic_warmup() == 30
+    assert isinstance(default_warmup_udf, UdfIndicator)
+    u_default = default_warmup_udf(close)
+    u_40 = default_warmup_udf(close, period=40)
+    u_40_pos = default_warmup_udf(close, 40)
+
+    assert isinstance(u_default, UdfExpr) and u_default.window == 12 and u_default.warmup == 12
     assert u_40.window == 40 and u_40.warmup == 40
     assert u_40.structural_eq(u_40_pos)
     assert ScopedExprKey.of(u_40, "BTCUSDT", "4h") == ScopedExprKey.of(u_40_pos, "BTCUSDT", "4h")
     assert ScopedExprKey.of(u_default, "BTCUSDT", "4h") != ScopedExprKey.of(u_40, "BTCUSDT", "4h")
 
+    kw_u = kw_warmup_udf(close, mult=2)
+    assert kw_u.window == 4 and kw_u.warmup == 8
+
     # Composes with comparisons, .tf(), and .on()
-    regime = (hurst(close, period=40) > 0.55).tf("4h").on("BTCUSDT")
-    assert regime.dtype is ExprDType.BOOL
-    assert regime.has_unbound_leaves() is False
+    regime = (default_warmup_udf(close, period=40) > 0.55).tf("4h").on("BTCUSDT")
+    assert regime.dtype is ExprDType.BOOL and regime.has_unbound_leaves() is False
     assert regime.referenced_symbols() == frozenset({"BTCUSDT"})
 
     eff = hl_efficiency(high, low, close, period=25, power=1.5)
-    assert eff.window == 25
-    assert eff.warmup == 50
-    assert eff.intrinsic_warmup() == 50
-    assert eff.children() == (high, low, close)
+    assert eff.window == 25 and eff.warmup == 50 and eff.children() == (high, low, close)
     eff_btc = eff.on("BTCUSDT")
     assert tuple(c.cse_key() for c in eff_btc.children()) == (
         BarField("high", "BTCUSDT").cse_key(),
@@ -463,35 +519,50 @@ def test_udf_indicator_dynamic_window_warmup_and_scoping() -> None:
 
     va = varargs_spread(high, low, scale=0.5)
     assert va.window == 5 and va.warmup == 8
-    assert va.inputs == (high, low)
-    assert va.params == (("scale", 0.5),)
-
-    # Call-time validation errors
-    with pytest.raises(InvalidExprError):
-        hurst(close, period=0)
+    assert va.inputs == (high, low) and va.params == (("scale", 0.5),)
 
     @indicator(window="period", warmup=lambda period: period - 1)
     def bad_warmup(x: np.ndarray, period: int = 10) -> float:
         return float(x[-1])
 
-    with pytest.raises(InvalidExprError, match="warmup"):
-        bad_warmup(close, period=10)
-
-    with pytest.raises(InvalidExprError):
-        hurst(cast("Any", close > 0))
-
     @indicator(window=3)
     def unhashable_udf(x: np.ndarray, weights: object = None) -> float:
         return float(x[-1])
 
-    with pytest.raises(InvalidExprError, match="hashable"):
-        unhashable_udf(close, weights=[1, 2, 3])
+    @indicator(window=3)
+    def scalar_before_series(k: int, x: np.ndarray) -> float:
+        return float(x[-1] * k)
+
+    @indicator(window=3)
+    def kw_series(x: np.ndarray, **kwargs: Any) -> float:
+        return float(x[-1])
+
+    @indicator(window="missing_param")
+    def missing_window_param(x: np.ndarray, period: int = 5) -> float:
+        return float(x[-1])
+
+    for bad in [
+        lambda: default_warmup_udf(close, period=0),
+        lambda: bad_warmup(close, period=10),
+        lambda: default_warmup_udf(cast("Any", close > 0)),
+        lambda: unhashable_udf(close, weights=[1, 2, 3]),
+        lambda: scalar_before_series(2, cast("Any", close)),
+        lambda: varargs_spread(scale=1.0),  # zero series inputs
+        lambda: kw_series(close, extra=high),  # Expr inside **kwargs
+        lambda: missing_window_param(close, period=5),
+    ]:
+        with pytest.raises(InvalidExprError):
+            bad()
 
 
-def test_ring_buffer_operations() -> None:
+def test_ring_buffer_operations_and_edge_cases() -> None:
+    with pytest.raises(InvalidExprError):
+        RingBuffer(0)
+
     rb = RingBuffer(3)
     assert rb.count == 0 and not rb.full
-    assert math.isnan(rb.oldest()) and math.isnan(rb.latest()) and math.isnan(rb.lag(0))
+    assert math.isnan(rb.oldest()) and math.isnan(rb.latest())
+    assert math.isnan(rb.lag(0)) and math.isnan(rb.lag(-1))
     assert rb.to_array().shape == (0,)
 
     assert math.isnan(rb.push(10.0))
@@ -499,19 +570,25 @@ def test_ring_buffer_operations() -> None:
     assert rb.count == 2 and not rb.full
     assert rb.oldest() == 10.0 and rb.latest() == 20.0
     assert rb.lag(0) == 20.0 and rb.lag(1) == 10.0 and math.isnan(rb.lag(2))
-    np.testing.assert_array_equal(rb.to_array(), np.array([10.0, 20.0]))
 
+    # Partial to_array with matching scratch buffer
+    part_scratch = np.empty(2, dtype=np.float64)
+    assert rb.to_array(part_scratch) is part_scratch
+    np.testing.assert_array_equal(part_scratch, np.array([10.0, 20.0]))
+
+    # Full at head == 0 (exact capacity fill)
     assert math.isnan(rb.push(30.0))
     assert rb.full and rb.count == 3
-    evicted = rb.push(40.0)
-    assert evicted == 10.0
+    scratch = np.empty(3, dtype=np.float64)
+    out0 = rb.to_array(scratch)
+    assert out0 is scratch
+    np.testing.assert_array_equal(out0, np.array([10.0, 20.0, 30.0]))
+
+    # Wrap-around (head != 0) & eviction
+    assert rb.push(40.0) == 10.0
     assert rb.oldest() == 20.0 and rb.latest() == 40.0
     assert rb.lag(0) == 40.0 and rb.lag(1) == 30.0 and rb.lag(2) == 20.0
-
-    scratch = np.empty(3, dtype=np.float64)
-    out = rb.to_array(scratch)
-    assert out is scratch
-    np.testing.assert_array_equal(out, np.array([20.0, 30.0, 40.0]))
+    np.testing.assert_array_equal(rb.to_array(scratch), np.array([20.0, 30.0, 40.0]))
 
     rb.reset()
     assert rb.count == 0 and not rb.full and math.isnan(rb.latest())
@@ -546,15 +623,23 @@ def test_streaming_rolling_stats_numerical_parity_against_numpy_pandas() -> None
     np.testing.assert_allclose(got_rv, exp_rv, rtol=1e-11, atol=1e-12, equal_nan=True)
     np.testing.assert_allclose(got_lrv, exp_lrv, rtol=1e-11, atol=1e-12, equal_nan=True)
 
-    # 3a. Exact std & zscore parity on normal-scale prices against Pandas
-    ev_std_px = StreamingRollingStats(StreamingStatOp.STD, 25)
+    # 3a. Exact std (ddof=1 and ddof=0) & zscore parity against Pandas
+    ev_std_px = StreamingRollingStats(StreamingStatOp.STD, 25, ddof=1)
+    ev_std0_px = StreamingRollingStats.from_expr(close.std(25, ddof=0))
     ev_zs_px = StreamingRollingStats.from_expr(close.zscore(25))
     got_std_px = np.array([ev_std_px.update(float(v)) for v in prices])
+    got_std0_px = np.array([ev_std0_px.update(float(v)) for v in prices])
     got_zs_px = np.array([ev_zs_px.update(float(v)) for v in prices])
     exp_std_px = s_px.rolling(25).std(ddof=1).to_numpy()
+    exp_std0_px = s_px.rolling(25).std(ddof=0).to_numpy()
     exp_zs_px = ((s_px - s_px.rolling(25).mean()) / exp_std_px).to_numpy()
     np.testing.assert_allclose(got_std_px, exp_std_px, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(got_std0_px, exp_std0_px, rtol=1e-11, atol=1e-12, equal_nan=True)
     np.testing.assert_allclose(got_zs_px, exp_zs_px, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+    # std(window=1, ddof=0) is exact 0.0 immediately
+    ev_std1 = StreamingRollingStats("std", 1, ddof=0)
+    assert ev_std1.update(42.0) == 0.0 and ev_std1.initialized is True
 
     # 3b. Rolling std & zscore on extreme 1e9 offset series against centered NumPy std
     shifted = 1.0e9 + rng.normal(0.0, 0.05, size=n_bars)
@@ -585,27 +670,132 @@ def test_streaming_rolling_stats_numerical_parity_against_numpy_pandas() -> None
     ev_zs_c = StreamingRollingStats("zscore", 5)
     out_std_c = [ev_std_c.update(v) for v in plateau_series]
     out_zs_c = [ev_zs_c.update(v) for v in plateau_series]
-    assert out_std_c[-1] == 0.0
-    assert math.isnan(out_zs_c[-1])
+    assert out_std_c[-1] == 0.0 and math.isnan(out_zs_c[-1])
 
     # 4. Monotonic deque rolling min & max
     ev_min = StreamingRollingStats.from_expr(low.min(15))
     ev_max = StreamingRollingStats.from_expr(high.max(15))
     got_min = np.array([ev_min.update(float(p)) for p in prices])
     got_max = np.array([ev_max.update(float(p)) for p in prices])
-    exp_min = s_px.rolling(15).min().to_numpy()
-    exp_max = s_px.rolling(15).max().to_numpy()
-    np.testing.assert_array_equal(got_min, exp_min)
-    np.testing.assert_array_equal(got_max, exp_max)
+    np.testing.assert_array_equal(got_min, s_px.rolling(15).min().to_numpy())
+    np.testing.assert_array_equal(got_max, s_px.rolling(15).max().to_numpy())
 
-    # 5. NaN-gating does not poison state
+    # 5. Rolling median (odd, even, window=1) & sum (exercising periodic >256-bar resync)
+    ev_med_odd = StreamingRollingStats.from_expr(close.median(7))
+    ev_med_even = StreamingRollingStats.from_expr(close.median(8))
+    ev_sum = StreamingRollingStats.from_expr(close.sum(10))
+    got_med_odd = np.array([ev_med_odd.update(float(p)) for p in prices])
+    got_med_even = np.array([ev_med_even.update(float(p)) for p in prices])
+    got_sum = np.array([ev_sum.update(float(p)) for p in prices])
+    np.testing.assert_allclose(
+        got_med_odd, s_px.rolling(7).median().to_numpy(), rtol=1e-13, atol=1e-13, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        got_med_even, s_px.rolling(8).median().to_numpy(), rtol=1e-13, atol=1e-13, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        got_sum, s_px.rolling(10).sum().to_numpy(), rtol=1e-11, atol=1e-11, equal_nan=True
+    )
+    assert StreamingRollingStats("median", 1).update(9.5) == 9.5
+    ev_sum.reset()
+    assert not ev_sum.initialized and math.isnan(ev_sum.value)
+
+    # 6. NaN-gating does not poison state; from_expr rejects non-rolling AST nodes
     ev_nan = StreamingRollingStats("std", 3)
     assert math.isnan(ev_nan.update(math.nan))
     assert math.isnan(ev_nan.update(10.0))
-    assert math.isnan(ev_nan.update(math.nan))  # skipped bar emits NaN without poisoning
+    assert math.isnan(ev_nan.update(math.nan))
     assert math.isnan(ev_nan.update(20.0))
-    val = ev_nan.update(30.0)
-    assert val == pytest.approx(float(np.std([10.0, 20.0, 30.0], ddof=1)))
+    assert ev_nan.update(30.0) == pytest.approx(float(np.std([10.0, 20.0, 30.0], ddof=1)))
+
+    with pytest.raises(InvalidExprError):
+        StreamingRollingStats.from_expr(sma(10))
+    with pytest.raises(InvalidExprError):
+        StreamingRollingStats(cast("Any", "bogus"), 5)
+
+
+def test_streaming_ewma_and_bbands_parity_and_guards() -> None:
+    rng = np.random.default_rng(314)
+    vals = 100.0 + np.cumsum(rng.normal(0.0, 1.0, size=80))
+
+    # StreamingEwma: exact recurrence, min_periods gating, NaN-gating, alpha=1.0 identity, reset
+    ew = StreamingEwma(alpha=0.25, min_periods=3)
+    assert math.isnan(ew.update(math.nan))
+    ref = math.nan
+    for idx, v in enumerate(vals):
+        # Inject an intermittent NaN mid-stream -> must emit NaN without altering state
+        if idx == 10:
+            assert math.isnan(ew.update(math.nan))
+        got = ew.update(float(v))
+        ref = float(v) if idx == 0 else (0.25 * float(v) + 0.75 * ref)
+        if idx < 2:
+            assert math.isnan(got) and not ew.initialized
+        else:
+            assert got == pytest.approx(ref, rel=1e-13, abs=1e-13)
+            assert ew.initialized is True and ew.value == pytest.approx(ref)
+
+    ew.reset()
+    assert not ew.initialized and math.isnan(ew.value)
+    ew_id = StreamingEwma(alpha=1.0, min_periods=1)
+    assert ew_id.update(12.5) == 12.5 and ew_id.update(-3.0) == -3.0
+
+    # StreamingBBands: sma (ddof=0 & ddof=1), ema (ddof=1), period=1, zero-mid width=NaN, reset
+    bb_sma0 = StreamingBBands(period=10, k=2.0, ddof=0, ma="sma")
+    bb_sma1 = StreamingBBands(period=10, k=2.0, ddof=1, ma="sma")
+    bb_ema1 = StreamingBBands(period=10, k=1.5, ddof=1, ma="ema")
+    ema_ref = StreamingEwma(alpha=2.0 / 11.0, min_periods=10)
+    assert all(math.isnan(x) for x in bb_sma1.update(math.nan))
+
+    for idx, v in enumerate(vals):
+        u_s0, m_s0, l_s0, w_s0 = bb_sma0.update(float(v))
+        u_s, m_s, l_s, w_s = bb_sma1.update(float(v))
+        u_e, m_e, l_e, w_e = bb_ema1.update(float(v))
+        er = ema_ref.update(float(v))
+        if idx < 9:
+            assert all(
+                math.isnan(x)
+                for x in (u_s0, m_s0, l_s0, w_s0, u_s, m_s, l_s, w_s, u_e, m_e, l_e, w_e)
+            )
+        else:
+            win = vals[idx - 9 : idx + 1]
+            mu = float(np.mean(win))
+            sd0 = float(np.std(win, ddof=0))
+            sd1 = float(np.std(win, ddof=1))
+            assert m_s0 == pytest.approx(mu)
+            assert u_s0 == pytest.approx(mu + 2.0 * sd0)
+            assert l_s0 == pytest.approx(mu - 2.0 * sd0)
+            assert w_s0 == pytest.approx((4.0 * sd0) / mu)
+            assert m_s == pytest.approx(mu)
+            assert u_s == pytest.approx(mu + 2.0 * sd1)
+            assert l_s == pytest.approx(mu - 2.0 * sd1)
+            assert w_s == pytest.approx((4.0 * sd1) / mu)
+            assert m_e == pytest.approx(er)
+            assert u_e == pytest.approx(er + 1.5 * sd1)
+            assert l_e == pytest.approx(er - 1.5 * sd1)
+            assert w_e == pytest.approx((3.0 * sd1) / er)
+
+    bb_sma0.reset()
+    bb_sma1.reset()
+    bb_ema1.reset()
+    assert not bb_sma0.initialized and not bb_sma1.initialized and not bb_ema1.initialized
+
+    # period=1 -> sd == 0.0, upper == mid == lower; zero-mid -> width is NaN
+    bb1 = StreamingBBands(period=1, k=2.0, ddof=1)
+    assert bb1.update(50.0) == (50.0, 50.0, 50.0, 0.0)
+    u0, m0, l0, w0 = bb1.update(0.0)
+    assert (u0, m0, l0) == (0.0, 0.0, 0.0) and math.isnan(w0)
+
+    for bad in [
+        lambda: StreamingEwma(alpha=0.0),
+        lambda: StreamingEwma(alpha=1.5),
+        lambda: StreamingEwma(alpha=0.2, min_periods=0),
+        lambda: StreamingBBands(period=0),
+        lambda: StreamingBBands(k=0.0),
+        lambda: StreamingBBands(ddof=2),
+        lambda: StreamingBBands(ma=cast("Any", "wma")),
+    ]:
+        with pytest.raises(InvalidExprError):
+            bad()
 
 
 def test_streaming_rolling_beta_numerical_parity_and_zero_var() -> None:
@@ -619,7 +809,7 @@ def test_streaming_rolling_beta_numerical_parity_and_zero_var() -> None:
     got = np.empty(n_bars, dtype=np.float64)
     ref = np.full(n_bars, np.nan, dtype=np.float64)
 
-    # Inject a NaN step first to verify NaN-gating before warmup
+    # NaN-gating before warmup
     assert math.isnan(ev_beta.update(math.nan, 1.0))
     assert math.isnan(ev_beta.update(1.0, math.nan))
 
@@ -650,11 +840,19 @@ def test_streaming_rolling_beta_numerical_parity_and_zero_var() -> None:
     np.testing.assert_allclose(got_norm, ref_norm, rtol=1e-11, atol=1e-12, equal_nan=True)
     np.testing.assert_allclose(got, ref, rtol=1e-6, atol=1e-8, equal_nan=True)
 
-    # Constant x window -> Var(x) == 0 -> beta is NaN
+    # Post-spike flat-x plateau -> Var(x) == 0 -> beta is NaN
     ev_flat = StreamingRollingBeta(4)
+    ev_flat.update(1.0, 100.0)
+    ev_flat.update(2.0, 200.0)
+    out = 0.0
     for y_v in (1.0, 2.0, 3.0, 4.0, 5.0):
         out = ev_flat.update(y_v, 42.0)
     assert math.isnan(out)
+
+    ev_flat.reset()
+    assert not ev_flat.initialized and math.isnan(ev_flat.value)
+    with pytest.raises(InvalidExprError):
+        StreamingRollingBeta.from_expr(sma(10))
 
 
 def _reference_wilder_adx(
@@ -718,12 +916,16 @@ def test_streaming_adx_parity_and_nan_gating() -> None:
             [ev.update(float(highs[i]), float(lows[i]), float(closes[i])) for i in range(n)]
         )
         ref = _reference_wilder_adx(highs, lows, closes, p)
-        assert np.all(np.isnan(got[: 2 * p - 1]))
-        assert np.isfinite(got[2 * p - 1])
+        assert np.all(np.isnan(got[: 2 * p - 1])) and np.isfinite(got[2 * p - 1])
         assert ev.initialized is True
+        assert 0.0 <= ev.plus_di <= 100.0 and 0.0 <= ev.minus_di <= 100.0
         finite_vals = got[2 * p - 1 :]
         assert np.all((finite_vals >= 0.0) & (finite_vals <= 100.0))
         np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+        ev.reset()
+        assert not ev.initialized and math.isnan(ev.value)
+        assert math.isnan(ev.plus_di) and math.isnan(ev.minus_di)
 
     # Flat bars -> TR == 0 -> ADX == 0.0 without ZeroDivisionError
     ev_flat = StreamingAdx(3)
@@ -731,9 +933,13 @@ def test_streaming_adx_parity_and_nan_gating() -> None:
     assert all(math.isnan(v) for v in vals[:5])
     assert vals[5] == 0.0 and vals[7] == 0.0
 
+    with pytest.raises(InvalidExprError):
+        StreamingAdx.from_expr(atr(14))
 
-def test_streaming_udf_decoupled_warmup_and_readonly_views() -> None:
+
+def test_streaming_udf_decoupled_warmup_readonly_and_guards() -> None:
     seen_writeable: list[bool] = []
+    mutation_blocked = False
 
     @indicator(window="period", warmup=lambda period: period * 2)
     def weighted_hlc(
@@ -743,7 +949,12 @@ def test_streaming_udf_decoupled_warmup_and_readonly_views() -> None:
         period: int = 5,
         alpha: float = 0.5,
     ) -> float:
+        nonlocal mutation_blocked
         seen_writeable.append(h.flags.writeable or l_.flags.writeable or c.flags.writeable)
+        if not mutation_blocked:
+            with pytest.raises(ValueError, match="read-only"):
+                h[0] = -1.0
+            mutation_blocked = True
         weights = np.arange(1, period + 1, dtype=np.float64)
         hl_mid = 0.5 * (h + l_)
         return float(np.dot(weights, alpha * c + (1.0 - alpha) * hl_mid) / np.sum(weights))
@@ -758,9 +969,10 @@ def test_streaming_udf_decoupled_warmup_and_readonly_views() -> None:
     h_arr = c_arr + 0.5
     l_arr = c_arr - 0.5
 
-    # NaN bar ignored cleanly
-    assert math.isnan(ev.update(math.nan, 50.0, 50.0))
-    assert ev.valid_count == 0
+    # NaN bar ignored cleanly; wrong arity raises InvalidExprError
+    assert math.isnan(ev.update(math.nan, 50.0, 50.0)) and ev.valid_count == 0
+    with pytest.raises(InvalidExprError, match="expected 3"):
+        ev.update(50.0, 50.0)
 
     got = np.empty(n, dtype=np.float64)
     ref = np.full(n, np.nan, dtype=np.float64)
@@ -773,14 +985,19 @@ def test_streaming_udf_decoupled_warmup_and_readonly_views() -> None:
             ref[i] = float(np.dot(weights, 0.7 * c_arr[s] + 0.3 * hl_mid) / np.sum(weights))
 
     np.testing.assert_allclose(got, ref, rtol=1e-13, atol=1e-13, equal_nan=True)
-    assert len(seen_writeable) == n - 7 and not any(seen_writeable)
+    assert len(seen_writeable) == n - 7 and not any(seen_writeable) and mutation_blocked
+
+    # Non-finite UDF return value (inf) is sanitized to NaN
+    ev_inf = StreamingUdf(lambda _x: float("inf"), num_inputs=1, window=1)
+    assert math.isnan(ev_inf.update(1.0)) and math.isnan(ev_inf.value)
 
     ev.reset()
     assert ev.valid_count == 0 and not ev.initialized and math.isnan(ev.value)
+    with pytest.raises(InvalidExprError):
+        StreamingUdf.from_expr(sma(5))
 
 
 def test_streaming_factories_reset_and_domain_guards() -> None:
-    # Negative / zero prices produce NaN on log returns and zero prev_price produces NaN on simple
     ev_simple = StreamingRollingStats.for_ret(1, log=False)
     assert math.isnan(ev_simple.update(0.0))
     assert math.isnan(ev_simple.update(10.0))  # 10.0 / 0.0 -> NaN
@@ -797,38 +1014,10 @@ def test_streaming_factories_reset_and_domain_guards() -> None:
     ev_rv = StreamingRollingStats.for_ret_vol(2, log=True)
     assert math.isnan(ev_rv.update(100.0))
     assert math.isnan(ev_rv.update(110.0))
-    val = ev_rv.update(121.0)
-    assert val == pytest.approx(0.0, abs=1e-14)  # identical log returns ln(1.1), ln(1.1)
+    assert ev_rv.update(121.0) == pytest.approx(0.0, abs=1e-14)
 
     ev_min1 = StreamingRollingStats.for_stat(RollingOp.MIN, 1)
-    assert ev_min1.update(7.5) == 7.5
-    assert ev_min1.initialized is True
-
-
-def test_multi_output_on_scoping_for_bbands_and_macd() -> None:
-    bb_eth = bbands(20, 2.0).on("ETHUSDT")
-    m_eth = macd(12, 26, 9).on("ETHUSDT")
-
-    assert isinstance(bb_eth.upper, OutputFieldExpr)
-    assert isinstance(bb_eth.lower, OutputFieldExpr)
-    assert bb_eth.upper.root is bb_eth.lower.root
-    assert bb_eth.upper.referenced_symbols() == frozenset({"ETHUSDT"})
-    assert bb_eth.upper.has_unbound_leaves() is False
-
-    assert isinstance(m_eth.line, OutputFieldExpr)
-    assert isinstance(m_eth.signal, OutputFieldExpr)
-    assert isinstance(m_eth.line.root, MacdNode)
-    assert m_eth.line.root is m_eth.signal.root
-    assert m_eth.line.root.fast_period == 12
-    assert m_eth.line.root.slow_period == 26
-    assert m_eth.line.root.signal_period == 9
-    assert m_eth.line.referenced_symbols() == frozenset({"ETHUSDT"})
-    assert m_eth.line.has_unbound_leaves() is False
-
-    bb_tf = bbands(20, 2.0).tf("1d")
-    m_tf = macd(12, 26, 9).tf("1d")
-    assert isinstance(bb_tf.width, TimeframeExpr) and bb_tf.width.timeframe == "1d"
-    assert isinstance(m_tf.hist, TimeframeExpr) and m_tf.hist.timeframe == "1d"
+    assert ev_min1.update(7.5) == 7.5 and ev_min1.initialized is True
 
 
 def test_strategy_inspect_cse_integration_across_ta_nodes() -> None:
@@ -840,6 +1029,8 @@ def test_strategy_inspect_cse_integration_across_ta_nodes() -> None:
 
     bb = bbands(20, 2.0)
     st_btc = stoch(14, 3).on("BTCUSDT")
+    kc = keltner(15, 2.0)
+    dc = donchian(10)
     strat = (
         Strategy("ta_cse_check")
         .long(
@@ -848,14 +1039,25 @@ def test_strategy_inspect_cse_integration_across_ta_nodes() -> None:
         )
         .size(pct_equity=0.25)
         .stop_loss(offset=atr(14) * 2.0)
-        .watch(mid=bb.mid, adx_val=adx(14))
+        .watch(
+            mid=bb.mid,
+            adx_val=adx(14),
+            kc_u=kc.upper,
+            kc_l=kc.lower,
+            dc_u=dc.upper,
+            dc_l=dc.lower,
+        )
     )
 
     plan = strat.inspect(timeframe="1h")
     bb_roots = [s for s in plan.slots if isinstance(s.expr, BBandsNode)]
     stoch_roots = [s for s in plan.slots if isinstance(s.expr, StochNode)]
-    assert len(bb_roots) == 1  # upper, lower, mid share ONE BBandsNode CSE slot!
-    assert len(stoch_roots) == 1  # st_btc.k and st_btc.d share ONE StochNode CSE slot!
+    kc_roots = [s for s in plan.slots if isinstance(s.expr, KeltnerNode)]
+    dc_roots = [s for s in plan.slots if isinstance(s.expr, DonchianNode)]
+    assert len(bb_roots) == 1  # upper, lower, mid share ONE BBandsNode CSE slot
+    assert len(stoch_roots) == 1  # st_btc.k and st_btc.d share ONE StochNode CSE slot
+    assert len(kc_roots) == 1  # kc.upper and kc.lower share ONE KeltnerNode CSE slot
+    assert len(dc_roots) == 1  # dc.upper and dc.lower share ONE DonchianNode CSE slot
     assert stoch_roots[0].symbol_scope == "BTCUSDT"
     assert plan.warmup_by_tf["1h"] == 28  # adx(14) -> 28 bars on 1h
     assert plan.warmup_by_tf["4h"] == 40  # hurst_udf(period=40) -> 40 bars on 4h

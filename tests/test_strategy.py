@@ -1,9 +1,10 @@
-"""Comprehensive unit tests for naughty.strategy and StrategyPlan CSE validation."""
+"""Unit tests for naughty.strategy DSL builders, validation, and StrategyPlan CSE IR."""
 
 from __future__ import annotations
 
+import math
 import pickle
-from dataclasses import FrozenInstanceError, dataclass
+from dataclasses import dataclass
 from typing import Annotated, Any, Self, cast
 
 import pytest
@@ -14,6 +15,7 @@ from naughty.expr import (
     Expr,
     ExprDType,
     InvalidExprError,
+    LiteralExpr,
     all_of,
     close,
     high,
@@ -28,13 +30,16 @@ from naughty.strategy import (
     Choice,
     DriftMode,
     DurationKind,
+    DurationSpec,
     OppositePolicy,
     Order,
     OrderKind,
+    OrderSpec,
     PriceRule,
     PriceRuleKind,
     Range,
     ReenterMode,
+    SessionFlattenSpec,
     SizeKind,
     StopAnchor,
     StopCooldown,
@@ -105,15 +110,14 @@ def test_range_integer_and_float_values() -> None:
     assert int_r.values() == (10, 15, 20, 25, 30, 35, 40)
     assert all(isinstance(v, int) for v in int_r.values())
 
-    neg_r = Range(30, 10, -10)
-    assert neg_r.values() == (30, 20, 10)
-
-    # Exact Decimal-stepped float values (avoids 0.30000000000000004 missing stop)
-    float_r = Range(0.1, 0.3, 0.1)
-    assert float_r.values() == (0.1, 0.2, 0.3)
-
-    single_r = Range(20, 20, 5)
-    assert single_r.values() == (20,)
+    assert Range(30, 10, -10).values() == (30, 20, 10)
+    # Exact Decimal-stepped floats (avoids 0.30000000000000004 missing stop & -0.0)
+    assert Range(0.1, 0.3, 0.1).values() == (0.1, 0.2, 0.3)
+    assert Range(0.3, 0.1, -0.1).values() == (0.3, 0.2, 0.1)
+    zero_cross = Range(-0.1, 0.1, 0.1).values()
+    assert zero_cross == (-0.1, 0.0, 0.1)
+    assert math.copysign(1.0, float(zero_cross[1])) == 1.0
+    assert Range(20, 20, 5).values() == (20,)
 
 
 @pytest.mark.parametrize(
@@ -133,11 +137,8 @@ def test_range_invalid_arguments_rejected(start: Any, stop: Any, step: Any) -> N
         Range(start, stop, step)
 
 
-def test_choice_values_and_validation() -> None:
-    ch = Choice("on_reset", "immediate")
-    assert ch.values() == ("on_reset", "immediate")
-    with pytest.raises(FrozenInstanceError):
-        cast("Any", ch).options = ("other",)
+def test_choice_values_and_empty_rejection() -> None:
+    assert Choice("on_reset", "immediate").values() == ("on_reset", "immediate")
     with pytest.raises(InvalidExprError):
         Choice()
 
@@ -174,32 +175,29 @@ def test_strategy_decorator_typing_and_param_specs() -> None:
 
     s1 = _sample_pullback(fast_n=15)
     s2 = _sample_pullback.build(fast_n=15, slow_n=45)
-    assert isinstance(s1, Strategy)
-    assert isinstance(s2, Strategy)
     # Unnamed inner Strategy automatically inherits template name
     assert s1.name == "_sample_pullback"
     assert s1.inspect(timeframe="1h").warmup_by_tf["1h"] == 30
     assert s2.inspect(timeframe="1h").warmup_by_tf["1h"] == 45
 
 
-def test_strategy_template_expand_grid_and_where_filter() -> None:
-    # Full grid: 3 (fast: 10,20,30) * 3 (slow: 20,30,40) * 2 (reenter) * 1 (risk) = 18
-    full_grid = _sample_pullback.expand_grid()
-    assert len(full_grid) == 18
+def test_strategy_template_expand_grid_where_filter_and_pickle() -> None:
+    # Full grid: 3 (fast) * 3 (slow) * 2 (reenter) * 1 (risk) = 18
+    assert len(_sample_pullback.expand_grid()) == 18
 
-    # Filtered grid: fast_n < slow_n -> (10,20),(10,30),(10,40),(20,30),(20,40),(30,40) = 6 * 2 = 12
+    # Filtered grid: fast_n < slow_n -> 6 pairs * 2 reenter = 12
     filtered = _sample_pullback.expand_grid(where=lambda p: p.fast_n < p.slow_n)
     assert len(filtered) == 12
-    for params, strat in filtered:
-        assert params["fast_n"] < params["slow_n"]
-        assert isinstance(strat, Strategy)
-        # Every expanded Strategy is pickleable for worker dispatch without pickling `where`
-        roundtrip = pickle.loads(pickle.dumps((params, strat)))
-        assert roundtrip[0] == params
-        assert roundtrip[1].name == "_sample_pullback"
+    assert all(params["fast_n"] < params["slow_n"] for params, _ in filtered)
+
+    # Expanded Strategy is pickleable for worker dispatch without pickling `where`
+    params0, strat0 = filtered[0]
+    rt_params, rt_strat = pickle.loads(pickle.dumps((params0, strat0)))
+    assert rt_params == params0
+    assert rt_strat.name == "_sample_pullback"
 
 
-def test_strategy_decorator_custom_name_and_zero_param_grid() -> None:
+def test_strategy_decorator_custom_name_zero_param_and_errors() -> None:
     @strategy(name="custom_zero_param")
     def zero_param_strat() -> Strategy:
         return Strategy().long(enter=close > open_, exit=close < open_).size(pct_equity=0.5)
@@ -209,13 +207,21 @@ def test_strategy_decorator_custom_name_and_zero_param_grid() -> None:
     assert len(zero_param_strat.expand_grid()) == 1
     assert zero_param_strat.expand_grid(where=lambda _: False) == []
 
+    with pytest.raises(InvalidExprError, match="callable"):
+        strategy(cast("Any", 123))
 
-def test_strategy_decorator_rejects_variadic_and_duplicate_domains() -> None:
     with pytest.raises(InvalidExprError, match="variadic"):
 
         @strategy
         def bad_varargs(*args: int) -> Strategy:
             del args
+            return Strategy("x")
+
+    with pytest.raises(InvalidExprError, match="variadic"):
+
+        @strategy
+        def bad_varkwargs(**kwargs: int) -> Strategy:
+            del kwargs
             return Strategy("x")
 
     with pytest.raises(InvalidExprError, match="multiple"):
@@ -225,8 +231,6 @@ def test_strategy_decorator_rejects_variadic_and_duplicate_domains() -> None:
             del x
             return Strategy("x")
 
-
-def test_strategy_template_missing_domain_and_default_rejected_on_grid() -> None:
     @strategy
     def unbound_param(period: int) -> Strategy:
         return (
@@ -239,20 +243,25 @@ def test_strategy_template_missing_domain_and_default_rejected_on_grid() -> None
     with pytest.raises(InvalidExprError, match="neither a Range/Choice"):
         unbound_param.expand_grid()
 
+    @strategy
+    def broken() -> Strategy:
+        return cast("Any", 42)
 
-# --- 2. Duration, Order, PriceRule, StopLossSpec & SizeSpec Validation ---
+    with pytest.raises(InvalidExprError, match="must return a Strategy"):
+        broken()
 
 
-def test_parse_duration_bars_and_wall_units() -> None:
+# --- 2. Duration, Order, PriceRule, SizeSpec, ScaleOutSpec & SessionFlattenSpec ---
+
+
+def test_parse_duration_and_spec_invariants() -> None:
     d_bars = parse_duration("48b")
     assert d_bars.kind is DurationKind.BARS
-    assert d_bars.bars == 48
-    assert d_bars.nanoseconds is None
+    assert d_bars.bars == 48 and d_bars.nanoseconds is None
 
     d_ms = parse_duration("250ms")
     assert d_ms.kind is DurationKind.WALL
-    assert d_ms.nanoseconds == 250_000_000
-    assert d_ms.bars is None
+    assert d_ms.nanoseconds == 250_000_000 and d_ms.bars is None
 
     assert parse_duration("30s").nanoseconds == 30 * 1_000_000_000
     assert parse_duration("15m").nanoseconds == 15 * 60 * 1_000_000_000
@@ -260,21 +269,24 @@ def test_parse_duration_bars_and_wall_units() -> None:
     assert parse_duration("2d").nanoseconds == 2 * 86_400 * 1_000_000_000
     assert parse_duration("1w").nanoseconds == 7 * 86_400 * 1_000_000_000
 
+    with pytest.raises(InvalidExprError):
+        DurationSpec(raw="5b", kind=DurationKind.BARS, bars=5, nanoseconds=100)
+    with pytest.raises(InvalidExprError):
+        DurationSpec(raw="5s", kind=DurationKind.WALL, bars=1, nanoseconds=5_000_000_000)
 
-@pytest.mark.parametrize("bad_spec", ["0b", "0s", "0ms", "-3b", "1.5h", "10y", "", " 3b "])
-def test_parse_duration_rejects_invalid_specs(bad_spec: str) -> None:
+
+@pytest.mark.parametrize("bad_spec", ["0b", "0s", "0ms", "-3b", "1.5h", "10y", "", " 3b ", 5])
+def test_parse_duration_rejects_invalid_specs(bad_spec: Any) -> None:
     with pytest.raises(InvalidExprError):
         parse_duration(bad_spec)
 
 
-def test_order_factory_variants_and_exclusivity() -> None:
+def test_order_factory_variants_and_invariants() -> None:
     mkt = Order.market()
-    assert mkt.kind is OrderKind.MARKET
-    assert mkt.price is None
+    assert mkt.kind is OrderKind.MARKET and mkt.price is None
 
     lim = Order.limit(at=close - 5.0, post_only=True, expire="3b")
-    assert lim.kind is OrderKind.LIMIT
-    assert lim.post_only is True
+    assert lim.kind is OrderKind.LIMIT and lim.post_only is True
     assert lim.expire is not None and lim.expire.bars == 3
     assert lim.price is not None and lim.price.kind is PriceRuleKind.AT
 
@@ -285,7 +297,6 @@ def test_order_factory_variants_and_exclusivity() -> None:
 
     with pytest.raises(TypeError):
         Order()
-
     with pytest.raises(InvalidExprError):
         Order.limit()
     with pytest.raises(InvalidExprError):
@@ -294,40 +305,44 @@ def test_order_factory_variants_and_exclusivity() -> None:
         Order.stop(pct=0.01, at=close + 1.0)
     with pytest.raises(InvalidExprError):
         Order.limit(pct=0.01, expire="0b")
+    with pytest.raises(InvalidExprError):
+        OrderSpec(kind=OrderKind.MARKET, post_only=True)
+    with pytest.raises(InvalidExprError):
+        OrderSpec(kind=OrderKind.STOP, price=PriceRule.from_kwargs(pct=0.01), post_only=True)
 
 
-def test_price_rule_rejects_negative_literals_and_invalid_combinations() -> None:
-    assert PriceRule.from_kwargs(pct=0.03).kind is PriceRuleKind.PCT
+def test_price_rule_validation_and_negative_literal_guards() -> None:
+    assert PriceRule.from_kwargs(pct=0.0).kind is PriceRuleKind.PCT
+    assert PriceRule.from_kwargs(offset=0.0).kind is PriceRuleKind.OFFSET
     assert PriceRule.from_kwargs(offset=high - low).kind is PriceRuleKind.OFFSET
-    assert PriceRule.from_kwargs(at=low).kind is PriceRuleKind.AT
+    # Absolute `at=` permits negative literals (e.g. spread/funding targets)
+    assert PriceRule.from_kwargs(at=-5.0).kind is PriceRuleKind.AT
 
     with pytest.raises(InvalidExprError, match="Negative literal"):
         PriceRule.from_kwargs(pct=-0.03)
     with pytest.raises(InvalidExprError, match="Negative literal"):
         PriceRule.from_kwargs(offset=-10.0)
     with pytest.raises(InvalidExprError, match="Negative literal"):
-        PriceRule.from_kwargs(offset=-as_neg_literal())
+        PriceRule.from_kwargs(offset=-LiteralExpr(5.0, ExprDType.FLOAT))
     with pytest.raises(InvalidExprError, match="not at="):
         PriceRule.from_kwargs(at=low, allow_at=False, context="trailing_stop")
+    with pytest.raises(InvalidExprError, match=r"Expr\[float\]"):
+        PriceRule.from_kwargs(pct=cast("Any", close > open_))
 
 
-def as_neg_literal() -> Expr[float]:
-    return close * 0.0 + 5.0 if False else (close.lag(1) if False else _lit(5.0))
-
-
-def _lit(val: float) -> Expr[float]:
-    from naughty.expr import LiteralExpr
-
-    return LiteralExpr(val, ExprDType.FLOAT)
-
-
-def test_size_spec_policies_and_max_leverage_alias() -> None:
+def test_size_spec_policies_max_leverage_and_qty_defaults() -> None:
     base = Strategy("s").long(enter=close > open_, exit=close < open_)
 
     s_eq = base.size(pct_equity=0.25, max_leverage=2.0)
     assert s_eq.size_spec is not None
     assert s_eq.size_spec.kind is SizeKind.PCT_EQUITY
     assert s_eq.size_spec.max_gross == 2.0
+
+    # Fixed qty= defaults max_gross to 1e9 (unbounded leverage cap unless specified)
+    s_qty = base.size(qty=5.0)
+    assert s_qty.size_spec is not None
+    assert s_qty.size_spec.kind is SizeKind.QTY
+    assert s_qty.size_spec.max_gross == pytest.approx(1e9)
 
     s_ew = base.size(equal_weight=True, max_slots=4, max_gross=1.5, rank_by=volume)
     assert s_ew.size_spec is not None
@@ -336,26 +351,115 @@ def test_size_spec_policies_and_max_leverage_alias() -> None:
     assert s_ew.size_spec.max_gross == 1.5
     assert s_ew.size_spec.rank_by is not None
 
-    # Cannot pass both max_gross and max_leverage
     with pytest.raises(InvalidExprError, match="max_gross or max_leverage"):
         base.size(pct_equity=0.25, max_gross=1.0, max_leverage=2.0)
 
-    # Must pick exactly one sizing policy
-    with pytest.raises(InvalidExprError):
-        base.size()
-    with pytest.raises(InvalidExprError):
-        base.size(pct_equity=0.25, risk_pct=0.01)
-    with pytest.raises(InvalidExprError):
-        base.size(pct_equity=0.25, equal_weight=True)
-    with pytest.raises(InvalidExprError):
-        base.size(pct_equity=0.0)
-    with pytest.raises(InvalidExprError):
-        base.size(risk_pct=-0.01)
-    with pytest.raises(InvalidExprError):
-        base.size(equal_weight=True, max_slots=0)
+    for bad_kwargs in (
+        {},
+        {"pct_equity": 0.25, "risk_pct": 0.01},
+        {"pct_equity": 0.25, "equal_weight": True},
+        {"pct_equity": 0.25, "qty": 1.0},
+        {"pct_equity": 0.0},
+        {"risk_pct": -0.01},
+        {"qty": 0.0},
+        {"qty": -2.0},
+        {"equal_weight": True, "max_slots": 0},
+        {"pct_equity": 0.2, "max_gross": 0.0},
+        {"pct_equity": 0.2, "max_gross": float("nan")},
+        {"equal_weight": cast("Any", 1)},
+        {"equal_weight": True, "rank_by": cast("Any", close > open_)},
+    ):
+        with pytest.raises(InvalidExprError):
+            base.size(**cast("Any", bad_kwargs))
 
 
-# --- 3. Polars-Style Strategy Immutability ---
+def test_scale_out_validation_and_cse_slot_lowering() -> None:
+    base = (
+        Strategy("so")
+        .long(enter=close > open_, exit=close < open_)
+        .short(enter=close < open_, exit=close > open_)
+        .size(qty=10.0)
+    )
+    atr_like = _MockWindowExpr(high - low, 14)
+
+    # Shared target + be_trigger + runner_target + runner_max_hold with CSE sharing
+    s_shared = base.scale_out(
+        fraction=0.5,
+        offset=atr_like,
+        be_trigger=close + atr_like,
+        be_offset=1.5,
+        runner_target=PriceRule.from_kwargs(offset=atr_like * 2.0),
+        runner_max_hold="30m",
+    )
+    plan_shared = s_shared.inspect(timeframe="5m")
+    assert plan_shared.scale_out_target_slot is not None
+    assert plan_shared.scale_out_be_trigger_slot is not None
+    assert plan_shared.scale_out_runner_target_slot is not None
+    assert plan_shared.warmup_by_tf["5m"] == 14
+    assert "scale_out.target=" in str(plan_shared)
+    assert "scale_out.runner_target=" in str(plan_shared)
+
+    # Directional scale_out lowers all 6 directional slots cleanly
+    s_dir = base.scale_out(
+        fraction=0.4,
+        long_target=close + atr_like,
+        short_target=close - atr_like,
+        long_be_trigger=close + 0.5 * atr_like,
+        short_be_trigger=close - 0.5 * atr_like,
+        long_runner_target=close + 2.0 * atr_like,
+        short_runner_target=close - 2.0 * atr_like,
+    )
+    plan_dir = s_dir.inspect(timeframe="5m")
+    assert plan_dir.scale_out_target_slot is None
+    assert plan_dir.scale_out_long_target_slot is not None
+    assert plan_dir.scale_out_short_target_slot is not None
+    assert plan_dir.scale_out_long_be_trigger_slot is not None
+    assert plan_dir.scale_out_short_be_trigger_slot is not None
+    assert plan_dir.scale_out_long_runner_target_slot is not None
+    assert plan_dir.scale_out_short_runner_target_slot is not None
+    # Shared `atr_like` across all 6 directional expressions deduplicates to 1 slot
+    atr_slots = [
+        s for s in plan_dir.slots if isinstance(s.expr, _MockWindowExpr) and s.expr.window == 14
+    ]
+    assert len(atr_slots) == 1
+
+    # Validation rejections
+    for bad_frac in (0.0, 1.0, -0.1, float("nan"), True):
+        with pytest.raises(InvalidExprError):
+            base.scale_out(fraction=cast("Any", bad_frac), target=105.0)
+    with pytest.raises(InvalidExprError):
+        base.scale_out(fraction=0.5)
+    with pytest.raises(InvalidExprError):
+        base.scale_out(fraction=0.5, target=105.0, pct=0.05)
+    with pytest.raises(InvalidExprError):
+        base.scale_out(fraction=0.5, target=105.0, long_target=106.0)
+    with pytest.raises(InvalidExprError):
+        base.scale_out(fraction=0.5, long_target=105.0, be_trigger=102.0, long_be_trigger=103.0)
+    with pytest.raises(InvalidExprError):
+        base.scale_out(
+            fraction=0.5, long_target=105.0, runner_target=110.0, short_runner_target=90.0
+        )
+    with pytest.raises(InvalidExprError):
+        base.scale_out(fraction=0.5, target=105.0, be_offset=float("inf"))
+    with pytest.raises(InvalidExprError):
+        base.scale_out(fraction=0.5, target=105.0, runner_max_hold="0b")
+
+
+def test_session_flatten_canonicalization_and_validation() -> None:
+    s1 = Strategy("sf").session_flatten("9:30", tz="America/New_York")
+    assert s1.session_flatten_spec == SessionFlattenSpec(time="09:30", tz="America/New_York")
+    assert SessionFlattenSpec(time="09:30:00", tz="UTC").time == "09:30"
+    assert SessionFlattenSpec(time="09:30:15", tz="UTC").time == "09:30:15"
+
+    with pytest.raises(InvalidExprError):
+        Strategy("sf").session_flatten("24:00")
+    with pytest.raises(InvalidExprError):
+        Strategy("sf").session_flatten("09:60")
+    with pytest.raises(InvalidExprError, match="Unknown IANA timezone"):
+        Strategy("sf").session_flatten("09:30", tz="Not/A_Zone")
+
+
+# --- 3. Polars-Style Strategy Immutability & Mode Defaults ---
 
 
 def test_strategy_builders_are_purely_immutable() -> None:
@@ -370,32 +474,27 @@ def test_strategy_builders_are_purely_immutable() -> None:
         on_opposite="reverse",
     )
     s4 = s3.short(enter=close < open_, exit=close > open_)
-    s5 = s4.size(risk_pct=0.01, max_gross=2.0)
-    s6 = s5.stop_loss(offset=high - low, sl_anchor="fill_price")
-    s7 = s6.take_profit(pct=0.04)
-    s8 = s7.trailing_stop(pct=0.02)
-    s9 = s8.max_hold("24b")
-    s10 = s9.watch(spread=high - low, bull=close > open_)
+    s5 = (
+        s4.size(risk_pct=0.01, max_gross=2.0)
+        .stop_loss(offset=high - low, sl_anchor="fill_price")
+        .take_profit(pct=0.04, dynamic=True)
+        .trailing_stop(pct=0.02)
+        .max_hold("24b")
+    )
+    s6 = s5.watch(spread=high - low, bull=close > open_)
 
-    # Earlier snapshots remain completely untouched
-    assert s0.name == "root"
-    assert s0.long_rule is None
-    assert s1.name == "alpha"
-    assert s1.universe_spec.where is None
-    assert s2.universe_spec.exclude == ("DOGEUSDT",)
-    assert s2.long_rule is None
-    assert s3.short_rule is None
-    assert s3.long_rule is not None
+    # Earlier snapshots remain untouched
+    assert s0.name == "root" and s0.long_rule is None
+    assert s1.name == "alpha" and s1.universe_spec.where is None
+    assert s2.universe_spec.exclude == ("DOGEUSDT",) and s2.long_rule is None
+    assert s3.short_rule is None and s3.long_rule is not None
     assert s3.long_rule.reenter is ReenterMode.IMMEDIATE
     assert s3.long_rule.on_opposite is OppositePolicy.REVERSE
-    assert s9.watched == ()
-    assert len(s10.watched) == 2
-
-    with pytest.raises(FrozenInstanceError):
-        cast("Any", s10).name = "mutated"
+    assert s5.take_profit_dynamic is True and s5.watched == ()
+    assert len(s6.watched) == 2
 
 
-def test_mode_b_drift_mode_defaults() -> None:
+def test_mode_b_drift_mode_defaults_and_weights_validation() -> None:
     s_broadcast = Strategy("cs").weights(-(close / close.lag(5) - 1.0), every="4h", drift=0.02)
     assert s_broadcast.weights_spec is not None
     assert s_broadcast.weights_spec.drift_mode is DriftMode.PER_LEG
@@ -416,8 +515,23 @@ def test_mode_b_drift_mode_defaults() -> None:
     assert s_dict.stop_loss_spec.ref is StopRef.AVG_ENTRY
     assert s_dict.stop_loss_spec.cooldown is StopCooldown.ON_SIGN_FLIP
 
+    with pytest.raises(InvalidExprError, match="empty"):
+        Strategy("e").weights({})
+    with pytest.raises(InvalidExprError, match=r"Expr\[float\]"):
+        Strategy("b").weights(cast("Any", close > open_))
+    with pytest.raises(InvalidExprError):
+        Strategy("s").weights(cast("Any", "invalid"))
+    with pytest.raises(InvalidExprError):
+        Strategy("d").weights(close.lag(1), drift=-0.01)
+    with pytest.raises(InvalidExprError):
+        Strategy("d").weights(close.lag(1), drift=float("nan"))
+    with pytest.raises(InvalidExprError):
+        Strategy("d").weights(close.lag(1), drift_mode=cast("Any", "invalid"))
+    with pytest.raises(InvalidExprError):
+        Strategy("d").weights(close.lag(1), every="bad_tf")
 
-# --- 4. Static Validator (.inspect) Rejection & Warning Matrix ---
+
+# --- 4. Static Validator (.inspect) Rejection, Resolution & Warning Matrix ---
 
 
 def test_inspect_rejects_empty_and_mixed_mode_strategies() -> None:
@@ -435,24 +549,38 @@ def test_inspect_rejects_empty_and_mixed_mode_strategies() -> None:
 
 
 def test_inspect_rejects_mode_a_without_size_or_risk_pct_without_stop_loss() -> None:
-    no_size = Strategy("no_size").long(enter=close > open_, exit=close < open_)
     with pytest.raises(InvalidExprError, match=r"requires an explicit \.size"):
-        no_size.inspect()
+        Strategy("no_size").long(enter=close > open_, exit=close < open_).inspect()
 
-    no_sl = Strategy("no_sl").long(enter=close > open_, exit=close < open_).size(risk_pct=0.01)
     with pytest.raises(InvalidExprError, match=r"without \.stop_loss"):
-        no_sl.inspect()
+        (
+            Strategy("no_sl")
+            .long(enter=close > open_, exit=close < open_)
+            .size(risk_pct=0.01)
+            .inspect()
+        )
 
 
 def test_inspect_rejects_limit_price_anchor_on_market_order() -> None:
-    bad_anchor = (
+    bad_long = (
         Strategy("bad_anchor")
         .long(enter=close > open_, exit=close < open_, order=Order.market())
         .size(pct_equity=0.25)
         .stop_loss(pct=0.02, sl_anchor="limit_price")
     )
     with pytest.raises(InvalidExprError, match="sl_anchor='limit_price'"):
-        bad_anchor.inspect()
+        bad_long.inspect()
+
+    # Limit on long + market on short must still reject limit_price anchor
+    mixed_orders = (
+        Strategy("mixed_orders")
+        .long(enter=close > open_, exit=close < open_, order=Order.limit(pct=0.01))
+        .short(enter=close < open_, exit=close > open_, order=Order.market())
+        .size(pct_equity=0.5)
+        .stop_loss(pct=0.02, sl_anchor="limit_price")
+    )
+    with pytest.raises(InvalidExprError, match=r"short side uses Order\.market"):
+        mixed_orders.inspect(timeframe="1h")
 
     # Valid when all defined sides use limit or stop orders
     ok_anchor = (
@@ -469,19 +597,51 @@ def test_inspect_rejects_limit_price_anchor_on_market_order() -> None:
 
 
 def test_inspect_warns_on_hold_root_with_reenter_on_reset() -> None:
-    latch = hold(enter=close > high.lag(1), exit=close < low.lag(1))
-    s_warn = (
+    long_latch = hold(enter=close > high.lag(1), exit=close < low.lag(1))
+    s_long = (
         Strategy("hold_warn")
-        .long(enter=latch, exit=close < open_, reenter="on_reset")
+        .long(enter=long_latch, exit=close < open_, reenter="on_reset")
         .size(pct_equity=0.5)
     )
-    plan = s_warn.inspect(timeframe="1h")
-    assert len(plan.warnings) == 1
-    assert "HoldExpr" in plan.warnings[0]
+    plan_long = s_long.inspect(timeframe="1h")
+    assert len(plan_long.warnings) == 1
+    assert "long.enter" in plan_long.warnings[0] and "HoldExpr" in plan_long.warnings[0]
+
+    # Short side also emits warning under on_reset
+    short_latch = hold(enter=close < low.lag(2), exit=close > high.lag(2))
+    s_short = (
+        Strategy("short_hold")
+        .short(enter=short_latch, exit=close > open_, reenter="on_reset")
+        .size(pct_equity=0.4)
+    )
+    plan_short = s_short.inspect(timeframe="1h")
+    assert len(plan_short.warnings) == 1
+    assert "short.enter" in plan_short.warnings[0]
 
     # reenter="immediate" suppresses the warning
-    s_imm = s_warn.long(enter=latch, exit=close < open_, reenter="immediate")
-    assert s_imm.inspect(timeframe="1h").warnings == ()
+    assert (
+        s_long.long(enter=long_latch, exit=close < open_, reenter="immediate")
+        .inspect(timeframe="1h")
+        .warnings
+        == ()
+    )
+
+
+def test_inspect_min_resolution_inference_and_override() -> None:
+    mkt = Strategy("m").long(enter=close > open_).size(pct_equity=0.5)
+    assert mkt.inspect(timeframe="1h").min_resolution == "bar"
+    assert mkt.resolution("tick").inspect(timeframe="1h").min_resolution == "tick"
+
+    post_only_short = (
+        Strategy("po")
+        .short(enter=close < open_, order=Order.limit(pct=0.01, post_only=True))
+        .size(pct_equity=0.5)
+    )
+    assert post_only_short.inspect(timeframe="1h").min_resolution == "tick"
+    assert post_only_short.resolution("bar").inspect(timeframe="1h").min_resolution == "bar"
+
+    with pytest.raises(InvalidExprError, match="resolution"):
+        mkt.resolution(cast("Any", "quote"))
 
 
 def test_inspect_rejects_multi_asset_max_slots_without_rank_by() -> None:
@@ -490,9 +650,16 @@ def test_inspect_rejects_multi_asset_max_slots_without_rank_by() -> None:
         .long(enter=close > open_, exit=close < open_)
         .size(equal_weight=True, max_slots=3)
     )
-    # Single instrument -> allowed without rank_by
-    single_plan = s_slots.inspect(timeframe="1h", instruments=["BTCUSDT.BINANCE"])
-    assert single_plan.tradable_symbols == ("BTCUSDT",)
+    # Single tradable instrument (directly or narrowed via symbol=) -> allowed without rank_by
+    assert s_slots.inspect(timeframe="1h", instruments=["BTCUSDT.BINANCE"]).tradable_symbols == (
+        "BTCUSDT",
+    )
+    narrowed = s_slots.inspect(
+        timeframe="1h",
+        instruments=["BTCUSDT.BINANCE", "ETHUSDT.BINANCE"],
+        symbol="ETHUSDT",
+    )
+    assert narrowed.tradable_symbols == ("ETHUSDT",)
 
     # Multiple tradable instruments without rank_by -> rejected
     with pytest.raises(InvalidExprError, match="rank_by"):
@@ -511,8 +678,7 @@ def test_inspect_rejects_multi_asset_max_slots_without_rank_by() -> None:
         s_cs_slots.inspect()
 
     # Providing rank_by resolves multi-asset tie-breaking cleanly
-    s_ranked = s_slots.size(equal_weight=True, max_slots=3, rank_by=volume)
-    ranked_plan = s_ranked.inspect(
+    ranked_plan = s_slots.size(equal_weight=True, max_slots=3, rank_by=volume).inspect(
         timeframe="1h",
         instruments=["BTCUSDT.BINANCE", "ETHUSDT.BINANCE"],
     )
@@ -520,15 +686,13 @@ def test_inspect_rejects_multi_asset_max_slots_without_rank_by() -> None:
 
 
 def test_inspect_rejects_unbound_leaves_and_cs_in_dict_weights() -> None:
-    bad_unbound = Strategy("bad_unbound").weights({"BTCUSDT": close / close.lag(1) - 1.0})
     with pytest.raises(InvalidExprError, match="unbound leaf"):
-        bad_unbound.inspect()
+        Strategy("bad_unbound").weights({"BTCUSDT": close / close.lag(1) - 1.0}).inspect()
 
-    bad_cs = Strategy("bad_cs").weights({"BTCUSDT": _MockCsExpr(close["BTCUSDT"])})
     with pytest.raises(InvalidExprError, match=r"cross-sectional \(\.cs\)"):
-        bad_cs.inspect()
+        Strategy("bad_cs").weights({"BTCUSDT": _MockCsExpr(close["BTCUSDT"])}).inspect()
 
-    # Properly bound multi-leg stat-arb passes
+    # Properly bound multi-leg stat-arb passes; extra reference symbol stays reference-only
     spread_side = when(close["ETHUSDT"] < close["BTCUSDT"], 1.0).otherwise(-1.0)
     ok_pair = Strategy("ok_pair").weights(
         {"ETHUSDT": 0.5 * spread_side, "BTCUSDT": -0.5 * spread_side},
@@ -537,74 +701,82 @@ def test_inspect_rejects_unbound_leaves_and_cs_in_dict_weights() -> None:
     )
     plan = ok_pair.inspect(
         timeframe="15m",
-        instruments={"ETHUSDT": "ETHUSDT-PERP.BINANCE", "BTCUSDT": "BTCUSDT-PERP.BINANCE"},
+        instruments={
+            "ETHUSDT": "ETHUSDT-PERP.BINANCE",
+            "BTCUSDT": "BTCUSDT-PERP.BINANCE",
+            "SOLUSDT": "SOLUSDT-PERP.BINANCE",
+        },
     )
     assert plan.mode is StrategyMode.MODE_B
+    assert plan.tradable_symbols == ("ETHUSDT", "BTCUSDT")
     assert plan.referenced_symbols == frozenset({"ETHUSDT", "BTCUSDT"})
     assert set(plan.leg_weight_slots) == {"ETHUSDT", "BTCUSDT"}
 
 
 def test_inspect_rejects_mode_mismatched_risk_options() -> None:
-    mode_b_with_tp = Strategy("b_tp").weights(close.lag(1)).take_profit(pct=0.05)
+    with pytest.raises(InvalidExprError, match=r"\.size"):
+        Strategy("b_sz").weights(close.lag(1)).size(pct_equity=0.5).inspect()
     with pytest.raises(InvalidExprError, match="take_profit"):
-        mode_b_with_tp.inspect()
-
-    mode_b_with_trail = Strategy("b_tr").weights(close.lag(1)).trailing_stop(pct=0.02)
+        Strategy("b_tp").weights(close.lag(1)).take_profit(pct=0.05).inspect()
     with pytest.raises(InvalidExprError, match="trailing_stop"):
-        mode_b_with_trail.inspect()
-
-    mode_b_with_hold = Strategy("b_mh").weights(close.lag(1)).max_hold("10b")
+        Strategy("b_tr").weights(close.lag(1)).trailing_stop(pct=0.02).inspect()
     with pytest.raises(InvalidExprError, match="max_hold"):
-        mode_b_with_hold.inspect()
-
-    mode_b_at_stop = Strategy("b_at").weights(close.lag(1)).stop_loss(at=low)
+        Strategy("b_mh").weights(close.lag(1)).max_hold("10b").inspect()
+    with pytest.raises(InvalidExprError, match="scale_out"):
+        Strategy("b_so").weights(close.lag(1)).scale_out(0.5, pct=0.03).inspect()
+    with pytest.raises(InvalidExprError, match="sl_anchor"):
+        (
+            Strategy("b_anc")
+            .weights(close.lag(1))
+            .stop_loss(pct=0.03, sl_anchor="limit_price")
+            .inspect()
+        )
     with pytest.raises(InvalidExprError, match="not at="):
-        mode_b_at_stop.inspect()
+        Strategy("b_at").weights(close.lag(1)).stop_loss(at=low).inspect()
 
-    mode_a_bad_ref = (
-        Strategy("a_ref")
-        .long(enter=close > open_, exit=close < open_)
-        .size(pct_equity=0.5)
-        .stop_loss(pct=0.03, ref="avg_entry")
-    )
+    mode_a_base = Strategy("a").long(enter=close > open_, exit=close < open_).size(pct_equity=0.5)
     with pytest.raises(InvalidExprError, match="Mode B"):
-        mode_a_bad_ref.inspect()
+        mode_a_base.stop_loss(pct=0.03, ref="avg_entry").inspect()
+    with pytest.raises(InvalidExprError, match="Mode B"):
+        mode_a_base.stop_loss(pct=0.03, cooldown="on_sign_flip").inspect()
 
-    bad_universe_cs = (
-        Strategy("u_cs").universe(where=_MockCsExpr(volume) > 0.0).weights(_MockCsExpr(close))
-    )
     with pytest.raises(InvalidExprError, match="universe"):
-        bad_universe_cs.inspect()
+        (
+            Strategy("u_cs")
+            .universe(where=_MockCsExpr(volume) > 0.0)
+            .weights(_MockCsExpr(close))
+            .inspect()
+        )
 
 
-def test_inspect_rejects_sub_base_tf_and_sub_base_every() -> None:
+def test_inspect_timeframe_hierarchy_and_equal_tf_dedup() -> None:
     s_tf = (
         Strategy("sub_tf")
         .long(enter=(close > open_).tf("15m"), exit=close < open_)
         .size(pct_equity=0.5)
     )
-    # Standalone inspect without timeframe succeeds and reports "15m"
-    standalone = s_tf.inspect()
-    assert standalone.timeframes == ("15m",)
+    assert s_tf.inspect().timeframes == ("15m",)
 
     # Execution timeframe "1h" > "15m" -> rejected
     with pytest.raises(InvalidExprError, match="Sub-base"):
         s_tf.inspect(timeframe="1h")
 
-    # Execution timeframe "5m" <= "15m" -> valid
-    ok_plan = s_tf.inspect(timeframe="5m")
-    assert ok_plan.timeframes == ("5m", "15m")
+    # Execution timeframe equal to .tf("15m") -> allowed and deduplicated
+    assert s_tf.inspect(timeframe="15m").timeframes == ("15m",)
+    # Execution timeframe "5m" < "15m" -> valid
+    assert s_tf.inspect(timeframe="5m").timeframes == ("5m", "15m")
 
-    # Mode B every="15m" with timeframe="1h" -> rejected
+    # Mode B every="15m": finer than "1h" rejected, equal to "15m" accepted
     s_every = Strategy("sub_every").weights(close.lag(1), every="15m")
     with pytest.raises(InvalidExprError, match="every="):
         s_every.inspect(timeframe="1h")
+    assert s_every.inspect(timeframe="15m").timeframes == ("15m",)
 
 
 # --- 5. Instrument Alias Mapping & Reference Feed Separation ---
 
 
-def test_resolve_instrument_map_and_inspect_binding() -> None:
+def test_resolve_instrument_map_and_validation() -> None:
     seq_map = resolve_instrument_map(["BTCUSDT.BINANCE", InstrumentId.from_str("ETHUSDT.BINANCE")])
     assert seq_map["BTCUSDT"] == InstrumentId.from_str("BTCUSDT.BINANCE")
     assert seq_map["ETHUSDT"] == InstrumentId.from_str("ETHUSDT.BINANCE")
@@ -614,17 +786,22 @@ def test_resolve_instrument_map_and_inspect_binding() -> None:
     )
     assert str(dict_map["BTC"]) == "BTCUSDT-PERP.BINANCE"
 
-    # Collision across two venues sharing symbol "BTCUSDT" without explicit dict
     with pytest.raises(CompilationError, match="Ambiguous"):
         resolve_instrument_map(["BTCUSDT.BINANCE", "BTCUSDT.BYBIT"])
-
-    # Duplicate InstrumentId across distinct aliases
     with pytest.raises(CompilationError, match="Duplicate"):
         resolve_instrument_map({"A": "BTCUSDT.BINANCE", "B": "BTCUSDT.BINANCE"})
-
-    # Bare string rejected
     with pytest.raises(CompilationError):
         resolve_instrument_map("BTCUSDT.BINANCE")
+    with pytest.raises(CompilationError, match="empty"):
+        resolve_instrument_map([])
+    with pytest.raises(CompilationError, match="empty"):
+        resolve_instrument_map({})
+    with pytest.raises(CompilationError, match="Invalid Nautilus InstrumentId"):
+        resolve_instrument_map(["BTCUSDT_NO_VENUE"])
+    with pytest.raises(CompilationError, match="Unsupported instruments container"):
+        resolve_instrument_map(cast("Any", {"BTCUSDT.BINANCE"}))
+    with pytest.raises(CompilationError):
+        resolve_instrument_map({"": "BTCUSDT.BINANCE"})
 
 
 def test_inspect_missing_symbol_and_reference_only_separation() -> None:
@@ -640,14 +817,37 @@ def test_inspect_missing_symbol_and_reference_only_separation() -> None:
     with pytest.raises(CompilationError, match="BTCUSDT"):
         strat.inspect(timeframe="1h", instruments=["ETHUSDT.BINANCE"])
 
-    # With ETHUSDT + excluded BTCUSDT -> ETHUSDT is tradable, BTCUSDT is reference_only!
+    # Excluded BTCUSDT -> ETHUSDT tradable, BTCUSDT reference_only
     plan = strat.inspect(
         timeframe="1h",
         instruments={"ETHUSDT": "ETHUSDT.BINANCE", "BTCUSDT": "BTCUSDT.BINANCE"},
     )
     assert plan.tradable_symbols == ("ETHUSDT",)
+    assert plan.traded_symbols == ("ETHUSDT",)
     assert plan.reference_only_symbols == ("BTCUSDT",)
+    assert plan.reference_symbols == ("BTCUSDT",)
     assert plan.warmup_by_tf == {"1h": 20, "4h": 200}
+
+    # Explicit reference_only= separates BTCUSDT without .universe(exclude=...)
+    no_excl = (
+        Strategy("ref_only_kwarg")
+        .long(enter=all_of(btc_regime, close > open_), exit=close < open_)
+        .size(pct_equity=0.5)
+    )
+    plan_ref = no_excl.inspect(
+        timeframe="1h",
+        instruments=["ETHUSDT.BINANCE", "BTCUSDT.BINANCE"],
+        reference_only=("BTCUSDT",),
+    )
+    assert plan_ref.tradable_symbols == ("ETHUSDT",)
+    assert plan_ref.reference_only_symbols == ("BTCUSDT",)
+
+    # Without instruments, passing symbol= still resolves traded_symbols and reference_symbols
+    plan_sym = no_excl.inspect(timeframe="1h", symbol="ETHUSDT")
+    assert plan_sym.traded_symbols == ("ETHUSDT",)
+    assert plan_sym.reference_symbols == ("BTCUSDT",)
+    # And without instruments or symbol, traded_symbols is empty tuple
+    assert no_excl.inspect(timeframe="1h").traded_symbols == ()
 
 
 # --- 6. Scoped CSE Deduplication, Topological Order & Plan Summary ---
@@ -700,8 +900,10 @@ def test_cse_deduplicates_shared_expressions_and_isolates_scopes() -> None:
         s for s in plan.slots if isinstance(s.expr, _MockWindowExpr) and s.expr.window == 20
     ]
     assert len(win20_slots) == 2
-    scopes = {(s.symbol_scope, s.is_per_symbol) for s in win20_slots}
-    assert scopes == {(None, True), ("BTCUSDT", False)}
+    assert {(s.symbol_scope, s.is_per_symbol) for s in win20_slots} == {
+        (None, True),
+        ("BTCUSDT", False),
+    }
 
     # Warmup per timeframe: 1h has CrossExpr(fast=20, slow=50) -> 50 + 1 = 51; 4h has 200
     assert plan.timeframes == ("1h", "4h")
@@ -782,11 +984,13 @@ def test_mode_b_excluded_dict_symbol_and_zero_tradable_universe_rejected() -> No
         all_excluded.inspect(timeframe="1h", instruments=["BTCUSDT.BINANCE"])
 
 
-def test_invalid_strategy_names_and_enum_strings_rejected() -> None:
+def test_invalid_builder_inputs_and_enum_strings_rejected() -> None:
     with pytest.raises(InvalidExprError):
         Strategy("")
     with pytest.raises(InvalidExprError):
         Strategy("ok").named(" padded ")
+    with pytest.raises(InvalidExprError, match="sequence of symbol strings"):
+        Strategy("ok").universe(exclude=cast("Any", "BTCUSDT"))
     with pytest.raises(InvalidExprError):
         Strategy("ok").long(enter=close > open_, exit=close < open_, reenter=cast("Any", "bad"))
     with pytest.raises(InvalidExprError):
@@ -796,7 +1000,13 @@ def test_invalid_strategy_names_and_enum_strings_rejected() -> None:
             on_opposite=cast("Any", "flip"),
         )
     with pytest.raises(InvalidExprError):
-        Strategy("ok").weights(close.lag(1), drift=-0.01)
+        Strategy("ok").stop_loss(pct=0.02, sl_anchor=cast("Any", "mid"))
+    with pytest.raises(InvalidExprError):
+        Strategy("ok").stop_loss(pct=0.02, ref=cast("Any", "close"))
+    with pytest.raises(InvalidExprError):
+        Strategy("ok").stop_loss(pct=0.02, cooldown=cast("Any", "never"))
+    with pytest.raises(InvalidExprError, match="bool"):
+        Strategy("ok").take_profit(pct=0.02, dynamic=cast("Any", 1))
 
 
 def test_dynamic_expr_sizing_creates_size_slot() -> None:
@@ -832,54 +1042,3 @@ def test_mode_b_cross_sectional_slots_marked_is_cs() -> None:
     assert plan.slots[plan.weights_slot].symbol_scope is None
     assert plan.timeframes == ("1h", "1d")
     assert plan.warmup_by_tf == {"1h": 10, "1d": 0}
-
-
-def test_short_side_hold_warning_emitted_under_on_reset() -> None:
-    latch = hold(enter=close < low.lag(2), exit=close > high.lag(2))
-    strat = (
-        Strategy("short_hold")
-        .short(enter=latch, exit=close > open_, reenter="on_reset")
-        .size(pct_equity=0.4)
-    )
-    plan = strat.inspect(timeframe="1h")
-    assert len(plan.warnings) == 1
-    assert "short.enter" in plan.warnings[0]
-
-
-def test_limit_long_plus_market_short_rejects_limit_price_anchor() -> None:
-    strat = (
-        Strategy("mixed_orders")
-        .long(enter=close > open_, exit=close < open_, order=Order.limit(pct=0.01))
-        .short(enter=close < open_, exit=close > open_, order=Order.market())
-        .size(pct_equity=0.5)
-        .stop_loss(pct=0.02, sl_anchor="limit_price")
-    )
-    with pytest.raises(InvalidExprError, match=r"short side uses Order\.market"):
-        strat.inspect(timeframe="1h")
-
-
-def test_resolve_instrument_map_rejects_empty_and_malformed_ids() -> None:
-    with pytest.raises(CompilationError, match="empty"):
-        resolve_instrument_map([])
-    with pytest.raises(CompilationError, match="empty"):
-        resolve_instrument_map({})
-    with pytest.raises(CompilationError, match="Invalid Nautilus InstrumentId"):
-        resolve_instrument_map(["BTCUSDT_NO_VENUE"])
-
-
-def test_strategy_template_rejects_non_strategy_return_value() -> None:
-    @strategy
-    def broken() -> Strategy:
-        return cast("Any", 42)
-
-    with pytest.raises(InvalidExprError, match="must return a Strategy"):
-        broken()
-
-
-def test_mode_b_empty_weights_and_bad_target_type_rejected() -> None:
-    with pytest.raises(InvalidExprError, match="empty"):
-        Strategy("e").weights({})
-    with pytest.raises(InvalidExprError, match=r"Expr\[float\]"):
-        Strategy("b").weights(cast("Any", close > open_))
-    with pytest.raises(InvalidExprError):
-        Strategy("s").weights(cast("Any", "invalid"))

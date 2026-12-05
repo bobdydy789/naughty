@@ -5,13 +5,12 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from decimal import Decimal
-from typing import Annotated, Any, cast
+from typing import Any, cast
 
 import numpy as np
-import polars as pl
 import pytest
 from nautilus_trader.backtest import BacktestEngine
-from nautilus_trader.common import Clock, Environment, TimeEvent
+from nautilus_trader.common import Clock, Environment
 from nautilus_trader.config import BacktestEngineConfig, LoggerConfig
 from nautilus_trader.core import UUID4
 from nautilus_trader.execution import DefaultFillModel, MakerTakerFeeModel
@@ -23,6 +22,7 @@ from nautilus_trader.model import (
     BarAggregation,
     BarSpecification,
     BarType,
+    ClientOrderId,
     ContingencyType,
     CryptoPerpetual,
     Currency,
@@ -41,7 +41,7 @@ from nautilus_trader.model import (
     TraderId,
 )
 
-import naughty.cs  # Registers Expr.cs CrossSection namespace
+import naughty.cs  # noqa: F401  # Registers Expr.cs CrossSection namespace
 from naughty.compiler import (
     BarrierFSM,
     BarrierPhase,
@@ -63,8 +63,7 @@ from naughty.expr import (
     volume,
     when,
 )
-from naughty.runner import run, sweep
-from naughty.strategy import Order, Range, Strategy, strategy
+from naughty.strategy import Order, Strategy
 from naughty.ta import (
     adx,
     atr,
@@ -222,7 +221,6 @@ def _run_engine(
     oms_type: OmsType = OmsType.NETTING,
     maker_fee: str = "0",
     taker_fee: str = "0",
-    sort_bars: bool = True,
 ) -> dict[str, Any]:
     engine = BacktestEngine(BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True)))
     try:
@@ -241,11 +239,7 @@ def _run_engine(
             )
         for inst in instruments:
             engine.add_instrument(inst)
-        if sort_bars:
-            engine.add_data(list(bars))
-        else:
-            # Add in exact caller-specified stream groups while keeping timestamps non-decreasing
-            engine.add_data(sorted(bars, key=lambda b: b.ts_event))
+        engine.add_data(list(bars))
         engine.add_strategy(strategy)
         engine.run()
 
@@ -291,7 +285,6 @@ def _run_engine(
 
 
 def test_compile_strategy_input_validation() -> None:
-    assert naughty.cs.CrossSection is not None
     s = Strategy("valid").long(enter=close > 100.0, exit=close < 90.0).size(pct_equity=0.1)
 
     with pytest.raises(InvalidExprError, match="Strategy instance"):
@@ -307,19 +300,45 @@ def test_compile_strategy_input_validation() -> None:
             missing_bar=cast("Any", "bad"),
         )
 
-    with pytest.raises(InvalidExprError, match="sync_grace_ms"):
-        compile_strategy(s, instruments=["BTCUSDT.BINANCE"], timeframe="1h", sync_grace_ms=-1)
+    for bad_grace in (-1, True):
+        with pytest.raises(InvalidExprError, match="sync_grace_ms"):
+            compile_strategy(
+                s,
+                instruments=["BTCUSDT.BINANCE"],
+                timeframe="1h",
+                sync_grace_ms=cast("Any", bad_grace),
+            )
 
-    with pytest.raises(InvalidExprError, match="rebalance_timeout_ms"):
+    for bad_timeout in (-5, True):
+        with pytest.raises(InvalidExprError, match="rebalance_timeout_ms"):
+            compile_strategy(
+                s,
+                instruments=["BTCUSDT.BINANCE"],
+                timeframe="1h",
+                rebalance_timeout_ms=cast("Any", bad_timeout),
+            )
+
+    with pytest.raises(InvalidExprError, match="is_live"):
         compile_strategy(
-            s, instruments=["BTCUSDT.BINANCE"], timeframe="1h", rebalance_timeout_ms=-5
+            s,
+            instruments=["BTCUSDT.BINANCE"],
+            timeframe="1h",
+            is_live=cast("Any", "yes"),
         )
 
     with pytest.raises(InvalidExprError, match="strategy_id"):
         compile_strategy(s, instruments=["BTCUSDT.BINANCE"], timeframe="1h", strategy_id="   ")
 
+    # strategy_id normalization appends "-001" when no hyphen is present, preserves explicit tag
+    s_auto = compile_strategy(s, instruments=["BTCUSDT.BINANCE"], timeframe="1h", strategy_id="MOM")
+    s_explicit = compile_strategy(
+        s, instruments=["BTCUSDT.BINANCE"], timeframe="1h", strategy_id="MOM-007"
+    )
+    assert str(s_auto.strategy_id) == "MOM-001"
+    assert str(s_explicit.strategy_id) == "MOM-007"
 
-def test_barrier_fsm_backtest_early_cancel_and_live_grace_late_bars() -> None:
+
+def test_barrier_fsm_backtest_early_cancel_live_grace_and_ts_advance() -> None:
     clock = Clock.new_test()
     clock.set_time(_T0_NS)
 
@@ -348,6 +367,10 @@ def test_barrier_fsm_backtest_early_cancel_and_live_grace_late_bars() -> None:
     assert alert_name in clock.timer_names()
     assert clock.next_time_ns(alert_name) == _T0_NS + 1
 
+    # Stale alert name is ignored cleanly while COLLECTING
+    assert bt_barrier.on_alert("naughty_flush_stale", clock) is None
+    assert bt_barrier.ctx.phase is BarrierPhase.COLLECTING
+
     batches_1 = bt_barrier.on_bar(
         tf_idx=0,
         sym_idx=1,
@@ -362,6 +385,42 @@ def test_barrier_fsm_backtest_early_cancel_and_live_grace_late_bars() -> None:
     assert bt_barrier.ctx.phase is BarrierPhase.FLUSHED
     # Early arrival of all expected feeds MUST cancel the one-shot alert!
     assert alert_name not in clock.timer_names()
+
+    # Advancing ts_event while COLLECTING flushes the older batch and starts collecting the newer
+    t1 = _T0_NS + _HOUR_NS
+    t2 = _T0_NS + 2 * _HOUR_NS
+    assert (
+        bt_barrier.on_bar(
+            tf_idx=0,
+            sym_idx=0,
+            ts_event=t1,
+            ohlcv=(101.0, 102.0, 100.0, 101.0, 5.0),
+            now_ns=t1,
+            clock=clock,
+            alert_cb=lambda _ev: None,
+        )
+        == ()
+    )
+    adv_batches = bt_barrier.on_bar(
+        tf_idx=0,
+        sym_idx=0,
+        ts_event=t2,
+        ohlcv=(102.0, 103.0, 101.0, 102.0, 6.0),
+        now_ns=t2,
+        clock=clock,
+        alert_cb=lambda _ev: None,
+    )
+    assert len(adv_batches) == 1
+    assert adv_batches[0].ts_event == t1
+    assert set(adv_batches[0].bars.keys()) == {(0, 0)}
+    assert bt_barrier.ctx.phase is BarrierPhase.COLLECTING
+    assert bt_barrier.ctx.active_ts_event == t2
+
+    # flush_pending drains remaining COLLECTING batch and cancels its timer; second call is None
+    pending = bt_barrier.flush_pending(clock)
+    assert pending is not None and pending.ts_event == t2
+    assert f"naughty_flush_{t2}" not in clock.timer_names()
+    assert bt_barrier.flush_pending(clock) is None
 
     # 2. Live mode: anchors grace alert to first_arrival_ns + sync_grace_ms * 1_000_000
     live_clock = Clock.new_test()
@@ -407,7 +466,27 @@ def test_barrier_fsm_backtest_early_cancel_and_live_grace_late_bars() -> None:
     assert late_res == ()
     assert live_barrier.late_bars == 1
     assert live_barrier.ctx.phase is BarrierPhase.FLUSHED
-    assert TimeEvent(alert_name, UUID4(), _T0_NS, _T0_NS).name == alert_name
+
+    # 3. Live mode with sync_grace_ms=0 flushes immediately without scheduling a timer
+    zero_grace = BarrierFSM(
+        tf_ns=(_HOUR_NS,),
+        base_tf_idx=0,
+        num_symbols=2,
+        sync_grace_ms=0,
+        is_live=True,
+    )
+    imm = zero_grace.on_bar(
+        tf_idx=0,
+        sym_idx=0,
+        ts_event=_T0_NS,
+        ohlcv=(100.0, 101.0, 99.0, 100.0, 5.0),
+        now_ns=first_arrival,
+        clock=live_clock,
+        alert_cb=lambda _ev: None,
+    )
+    assert len(imm) == 1
+    assert imm[0].ts_event == _T0_NS
+    assert alert_name not in live_clock.timer_names()
 
 
 # ============================================================================
@@ -580,33 +659,53 @@ def test_mode_a_partial_limit_fill_resizes_oco_and_expires_remainder() -> None:
     assert strat.lifecycle_fsms[0].ctx.state is LifecycleState.FLAT_LOCKOUT
 
 
-def test_mode_a_limit_price_bracket_trailing_stop_max_hold_and_reverse() -> None:
-    """Verify limit_price bracket, bar-only trailing_stop, max_hold('5b'), and reverse."""
+def test_mode_a_trailing_stop_pct_and_offset_with_sibling_cleanup() -> None:
+    """Verify bar-only trailing_stop (pct and price offset) and sibling SL/TP cancellation."""
     inst = _make_linear_perp("SOLUSDT")
 
-    # 1. Trailing stop (5% = 0.05) on bar-only BacktestEngine (default RiskEngine active!)
-    trail_strat = compile_strategy(
-        Strategy("trail_test")
+    # 1. Percentage trailing stop (5% = 0.05) on bar-only BacktestEngine
+    trail_pct = compile_strategy(
+        Strategy("trail_pct")
         .long(enter=close > 100.0, exit=close > 999.0, reenter="on_reset")
         .size(pct_equity=0.20)
         .trailing_stop(pct=0.05),
         instruments={"SOLUSDT": inst.id},
         timeframe="1h",
     )
-
     trail_rows = [
         (_T0_NS + 1 * _HOUR_NS, 100.0, 102.0, 99.0, 101.0, 5_000.0),
         (_T0_NS + 2 * _HOUR_NS, 101.0, 120.0, 101.0, 119.0, 5_000.0),
         (_T0_NS + 3 * _HOUR_NS, 119.0, 119.5, 112.0, 113.0, 5_000.0),
     ]
-    trail_res = _run_engine(trail_strat, instruments=[inst], bars=_make_bars(inst, trail_rows))
-    assert trail_res["diagnostics"]["trail_hits"] == 1
-    res_pos_close = trail_res["positions"][0].avg_px_close
-    assert res_pos_close is not None
-    assert float(res_pos_close) == pytest.approx(114.0)
+    res_pct = _run_engine(trail_pct, instruments=[inst], bars=_make_bars(inst, trail_rows))
+    assert res_pct["diagnostics"]["trail_hits"] == 1
+    assert float(res_pct["positions"][0].avg_px_close) == pytest.approx(114.0)
 
-    # 2. max_hold("5b") exact 5-bar step exit
-    mh_strat = compile_strategy(
+    # 2. Price-offset trailing stop combined with SL/TP cancels resting OCO siblings on fill
+    trail_off = compile_strategy(
+        Strategy("trail_offset_combo")
+        .long(enter=close > 100.0, exit=close > 999.0, reenter="on_reset")
+        .size(pct_equity=0.20)
+        .stop_loss(offset=20.0)
+        .take_profit(offset=50.0)
+        .trailing_stop(offset=4.0),
+        instruments={"SOLUSDT": inst.id},
+        timeframe="1h",
+    )
+    res_off = _run_engine(trail_off, instruments=[inst], bars=_make_bars(inst, trail_rows))
+    assert res_off["diagnostics"]["trail_hits"] == 1
+    assert res_off["diagnostics"]["stop_hits"] == 0
+    assert float(res_off["positions"][0].avg_px_close) == pytest.approx(116.0)
+    canceled = [o for o in res_off["orders"] if o.status is OrderStatus.CANCELED]
+    assert len(canceled) == 2
+
+
+def test_mode_a_max_hold_bars_and_wall_clock() -> None:
+    """Verify both bar-count ('5b') and wall-clock ('3h') max_hold exits."""
+    inst = _make_linear_perp("SOLUSDT")
+    rows = [(_T0_NS + i * _HOUR_NS, 101.0, 103.0, 100.0, 102.0 + i, 50.0) for i in range(1, 9)]
+
+    mh_bars = compile_strategy(
         Strategy("max_hold_5b")
         .long(enter=close > 100.0, exit=close > 999.0, reenter="on_reset")
         .size(pct_equity=0.10)
@@ -614,15 +713,34 @@ def test_mode_a_limit_price_bracket_trailing_stop_max_hold_and_reverse() -> None
         instruments={"SOLUSDT": inst.id},
         timeframe="1h",
     )
+    res_b = _run_engine(mh_bars, instruments=[inst], bars=_make_bars(inst, rows))
+    assert res_b["diagnostics"]["max_hold_exits"] == 1
+    assert len(res_b["positions"]) == 1
+    assert int(res_b["positions"][0].duration_ns) == 5 * _HOUR_NS
 
-    mh_rows = [(_T0_NS + i * _HOUR_NS, 101.0, 103.0, 100.0, 102.0 + i, 50.0) for i in range(1, 9)]
-    mh_res = _run_engine(mh_strat, instruments=[inst], bars=_make_bars(inst, mh_rows))
-    assert mh_res["diagnostics"]["max_hold_exits"] == 1
-    assert len(mh_res["positions"]) == 1
-    # Entered at i=1 (ts = T0 + 1h), closed after 5 subsequent bars at i=6 (ts = T0 + 6h)
-    assert int(mh_res["positions"][0].duration_ns) == 5 * _HOUR_NS
+    mh_wall = compile_strategy(
+        Strategy("max_hold_3h")
+        .long(enter=close > 100.0, exit=close > 999.0, reenter="on_reset")
+        .size(pct_equity=0.10)
+        .max_hold("3h"),
+        instruments={"SOLUSDT": inst.id},
+        timeframe="1h",
+    )
+    res_w = _run_engine(mh_wall, instruments=[inst], bars=_make_bars(inst, rows))
+    assert res_w["diagnostics"]["max_hold_exits"] == 1
+    assert len(res_w["positions"]) == 1
+    assert int(res_w["positions"][0].duration_ns) == 3 * _HOUR_NS
 
-    # 3. on_opposite="reverse" with resting OCO cleanup
+
+def test_mode_a_on_opposite_reverse_and_ignore() -> None:
+    """Verify on_opposite='reverse' flips sides with OCO cleanup while 'ignore' stays long."""
+    inst = _make_linear_perp("SOLUSDT")
+    rows = [
+        (_T0_NS + 1 * _HOUR_NS, 100.0, 108.0, 100.0, 107.0, 50.0),
+        (_T0_NS + 2 * _HOUR_NS, 107.0, 107.0, 92.0, 93.0, 50.0),
+        (_T0_NS + 3 * _HOUR_NS, 93.0, 109.0, 93.0, 108.0, 50.0),
+    ]
+
     rev_strat = compile_strategy(
         Strategy("stop_and_reverse")
         .long(
@@ -643,20 +761,29 @@ def test_mode_a_limit_price_bracket_trailing_stop_max_hold_and_reverse() -> None
         instruments={"SOLUSDT": inst.id},
         timeframe="1h",
     )
-
-    rev_rows = [
-        (_T0_NS + 1 * _HOUR_NS, 100.0, 108.0, 100.0, 107.0, 50.0),
-        (_T0_NS + 2 * _HOUR_NS, 107.0, 107.0, 92.0, 93.0, 50.0),
-        (_T0_NS + 3 * _HOUR_NS, 93.0, 109.0, 93.0, 108.0, 50.0),
-    ]
-    rev_res = _run_engine(rev_strat, instruments=[inst], bars=_make_bars(inst, rev_rows))
+    rev_res = _run_engine(rev_strat, instruments=[inst], bars=_make_bars(inst, rows))
     assert rev_res["diagnostics"]["signal_exits"] == 2
-    assert len(rev_res["positions"]) == 3
-    sides = [str(p.entry.name) for p in rev_res["positions"]]
-    assert sides == ["BUY", "SELL", "BUY"]
+    assert [str(p.entry.name) for p in rev_res["positions"]] == ["BUY", "SELL", "BUY"]
     assert rev_res["net_positions"][str(inst.id)] > 0.0
 
-    # 4. sl_anchor="limit_price" atomic OrderFactory.bracket
+    # With on_opposite="ignore" and no long exit, short signal on Bar 2 is ignored
+    ign_strat = compile_strategy(
+        Strategy("ignore_opposite")
+        .long(enter=close > 105.0, exit=close < 10.0, on_opposite="ignore")
+        .short(enter=close < 95.0, exit=close > 200.0, on_opposite="ignore")
+        .size(pct_equity=0.20),
+        instruments={"SOLUSDT": inst.id},
+        timeframe="1h",
+    )
+    ign_res = _run_engine(ign_strat, instruments=[inst], bars=_make_bars(inst, rows))
+    assert len(ign_res["positions"]) == 1
+    assert str(ign_res["positions"][0].entry.name) == "BUY"
+    assert ign_res["net_positions"][str(inst.id)] > 0.0
+
+
+def test_mode_a_limit_price_atomic_bracket() -> None:
+    """Verify sl_anchor='limit_price' atomic OrderFactory.bracket anchors SL/TP to limit price."""
+    inst = _make_linear_perp("SOLUSDT")
     brk_strat = compile_strategy(
         Strategy("limit_bracket")
         .long(
@@ -671,7 +798,6 @@ def test_mode_a_limit_price_bracket_trailing_stop_max_hold_and_reverse() -> None
         instruments={"SOLUSDT": inst.id},
         timeframe="1h",
     )
-
     brk_rows = [
         (_T0_NS + 1 * _HOUR_NS, 100.0, 101.0, 99.5, 100.0, 50.0),
         (_T0_NS + 2 * _HOUR_NS, 100.0, 101.0, 97.0, 99.0, 50.0),
@@ -1194,65 +1320,8 @@ def test_save_and_load_state_persistence_roundtrip() -> None:
     assert res_b2["net_positions"]["BTCUSDT.BINANCE"] < 0.0
 
 
-@strategy
-def _sweep_ma_template(
-    fast_n: Annotated[int, Range(2, 3, 1)] = 2,
-    slow_n: Annotated[int, Range(4, 5, 1)] = 4,
-) -> Strategy:
-    f, s = sma(fast_n), sma(slow_n)
-    return (
-        Strategy("ma_cross")
-        .long(enter=f > s, exit=f < s)
-        .size(pct_equity=0.25)
-        .watch(fast=f, slow=s)
-    )
-
-
-def test_end_to_end_runner_run_and_parallel_sweep() -> None:
-    """Verify compiled NaughtyStrategy integrates seamlessly with nt.run() and nt.sweep()."""
-    df = pl.DataFrame(
-        {
-            "ts_event": [_T0_NS + (i + 1) * _HOUR_NS for i in range(12)],
-            "open": [100.0 + i for i in range(12)],
-            "high": [102.0 + i for i in range(12)],
-            "low": [99.0 + i for i in range(12)],
-            "close": [
-                100.0,
-                101.0,
-                102.0,
-                104.0,
-                107.0,
-                110.0,
-                109.0,
-                105.0,
-                101.0,
-                98.0,
-                103.0,
-                108.0,
-            ],
-            "volume": [1_000.0] * 12,
-        }
-    )
-    single = run(_sweep_ma_template(), data=df, timeframe="1h")
-    assert len(single.watched()) == 12
-    assert len(single.equity_curve()) == 12
-    assert single.diagnose()["trade_count"] >= 1
-
-    grid = sweep(
-        _sweep_ma_template,
-        data=df,
-        timeframe="1h",
-        where=lambda p: p.fast_n < p.slow_n,
-        max_workers=2,
-    )
-    assert len(grid) == 4
-    table = grid.to_polars()
-    assert table.height == 4
-    assert math.isfinite(float(grid.best().diagnose()["final_equity"]))
-
-
 # ============================================================================
-# 7. Adversarial Audit Regression Tests (#36 / #37 / #38)
+# 5. Adversarial Audit Regression Tests (#36 / #37 / #38)
 # ============================================================================
 
 
@@ -1480,8 +1549,8 @@ def test_weekly_1w_iso_monday_utc_boundary_alignment() -> None:
     assert watched[7]["w_sma"] == pytest.approx(103.5)
 
 
-def test_selective_htf_subscriptions_and_live_hydration() -> None:
-    """Verify .on(sym).tf('4h') subscribes 4h ONLY for sym, and live mode hydrates bars."""
+def test_selective_htf_subscriptions() -> None:
+    """Verify .on(sym).tf('4h') subscribes 4h ONLY for sym without blocking other symbols."""
     btc = _make_linear_perp("BTCUSDT")
     eth = _make_linear_perp("ETHUSDT")
     sol = _make_linear_perp("SOLUSDT")
@@ -1534,9 +1603,10 @@ def test_selective_htf_subscriptions_and_live_hydration() -> None:
     assert len(h8_recs) == 3
     assert all(r["btc_4h"] == pytest.approx(100.0) for r in h8_recs)
 
-    # Validate is_live argument checking, LiveNode clock detection, request_bars & warmup hydration
-    with pytest.raises(InvalidExprError, match="is_live"):
-        compile_strategy(spec, instruments=inst_map, timeframe="1h", is_live=cast("Any", "yes"))
+
+def test_live_clock_detection_and_warmup_hydration() -> None:
+    """Verify LiveNode clock auto-detection, request_bars on start, and historical hydration."""
+    btc = _make_linear_perp("BTCUSDT")
 
     live_node = LiveNode.builder("TEST", TraderId("TESTER-001"), Environment.SANDBOX).build()
     strat_auto_live = compile_strategy(
@@ -1590,3 +1660,300 @@ def test_selective_htf_subscriptions_and_live_hydration() -> None:
     # First live bar already had finite ma == (100 + 100 + 103) / 3 == 101.0 and entered LONG!
     assert res_hyd["watched"][0]["ma"] == pytest.approx(101.0)
     assert res_hyd["net_positions"]["BTCUSDT.BINANCE"] > 0.0
+
+
+# ============================================================================
+# 6. Additional OMS Edge Cases & Invariants
+# ============================================================================
+
+
+def test_mode_a_stop_entry_wall_expire_conflicts_and_dust_skips() -> None:
+    """Verify Order.stop breakout entry, wall-clock GTD expiry, conflict_skips, and dust_skips."""
+    inst = _make_linear_perp("BTCUSDT", min_qty="0.100", min_notional=50.0)
+
+    # 1. Stop-market breakout entry BUY @ close + 5 with wall-clock expire="2h" (GTD)
+    stop_strat = compile_strategy(
+        Strategy("stop_entry_gtd")
+        .long(
+            enter=close > 99.0,
+            exit=close < 50.0,
+            order=Order.stop(offset=5.0, expire="2h"),
+            reenter="on_reset",
+        )
+        .size(qty=1.0),
+        instruments={"BTCUSDT": inst.id},
+        timeframe="1h",
+    )
+    # Bar 1 (t=1h): c=100 -> submits STOP_MARKET BUY @ 105 (GTD expire at T0 + 3h)
+    # Bar 2 (t=2h): h=103 (no fill)
+    # Bar 3 (t=3h): GTD expires O-1 -> returns to FLAT_READY -> re-submits O-2 @ 105 (exp T0 + 5h)
+    # Bar 4 (t=4h): h=107 -> triggers & fills O-2 @ 105!
+    stop_rows = [
+        (_T0_NS + 1 * _HOUR_NS, 99.5, 101.0, 99.0, 100.0, 100.0),
+        (_T0_NS + 2 * _HOUR_NS, 100.0, 103.0, 99.5, 101.0, 100.0),
+        (_T0_NS + 3 * _HOUR_NS, 101.0, 103.0, 99.5, 100.0, 100.0),
+        (_T0_NS + 4 * _HOUR_NS, 100.0, 107.0, 99.5, 106.0, 100.0),
+    ]
+    res_stop = _run_engine(stop_strat, instruments=[inst], bars=_make_bars(inst, stop_rows))
+    assert any(o.order_type is OrderType.STOP_MARKET for o in res_stop["orders"])
+    assert any(o.status is OrderStatus.EXPIRED for o in res_stop["orders"])
+    assert res_stop["net_positions"]["BTCUSDT.BINANCE"] == pytest.approx(1.0)
+    assert float(res_stop["positions"][0].avg_px_open) == pytest.approx(105.0)
+
+    # 2. Simultaneous long.enter & short.enter -> conflict_skips incremented, zero positions opened
+    conflict_strat = compile_strategy(
+        Strategy("conflict_check")
+        .long(enter=close > 90.0, exit=close < 10.0)
+        .short(enter=close > 90.0, exit=close < 10.0)
+        .size(qty=1.0),
+        instruments={"BTCUSDT": inst.id},
+        timeframe="1h",
+    )
+    res_conf = _run_engine(conflict_strat, instruments=[inst], bars=_make_bars(inst, stop_rows[:2]))
+    assert res_conf["diagnostics"]["conflict_skips"] == 2
+    assert res_conf["positions"] == []
+
+    # 3. Order notional below min_notional ($50) -> dust_skips incremented, zero orders submitted
+    dust_strat = compile_strategy(
+        Strategy("dust_check").long(enter=close > 90.0, exit=close < 10.0).size(qty=0.2),
+        instruments={"BTCUSDT": inst.id},
+        timeframe="1h",
+    )
+    # 0.2 * $100 = $20 < $50 min_notional -> skipped as dust
+    res_dust = _run_engine(dust_strat, instruments=[inst], bars=_make_bars(inst, stop_rows[:2]))
+    assert res_dust["diagnostics"]["dust_skips"] == 2
+    assert res_dust["orders"] == []
+
+
+def test_mode_a_scale_out_runner_max_hold_and_dust_fallback() -> None:
+    """Verify scale_out switches to runner_max_hold and falls back to full close if unsplittable."""
+    inst = _make_linear_perp("BTCUSDT", min_qty="1.000", min_notional=1.0)
+
+    # 1. After scale-out trim at Bar 2, runner_max_hold="3b" closes the remaining 50% at Bar 4!
+    strat_runner_mh = compile_strategy(
+        Strategy("scale_out_runner_mh")
+        .long(enter=close < 96.0, exit=close < 10.0, reenter="on_reset")
+        .size(qty=10.0)
+        .stop_loss(offset=20.0)
+        .max_hold("20b")
+        .scale_out(
+            fraction=0.5,
+            target=105.0,
+            runner_target=150.0,
+            runner_max_hold="3b",
+        ),
+        instruments={"BTCUSDT": inst.id},
+        timeframe="1h",
+    )
+    rows = [
+        (_T0_NS + 1 * _HOUR_NS, 95.0, 96.0, 94.0, 95.0, 1_000.0),  # Enters 10 @ 95
+        (_T0_NS + 2 * _HOUR_NS, 95.0, 107.0, 95.0, 106.0, 1_000.0),  # Trim 5 @ 106, hold_bars=1
+        (_T0_NS + 3 * _HOUR_NS, 106.0, 108.0, 105.0, 107.0, 1_000.0),  # hold_bars=2
+        (_T0_NS + 4 * _HOUR_NS, 107.0, 109.0, 106.0, 108.0, 1_000.0),  # hold_bars=3 -> runner MH!
+        (_T0_NS + 5 * _HOUR_NS, 108.0, 110.0, 107.0, 109.0, 1_000.0),
+    ]
+    res = _run_engine(strat_runner_mh, instruments=[inst], bars=_make_bars(inst, rows))
+    assert res["diagnostics"]["scale_outs"] == 1
+    assert res["diagnostics"]["max_hold_exits"] == 1
+    assert res["net_positions"]["BTCUSDT.BINANCE"] == pytest.approx(0.0)
+    assert len(res["positions"]) == 1
+    assert int(res["positions"][0].duration_ns) == 3 * _HOUR_NS
+
+    # 2. Unsplittable qty (qty=0.001 == 1 size_increment) falls back to full TP close!
+    inst_fine = _make_linear_perp("BTCUSDT", min_qty="0.001", min_notional=0.01)
+    strat_fallback = compile_strategy(
+        Strategy("scale_out_dust_fallback")
+        .long(enter=close < 96.0, exit=close < 10.0, reenter="on_reset")
+        .size(qty=0.001)
+        .scale_out(fraction=0.5, target=105.0, runner_target=150.0),
+        instruments={"BTCUSDT": inst_fine.id},
+        timeframe="1h",
+    )
+    res_fb = _run_engine(
+        strat_fallback, instruments=[inst_fine], bars=_make_bars(inst_fine, rows[:3])
+    )
+    assert res_fb["diagnostics"]["scale_outs"] == 0
+    assert res_fb["diagnostics"]["tp_hits"] == 1
+    assert res_fb["net_positions"]["BTCUSDT.BINANCE"] == pytest.approx(0.0)
+
+
+def test_mode_b_sign_flip_basket_l1_and_avg_entry_offset_stop() -> None:
+    """Verify Mode B sign flip, basket_l1 drift, and offset+avg_entry emergency stop."""
+    inst_a = _make_linear_perp("AUSDT")
+    inst_b = _make_linear_perp("BUSDT")
+    imap = {"AUSDT": inst_a.id, "BUSDT": inst_b.id}
+
+    # Sign flip (+0.4 -> -0.4) + basket_l1 drift (>= 0.08) + offset avg_entry emergency SL
+    w_a = when(close["AUSDT"] >= 100.0, 0.40).otherwise(-0.40)
+    w_b = when(close["BUSDT"] >= 100.0, 0.40).otherwise(-0.40)
+    strat = compile_strategy(
+        Strategy("mode_b_flip_l1_stop")
+        .weights({"AUSDT": w_a, "BUSDT": w_b}, drift=0.08, drift_mode="basket_l1")
+        .stop_loss(offset=15.0, ref="avg_entry", cooldown="next_rebalance"),
+        instruments=imap,
+        timeframe="1h",
+    )
+    # Bar 1: A=100, B=100 -> opens +0.40 A, +0.40 B (rebalance #1)
+    # Bar 2: A=101, B=101 -> tiny drift (~0.008 L1 < 0.08) -> skipped!
+    # Bar 3: A=95 (<100), B=101 -> sign flip on A (+0.40 -> -0.40): P1 closes A, P2 shorts A! (#2)
+    # Bar 4: A=112 (moved +17 >= offset=15 against short avg_entry=95) -> emergency stop on A!
+    rows_a = [
+        (_T0_NS + 1 * _HOUR_NS, 100.0, 101.0, 99.0, 100.0, 1_000.0),
+        (_T0_NS + 2 * _HOUR_NS, 100.0, 102.0, 100.0, 101.0, 1_000.0),
+        (_T0_NS + 3 * _HOUR_NS, 101.0, 101.0, 94.0, 95.0, 1_000.0),
+        (_T0_NS + 4 * _HOUR_NS, 95.0, 113.0, 95.0, 112.0, 1_000.0),
+    ]
+    rows_b = [
+        (_T0_NS + 1 * _HOUR_NS, 100.0, 101.0, 99.0, 100.0, 1_000.0),
+        (_T0_NS + 2 * _HOUR_NS, 100.0, 102.0, 100.0, 101.0, 1_000.0),
+        (_T0_NS + 3 * _HOUR_NS, 101.0, 102.0, 100.0, 101.0, 1_000.0),
+        (_T0_NS + 4 * _HOUR_NS, 101.0, 102.0, 100.0, 101.0, 1_000.0),
+    ]
+    res = _run_engine(
+        strat,
+        instruments=[inst_a, inst_b],
+        bars=[*_make_bars(inst_a, rows_a), *_make_bars(inst_b, rows_b)],
+    )
+    assert res["diagnostics"]["rebalances"] == 2
+    assert res["diagnostics"]["stop_hits"] == 1
+    assert res["net_positions"]["AUSDT.BINANCE"] == pytest.approx(0.0)
+    assert res["net_positions"]["BUSDT.BINANCE"] > 0.0
+
+
+def test_mode_b_dict_missing_bar_skip_and_p1_timeout_recovery() -> None:
+    """Verify Mode B dict skips rebalance on missing ref bar and recovers from P1 timeout."""
+    eth = _make_linear_perp("ETHUSDT")
+    btc = _make_linear_perp("BTCUSDT")
+    imap = {"ETHUSDT": eth.id, "BTCUSDT": btc.id}
+
+    strat = compile_strategy(
+        Strategy("pair_skip_guard").weights(
+            {
+                "ETHUSDT": when(close["ETHUSDT"] > close["BTCUSDT"], 0.30).otherwise(0.0),
+                "BTCUSDT": when(close["ETHUSDT"] > close["BTCUSDT"], -0.30).otherwise(0.0),
+            },
+            drift=0.01,
+        ),
+        instruments=imap,
+        timeframe="1h",
+        missing_bar="skip",
+    )
+    # At t=1h ETH=110 > BTC=100, BUT BTC bar is omitted -> dict basket MUST NOT open single leg!
+    # At t=2h both bars present (ETH=110 > BTC=100) -> opens BOTH legs cleanly!
+    eth_rows = [
+        (_T0_NS + 1 * _HOUR_NS, 110.0, 111.0, 109.0, 110.0, 1_000.0),
+        (_T0_NS + 2 * _HOUR_NS, 110.0, 111.0, 109.0, 110.0, 1_000.0),
+    ]
+    btc_rows = [
+        (_T0_NS + 2 * _HOUR_NS, 100.0, 101.0, 99.0, 100.0, 1_000.0),
+    ]
+    res = _run_engine(
+        strat,
+        instruments=[eth, btc],
+        bars=[*_make_bars(eth, eth_rows), *_make_bars(btc, btc_rows)],
+    )
+    assert res["diagnostics"]["rebalances"] == 1
+    assert res["net_positions"]["ETHUSDT.BINANCE"] > 0.0
+    assert res["net_positions"]["BTCUSDT.BINANCE"] < 0.0
+
+    # RebalancerFSM unit check: start_phase1 -> on_order_terminal -> Phase 2 -> IDLE; reset_to_idle
+    reb = strat.rebalancer_fsm
+    reb.reset()
+    c1, c2 = ClientOrderId("O-P1-1"), ClientOrderId("O-P1-2")
+    reb.start_phase1(
+        ts_event=_T0_NS,
+        p1_ids={c1, c2},
+        p2_targets=[(0, 0.3)],
+        alert_name="naughty_rebal_timeout_1",
+    )
+    assert reb.ctx.phase is RebalancePhase.PHASE1_REDUCING
+    assert reb.on_order_terminal(c1) is False
+    assert reb.on_order_terminal(c2) is True  # Last P1 order terminal triggers Phase 2 handoff
+    stale = reb.reset_to_idle()
+    assert stale == []
+    assert reb.ctx.phase is RebalancePhase.IDLE
+
+
+def test_strategy_on_reset_reproducibility_and_on_stop_pending_flush() -> None:
+    """Verify on_reset() yields bit-identical reruns and on_stop() flushes pending barrier."""
+    inst_a = _make_linear_perp("BTCUSDT")
+    inst_b = _make_linear_perp("ETHUSDT")
+    spec = (
+        Strategy("reset_repro")
+        .long(enter=close > sma(2), exit=close < sma(2))
+        .size(pct_equity=0.2)
+        .watch(ma2=sma(2))
+    )
+    rows = [
+        (_T0_NS + 1 * _HOUR_NS, 100.0, 101.0, 99.0, 100.0, 100.0),
+        (_T0_NS + 2 * _HOUR_NS, 100.0, 105.0, 100.0, 104.0, 100.0),
+        (_T0_NS + 3 * _HOUR_NS, 104.0, 105.0, 98.0, 99.0, 100.0),
+        (_T0_NS + 4 * _HOUR_NS, 99.0, 107.0, 99.0, 106.0, 100.0),
+    ]
+    strat = compile_strategy(spec, instruments={"BTCUSDT": inst_a.id}, timeframe="1h")
+    engine = BacktestEngine(BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True)))
+    try:
+        usdt = Currency.from_str("USDT")
+        engine.add_venue(
+            venue=inst_a.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            starting_balances=[Money(100_000.0, usdt)],
+            base_currency=usdt,
+            fill_model=DefaultFillModel(1.0, 0.0),
+            fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
+        )
+        engine.add_instrument(inst_a)
+        engine.add_data(_make_bars(inst_a, rows))
+        engine.add_strategy(strat)
+
+        engine.run()
+        diag1 = strat.naughty_diagnostics()
+        eq1 = strat.naughty_equity_points()
+        w1 = strat.naughty_watched_records()
+        assert len(w1) == 4 and len(eq1) == 4
+
+        # engine.reset() triggers NaughtyStrategy.on_reset() cleanly for bit-identical replay
+        engine.reset()
+        assert strat.naughty_watched_records() == []
+        assert strat.naughty_equity_points() == []
+        assert all(v == 0 for v in strat.naughty_diagnostics().values())
+
+        engine.run()
+        assert strat.naughty_diagnostics() == diag1
+        assert strat.naughty_equity_points() == eq1
+        w2 = strat.naughty_watched_records()
+        assert len(w2) == len(w1)
+        for r1, r2 in zip(w1, w2, strict=True):
+            assert r1["ts_event"] == r2["ts_event"]
+            if math.isnan(r1["ma2"]):
+                assert math.isnan(r2["ma2"])
+            else:
+                assert r1["ma2"] == pytest.approx(r2["ma2"])
+    finally:
+        engine.dispose()
+
+    # Pending COLLECTING barrier (only 1 of 2 symbols delivered at last ts) flushes on_stop
+    # with allow_orders=False -> watched/equity recorded, zero new orders submitted on stop!
+    spec2 = (
+        Strategy("stop_flush")
+        .long(enter=close > 90.0, exit=close < 10.0)
+        .size(pct_equity=0.2)
+        .watch(c=close)
+    )
+    # Only BTC arrives at t=1h (ETH missing -> stays COLLECTING until engine stops);
+    # use is_live=True + large sync_grace_ms so grace timer does not fire before stop.
+    s_stop_live = compile_strategy(
+        spec2,
+        instruments={"BTCUSDT": inst_a.id, "ETHUSDT": inst_b.id},
+        timeframe="1h",
+        is_live=True,
+        sync_grace_ms=60_000,
+    )
+    res_stop = _run_engine(
+        s_stop_live,
+        instruments=[inst_a, inst_b],
+        bars=_make_bars(inst_a, rows[:1]),
+    )
+    assert len(res_stop["watched"]) == 2  # flushed on_stop for both tradable symbols
+    assert res_stop["orders"] == []  # allow_orders=False on_stop!

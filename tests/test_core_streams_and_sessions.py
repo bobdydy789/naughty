@@ -1,14 +1,14 @@
-"""Comprehensive unit & integration tests for naughty v2 Core upgrades.
+"""Unit & integration tests for naughty auxiliary streams, session clocks, and adapter capabilities.
 
 Covers:
-1. Pluggable auxiliary stream registry (nt.stream, standard leaves, CSE, NaN gating, HTF resample).
-2. Complete Rust-backed & streaming TA suite (ddof, median, sum, ewma, rma/wma/dema/hma/kama/vwma,
-   atr variants, bbands ma/ddof/middle/pct_b, keltner, donchian).
-3. DST-aware SessionClockExpr (nt.in_session) & .session_flatten().
-4. Mode A fixed qty, negative maker rebates, Hyperliquid presets, dynamic TP, 2-leg scale_out.
-5. Static capability inspection (.use, .resolution, required_streams, reference_symbols, errors),
-   cross-venue causal backward-asof alignment (TradFi -> HL), and adapter-driven nt.run / nt.sweep.
-6. Nautilus native PortfolioAnalyzer stats(), monthly(), and Plotly tearsheet().
+1. Pluggable auxiliary stream registry (STANDARD_AUX_STREAMS, AUX_RESAMPLE_AGG, CSE, NaN gating,
+   HTF resampling, live AuxStreamUpdate / on_data push).
+2. Complete v2 TA suite in backtest (rma/wma/dema/hma/kama/vwma, ewma, atr variants, bbands,
+   keltner, donchian).
+3. DST-aware SessionClockExpr (nt.in_session) & .session_flatten() (Mode A, DST rollover, Mode B).
+4. Dynamic take-profit (`take_profit(..., dynamic=True)`) and spread/stop-slip execution costs.
+5. AdapterProtocol capability validation (.use, .resolution, required_streams, zero-adapter
+   warnings, mixed tradable/reference tick resolution guards).
 """
 
 from __future__ import annotations
@@ -16,25 +16,25 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
-from typing import Annotated, Any
+from typing import Any
 from zoneinfo import ZoneInfo
 
-import numpy as np
 import polars as pl
 import pytest
 
 import naughty as nt
-from naughty.expr import BarField, CompilationError, InvalidExprError, StreamField
-from naughty.runner import PRESET_VENUES, Fees, resolve_venue_spec
+from naughty.expr import CompilationError, InvalidExprError, StreamField
+from naughty.runner import Fees
 from naughty.strategy import StrategyPlan
 from naughty.streams import (
+    AUX_RESAMPLE_AGG,
+    STANDARD_AUX_STREAMS,
     AdapterCapabilities,
     AdapterDataBundle,
+    AdapterProtocol,
     AuxStreamUpdate,
     ResolutionLiteral,
 )
-from naughty.ta import StreamingBBands, StreamingEwma, StreamingRollingStats
 
 _NY = ZoneInfo("America/New_York")
 
@@ -75,42 +75,33 @@ def _make_bar_df(
     return pl.DataFrame(data)
 
 
-# --- 1. Pluggable Auxiliary Stream Registry & NaN Gating ---
+def _ts_ny(y: int, mo: int, d: int, h: int, mi: int, sec: int = 0) -> int:
+    return int(datetime(y, mo, d, h, mi, sec, tzinfo=_NY).astimezone(UTC).timestamp() * 1e9)
+
+
+# --- 1. Pluggable Auxiliary Stream Registry, NaN Gating & Live Push ---
 
 
 def test_stream_registry_and_ast_scoping() -> None:
-    assert nt.stream("close").structural_eq(nt.close)
-    assert isinstance(nt.stream("close"), BarField)
-    assert isinstance(nt.oi, StreamField)
-    assert nt.stream("oi").structural_eq(nt.oi)
-
-    custom = nt.stream("custom_gamma")
-    assert custom.required_streams() == frozenset({"custom_gamma"})
-    assert custom["xyz:XYZ100"].referenced_symbols() == frozenset({"xyz:XYZ100"})
-    assert custom["xyz:XYZ100"].structural_eq(custom.on("xyz:XYZ100"))
-
-    # Standard leaves all exist and carry exact stream names
-    for name in (
-        "oi",
-        "premium",
-        "funding",
-        "oracle_px",
-        "mark_px",
-        "spread",
-        "buy_vol",
-        "sell_vol",
-        "bid_sz",
-        "ask_sz",
-        "l1_depth_usd",
-        "liq_buy_usd",
-        "liq_sell_usd",
-    ):
+    # Standard auxiliary leaves match STANDARD_AUX_STREAMS and all have resample agg entries
+    assert set(STANDARD_AUX_STREAMS) == set(AUX_RESAMPLE_AGG)
+    assert set(AUX_RESAMPLE_AGG.values()) <= {"sum", "last", "mean"}
+    for name in STANDARD_AUX_STREAMS:
         leaf = getattr(nt, name)
         assert isinstance(leaf, StreamField)
         assert leaf.name == name
         assert leaf.required_streams() == frozenset({name})
+        assert nt.stream(name).structural_eq(leaf)
 
-    # Supports .lag, .tf, .cs, scoped CSE
+    # Custom stream scoping and already-bound rebind_symbol preservation
+    custom = nt.stream("custom_gamma")
+    assert isinstance(custom, StreamField)
+    bound = custom["xyz:XYZ100"]
+    assert bound.referenced_symbols() == frozenset({"xyz:XYZ100"})
+    assert bound.structural_eq(custom.on("xyz:XYZ100"))
+    assert bound.rebind_symbol("BTCUSDT").structural_eq(bound)
+
+    # Scoped CSE equivalence and plan required_streams inspection
     expr_a = (nt.oi - nt.oi.lag(2)) / nt.l1_depth_usd.median(5)
     expr_b = (nt.stream("oi") - nt.stream("oi").lag(2)) / nt.stream("l1_depth_usd").median(5)
     assert expr_a.structural_eq(expr_b)
@@ -132,12 +123,19 @@ def test_aux_streams_nan_gating_and_htf_resampling() -> None:
     oi_vals = [math.nan, math.nan, *[1000.0 + 10.0 * i for i in range(n - 2)]]
     buy_vals = [float(i + 1) for i in range(n)]
     l1_vals = [120_000.0 + 1_000.0 * (i % 5) for i in range(n)]
+    # First 5 bars (first 15m bucket) are all-NaN; next bucket has finite values -> default "last"
+    gamma_vals = [math.nan] * 5 + [float(10 + i) for i in range(n - 5)]
 
     df = _make_bar_df(
         start,
         n,
         step_minutes=3,
-        aux_cols={"oi": oi_vals, "buy_vol": buy_vals, "l1_depth_usd": l1_vals},
+        aux_cols={
+            "oi": oi_vals,
+            "buy_vol": buy_vals,
+            "l1_depth_usd": l1_vals,
+            "custom_gamma": gamma_vals,
+        },
     )
 
     strat = (
@@ -153,80 +151,59 @@ def test_aux_streams_nan_gating_and_htf_resampling() -> None:
             med_l1=nt.l1_depth_usd.median(5),
             bv_15m=nt.buy_vol.tf("15m"),
             oi_15m=nt.oi.tf("15m"),
+            gamma_15m=nt.stream("custom_gamma").tf("15m"),
         )
     )
     res = nt.run(strat, data=df, timeframe="3m", symbol="BTCUSDT")
     w = res.watched()
     assert w.height == n
-    # First 2 bars have NaN oi -> oi_val is NaN, then becomes finite cleanly without poisoning
+    # First 2 bars have NaN oi -> NaN without poisoning bar 2+
     assert math.isnan(float(w["oi_val"][0]))
     assert math.isnan(float(w["oi_val"][1]))
     assert float(w["oi_val"][2]) == pytest.approx(1000.0)
     assert float(w["oi_diff"][3]) == pytest.approx(10.0)
-    # 15m buy_vol is SUM of 5 consecutive 3m bars: bars 0..4 => 1+2+3+4+5 = 15.0
+    # Causal HTF zero-lookahead: 15m streams remain NaN before bar 4 closes the first 15m bucket
+    assert all(math.isnan(float(w["bv_15m"][i])) for i in range(4))
+    assert all(math.isnan(float(w["oi_15m"][i])) for i in range(4))
+    # 15m buy_vol is SUM of bars 0..4 => 1+2+3+4+5 = 15.0
     assert float(w["bv_15m"][4]) == pytest.approx(15.0)
     # 15m oi is LAST valid value in bucket 0..4 => bar 4 oi_vals[4] = 1020.0
     assert float(w["oi_15m"][4]) == pytest.approx(1020.0)
+    # Custom aux stream: all-NaN first bucket emits NaN, second bucket (bars 5..9) uses LAST = 14.0
+    assert math.isnan(float(w["gamma_15m"][4]))
+    assert float(w["gamma_15m"][9]) == pytest.approx(14.0)
     assert res.diagnose()["trade_count"] >= 1
 
 
 def test_live_aux_push_and_on_data_hook() -> None:
     strat = (
-        nt.Strategy("live_aux")
-        .long(enter=nt.oi > 500.0, exit=nt.oi < 100.0)
-        .size(pct_equity=0.1)
+        nt.Strategy("live_aux").long(enter=nt.oi > 500.0, exit=nt.oi < 100.0).size(pct_equity=0.1)
     )
     compiled = nt.compile_strategy(strat, instruments=["BTCUSDT.BINANCE"], timeframe="1m")
-    compiled.naughty_set_aux("BTCUSDT", {"oi": 750.0}, timeframe="1m")
+    oi_col = compiled._tape.aux_name_to_col["oi"]
+
+    # Timeframe-scoped push stores under (base_tf_idx, sym_idx)
+    compiled.naughty_set_aux("BTCUSDT", {"oi": 750.0, "unknown_stream": 99.0}, timeframe="1m")
+    assert compiled._live_aux_by_tf_sym[(0, 0)][oi_col] == pytest.approx(750.0)
+    assert len(compiled._live_aux_by_tf_sym[(0, 0)]) == 1
+
+    # Wildcard AuxStreamUpdate (timeframe=None) updates (None, 0); scoped update updates (0, 0)
     compiled.on_data(AuxStreamUpdate(symbol="BTCUSDT", ts_event=123, values={"oi": 800.0}))
-    assert compiled._live_aux_by_tf_sym[(None, 0)][5] == pytest.approx(800.0)
+    assert compiled._live_aux_by_tf_sym[(None, 0)][oi_col] == pytest.approx(800.0)
+    compiled.on_data(
+        AuxStreamUpdate(symbol="BTCUSDT", ts_event=124, values={"oi": 825.0}, timeframe="1m")
+    )
+    assert compiled._live_aux_by_tf_sym[(0, 0)][oi_col] == pytest.approx(825.0)
+
+    # Unknown symbol, unknown timeframe, and non-AuxStreamUpdate payloads are ignored cleanly
+    compiled.naughty_set_aux("UNKNOWN", {"oi": 1.0})
+    compiled.naughty_set_aux("BTCUSDT", {"oi": 1.0}, timeframe="4h")
+    compiled.on_data({"not": "an_aux_update"})
+    assert compiled._live_aux_by_tf_sym[(0, 0)][oi_col] == pytest.approx(825.0)
+    assert compiled._live_aux_by_tf_sym[(None, 0)][oi_col] == pytest.approx(800.0)
 
 
-# --- 2. Complete Rust-Backed & Streaming TA Suite ---
-
-
-def test_ta_ddof_median_sum_ewma_streaming_exactness() -> None:
-    vals = [10.0, 12.0, 15.0, 11.0, 20.0, 18.0, 14.0, 22.0]
-
-    # std ddof=0 vs ddof=1
-    s0 = StreamingRollingStats("std", 4, ddof=0)
-    s1 = StreamingRollingStats("std", 4, ddof=1)
-    med_even = StreamingRollingStats("median", 4)
-    med_odd = StreamingRollingStats("median", 5)
-    rsum = StreamingRollingStats("sum", 4)
-    bb0 = StreamingBBands(4, 2.0, ddof=0)
-    bb1 = StreamingBBands(4, 2.0, ddof=1)
-    ew = StreamingEwma(alpha=0.25, min_periods=2)
-
-    ew_ref = math.nan
-    for idx, v in enumerate(vals):
-        o0 = s0.update(v)
-        o1 = s1.update(v)
-        me = med_even.update(v)
-        mo = med_odd.update(v)
-        rs = rsum.update(v)
-        u0, m0, _l0, _ = bb0.update(v)
-        _u1, _m1, l1, _ = bb1.update(v)
-        ew_out = ew.update(v)
-        ew_ref = v if idx == 0 else (0.25 * v + 0.75 * ew_ref)
-
-        if idx >= 1:
-            assert ew_out == pytest.approx(ew_ref)
-        else:
-            assert math.isnan(ew_out)
-
-        if idx >= 3:
-            win = np.array(vals[idx - 3 : idx + 1], dtype=np.float64)
-            assert o0 == pytest.approx(float(np.std(win, ddof=0)))
-            assert o1 == pytest.approx(float(np.std(win, ddof=1)))
-            assert me == pytest.approx(float(np.median(win)))
-            assert rs == pytest.approx(float(np.sum(win)))
-            assert m0 == pytest.approx(float(np.mean(win)))
-            assert u0 == pytest.approx(float(np.mean(win)) + 2.0 * float(np.std(win, ddof=0)))
-            assert l1 == pytest.approx(float(np.mean(win)) - 2.0 * float(np.std(win, ddof=1)))
-        if idx >= 4:
-            win5 = np.array(vals[idx - 4 : idx + 1], dtype=np.float64)
-            assert mo == pytest.approx(float(np.median(win5)))
+# --- 2. Complete v2 TA Suite in Backtest ---
 
 
 def test_complete_ta_suite_in_backtest() -> None:
@@ -273,21 +250,20 @@ def test_complete_ta_suite_in_backtest() -> None:
             sma_atr5=nt.ta.sma_atr(5),
             hma5=nt.ta.hma(5),
             vwma5=nt.ta.vwma(5),
-            dc_mid=dc.middle,
+            dc_u=dc.upper,
+            dc_m=dc.middle,
+            dc_l=dc.lower,
             kc_mid=kc_rust.middle,
         )
     )
     res = nt.run(strat, data=df, timeframe="5m", symbol="ETHUSDT")
-    w = res.watched()
-    last = w.tail(1)
-    assert math.isfinite(float(last["bb0_u"][0]))
-    assert math.isfinite(float(last["bb1_u"][0]))
+    last = res.watched().tail(1)
+    for col in ("bb0_u", "bb1_u", "sma_atr5", "hma5", "vwma5", "dc_u", "dc_m", "dc_l", "kc_mid"):
+        assert math.isfinite(float(last[col][0]))
     assert float(last["bb0_u"][0]) != pytest.approx(float(last["bb1_u"][0]))
-    assert math.isfinite(float(last["sma_atr5"][0]))
-    assert math.isfinite(float(last["hma5"][0]))
-    assert math.isfinite(float(last["vwma5"][0]))
-    assert math.isfinite(float(last["dc_mid"][0]))
-    assert math.isfinite(float(last["kc_mid"][0]))
+    assert float(last["dc_m"][0]) == pytest.approx(
+        0.5 * (float(last["dc_u"][0]) + float(last["dc_l"][0]))
+    )
 
 
 # --- 3. DST-Aware Session Clock & Session Flatten ---
@@ -304,9 +280,6 @@ def test_in_session_dst_aware_clock() -> None:
     )
     tf_ns = 3 * 60 * 1_000_000_000
 
-    def _ts_ny(y: int, mo: int, d: int, h: int, mi: int) -> int:
-        return int(datetime(y, mo, d, h, mi, tzinfo=_NY).astimezone(UTC).timestamp() * 1e9)
-
     # Winter EST (Jan 2026, UTC-5):
     # Mon 17:03 close (opens 17:00 -> half-hour!) => False due to skip_half_hour
     assert not clk.evaluate_ts_ns(_ts_ny(2026, 1, 5, 17, 3), tf_ns)
@@ -314,24 +287,47 @@ def test_in_session_dst_aware_clock() -> None:
     assert clk.evaluate_ts_ns(_ts_ny(2026, 1, 5, 17, 6), tf_ns)
     # Mon 16:36 close => False (outside window & in exclude)
     assert not clk.evaluate_ts_ns(_ts_ny(2026, 1, 5, 16, 36), tf_ns)
-    # Sun 17:36 close => False (sunday_start=18:00)
+    # Sun 17:36 close => False (sunday_start=18:00); Sun 18:06 close => True
     assert not clk.evaluate_ts_ns(_ts_ny(2026, 1, 4, 17, 36), tf_ns)
-    # Sun 18:06 close => True
     assert clk.evaluate_ts_ns(_ts_ny(2026, 1, 4, 18, 6), tf_ns)
-    # Tue 02:36 close => False (exclude 02:00-05:00)
+    # Exclude [02:00, 05:00): half-open -> 02:00 excluded, 02:36 excluded, 05:06 included
+    assert not clk.evaluate_ts_ns(_ts_ny(2026, 1, 6, 2, 0), tf_ns)
     assert not clk.evaluate_ts_ns(_ts_ny(2026, 1, 6, 2, 36), tf_ns)
-    # Tue 05:06 close => True
     assert clk.evaluate_ts_ns(_ts_ny(2026, 1, 6, 5, 6), tf_ns)
-    # Tue 09:24 close => True; 09:27 close => False
+    # End boundary inclusive: Tue 09:24 close => True; 09:27 close => False
     assert clk.evaluate_ts_ns(_ts_ny(2026, 1, 6, 9, 24), tf_ns)
     assert not clk.evaluate_ts_ns(_ts_ny(2026, 1, 6, 9, 27), tf_ns)
 
-    # Summer EDT (Jul 2026, UTC-4): verify DST shift automatically honored
-    # 09:24 EDT == 13:24 UTC (whereas 09:24 EST == 14:24 UTC)
+    # Summer EDT (Jul 2026, UTC-4): 09:24 EDT == 13:24 UTC (not 14:24 UTC)
     jul_0924_edt = int(datetime(2026, 7, 7, 13, 24, tzinfo=UTC).timestamp() * 1e9)
     jul_0927_edt = int(datetime(2026, 7, 7, 13, 27, tzinfo=UTC).timestamp() * 1e9)
     assert clk.evaluate_ts_ns(jul_0924_edt, tf_ns)
     assert not clk.evaluate_ts_ns(jul_0927_edt, tf_ns)
+
+    # Actual US DST spring-forward weekend (2026-03-08: EST UTC-5 -> EDT UTC-4)
+    # Sat 2026-03-07 09:24 EST == 14:24 UTC; Mon 2026-03-09 09:24 EDT == 13:24 UTC
+    assert clk.evaluate_ts_ns(
+        int(datetime(2026, 3, 7, 14, 24, tzinfo=UTC).timestamp() * 1e9), tf_ns
+    )
+    assert not clk.evaluate_ts_ns(
+        int(datetime(2026, 3, 7, 14, 27, tzinfo=UTC).timestamp() * 1e9), tf_ns
+    )
+    assert clk.evaluate_ts_ns(
+        int(datetime(2026, 3, 9, 13, 24, tzinfo=UTC).timestamp() * 1e9), tf_ns
+    )
+    assert not clk.evaluate_ts_ns(
+        int(datetime(2026, 3, 9, 13, 27, tzinfo=UTC).timestamp() * 1e9), tf_ns
+    )
+    # Spring-forward transition itself (02:00 EST jumps to 03:00 EDT) without sunday_start
+    no_sun_clk = nt.in_session(
+        tz="America/New_York", start="17:00", end="09:24", exclude=("02:00-05:00",)
+    )
+    assert no_sun_clk.evaluate_ts_ns(
+        int(datetime(2026, 3, 8, 6, 54, tzinfo=UTC).timestamp() * 1e9), tf_ns
+    )  # 01:54 EST -> included
+    assert not no_sun_clk.evaluate_ts_ns(
+        int(datetime(2026, 3, 8, 7, 6, tzinfo=UTC).timestamp() * 1e9), tf_ns
+    )  # 03:06 EDT -> excluded by 02:00-05:00
 
 
 def test_session_flatten_closes_position_at_bell() -> None:
@@ -347,71 +343,57 @@ def test_session_flatten_closes_position_at_bell() -> None:
         .session_flatten("09:30", tz="America/New_York")
     )
     res = nt.run(strat, data=df, timeframe="3m", symbol="XYZ100", venue="HYPERLIQUID_HIP3")
-    diag = res.diagnose()
-    assert diag["session_flattens"] == 1
+    assert res.diagnose()["session_flattens"] == 1
     trades = res.trades()
     assert trades.height == 1
     assert bool(trades["is_closed"][0]) is True
     close_dt_ny = datetime.fromtimestamp(int(trades["ts_closed"][0]) / 1e9, tz=UTC).astimezone(_NY)
-    assert close_dt_ny.hour == 9 and close_dt_ny.minute == 30
+    assert (close_dt_ny.hour, close_dt_ny.minute) == (9, 30)
 
 
-# --- 4. Negative Maker Rebates, Hyperliquid Presets, Scale-Out & Dynamic TP ---
-
-
-def test_fees_rebates_and_hyperliquid_presets() -> None:
-    rebate_fees = Fees(
-        maker=-nt.bps(0.1),
-        taker=nt.bps(0.9),
-        include_spread=True,
-        stop_slip_offset=1.0,
+def test_session_flatten_dst_rollover_and_mode_b() -> None:
+    # Mode A: enter AFTER Saturday 09:30 EST (at 2026-03-07 20:00 EST) -> must roll over to
+    # Sunday 2026-03-08 09:30 EDT (13:30 UTC, NOT 14:30 UTC) across US DST spring-forward!
+    start_utc = datetime(2026, 3, 8, 0, 30, tzinfo=UTC)  # 2026-03-07 19:30 EST
+    # 30m bars: bar 0 closes 01:00 UTC (20:00 EST), bar 25 closes 13:30 UTC (09:30 EDT)
+    df_dst = _make_bar_df(start_utc, 30, step_minutes=30, prices=[100.0] * 30)
+    strat_dst = (
+        nt.Strategy("dst_rollover_flatten")
+        .long(enter=nt.in_session(tz="America/New_York", start="19:30", end="21:00"), exit=False)
+        .size(qty=2.0)
+        .session_flatten("09:30", tz="America/New_York")
     )
-    assert rebate_fees.maker == pytest.approx(-1e-5)
-    assert rebate_fees.taker == pytest.approx(9e-5)
-    assert rebate_fees.include_spread is True
-    assert rebate_fees.stop_slip_offset == 1.0
+    res_dst = nt.run(strat_dst, data=df_dst, timeframe="30m", symbol="XYZ100")
+    assert res_dst.diagnose()["session_flattens"] == 1
+    trades_dst = res_dst.trades()
+    assert trades_dst.height == 1
+    closed_utc = datetime.fromtimestamp(int(trades_dst["ts_closed"][0]) / 1e9, tz=UTC)
+    closed_ny = closed_utc.astimezone(_NY)
+    assert (closed_ny.month, closed_ny.day, closed_ny.hour, closed_ny.minute) == (3, 8, 9, 30)
+    assert (closed_utc.hour, closed_utc.minute) == (13, 30)  # EDT is UTC-4, not UTC-5!
 
-    with pytest.raises(InvalidExprError):
-        Fees(maker=-0.001)  # exceeds -5bps max rebate bound
+    # Mode B: .session_flatten() flattens open portfolio position at the 09:30 ET bell
+    start_b = datetime(2026, 3, 10, 9, 0, tzinfo=_NY).astimezone(UTC)
+    df_b = _make_bar_df(start_b, 15, step_minutes=3, prices=[100.0] * 15)
+    in_pre_bell = nt.in_session(tz="America/New_York", start="09:00", end="09:24")
+    # 15m rebalance enters at 09:15 ET; session_flatten closes the position at 09:30 ET
+    strat_b = (
+        nt.Strategy("mode_b_bell_flatten")
+        .weights(nt.when(in_pre_bell, 0.5).otherwise(0.0), every="15m")
+        .session_flatten("09:30", tz="America/New_York")
+    )
+    res_b = nt.run(strat_b, data=df_b, timeframe="3m", symbol="XYZ100")
+    assert res_b.diagnose()["session_flattens"] == 1
 
-    hl_perp = resolve_venue_spec("HYPERLIQUID_PERP")
-    hl_hip3 = resolve_venue_spec("HYPERLIQUID_HIP3")
-    assert "HYPERLIQUID_PERP" in PRESET_VENUES
-    assert "HYPERLIQUID_HIP3" in PRESET_VENUES
-    assert hl_perp.base_currency == "USDC"
-    assert hl_hip3.fees.maker < 0.0
-    assert hl_hip3.symbol_suffix == "-USD-PERP"
+
+# --- 4. Dynamic Take-Profit & Spread/Stop-Slip Execution Costs ---
 
 
-def test_mode_a_scale_out_and_dynamic_take_profit() -> None:
+def test_mode_a_dynamic_take_profit() -> None:
     start = datetime(2026, 3, 2, 0, 0, tzinfo=UTC)
-    # Dip at bar 3 (entry), rises to 106 at bar 6 (leg-1 scale-out), then 112 at bar 9 (runner TP)
-    prices = [
-        100.0, 100.0, 100.0, 95.0, 98.0, 102.0, 106.0, 107.0, 108.0, 112.0, 112.0, 112.0
-    ]
+    prices = [100.0, 100.0, 100.0, 95.0, 98.0, 102.0, 106.0, 107.0, 108.0, 112.0, 112.0, 112.0]
     df = _make_bar_df(start, len(prices), step_minutes=3, prices=prices)
 
-    strat = (
-        nt.Strategy("scale_out_test")
-        .long(enter=nt.close < 96.0, exit=False)
-        .size(qty=20.0)
-        .stop_loss(offset=10.0)
-        .scale_out(
-            fraction=0.5,
-            target=105.0,
-            be_trigger=105.0,
-            be_offset=2.0,
-            runner_target=110.0,
-            runner_max_hold="30m",
-        )
-    )
-    res = nt.run(strat, data=df, timeframe="3m", symbol="XYZ100", venue="HYPERLIQUID_HIP3")
-    diag = res.diagnose()
-    assert diag["scale_outs"] == 1
-    assert diag["tp_hits"] == 1
-    assert res.final_equity > res.initial_capital
-
-    # Dynamic take_profit(..., dynamic=True)
     strat_dyn = (
         nt.Strategy("dyn_tp_test")
         .long(enter=nt.close < 96.0, exit=False)
@@ -421,231 +403,10 @@ def test_mode_a_scale_out_and_dynamic_take_profit() -> None:
     )
     res_dyn = nt.run(strat_dyn, data=df, timeframe="3m", symbol="XYZ100", venue="HYPERLIQUID_HIP3")
     assert res_dyn.diagnose()["tp_hits"] >= 1
+    assert res_dyn.final_equity > res_dyn.initial_capital
 
 
-# --- 5. Adapter Protocol, Capability Validation, Cross-Venue Asof Alignment & Tearsheet ---
-
-
-class _MockDerivsAdapter:
-    def __init__(self, df: pl.DataFrame, *, provide_oi: bool = True, support_tick: bool = False):
-        self._df = df
-        self._provide_oi = provide_oi
-        self._support_tick = support_tick
-
-    @property
-    def name(self) -> str:
-        return "mock_oxarchive"
-
-    def capabilities(self) -> AdapterCapabilities:
-        streams = frozenset({"oi", "premium"}) if self._provide_oi else frozenset({"premium"})
-        res: frozenset[ResolutionLiteral] = (
-            frozenset({"bar", "tick"}) if self._support_tick else frozenset({"bar"})
-        )
-        return AdapterCapabilities(
-            name=self.name,
-            provides_ohlcv=True,
-            provides_streams=streams,
-            resolutions=res,
-            tradeable=True,
-            symbols=frozenset({"xyz:XYZ100"}),
-            venue_spec=PRESET_VENUES["HYPERLIQUID_HIP3"],
-        )
-
-    def can_provide_symbol(self, symbol: str) -> bool:
-        return symbol == "xyz:XYZ100"
-
-    def load_backtest(
-        self,
-        plan: StrategyPlan,
-        *,
-        timeframe: str,
-        symbols: Sequence[str] | None = None,
-        start: str | None = None,
-        end: str | None = None,
-    ) -> AdapterDataBundle | None:
-        del plan, symbols, start, end
-        return AdapterDataBundle(
-            bars={"xyz:XYZ100": {timeframe: self._df}},
-            instruments={"xyz:XYZ100": "xyz:XYZ100-USD-PERP.HYPERLIQUID"},
-            tradeable_symbols=frozenset({"xyz:XYZ100"}),
-            venue_spec=PRESET_VENUES["HYPERLIQUID_HIP3"],
-        )
-
-
-class _MockTradFiAdapter:
-    def __init__(self, vix_1d: pl.DataFrame, vxn_1d: pl.DataFrame):
-        self._vix = vix_1d
-        self._vxn = vxn_1d
-
-    @property
-    def name(self) -> str:
-        return "mock_tradfi"
-
-    def capabilities(self) -> AdapterCapabilities:
-        return AdapterCapabilities(
-            name=self.name,
-            provides_ohlcv=True,
-            provides_streams=frozenset(),
-            resolutions=frozenset({"bar"}),
-            tradeable=False,
-            symbols=frozenset({"^VIX", "^VXN"}),
-        )
-
-    def can_provide_symbol(self, symbol: str) -> bool:
-        return symbol in ("^VIX", "^VXN")
-
-    def load_backtest(
-        self,
-        plan: StrategyPlan,
-        *,
-        timeframe: str,
-        symbols: Sequence[str] | None = None,
-        start: str | None = None,
-        end: str | None = None,
-    ) -> AdapterDataBundle | None:
-        del plan, timeframe, symbols, start, end
-        return AdapterDataBundle(
-            bars={"^VIX": {"1d": self._vix}, "^VXN": {"1d": self._vxn}},
-            instruments={"^VIX": "^VIX.TRADFI", "^VXN": "^VXN.TRADFI"},
-            reference_symbols=frozenset({"^VIX", "^VXN"}),
-        )
-
-
-def test_adapter_capability_validation_and_resolution_errors() -> None:
-    start = datetime(2026, 3, 2, 0, 0, tzinfo=UTC)
-    df = _make_bar_df(
-        start, 20, step_minutes=3, aux_cols={"oi": [100.0] * 20, "premium": [0.01] * 20}
-    )
-    no_oi_adapter = _MockDerivsAdapter(df, provide_oi=False, support_tick=False)
-
-    # Referencing oi without an adapter that provides oi -> crystal-clear CompilationError
-    bad_strat = (
-        nt.Strategy("missing_oi")
-        .use(no_oi_adapter)
-        .long(enter=nt.oi > 0.0, exit=nt.oi < 0.0)
-        .size(qty=1.0)
-    )
-    with pytest.raises(CompilationError, match="oi"):
-        bad_strat.inspect(timeframe="3m")
-
-    # post_only limit order requires tick resolution -> rejected when adapter only supports bar
-    tick_strat = (
-        nt.Strategy("needs_tick")
-        .use(_MockDerivsAdapter(df, provide_oi=True, support_tick=False))
-        .long(
-            enter=nt.oi > 0.0,
-            exit=nt.oi < 0.0,
-            order=nt.Order.limit(offset=1.0, post_only=True),
-        )
-        .size(qty=1.0)
-    )
-    with pytest.raises(CompilationError, match="tick"):
-        tick_strat.inspect(timeframe="3m")
-
-    # With tick-capable adapter -> plan.min_resolution == "tick" passes cleanly
-    ok_tick = tick_strat.use(_MockDerivsAdapter(df, provide_oi=True, support_tick=True))
-    assert ok_tick.inspect(timeframe="3m").min_resolution == "tick"
-
-
-def test_cross_venue_tradfi_to_hl_asof_alignment_sweep_and_tearsheet(tmp_path: Path) -> None:
-    # Daily TradFi bars stamped at prior UTC close (Mar 1 and Mar 2)
-    vix_1d = _make_bar_df(
-        datetime(2026, 2, 28, 0, 0, tzinfo=UTC),
-        3,
-        step_minutes=1440,
-        prices=[15.0, 16.0, 25.0],  # Mar 1=15, Mar 2=16, Mar 3=25
-    )
-    vxn_1d = _make_bar_df(
-        datetime(2026, 2, 28, 0, 0, tzinfo=UTC),
-        3,
-        step_minutes=1440,
-        prices=[20.0, 22.0, 25.0],  # ratio: Mar 1=0.75, Mar 2=0.727, Mar 3=1.00
-    )
-
-    # 3m HL bars on Mar 2 (after Mar 2 00:00 UTC, BEFORE Mar 3 00:00 UTC -> must see VIX=16/VXN=22!)
-    hl_prices = [100.0 + (2.0 if i >= 15 else 0.0) for i in range(30)]
-    hl_df = _make_bar_df(
-        datetime(2026, 3, 2, 1, 0, tzinfo=UTC),
-        30,
-        step_minutes=3,
-        prices=hl_prices,
-        aux_cols={"oi": [500.0 + i * 5.0 for i in range(30)], "premium": [0.001] * 30},
-    )
-
-    ox = _MockDerivsAdapter(hl_df)
-    tf = _MockTradFiAdapter(vix_1d, vxn_1d)
-
-    @nt.strategy
-    def cross_venue_strat(ratio_cap: Annotated[float, nt.Choice(0.70, 0.78)]) -> nt.Strategy:
-        ratio = nt.close["^VIX"] / nt.close["^VXN"]
-        return (
-            nt.Strategy("tradfi_to_hl")
-            .use(ox, tf)
-            .long(
-                enter=nt.all_of(ratio <= ratio_cap, nt.oi > 510.0),
-                exit=nt.close >= 101.5,
-            )
-            .size(qty=10.0)
-            .watch(vix_vxn=ratio)
-        )
-
-    s78 = cross_venue_strat(0.78)
-    plan = s78.inspect(timeframe="3m")
-    assert plan.traded_symbols == ("xyz:XYZ100",)
-    assert plan.reference_symbols == ("^VIX", "^VXN")
-    assert plan.required_streams == frozenset({"oi"})
-    assert plan.min_resolution == "bar"
-
-    # Run with data=None -> auto-resolved via .use(ox, tf)!
-    res = nt.run(s78, timeframe="3m", symbol="xyz:XYZ100", capital=50_000.0)
-    w = res.watched()
-    # Causal backward-asof: all bars on Mar 2 must see 16/22 = 0.72727... (never Mar 3's 25/25=1.0!)
-    assert float(w["vix_vxn"][0]) == pytest.approx(16.0 / 22.0)
-    assert float(w["vix_vxn"][-1]) == pytest.approx(16.0 / 22.0)
-
-    # Strictly trades ONLY xyz:XYZ100, never ^VIX or ^VXN
-    trades = res.trades()
-    assert trades.height >= 1
-    assert set(trades["instrument_id"].to_list()) == {"xyz:XYZ100-USD-PERP.HYPERLIQUID"}
-    assert res.final_equity > 50_000.0
-
-    # Sweep with data=None works across parameter grid!
-    sw = nt.sweep(cross_venue_strat, timeframe="3m", symbol="xyz:XYZ100", max_workers=1)
-    assert len(sw) == 2
-    df_sw = sw.to_polars()
-    # ratio_cap=0.70 should have 0 trades (since ratio=0.727 > 0.70); ratio_cap=0.78 has >=1 trade
-    by_cap = {float(r["ratio_cap"]): int(r["trade_count"]) for r in df_sw.iter_rows(named=True)}
-    assert by_cap[0.70] == 0
-    assert by_cap[0.78] >= 1
-
-    # Native Nautilus stats(), monthly(), and Plotly tearsheet()
-    st = res.stats()
-    assert "metrics" in st and "pnls" in st and "returns" in st and "general" in st
-    assert "expectancy" in res.diagnose()
-    assert "t_stat" in res.diagnose()
-
-    monthly_df = res.monthly()
-    assert monthly_df.columns == ["month", "return_pct", "net_pnl", "trade_count", "win_rate"]
-    assert monthly_df.height >= 1
-
-    ts_path = res.tearsheet(tmp_path / "cross_venue_tearsheet.html", theme="nautilus_dark")
-    assert ts_path.exists()
-    html_text = ts_path.read_text(encoding="utf-8")
-    assert len(html_text) > 1000
-    assert "plotly" in html_text.lower()
-
-    # Compact BacktestResult.__repr__ (private DataFrames/arrays hidden) & net_pnl in diagnose()
-    assert len(repr(res)) < 1500
-    assert res.diagnose()["net_pnl"] == pytest.approx(res.final_equity - res.initial_capital)
-
-
-def test_zero_adapter_aux_warning_and_spread_stop_slip_fees() -> None:
-    # Zero adapters + aux stream emits concise reminder warning in plan.warnings
-    strat_no_adapter = nt.Strategy("raw_aux").long(enter=nt.oi > 0.0).size(qty=1.0)
-    plan = strat_no_adapter.inspect(timeframe="3m")
-    assert any("oi" in w for w in plan.warnings)
-
-    # Spread + stop_slip_offset execution cost wiring
+def test_spread_and_stop_slip_offset_execution_costs() -> None:
     start = datetime(2026, 3, 2, 0, 0, tzinfo=UTC)
     # Bar 2 enters long @ 100, bar 5 drops to 85 hitting SL @ 95
     prices = [100.0, 100.0, 100.0, 100.0, 99.0, 85.0, 85.0]
@@ -687,3 +448,129 @@ def test_zero_adapter_aux_warning_and_spread_stop_slip_fees() -> None:
     assert (res_base.final_equity - res_spread.final_equity) == pytest.approx(20.0, abs=1e-6)
     # Plus 1 stop-loss fill * stop_slip_offset(1.5) * qty(10.0) = 15.0 extra cost
     assert (res_spread.final_equity - res_both.final_equity) == pytest.approx(15.0, abs=1e-6)
+
+
+# --- 5. Adapter Protocol & Capability Validation ---
+
+
+class _StubAdapter:
+    def __init__(
+        self,
+        name: str,
+        *,
+        streams: frozenset[str] = frozenset(),
+        support_tick: bool = False,
+        tradeable: bool = True,
+        symbols: frozenset[str] = frozenset({"xyz:XYZ100"}),
+    ):
+        self._name = name
+        self._streams = streams
+        self._support_tick = support_tick
+        self._tradeable = tradeable
+        self._symbols = symbols
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def capabilities(self) -> AdapterCapabilities:
+        res: frozenset[ResolutionLiteral] = (
+            frozenset({"bar", "tick"}) if self._support_tick else frozenset({"bar"})
+        )
+        return AdapterCapabilities(
+            name=self._name,
+            provides_ohlcv=True,
+            provides_streams=self._streams,
+            resolutions=res,
+            tradeable=self._tradeable,
+            symbols=self._symbols,
+        )
+
+    def can_provide_symbol(self, symbol: str) -> bool:
+        return symbol in self._symbols
+
+    def load_backtest(
+        self,
+        plan: StrategyPlan,
+        *,
+        timeframe: str,
+        symbols: Sequence[str] | None = None,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> AdapterDataBundle | None:
+        del plan, timeframe, symbols, start, end
+        return None
+
+
+def test_adapter_capability_validation_and_resolution_errors() -> None:
+    bar_adapter = _StubAdapter(
+        "bar_derivs", streams=frozenset({"oi", "premium"}), support_tick=False
+    )
+    tick_adapter = _StubAdapter(
+        "tick_derivs", streams=frozenset({"oi", "premium"}), support_tick=True
+    )
+    no_oi_adapter = _StubAdapter("no_oi", streams=frozenset({"premium"}), support_tick=False)
+    tick_ref = _StubAdapter(
+        "tick_ref",
+        streams=frozenset(),
+        support_tick=True,
+        tradeable=False,
+        symbols=frozenset({"^VIX", "^VXN"}),
+    )
+    assert isinstance(bar_adapter, AdapterProtocol)
+    assert not isinstance(object(), AdapterProtocol)
+
+    # .use() validation and deduplication
+    with pytest.raises(InvalidExprError, match="at least one adapter"):
+        nt.Strategy("empty_use").use()
+    with pytest.raises(InvalidExprError, match="AdapterProtocol"):
+        nt.Strategy("bad_use").use(object())
+    deduped = nt.Strategy("dedup").use(bar_adapter, bar_adapter).use(bar_adapter)
+    assert deduped.adapters == (bar_adapter,)
+
+    # Zero adapters + aux stream emits reminder warning in plan.warnings
+    strat_no_adapter = nt.Strategy("raw_aux").long(enter=nt.oi > 0.0).size(qty=1.0)
+    assert any("oi" in w for w in strat_no_adapter.inspect(timeframe="3m").warnings)
+
+    # Referencing oi without an adapter that provides oi -> CompilationError
+    bad_strat = (
+        nt.Strategy("missing_oi")
+        .use(no_oi_adapter)
+        .long(enter=nt.oi > 0.0, exit=nt.oi < 0.0)
+        .size(qty=1.0)
+    )
+    with pytest.raises(CompilationError, match="oi"):
+        bad_strat.inspect(timeframe="3m")
+
+    # post_only limit order requires tick resolution -> rejected when tradable adapter is bar-only
+    tick_strat = (
+        nt.Strategy("needs_tick")
+        .use(bar_adapter)
+        .long(
+            enter=nt.oi > 0.0,
+            exit=nt.oi < 0.0,
+            order=nt.Order.limit(offset=1.0, post_only=True),
+        )
+        .size(qty=1.0)
+    )
+    with pytest.raises(CompilationError, match="tick"):
+        tick_strat.inspect(timeframe="3m")
+
+    # Tick-capable reference-only adapter cannot satisfy tick resolution for a bar-only tradable one
+    with pytest.raises(CompilationError, match="tick"):
+        tick_strat.use(tick_ref).inspect(timeframe="3m")
+
+    # Explicit .resolution("bar") overrides auto-tick inference; .resolution("tick") enforces tick
+    assert tick_strat.resolution("bar").inspect(timeframe="3m").min_resolution == "bar"
+    mkt_force_tick = (
+        nt.Strategy("force_tick")
+        .use(bar_adapter)
+        .resolution("tick")
+        .long(enter=nt.oi > 0.0)
+        .size(qty=1.0)
+    )
+    with pytest.raises(CompilationError, match="tick"):
+        mkt_force_tick.inspect(timeframe="3m")
+
+    # With tick-capable tradable adapter -> plan.min_resolution == "tick" passes cleanly
+    assert tick_strat.use(tick_adapter).inspect(timeframe="3m").min_resolution == "tick"
