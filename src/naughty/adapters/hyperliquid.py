@@ -13,7 +13,11 @@ Supports both standard Hyperliquid perps and HIP-3 perpetuals (e.g. ``xyz:XYZ100
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+import json
+import math
+import os
+import time
+from collections.abc import Collection, Mapping, Sequence
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -137,6 +141,178 @@ def parse_asset_ctx_entry(ctx: dict[str, Any]) -> dict[str, float]:
     if "premium" not in out and "mark_px" in out and "oracle_px" in out and out["oracle_px"] > 0.0:
         out["premium"] = (out["mark_px"] - out["oracle_px"]) / out["oracle_px"]
     return out
+
+
+def _hl_info_url(environment: HLEnvironmentLiteral) -> str:
+    env_low = environment.strip().lower()
+    if env_low == "mainnet":
+        return HYPERLIQUID_MAINNET_INFO_URL
+    if env_low == "testnet":
+        return HYPERLIQUID_TESTNET_INFO_URL
+    raise ValueError(f"environment must be 'mainnet' or 'testnet', got {environment!r}")
+
+
+def _atomic_write_json_map(path: Path, payload: Mapping[str, int]) -> None:
+    """Atomically write a JSON mapping via temp sibling + ``fsync`` + ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
+    data = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    with tmp_path.open("w", encoding="utf-8") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, path)
+
+
+def discover_hl_universe(
+    *,
+    environment: HLEnvironmentLiteral = "mainnet",
+    top_n: int | None = None,
+    min_day_ntl_vlm: float = 0.0,
+    include_hip3: bool = False,
+    dex: str = "xyz",
+    exclude: Collection[str] = (),
+    transport: httpx.BaseTransport | None = None,
+    client: httpx.Client | None = None,
+    timeout: float = 20.0,
+) -> list[str]:
+    """Discover active Hyperliquid perpetual symbols ranked by 24h notional volume.
+
+    Queries ``metaAndAssetCtxs`` (plus HIP-3 dex ``metaAndAssetCtxs`` when ``include_hip3=True``),
+    skips ``isDelisted`` entries, filters ``dayNtlVlm >= min_day_ntl_vlm``, sorts by
+    ``(dayNtlVlm desc, coin asc)``, and slices ``top_n`` if specified.
+    """
+    if top_n is not None and (isinstance(top_n, bool) or int(top_n) < 0):
+        raise ValueError(f"top_n must be a non-negative integer or None, got {top_n!r}")
+    min_vlm = float(min_day_ntl_vlm)
+    if not math.isfinite(min_vlm):
+        raise ValueError(f"min_day_ntl_vlm must be finite, got {min_day_ntl_vlm!r}")
+
+    url = _hl_info_url(environment)
+    excluded = {str(s).strip() for s in exclude}
+    payloads: list[dict[str, Any]] = [{"type": "metaAndAssetCtxs"}]
+    if include_hip3:
+        dex_clean = dex.strip()
+        if dex_clean:
+            payloads.append({"type": "metaAndAssetCtxs", "dex": dex_clean})
+
+    vlm_by_coin: dict[str, float] = {}
+
+    def _run_with_client(http: httpx.Client) -> None:
+        for payload in payloads:
+            resp = http.post(url, json=payload)
+            resp.raise_for_status()
+            body = resp.json()
+            if not isinstance(body, list) or len(body) < 2:
+                continue
+            meta, ctxs = body[0], body[1]
+            universe = meta.get("universe") if isinstance(meta, Mapping) else []
+            if not isinstance(universe, list) or not isinstance(ctxs, list):
+                continue
+            for info, ctx in zip(universe, ctxs, strict=False):
+                if not isinstance(info, Mapping) or not isinstance(ctx, Mapping):
+                    continue
+                if bool(info.get("isDelisted", False)):
+                    continue
+                coin = str(info.get("name", "")).strip()
+                if not coin or coin in excluded:
+                    continue
+                raw_vlm = ctx.get("dayNtlVlm")
+                try:
+                    vlm = float(raw_vlm) if raw_vlm is not None else 0.0
+                except TypeError, ValueError:
+                    vlm = 0.0
+                if not math.isfinite(vlm):
+                    vlm = 0.0
+                if vlm < min_vlm:
+                    continue
+                prev = vlm_by_coin.get(coin)
+                if prev is None or vlm > prev:
+                    vlm_by_coin[coin] = vlm
+
+    if client is not None:
+        _run_with_client(client)
+    else:
+        with httpx.Client(http2=False, timeout=timeout, transport=transport) as owned:
+            _run_with_client(owned)
+
+    ranked = sorted(vlm_by_coin.items(), key=lambda item: (-item[1], item[0]))
+    coins = [coin for coin, _ in ranked]
+    if top_n is not None:
+        return coins[: int(top_n)]
+    return coins
+
+
+def fetch_hl_listing_timestamps_ms(
+    coins: Sequence[str],
+    *,
+    environment: HLEnvironmentLiteral = "mainnet",
+    cache_path: str | Path | None = None,
+    transport: httpx.BaseTransport | None = None,
+    client: httpx.Client | None = None,
+    timeout: float = 20.0,
+) -> dict[str, int]:
+    """Fetch earliest daily candle open timestamp (UTC ms) for Hyperliquid ``coins``.
+
+    Uses ``candleSnapshot`` (``interval='1d'``, ``startTime=0``) only for coins not already
+    present in ``cache_path``. When ``cache_path`` is provided, updates are persisted
+    atomically via temp sibling + ``os.replace``.
+    """
+    url = _hl_info_url(environment)
+    requested = list(dict.fromkeys(canonical_hl_coin(c) for c in coins if str(c).strip()))
+    path = Path(cache_path) if cache_path is not None else None
+
+    cached: dict[str, int] = {}
+    if path is not None and path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, Mapping):
+                cached = {str(k): int(v) for k, v in raw.items()}
+        except OSError, TypeError, ValueError:
+            cached = {}
+
+    unknown = [c for c in requested if c not in cached]
+    dirty = False
+
+    if unknown:
+        now_ms = int(time.time() * 1000)
+
+        def _fetch_unknown(http: httpx.Client) -> None:
+            nonlocal dirty
+            for coin in unknown:
+                resp = http.post(
+                    url,
+                    json={
+                        "type": "candleSnapshot",
+                        "req": {
+                            "coin": coin,
+                            "interval": "1d",
+                            "startTime": 0,
+                            "endTime": now_ms,
+                        },
+                    },
+                )
+                resp.raise_for_status()
+                rows = resp.json()
+                if not isinstance(rows, list) or not rows:
+                    continue
+                open_times = [
+                    int(r["t"]) for r in rows if isinstance(r, Mapping) and r.get("t") is not None
+                ]
+                if open_times:
+                    cached[coin] = min(open_times)
+                    dirty = True
+
+        if client is not None:
+            _fetch_unknown(client)
+        else:
+            with httpx.Client(http2=False, timeout=timeout, transport=transport) as owned:
+                _fetch_unknown(owned)
+
+    if path is not None and (dirty or (not path.is_file() and cached)):
+        _atomic_write_json_map(path, cached)
+
+    return {c: cached[c] for c in requested if c in cached}
 
 
 class Hyperliquid(BaseAdapter):
@@ -349,6 +525,56 @@ class Hyperliquid(BaseAdapter):
                         out[wanted_by_coin[name]] = parse_asset_ctx_entry(ctx)
         return out
 
+    def discover_universe(
+        self,
+        *,
+        top_n: int | None = None,
+        min_day_ntl_vlm: float = 0.0,
+        include_hip3: bool | None = None,
+        exclude: Collection[str] = (),
+        transport: httpx.BaseTransport | None = None,
+        client: httpx.Client | None = None,
+        timeout: float = 20.0,
+    ) -> list[str]:
+        """Discover active Hyperliquid perpetuals sorted by ``(dayNtlVlm desc, coin asc)``."""
+        eff_hip3 = self.hip3 if include_hip3 is None else bool(include_hip3)
+        eff_dex = self.dex or "xyz"
+        discovered = discover_hl_universe(
+            environment=self.environment,
+            top_n=None if self._symbols is not None else top_n,
+            min_day_ntl_vlm=min_day_ntl_vlm,
+            include_hip3=eff_hip3,
+            dex=eff_dex,
+            exclude=exclude,
+            transport=transport,
+            client=client,
+            timeout=timeout,
+        )
+        if self._symbols is not None:
+            discovered = [c for c in discovered if c in self._symbols]
+            if top_n is not None:
+                return discovered[: int(top_n)]
+        return discovered
+
+    def fetch_listing_timestamps_ms(
+        self,
+        coins: Sequence[str],
+        *,
+        cache_path: str | Path | None = None,
+        transport: httpx.BaseTransport | None = None,
+        client: httpx.Client | None = None,
+        timeout: float = 20.0,
+    ) -> dict[str, int]:
+        """Fetch earliest daily candle open timestamp (UTC ms) for ``coins`` with atomic cache."""
+        return fetch_hl_listing_timestamps_ms(
+            coins,
+            environment=self.environment,
+            cache_path=cache_path,
+            transport=transport,
+            client=client,
+            timeout=timeout,
+        )
+
     def fetch_perp_universe(
         self,
         *,
@@ -418,6 +644,8 @@ __all__ = [
     "Hyperliquid",
     "build_hl_fee_presets",
     "canonical_hl_coin",
+    "discover_hl_universe",
+    "fetch_hl_listing_timestamps_ms",
     "parse_asset_ctx_entry",
     "resolve_hl_instrument_id",
 ]
