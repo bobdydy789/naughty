@@ -1,0 +1,717 @@
+"""BacktestResult, SweepResult, performance metrics, and tearsheet generation."""
+
+from __future__ import annotations
+
+import logging
+import math
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Final
+
+import numpy as np
+import polars as pl
+from nautilus_trader.analysis import TearsheetConfig, create_tearsheet_from_stats
+
+from naughty.expr import InvalidExprError, parse_timeframe_ns
+from naughty.runner.data import _require_pandas
+
+logger = logging.getLogger(__name__)
+
+_NS_PER_YEAR: Final[float] = 365.25 * 86_400.0 * 1_000_000_000.0
+_DEFAULT_DIAGNOSTIC_KEYS: Final[tuple[str, ...]] = (
+    "stop_hits",
+    "tp_hits",
+    "trail_hits",
+    "max_hold_exits",
+    "signal_exits",
+    "session_flattens",
+    "scale_outs",
+    "rebalances",
+    "dust_skips",
+    "conflict_skips",
+    "late_bars",
+)
+_TRADES_SCHEMA: Final[dict[str, Any]] = {
+    "position_id": pl.String,
+    "instrument_id": pl.String,
+    "side": pl.String,
+    "qty": pl.Float64,
+    "avg_px_open": pl.Float64,
+    "avg_px_close": pl.Float64,
+    "realized_pnl": pl.Float64,
+    "commission": pl.Float64,
+    "ts_opened": pl.Int64,
+    "ts_closed": pl.Int64,
+    "duration_ns": pl.Int64,
+    "is_closed": pl.Boolean,
+}
+_SWEEP_METRIC_COLS: Final[tuple[str, ...]] = (
+    "total_return",
+    "cagr",
+    "sharpe",
+    "sortino",
+    "max_drawdown",
+    "calmar",
+    "win_rate",
+    "profit_factor",
+    "trade_count",
+    "turnover",
+    "fee_drag_pct",
+    "stop_hit_rate",
+    "final_equity",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class BacktestResult:
+    """Structured single-backtest performance metrics, diagnostics, trades, and telemetry."""
+
+    strategy_name: str
+    params: dict[str, Any]
+    timeframe: str
+    initial_capital: float
+    final_equity: float
+    metrics: dict[str, float | int]
+    compiler_diagnostics: dict[str, int]
+    _equity_df: pl.DataFrame | None = field(default=None, repr=False)
+    _trades_df: pl.DataFrame | None = field(default=None, repr=False)
+    _watched_df: pl.DataFrame | None = field(default=None, repr=False)
+    _nautilus_stats_pnls: dict[str, Any] = field(default_factory=dict, repr=False)
+    _nautilus_stats_returns: dict[str, Any] = field(default_factory=dict, repr=False)
+    _nautilus_stats_general: dict[str, Any] = field(default_factory=dict, repr=False)
+    _nautilus_returns_ts: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.int64),
+        repr=False,
+    )
+    _nautilus_returns_vals: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.float64),
+        repr=False,
+    )
+    _equity_raw: tuple[np.ndarray, np.ndarray, np.ndarray] | None = field(default=None, repr=False)
+    _trades_raw: dict[str, list[Any]] | None = field(default=None, repr=False)
+    _watched_raw: dict[str, list[Any]] | list[dict[str, Any]] | None = field(
+        default=None, repr=False
+    )
+
+    def _ensure_equity_df(self) -> pl.DataFrame:
+        if self._equity_df is not None:
+            return self._equity_df
+        if self._equity_raw is not None:
+            eq_ts, eq_vals, drawdowns = self._equity_raw
+            df = (
+                pl.DataFrame(
+                    {
+                        "ts_event": eq_ts,
+                        "equity": eq_vals,
+                        "drawdown": drawdowns,
+                    }
+                )
+                .with_columns(
+                    pl.from_epoch(pl.col("ts_event"), time_unit="ns")
+                    .dt.replace_time_zone("UTC")
+                    .alias("timestamp")
+                )
+                .select("ts_event", "timestamp", "equity", "drawdown")
+            )
+        else:
+            df = pl.DataFrame(
+                schema={
+                    "ts_event": pl.Int64,
+                    "timestamp": pl.Datetime("ns", "UTC"),
+                    "equity": pl.Float64,
+                    "drawdown": pl.Float64,
+                }
+            )
+        object.__setattr__(self, "_equity_df", df)
+        return df
+
+    def _ensure_trades_df(self) -> pl.DataFrame:
+        if self._trades_df is not None:
+            return self._trades_df
+        raw = self._trades_raw
+        df = (
+            pl.DataFrame(raw, schema=_TRADES_SCHEMA)
+            if raw and raw["position_id"]
+            else pl.DataFrame(schema=_TRADES_SCHEMA)
+        )
+        object.__setattr__(self, "_trades_df", df)
+        return df
+
+    def _ensure_watched_df(self) -> pl.DataFrame:
+        if self._watched_df is not None:
+            return self._watched_df
+        raw = self._watched_raw
+        if isinstance(raw, dict):
+            df = (
+                pl.DataFrame(raw).sort(["ts_event", "symbol"])
+                if raw and raw.get("ts_event")
+                else pl.DataFrame(schema={"ts_event": pl.Int64, "symbol": pl.String})
+            )
+        elif raw:
+            df = pl.DataFrame(raw).sort(["ts_event", "symbol"])
+        else:
+            df = pl.DataFrame(schema={"ts_event": pl.Int64, "symbol": pl.String})
+        object.__setattr__(self, "_watched_df", df)
+        return df
+
+    def equity_curve(self) -> pl.DataFrame:
+        """Return aligned ``(ts_event, timestamp, equity, drawdown)`` Polars DataFrame."""
+        return self._ensure_equity_df().clone()
+
+    def trades(self) -> pl.DataFrame:
+        """Return round-trip position history as a Polars DataFrame."""
+        return self._ensure_trades_df().clone()
+
+    def watched(self) -> pl.DataFrame:
+        """Return ``.watch(...)`` telemetry frame aligned by ``(ts_event, symbol)``."""
+        return self._ensure_watched_df().clone()
+
+    def stats(self) -> dict[str, Any]:
+        """Return native Nautilus ``PortfolioAnalyzer`` stats alongside ``naughty`` metrics."""
+        return {
+            "metrics": dict(self.metrics),
+            "pnls": dict(self._nautilus_stats_pnls),
+            "returns": dict(self._nautilus_stats_returns),
+            "general": dict(self._nautilus_stats_general),
+        }
+
+    def monthly(self) -> pl.DataFrame:
+        """Return monthly breakdown ``(month, return_pct, net_pnl, trade_count, win_rate)``."""
+        schema = {
+            "month": pl.String,
+            "return_pct": pl.Float64,
+            "net_pnl": pl.Float64,
+            "trade_count": pl.Int64,
+            "win_rate": pl.Float64,
+        }
+        eq = self._ensure_equity_df()
+        if eq.height == 0:
+            return pl.DataFrame(schema=schema)
+
+        month_end_eq = (
+            eq.with_columns(pl.col("timestamp").dt.strftime("%Y-%m").alias("month"))
+            .group_by("month", maintain_order=True)
+            .agg(pl.col("equity").last().alias("end_eq"))
+        )
+
+        trade_stats: dict[str, tuple[float, int, int]] = {}
+        closed_trades = self._ensure_trades_df().filter(
+            pl.col("is_closed") & pl.col("ts_closed").is_not_null()
+        )
+        if closed_trades.height > 0:
+            agg_t = (
+                closed_trades.with_columns(
+                    pl.from_epoch(pl.col("ts_closed"), time_unit="ns")
+                    .dt.replace_time_zone("UTC")
+                    .dt.strftime("%Y-%m")
+                    .alias("month")
+                )
+                .group_by("month")
+                .agg(
+                    pl.col("realized_pnl").sum().alias("pnl_sum"),
+                    pl.len().alias("cnt"),
+                    (pl.col("realized_pnl") > 0.0).sum().alias("wins"),
+                )
+            )
+            for row in agg_t.iter_rows(named=True):
+                trade_stats[str(row["month"])] = (
+                    float(row["pnl_sum"]),
+                    int(row["cnt"]),
+                    int(row["wins"]),
+                )
+
+        rows: list[dict[str, Any]] = []
+        prev_eq = self.initial_capital
+        for m, raw_end_eq in month_end_eq.iter_rows():
+            end_eq = float(raw_end_eq)
+            ret_pct = ((end_eq / prev_eq) - 1.0) if prev_eq > 0.0 else 0.0
+            t_pnl, t_cnt, t_wins = trade_stats.get(m, (end_eq - prev_eq, 0, 0))
+            rows.append(
+                {
+                    "month": str(m),
+                    "return_pct": ret_pct,
+                    "net_pnl": t_pnl,
+                    "trade_count": t_cnt,
+                    "win_rate": (t_wins / t_cnt) if t_cnt > 0 else 0.0,
+                }
+            )
+            prev_eq = end_eq
+        return pl.DataFrame(rows, schema=schema)
+
+    def tearsheet(
+        self,
+        path: str | Path = "tearsheet.html",
+        *,
+        title: str | None = None,
+        theme: str = "nautilus_dark",
+    ) -> Path:
+        """Render interactive Nautilus v2 Plotly HTML tearsheet via ``nautilus_trader.analysis``."""
+        pd = _require_pandas("BacktestResult.tearsheet()")
+        out_path = Path(path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        resolved_title = title or f"{self.strategy_name} ({self.timeframe})"
+        if self._nautilus_returns_ts.size > 0:
+            idx = pd.to_datetime(self._nautilus_returns_ts, unit="ns", utc=True)
+            ret_series = pd.Series(self._nautilus_returns_vals, index=idx, dtype=float)
+        else:
+            if self._equity_df is None and self._equity_raw is not None:
+                eq_ts, eq_vals, _ = self._equity_raw
+            else:
+                eq_df = self._ensure_equity_df()
+                eq_ts = eq_df.get_column("ts_event").to_numpy()
+                eq_vals = eq_df.get_column("equity").to_numpy()
+            if eq_vals.size >= 2:
+                prev = np.concatenate(([self.initial_capital], eq_vals[:-1]))
+                rets = np.where(prev > 0.0, (eq_vals - prev) / np.where(prev > 0.0, prev, 1.0), 0.0)
+                idx = pd.to_datetime(eq_ts, unit="ns", utc=True)
+                ret_series = pd.Series(rets, index=idx, dtype=float)
+            else:
+                ret_series = pd.Series(
+                    [0.0],
+                    index=pd.to_datetime([0], unit="ns", utc=True),
+                    dtype=float,
+                )
+
+        stats_pnls = self._nautilus_stats_pnls or {
+            "USD": {
+                "PnL (total)": self.final_equity - self.initial_capital,
+                "PnL% (total)": float(self.metrics.get("total_return", 0.0)) * 100.0,
+                "Win Rate": float(self.metrics.get("win_rate", 0.0)),
+                "Expectancy": float(self.metrics.get("expectancy", 0.0)),
+            }
+        }
+        stats_returns = self._nautilus_stats_returns or {
+            "Sharpe Ratio (252 days)": float(self.metrics.get("sharpe", 0.0)),
+            "Sortino Ratio (252 days)": float(self.metrics.get("sortino", 0.0)),
+            "Profit Factor": float(self.metrics.get("profit_factor", 0.0)),
+        }
+        stats_general = self._nautilus_stats_general or {
+            "Win Rate": float(self.metrics.get("win_rate", 0.0)),
+            "Expectancy": float(self.metrics.get("expectancy", 0.0)),
+        }
+        cfg = TearsheetConfig(theme=theme, title=resolved_title)
+        create_tearsheet_from_stats(
+            stats_pnls=stats_pnls,
+            stats_returns=stats_returns,
+            stats_general=stats_general,
+            returns=ret_series,
+            output_path=str(out_path),
+            title=resolved_title,
+            config=cfg,
+        )
+        return out_path
+
+    def diagnose(self) -> dict[str, Any]:
+        """Return an LLM-friendly dictionary of risk/return ratios and execution diagnostics."""
+        return {
+            "strategy_name": self.strategy_name,
+            "params": dict(self.params),
+            "timeframe": self.timeframe,
+            "initial_capital": self.initial_capital,
+            "final_equity": self.final_equity,
+            "net_pnl": self.final_equity - self.initial_capital,
+            **self.metrics,
+            **self.compiler_diagnostics,
+            "diagnostics": dict(self.compiler_diagnostics),
+        }
+
+    def metric_value(self, key: str) -> float | int:
+        """Fast lookup of a scalar metric/diagnostic key without allocating ``diagnose()``."""
+        if key in self.metrics:
+            return self.metrics[key]
+        if key in self.compiler_diagnostics:
+            return self.compiler_diagnostics[key]
+        if key == "final_equity":
+            return self.final_equity
+        if key == "initial_capital":
+            return self.initial_capital
+        if key == "net_pnl":
+            return self.final_equity - self.initial_capital
+        raise KeyError(key)
+
+    def summary(self) -> str:
+        """Format a crisp human-readable performance summary table."""
+        m = self.metrics
+        rows = (
+            ("Strategy", self.strategy_name),
+            ("Timeframe", self.timeframe),
+            ("Initial Capital", f"{self.initial_capital:,.2f}"),
+            ("Final Equity", f"{self.final_equity:,.2f}"),
+            ("Total Return", f"{float(m['total_return']) * 100.0:+.2f}%"),
+            ("CAGR", f"{float(m['cagr']) * 100.0:+.2f}%"),
+            ("Sharpe", f"{float(m['sharpe']):.3f}"),
+            ("Sortino", f"{float(m['sortino']):.3f}"),
+            ("Max Drawdown", f"{float(m['max_drawdown']) * 100.0:.2f}%"),
+            ("Calmar", f"{float(m['calmar']):.3f}"),
+            ("Trades", f"{int(m['trade_count'])}"),
+            ("Win Rate", f"{float(m['win_rate']) * 100.0:.1f}%"),
+            ("Profit Factor", f"{float(m['profit_factor']):.3f}"),
+            ("Turnover", f"{float(m['turnover']):.2f}x"),
+            ("Fee Drag", f"{float(m['fee_drag_pct']) * 100.0:.3f}%"),
+            ("Stop Hit Rate", f"{float(m['stop_hit_rate']) * 100.0:.1f}%"),
+        )
+        width = max(len(label) for label, _ in rows) + 2
+        val_width = max(len(val) for _, val in rows)
+        sep = "+" + "-" * (width + 2) + "+" + "-" * (val_width + 2) + "+"
+        lines = [sep]
+        lines.extend(f"| {label:<{width}} | {val:>{val_width}} |" for label, val in rows)
+        lines.append(sep)
+        return "\n".join(lines)
+
+
+@dataclass(frozen=True, slots=True)
+class SweepResult:
+    """Collection of ``BacktestResult`` runs across an expanded ``@strategy`` parameter grid."""
+
+    template_name: str
+    results: tuple[BacktestResult, ...]
+
+    def __len__(self) -> int:
+        return len(self.results)
+
+    def to_polars(
+        self,
+        *,
+        sort_by: str = "sharpe",
+        descending: bool = True,
+    ) -> pl.DataFrame:
+        """Materialize parameter combinations and metrics into a sorted Polars DataFrame."""
+        if not self.results:
+            return pl.DataFrame(
+                schema=dict.fromkeys(_SWEEP_METRIC_COLS, pl.Float64) | {"trade_count": pl.Int64}
+            )
+
+        rows: list[dict[str, Any]] = []
+        for res in self.results:
+            row: dict[str, Any] = dict(res.params)
+            for col in _SWEEP_METRIC_COLS:
+                row[col] = res.metric_value(col)
+            rows.append(row)
+        df = pl.DataFrame(rows)
+        if sort_by not in df.columns:
+            raise InvalidExprError(
+                f"Cannot sort sweep results by unknown column {sort_by!r}; "
+                f"available columns: {df.columns}."
+            )
+        return df.sort(sort_by, descending=descending, nulls_last=True)
+
+    def best(self, metric: str = "sharpe", *, maximize: bool | None = None) -> BacktestResult:
+        """Return the ``BacktestResult`` optimizing ``metric`` across the grid."""
+        if not self.results:
+            raise InvalidExprError(f"Sweep {self.template_name!r} produced zero results.")
+        first = self.results[0]
+        try:
+            first.metric_value(metric)
+        except KeyError:
+            first_diag = first.diagnose()
+            if metric not in first_diag:
+                raise InvalidExprError(
+                    f"Unknown sweep metric {metric!r}; available keys: {sorted(first_diag)}."
+                ) from None
+        should_maximize = (metric != "max_drawdown") if maximize is None else maximize
+
+        def _score(res: BacktestResult) -> float:
+            try:
+                val = float(res.metric_value(metric))
+            except KeyError:
+                val = float(res.diagnose()[metric])
+            if math.isnan(val):
+                return float("-inf") if should_maximize else float("inf")
+            return val
+
+        return max(self.results, key=_score) if should_maximize else min(self.results, key=_score)
+
+
+def _dedup_positions(positions: Sequence[Any]) -> Iterator[Any]:
+    """Yield positions ordered by ``(ts_opened, id)``, deduplicated per ``(inst, ts_opened)``."""
+    seen: set[tuple[str, int]] = set()
+    for pos in sorted(positions, key=lambda p: (int(p.ts_opened), str(p.id))):
+        key = (str(pos.instrument_id), int(pos.ts_opened))
+        if key in seen:
+            continue
+        seen.add(key)
+        yield pos
+
+
+def _compute_return_metrics(
+    eq_ts: np.ndarray,
+    eq_vals: np.ndarray,
+    *,
+    initial_capital: float,
+    final_equity: float,
+    tf_ns: int,
+) -> tuple[np.ndarray, float, float, float, float, float, float]:
+    periods_per_year = _NS_PER_YEAR / float(tf_ns)
+    peaks = np.maximum.accumulate(np.maximum(eq_vals, initial_capital))
+    drawdowns = np.where(peaks > 0.0, np.maximum((peaks - eq_vals) / peaks, 0.0), 0.0)
+    max_dd = float(np.max(drawdowns)) if drawdowns.size > 0 else 0.0
+
+    curve_with_init = np.concatenate(([initial_capital], eq_vals))
+    prev = curve_with_init[:-1]
+    curr = curve_with_init[1:]
+    valid_mask = prev > 0.0
+    step_rets = np.where(valid_mask, (curr - prev) / np.where(valid_mask, prev, 1.0), 0.0)
+
+    sharpe = 0.0
+    sortino = 0.0
+    if step_rets.size >= 2:
+        mean_r = float(np.mean(step_rets))
+        std_r = float(np.std(step_rets, ddof=1))
+        if std_r > 1e-15:
+            sharpe = (mean_r / std_r) * math.sqrt(periods_per_year)
+        downside = np.minimum(step_rets, 0.0)
+        downside_rms = float(np.sqrt(np.mean(downside * downside)))
+        if downside_rms > 1e-15:
+            sortino = (mean_r / downside_rms) * math.sqrt(periods_per_year)
+
+    total_return = (final_equity / initial_capital) - 1.0 if initial_capital > 0.0 else 0.0
+    cagr = 0.0
+    if eq_ts.size >= 2 and final_equity > 0.0 and initial_capital > 0.0:
+        elapsed_ns = int(eq_ts[-1]) - int(eq_ts[0]) + tf_ns
+        years = float(elapsed_ns) / _NS_PER_YEAR
+        if years > 0.0:
+            cagr = (final_equity / initial_capital) ** (1.0 / years) - 1.0
+    calmar = (cagr / max_dd) if max_dd > 1e-12 else 0.0
+    return drawdowns, max_dd, total_return, cagr, sharpe, sortino, calmar
+
+
+def _extract_trades_columns(
+    positions: Sequence[Any],
+) -> tuple[dict[str, list[Any]], list[float]]:
+    col_pos_id: list[str] = []
+    col_inst_id: list[str] = []
+    col_side: list[str] = []
+    col_qty: list[float] = []
+    col_avg_open: list[float] = []
+    col_avg_close: list[float | None] = []
+    col_realized: list[float] = []
+    col_comm: list[float] = []
+    col_ts_open: list[int] = []
+    col_ts_close: list[int | None] = []
+    col_dur: list[int] = []
+    col_closed: list[bool] = []
+    closed_pnls: list[float] = []
+
+    for pos in _dedup_positions(positions):
+        rpnl = pos.realized_pnl
+        pnl_val = float(rpnl.as_double()) if rpnl is not None else 0.0
+        pos_comms = pos.commissions()
+        comm_val = sum(float(m.as_double()) for m in pos_comms) if pos_comms else 0.0
+        is_closed = bool(pos.is_closed)
+        if is_closed:
+            closed_pnls.append(pnl_val)
+        col_pos_id.append(str(pos.id))
+        col_inst_id.append(str(pos.instrument_id))
+        col_side.append(str(pos.entry.name))
+        col_qty.append(float(pos.peak_qty.as_double()))
+        col_avg_open.append(float(pos.avg_px_open))
+        avg_c = pos.avg_px_close
+        col_avg_close.append(float(avg_c) if avg_c is not None else None)
+        col_realized.append(pnl_val)
+        col_comm.append(comm_val)
+        col_ts_open.append(int(pos.ts_opened))
+        ts_c = pos.ts_closed
+        col_ts_close.append(int(ts_c) if ts_c is not None else None)
+        col_dur.append(int(pos.duration_ns))
+        col_closed.append(is_closed)
+
+    trades_raw: dict[str, list[Any]] = {
+        "position_id": col_pos_id,
+        "instrument_id": col_inst_id,
+        "side": col_side,
+        "qty": col_qty,
+        "avg_px_open": col_avg_open,
+        "avg_px_close": col_avg_close,
+        "realized_pnl": col_realized,
+        "commission": col_comm,
+        "ts_opened": col_ts_open,
+        "ts_closed": col_ts_close,
+        "duration_ns": col_dur,
+        "is_closed": col_closed,
+    }
+    return trades_raw, closed_pnls
+
+
+def _compute_order_totals(orders: Sequence[Any]) -> tuple[float, float]:
+    total_notional = 0.0
+    total_commissions = 0.0
+    for order in orders:
+        filled = float(order.filled_qty.as_double())
+        if filled > 0.0:
+            avg_px = order.avg_px
+            if avg_px is not None:
+                total_notional += filled * float(avg_px)
+        ord_comms = order.commissions()
+        if ord_comms:
+            if isinstance(ord_comms, Mapping):
+                total_commissions += sum(float(m.as_double()) for m in ord_comms.values())
+            else:
+                total_commissions += sum(float(m.as_double()) for m in ord_comms)
+    return total_notional, total_commissions
+
+
+def _compute_metrics_and_frames(
+    *,
+    strategy_name: str,
+    params: dict[str, Any],
+    timeframe: str,
+    initial_capital: float,
+    final_equity: float,
+    equity_points: list[tuple[int, float]],
+    positions: Sequence[Any],
+    orders: Sequence[Any],
+    watched_records: list[dict[str, Any]],
+    raw_diagnostics: Mapping[str, int],
+    nautilus_stats_pnls: Mapping[str, Any] | None = None,
+    nautilus_stats_returns: Mapping[str, Any] | None = None,
+    nautilus_stats_general: Mapping[str, Any] | None = None,
+    nautilus_returns_ts: np.ndarray | None = None,
+    nautilus_returns_vals: np.ndarray | None = None,
+    total_funding_pnl: float = 0.0,
+    equity_arrays: tuple[np.ndarray, np.ndarray] | None = None,
+    watched_columns: dict[str, list[Any]] | None = None,
+) -> BacktestResult:
+    tf_ns = parse_timeframe_ns(timeframe)
+
+    if equity_arrays is not None and equity_arrays[0].size > 0:
+        eq_ts = np.ascontiguousarray(equity_arrays[0], dtype=np.int64)
+        eq_vals = np.ascontiguousarray(equity_arrays[1], dtype=np.float64)
+    elif equity_points:
+        eq_ts = np.asarray([pt[0] for pt in equity_points], dtype=np.int64)
+        eq_vals = np.asarray([pt[1] for pt in equity_points], dtype=np.float64)
+    else:
+        eq_ts = np.asarray([0], dtype=np.int64)
+        eq_vals = np.asarray([final_equity], dtype=np.float64)
+
+    drawdowns, max_dd, total_return, cagr, sharpe, sortino, calmar = _compute_return_metrics(
+        eq_ts,
+        eq_vals,
+        initial_capital=initial_capital,
+        final_equity=final_equity,
+        tf_ns=tf_ns,
+    )
+    trades_raw, closed_pnls = _extract_trades_columns(positions)
+    trade_count = len(trades_raw["position_id"])
+
+    expectancy = 0.0
+    t_stat = 0.0
+    if closed_pnls:
+        wins = [p for p in closed_pnls if p > 0.0]
+        losses = [p for p in closed_pnls if p < 0.0]
+        win_rate = len(wins) / len(closed_pnls)
+        expectancy = float(np.mean(closed_pnls))
+        if len(closed_pnls) >= 2:
+            pnl_std = float(np.std(closed_pnls, ddof=1))
+            if pnl_std > 1e-15:
+                t_stat = expectancy / (pnl_std / math.sqrt(len(closed_pnls)))
+        gross_win = sum(wins)
+        gross_loss = abs(sum(losses))
+        if gross_loss > 1e-12:
+            profit_factor = gross_win / gross_loss
+        elif gross_win > 0.0:
+            profit_factor = float("inf")
+        else:
+            profit_factor = 0.0
+    else:
+        win_rate = 0.0
+        profit_factor = 0.0
+
+    total_notional, total_commissions = _compute_order_totals(orders)
+    mean_eq = float(np.mean(eq_vals)) if eq_vals.size > 0 else initial_capital
+    turnover = (total_notional / mean_eq) if mean_eq > 0.0 else 0.0
+    fee_drag_pct = (total_commissions / initial_capital) if initial_capital > 0.0 else 0.0
+
+    diagnostics: dict[str, int] = {k: 0 for k in _DEFAULT_DIAGNOSTIC_KEYS}
+    for k, v in raw_diagnostics.items():
+        diagnostics[k] = int(v)
+
+    stop_exits = diagnostics["stop_hits"] + diagnostics["trail_hits"]
+    stop_hit_rate = (stop_exits / trade_count) if trade_count > 0 else 0.0
+
+    watched_raw: dict[str, list[Any]] | list[dict[str, Any]] | None = (
+        watched_columns
+        if watched_columns is not None
+        else (watched_records if watched_records else None)
+    )
+
+    metrics: dict[str, float | int] = {
+        "total_return": total_return,
+        "cagr": cagr,
+        "sharpe": sharpe,
+        "sortino": sortino,
+        "max_drawdown": max_dd,
+        "max_drawdown_pct": max_dd,
+        "calmar": calmar,
+        "win_rate": win_rate,
+        "expectancy": expectancy,
+        "t_stat": t_stat,
+        "profit_factor": profit_factor,
+        "trade_count": trade_count,
+        "turnover": turnover,
+        "fee_drag_pct": fee_drag_pct,
+        "stop_hit_rate": stop_hit_rate,
+        "total_funding_pnl": float(total_funding_pnl),
+    }
+    return BacktestResult(
+        strategy_name=strategy_name,
+        params=dict(params),
+        timeframe=timeframe,
+        initial_capital=initial_capital,
+        final_equity=final_equity,
+        metrics=metrics,
+        compiler_diagnostics=diagnostics,
+        _nautilus_stats_pnls=dict(nautilus_stats_pnls) if nautilus_stats_pnls else {},
+        _nautilus_stats_returns=dict(nautilus_stats_returns) if nautilus_stats_returns else {},
+        _nautilus_stats_general=dict(nautilus_stats_general) if nautilus_stats_general else {},
+        _nautilus_returns_ts=(
+            nautilus_returns_ts if nautilus_returns_ts is not None else np.empty(0, dtype=np.int64)
+        ),
+        _nautilus_returns_vals=(
+            nautilus_returns_vals
+            if nautilus_returns_vals is not None
+            else np.empty(0, dtype=np.float64)
+        ),
+        _equity_raw=(eq_ts, eq_vals, drawdowns),
+        _trades_raw=trades_raw,
+        _watched_raw=watched_raw,
+    )
+
+
+def _reconstruct_fallback_equity(
+    *,
+    merged_ts: np.ndarray,
+    initial_capital: float,
+    final_equity: float,
+    positions: Sequence[Any],
+) -> list[tuple[int, float]]:
+    deltas_by_ts: dict[int, float] = {}
+    for pos in _dedup_positions(positions):
+        if pos.is_closed and pos.ts_closed is not None and pos.realized_pnl is not None:
+            close_ts = int(pos.ts_closed)
+            deltas_by_ts[close_ts] = deltas_by_ts.get(close_ts, 0.0) + float(
+                pos.realized_pnl.as_double()
+            )
+
+    points: list[tuple[int, float]] = []
+    running = initial_capital
+    sorted_closes = sorted(deltas_by_ts.items())
+    idx = 0
+    n_closes = len(sorted_closes)
+    for ts_raw in merged_ts.tolist():
+        ts_i = int(ts_raw)
+        while idx < n_closes and sorted_closes[idx][0] <= ts_i:
+            running += sorted_closes[idx][1]
+            idx += 1
+        points.append((ts_i, running))
+    if points:
+        points[-1] = (points[-1][0], final_equity)
+    return points
+
+
+__all__ = [
+    "BacktestResult",
+    "SweepResult",
+    "_compute_metrics_and_frames",
+    "_reconstruct_fallback_equity",
+]

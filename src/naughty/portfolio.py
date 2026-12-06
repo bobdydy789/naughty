@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections import deque
 from collections.abc import Collection, Mapping, Sequence
@@ -12,6 +13,8 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 from naughty.expr import InvalidExprError, parse_timeframe_ns, validate_symbol
 from naughty.streams import AUX_RESAMPLE_AGG
+
+logger = logging.getLogger(__name__)
 
 type CapModeLiteral = Literal["sleeve_gross", "net"]
 
@@ -439,7 +442,6 @@ class CausalBarRollup:
         sum_streams = self._sum_streams
         has_aux = bool(aux)
         matched_aux = 0
-        isfinite = _isfinite
 
         for sym, snap in bars.items():
             acc = accs.get(sym)
@@ -447,60 +449,16 @@ class CausalBarRollup:
                 acc = _BucketAccumulator(bucket_id=bucket_id)
                 accs[sym] = acc
             elif acc.bucket_id != bucket_id:
-                acc.bucket_id = bucket_id
-                acc.open = math.nan
-                acc.high = -math.inf
-                acc.low = math.inf
-                acc.close = math.nan
-                acc.volume = 0.0
-                acc.has_fresh = False
-                acc.sum_aux.clear()
-                acc.last_aux.clear()
+                acc.reset_for_bucket(bucket_id)
 
-            # Inline update_bar to avoid per-symbol method dispatch overhead
-            c = snap.close
-            if isfinite(c) and c > 0.0:
-                if not snap.is_ffilled:
-                    if not acc.has_fresh:
-                        o = snap.open
-                        h = snap.high
-                        lo = snap.low
-                        acc.open = o if isfinite(o) else c
-                        acc.high = h if isfinite(h) else c
-                        acc.low = lo if isfinite(lo) else c
-                        acc.has_fresh = True
-                    else:
-                        h = snap.high
-                        lo = snap.low
-                        if h > acc.high and isfinite(h):
-                            acc.high = h
-                        if lo < acc.low and isfinite(lo):
-                            acc.low = lo
-                    acc.close = c
-                    v = snap.volume
-                    if v > 0.0 and isfinite(v):
-                        acc.volume += v
-                elif not acc.has_fresh:
-                    acc.open = c
-                    acc.high = c
-                    acc.low = c
-                    acc.close = c
+            acc.update_bar(snap)
 
             if has_aux:
                 sym_aux = aux.get(sym)
                 if sym_aux is not None:
                     matched_aux += 1
                     if sym_aux:
-                        sum_aux = acc.sum_aux
-                        last_aux = acc.last_aux
-                        for name, raw_val in sym_aux.items():
-                            val = raw_val if type(raw_val) is float else float(raw_val)
-                            if not isfinite(val):
-                                continue
-                            if name in sum_streams:
-                                sum_aux[name] = sum_aux.get(name, 0.0) + val
-                            else:
-                                last_aux[name] = val
+                        acc.update_aux(sym_aux, sum_streams)
 
         if has_aux and matched_aux < len(aux):
             for sym, sym_aux in aux.items():
@@ -547,9 +505,17 @@ class CausalBarRollup:
         self._last_flushed_ts = _decode_opt_int(state.get("last_flushed_ts"))
         raw_accs = state.get("accumulators")
         if isinstance(raw_accs, Mapping):
-            for sym, raw_acc in raw_accs.items():
-                if isinstance(sym, str) and isinstance(raw_acc, Mapping):
-                    self._accumulators[sym] = _BucketAccumulator.from_dict(raw_acc)
+            self.merge_accumulators(raw_accs)
+
+    def merge_accumulators(self, raw_accs: Mapping[str, Any]) -> None:
+        """Merge serialized partial bucket accumulators for symbols not already present."""
+        for sym, raw_acc in raw_accs.items():
+            if (
+                isinstance(sym, str)
+                and sym not in self._accumulators
+                and isinstance(raw_acc, Mapping)
+            ):
+                self._accumulators[sym] = _BucketAccumulator.from_dict(raw_acc)
 
     def reset(self) -> None:
         """Clear all partial bucket accumulators and flush history."""
@@ -745,6 +711,52 @@ class CompositePortfolioModel:
 
         explicit_exclude = _validate_symbol_collection(exclude_symbols, "exclude_symbols")
 
+        (
+            runtimes,
+            req_streams,
+            enabled_excludes,
+            max_warmup,
+            max_base_history,
+        ) = self._build_sleeve_runtimes(sleeves, base_timeframe=base_timeframe)
+
+        common_sleeve_exclude: frozenset[str] = (
+            frozenset.intersection(*enabled_excludes) if enabled_excludes else frozenset()
+        )
+
+        self._sleeves: tuple[_SleeveRuntime, ...] = tuple(runtimes)
+        self._enabled_sleeves: tuple[_SleeveRuntime, ...] = tuple(
+            rt for rt in runtimes if rt.spec.enabled
+        )
+        self._base_enabled_sleeves: tuple[_SleeveRuntime, ...] = tuple(
+            rt for rt in self._enabled_sleeves if rt.rollup is None
+        )
+        self._rollup_groups = self._build_rollup_groups(self._enabled_sleeves)
+        self._active_weight_sleeves: tuple[_SleeveRuntime, ...] = tuple(
+            rt for rt in runtimes if rt.spec.enabled and rt.spec.weight_scale != 0.0
+        )
+        self._paused: bool = False
+        self._weights_version: int = 0
+        self._cached_weights_version: int = -1
+        self._cached_active_mask: dict[str, bool] | None = None
+        self._cached_net_weights: dict[str, float] | None = None
+
+        self.required_streams: frozenset[str] = frozenset(req_streams)
+        self.exclude_symbols: frozenset[str] = explicit_exclude | common_sleeve_exclude
+        self.warmup_bars: int = max_warmup
+        self.history_window: int = max_base_history
+
+    def _build_sleeve_runtimes(
+        self,
+        sleeves: Sequence[SleeveSpec],
+        *,
+        base_timeframe: str,
+    ) -> tuple[
+        list[_SleeveRuntime],
+        set[str],
+        list[frozenset[str]],
+        int,
+        int,
+    ]:
         seen_names: set[str] = set()
         runtimes: list[_SleeveRuntime] = []
         req_streams: set[str] = set()
@@ -801,20 +813,14 @@ class CompositePortfolioModel:
                     spec=spec, exclude_symbols=s_excl, history_window=s_hw, rollup=rollup
                 )
             )
+        return runtimes, req_streams, enabled_excludes, max_warmup, max_base_history
 
-        common_sleeve_exclude: frozenset[str] = (
-            frozenset.intersection(*enabled_excludes) if enabled_excludes else frozenset()
-        )
-
-        self._sleeves: tuple[_SleeveRuntime, ...] = tuple(runtimes)
-        self._enabled_sleeves: tuple[_SleeveRuntime, ...] = tuple(
-            rt for rt in runtimes if rt.spec.enabled
-        )
-        self._base_enabled_sleeves: tuple[_SleeveRuntime, ...] = tuple(
-            rt for rt in self._enabled_sleeves if rt.rollup is None
-        )
+    @staticmethod
+    def _build_rollup_groups(
+        enabled_sleeves: tuple[_SleeveRuntime, ...],
+    ) -> tuple[tuple[frozenset[str], CausalBarRollup, tuple[_SleeveRuntime, ...]], ...]:
         rollup_group_map: dict[int, tuple[CausalBarRollup, list[_SleeveRuntime]]] = {}
-        for rt in self._enabled_sleeves:
+        for rt in enabled_sleeves:
             if rt.rollup is not None:
                 rid = id(rt.rollup)
                 grp = rollup_group_map.get(rid)
@@ -822,9 +828,7 @@ class CompositePortfolioModel:
                     rollup_group_map[rid] = (rt.rollup, [rt])
                 else:
                     grp[1].append(rt)
-        self._rollup_groups: tuple[
-            tuple[frozenset[str], CausalBarRollup, tuple[_SleeveRuntime, ...]], ...
-        ] = tuple(
+        return tuple(
             (
                 frozenset.intersection(*(rt.exclude_symbols for rt in rts)),
                 r,
@@ -832,19 +836,6 @@ class CompositePortfolioModel:
             )
             for r, rts in rollup_group_map.values()
         )
-        self._active_weight_sleeves: tuple[_SleeveRuntime, ...] = tuple(
-            rt for rt in runtimes if rt.spec.enabled and rt.spec.weight_scale != 0.0
-        )
-        self._paused: bool = False
-        self._weights_version: int = 0
-        self._cached_weights_version: int = -1
-        self._cached_active_mask: dict[str, bool] | None = None
-        self._cached_net_weights: dict[str, float] | None = None
-
-        self.required_streams: frozenset[str] = frozenset(req_streams)
-        self.exclude_symbols: frozenset[str] = explicit_exclude | common_sleeve_exclude
-        self.warmup_bars: int = max_warmup
-        self.history_window: int = max_base_history
 
     @property
     def sleeves(self) -> tuple[SleeveSpec, ...]:
@@ -1135,6 +1126,17 @@ class CompositePortfolioModel:
         ):
             return dict(self._cached_net_weights)
 
+        net_weights = self._aggregate_and_cap_weights(active_mask)
+
+        self._cached_weights_version = self._weights_version
+        self._cached_active_mask = dict(active_mask)
+        self._cached_net_weights = net_weights
+        return dict(net_weights)
+
+    def _aggregate_and_cap_weights(
+        self,
+        active_mask: Mapping[str, bool],
+    ) -> dict[str, float]:
         long_by_sym: dict[str, float] = {}
         short_by_sym: dict[str, float] = {}
         active_mask_get = active_mask.get
@@ -1194,11 +1196,7 @@ class CompositePortfolioModel:
                 else:
                     lev_scale = max_lev / gross
                     net_weights = {sym: w * lev_scale for sym, w in net_weights.items()}
-
-        self._cached_weights_version = self._weights_version
-        self._cached_active_mask = dict(active_mask)
-        self._cached_net_weights = net_weights
-        return dict(net_weights)
+        return net_weights
 
     def save_state(self) -> dict[str, Any]:
         """Serialize composite pause state, all sleeves, rollups, and cached sleeve weights."""
@@ -1232,15 +1230,7 @@ class CompositePortfolioModel:
                     if isinstance(raw_rollup, Mapping):
                         raw_accs = raw_rollup.get("accumulators")
                         if isinstance(raw_accs, Mapping):
-                            for sym, raw_acc in raw_accs.items():
-                                if (
-                                    isinstance(sym, str)
-                                    and sym not in rt.rollup._accumulators
-                                    and isinstance(raw_acc, Mapping)
-                                ):
-                                    rt.rollup._accumulators[sym] = _BucketAccumulator.from_dict(
-                                        raw_acc
-                                    )
+                            rt.rollup.merge_accumulators(raw_accs)
         self._weights_version += 1
         self._cached_net_weights = None
 
