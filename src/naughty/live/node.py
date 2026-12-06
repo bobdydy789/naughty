@@ -1,0 +1,769 @@
+"""Live and paper ``LiveNode`` orchestration (``nt.paper()`` and ``nt.live()``)."""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import math
+import sys
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Final, Literal
+
+from nautilus_trader.adapters.hyperliquid import (
+    HYPERLIQUID,
+    HyperliquidDataClientFactory,
+    HyperliquidExecutionClientFactory,
+)
+from nautilus_trader.adapters.sandbox import SandboxExecutionClientFactory
+from nautilus_trader.common import Environment
+from nautilus_trader.execution import FeeModel
+from nautilus_trader.live import LiveNode
+from nautilus_trader.model import InstrumentId, TraderId
+from nautilus_trader.trading import StrategyConfig as NautilusStrategyConfig
+
+from naughty.adapters.hyperliquid import Hyperliquid, canonical_hl_coin
+from naughty.adapters.oxarchive import OxArchive
+from naughty.adapters.tradfi import ParquetTradFi, YahooTradFi
+from naughty.compiler import NaughtyStrategy
+from naughty.expr import CompilationError, parse_timeframe_ns
+from naughty.funding import FundingLedgerFSM, floor_hour_ns
+from naughty.live.bridge import (
+    _LiveAuxBridgeStrategy,
+    build_live_subscription_plan,
+)
+from naughty.live.state import (
+    StateDirLock,
+    _atomic_write_json,
+    _JsonlEventLogger,
+    load_strategy_state,
+    save_strategy_state,
+)
+from naughty.portfolio import model_exclude_symbols
+from naughty.runner.venues import Fees
+from naughty.strategy import InstrumentsInput, Strategy, StrategyPlan, resolve_instrument_map
+from naughty.streams import WarmupAdapterProtocol
+
+logger = logging.getLogger(__name__)
+
+type LiveModeLiteral = Literal["paper", "live"]
+
+_STOP_WATCHER_POLL_SECS: Final[float] = 0.05
+_FINAL_CTX_SNAPSHOT_TIMEOUT_SECS: Final[float] = 3.0
+
+
+@dataclass(frozen=True, slots=True)
+class LiveResult:
+    """Immutable summary returned when ``nt.paper()`` or ``nt.live()`` exits cleanly."""
+
+    mode: LiveModeLiteral
+    strategy_name: str
+    trader_id: str
+    timeframe: str
+    environment: str
+    traded_symbols: tuple[str, ...]
+    reference_symbols: tuple[str, ...]
+    elapsed_seconds: float
+    quotes_received: int
+    trades_received: int
+    bars_received: int
+    mark_updates: int
+    index_updates: int
+    funding_updates: int
+    aux_updates: int
+    warmup_bars_loaded: int
+    last_prices: dict[str, float] = field(default_factory=dict)
+    last_aux: dict[str, dict[str, float]] = field(default_factory=dict)
+    state_path: Path | None = None
+    events_path: Path | None = None
+    funding_pnl: float = 0.0
+    funding_settlements: int = 0
+    strategy_state_path: Path | None = None
+
+    def summary(self) -> str:
+        """Human-readable one-line summary of the live/paper session."""
+        return (
+            f"LiveResult(mode={self.mode}, strategy={self.strategy_name!r}, "
+            f"env={self.environment}, elapsed={self.elapsed_seconds:.2f}s, "
+            f"quotes={self.quotes_received}, trades={self.trades_received}, "
+            f"bars={self.bars_received}, aux={self.aux_updates})"
+        )
+
+
+def _extract_adapters(
+    strategy: Strategy,
+) -> tuple[
+    Hyperliquid | None,
+    OxArchive | None,
+    tuple[YahooTradFi | ParquetTradFi, ...],
+    tuple[WarmupAdapterProtocol, ...],
+    tuple[Any, ...],
+]:
+    raw_adapters = tuple(getattr(strategy, "adapters", None) or getattr(strategy, "_adapters", ()))
+    hl: Hyperliquid | None = None
+    ox: OxArchive | None = None
+    tradfi: list[YahooTradFi | ParquetTradFi] = []
+    warmup: list[WarmupAdapterProtocol] = []
+    for ad in raw_adapters:
+        if isinstance(ad, Hyperliquid) and hl is None:
+            hl = ad
+        elif isinstance(ad, OxArchive) and ox is None:
+            ox = ad
+        elif isinstance(ad, (YahooTradFi, ParquetTradFi)):
+            tradfi.append(ad)
+        if isinstance(ad, WarmupAdapterProtocol):
+            warmup.append(ad)
+    return hl, ox, tuple(tradfi), tuple(warmup), raw_adapters
+
+
+def _strategy_excluded_symbols(strategy: Strategy) -> frozenset[str]:
+    """Collect symbols excluded by ``universe_spec`` and any attached ``PortfolioModel``."""
+    excluded: set[str] = set()
+    uni = getattr(strategy, "universe_spec", None)
+    if uni is not None and getattr(uni, "exclude", None):
+        excluded.update(str(s) for s in uni.exclude)
+    w_spec = getattr(strategy, "weights_spec", None)
+    if w_spec is not None and getattr(w_spec, "model", None) is not None:
+        excluded.update(model_exclude_symbols(w_spec.model))
+    return frozenset(excluded)
+
+
+def _build_live_instrument_map(
+    strategy: Strategy,
+    hl_adapter: Hyperliquid,
+    instruments: InstrumentsInput | None,
+    symbol: str | None,
+    symbols: Sequence[str] | None = None,
+    raw_adapters: Sequence[Any] = (),
+    timeframe: str = "1m",
+) -> tuple[dict[str, str], tuple[str, ...], tuple[str, ...]]:
+    """Resolve traded HL instruments and optional non-tradeable reference symbols."""
+    if instruments is not None:
+        resolved = {k: str(v) for k, v in resolve_instrument_map(instruments).items()}
+    else:
+        plan_probe = strategy.inspect(timeframe=timeframe)
+        exclude_set = _strategy_excluded_symbols(strategy)
+        syms: list[str] = []
+        if symbol is not None:
+            syms.append(symbol)
+        if symbols is not None:
+            for s in symbols:
+                if s not in syms:
+                    syms.append(s)
+        if not syms:
+            traded = list(
+                getattr(plan_probe, "traded_symbols", ())
+                or getattr(plan_probe, "tradable_symbols", ())
+                or ()
+            )
+            refs = list(getattr(plan_probe, "reference_symbols", ()))
+            syms.extend(traded)
+            for r in refs:
+                if r not in syms:
+                    syms.append(r)
+        if not syms:
+            for ad in raw_adapters:
+                cap = ad.capabilities()
+                if cap.tradeable and cap.symbols:
+                    syms.extend(sorted(cap.symbols))
+                    break
+        if (
+            not syms
+            and not hl_adapter.hip3
+            and bool(getattr(plan_probe, "uses_portfolio_model", False))
+        ):
+            try:
+                syms = hl_adapter.fetch_perp_universe(exclude=exclude_set)
+            except Exception as exc:
+                raise CompilationError(
+                    f"Failed to discover Hyperliquid perpetual universe for PortfolioModel "
+                    f"strategy {getattr(strategy, 'name', '<unknown>')!r}: {exc}. "
+                    "Pass explicit symbols=/instruments= or verify Hyperliquid connectivity."
+                ) from exc
+            if not syms:
+                raise CompilationError(
+                    f"Hyperliquid perpetual universe discovery returned zero tradeable symbols "
+                    f"for PortfolioModel strategy {getattr(strategy, 'name', '<unknown>')!r}."
+                )
+        if exclude_set:
+            syms = [s for s in syms if s not in exclude_set]
+        if not syms:
+            syms = ["xyz:XYZ100" if hl_adapter.hip3 else "BTC"]
+
+        resolved = {}
+        for s in syms:
+            if s.startswith("^") or "=F" in s:
+                clean = s.replace("^", "").replace("=F", "F").upper()
+                resolved[s] = f"{clean}.TRADFI"
+            else:
+                resolved[s] = hl_adapter.resolve_instrument_id(s)
+
+    traded_syms = tuple(s for s, iid in resolved.items() if iid.endswith(".HYPERLIQUID"))
+    ref_syms = tuple(s for s, iid in resolved.items() if not iid.endswith(".HYPERLIQUID"))
+    return resolved, traded_syms, ref_syms
+
+
+def _seed_from_warmup_frame(
+    sym: str,
+    wdf: Any,
+    seeded_aux: dict[str, dict[str, float]],
+    seeded_prices: dict[str, float],
+) -> None:
+    if wdf.is_empty():
+        return
+    last_row = wdf.row(-1, named=True)
+    raw_close = last_row.get("close")
+    if raw_close is not None and math.isfinite(float(raw_close)) and float(raw_close) > 0.0:
+        seeded_prices[sym] = float(raw_close)
+    aux_vals = {
+        k: float(v)
+        for k, v in last_row.items()
+        if k not in ("ts_event", "timestamp", "open", "high", "low", "close", "volume")
+        and v is not None
+        and not isinstance(v, (bool, str))
+        and math.isfinite(float(v))
+    }
+    if aux_vals:
+        seeded_aux[sym] = aux_vals
+
+
+def _hydrate_live_warmup(
+    compiled: NaughtyStrategy,
+    *,
+    plan: StrategyPlan,
+    timeframe: str,
+    traded_syms: tuple[str, ...],
+    ref_syms: tuple[str, ...],
+    hydrate_warmup: bool,
+    warmup_minutes: int,
+    warmup_bars: int | None,
+    warmup_adapters: tuple[WarmupAdapterProtocol, ...],
+    ox_adapter: OxArchive | None,
+    tradfi_adapters: tuple[YahooTradFi | ParquetTradFi, ...],
+    event_logger: _JsonlEventLogger,
+) -> tuple[int, dict[str, dict[str, float]], dict[str, float]]:
+    warmup_bars_loaded = 0
+    seeded_aux: dict[str, dict[str, float]] = {}
+    seeded_prices: dict[str, float] = {}
+    tf_ns = parse_timeframe_ns(timeframe)
+
+    if hydrate_warmup and warmup_adapters:
+        plan_warmup = int(plan.warmup_by_tf.get(timeframe, 0))
+        min_bars = max(1, math.ceil((warmup_minutes * 60 * 1_000_000_000) / tf_ns))
+        lookback_bars = int(warmup_bars) if warmup_bars is not None else max(plan_warmup, min_bars)
+        for w_ad in warmup_adapters:
+            frames = w_ad.hydrate_warmup_bulk(
+                traded_syms,
+                timeframe=timeframe,
+                lookback_bars=lookback_bars,
+                required_streams=plan.required_streams,
+            )
+            if not frames:
+                continue
+            warmup_bars_loaded += int(
+                compiled.naughty_hydrate_warmup_frames(frames, base_timeframe=timeframe)
+            )
+            for sym, wdf in frames.items():
+                _seed_from_warmup_frame(sym, wdf, seeded_aux, seeded_prices)
+    elif hydrate_warmup and ox_adapter is not None:
+        eff_warmup_minutes = (
+            math.ceil((int(warmup_bars) * tf_ns) / (60 * 1_000_000_000))
+            if warmup_bars is not None
+            else warmup_minutes
+        )
+        for sym in traded_syms:
+            wdf = ox_adapter.hydrate_warmup(
+                sym,
+                lookback_minutes=eff_warmup_minutes,
+                timeframe=timeframe,
+                required_streams=plan.required_streams
+                or frozenset({"oi", "premium", "l1_depth_usd"}),
+            )
+            if not wdf.is_empty():
+                warmup_bars_loaded += int(
+                    compiled.naughty_hydrate_warmup_frame(sym, wdf, base_timeframe=timeframe)
+                )
+                _seed_from_warmup_frame(sym, wdf, seeded_aux, seeded_prices)
+
+    if ref_syms and tradfi_adapters:
+        for tf_ad in tradfi_adapters:
+            try:
+                bundle = tf_ad.load_backtest(plan, timeframe=timeframe, symbols=ref_syms)
+            except Exception as exc:
+                event_logger.log(
+                    "warmup_warning",
+                    source=getattr(tf_ad, "name", type(tf_ad).__name__),
+                    error=str(exc),
+                )
+                continue
+            if bundle is None or not bundle.bars:
+                continue
+            for r_sym, tf_frames in bundle.bars.items():
+                if r_sym not in ref_syms:
+                    continue
+                for r_tf, r_df in tf_frames.items():
+                    if r_df.is_empty():
+                        continue
+                    n_loaded = int(
+                        compiled.naughty_hydrate_warmup_frame(
+                            r_sym,
+                            r_df,
+                            base_timeframe=r_tf,
+                        )
+                    )
+                    if n_loaded > 0:
+                        warmup_bars_loaded += n_loaded
+                        last_c = float(r_df["close"][-1])
+                        if math.isfinite(last_c):
+                            seeded_prices[r_sym] = last_c
+
+    return warmup_bars_loaded, seeded_aux, seeded_prices
+
+
+def _build_nautilus_live_node(
+    *,
+    mode: LiveModeLiteral,
+    trader_id: str,
+    hl_adapter: Hyperliquid,
+    capital: float,
+    fees: Fees | None,
+    fee_model: FeeModel | None,
+    private_key: str | None,
+    account_address: str | None,
+    vault_address: str | None,
+    timeout_connection_secs: int,
+) -> LiveNode:
+    env = Environment.SANDBOX if mode == "paper" else Environment.LIVE
+    live_node_cls = getattr(sys.modules.get("naughty.live"), "LiveNode", LiveNode)
+    builder = live_node_cls.builder(trader_id, TraderId(trader_id), env)
+    builder.add_data_client(
+        HYPERLIQUID,
+        HyperliquidDataClientFactory(),
+        hl_adapter.build_data_client_config(),
+    )
+    if mode == "paper":
+        builder.add_simulated_exec_client(
+            HYPERLIQUID,
+            SandboxExecutionClientFactory(),
+            hl_adapter.build_sandbox_exec_config(
+                capital=capital,
+                fees=fees,
+                fee_model=fee_model,
+            ),
+        )
+    else:
+        builder.add_exec_client(
+            HYPERLIQUID,
+            HyperliquidExecutionClientFactory(),
+            hl_adapter.build_live_exec_config(
+                private_key=private_key,
+                account_address=account_address,
+                vault_address=vault_address,
+            ),
+        )
+    builder.with_timeout_connection_secs(int(timeout_connection_secs))
+    builder.with_timeout_disconnection_secs(2)
+    builder.with_delay_post_stop_secs(1)
+    return builder.build()
+
+
+def _infer_default_hl_adapter(
+    *,
+    symbol: str | None,
+    symbols: Sequence[str] | None,
+    instruments: InstrumentsInput | None,
+) -> Hyperliquid:
+    probe_syms: list[str] = []
+    if symbol:
+        probe_syms.append(symbol)
+    if symbols:
+        probe_syms.extend(symbols)
+    if isinstance(instruments, Mapping):
+        probe_syms.extend(instruments.keys())
+    elif isinstance(instruments, (list, tuple, set)):
+        probe_syms.extend(str(x) for x in instruments)
+    infer_hip3 = any(":" in s or "XYZ100" in s.upper() for s in probe_syms) or not probe_syms
+    return Hyperliquid(hip3=infer_hip3)
+
+
+def _run_node(
+    strategy: Strategy,
+    *,
+    mode: LiveModeLiteral,
+    timeframe: str = "1m",
+    instruments: InstrumentsInput | None = None,
+    symbol: str | None = None,
+    symbols: Sequence[str] | None = None,
+    capital: float = 100_000.0,
+    fees: Fees | None = None,
+    fee_model: FeeModel | None = None,
+    settle_funding: bool = True,
+    ffill_limit: int | None = None,
+    state_dir: str | Path | None = None,
+    max_seconds: float | None = None,
+    hydrate_warmup: bool = False,
+    warmup_minutes: int = 90,
+    warmup_bars: int | None = None,
+    trader_id: str = "NAUGHTY-001",
+    private_key: str | None = None,
+    account_address: str | None = None,
+    vault_address: str | None = None,
+    timeout_connection_secs: int = 12,
+    stop_event: threading.Event | None = None,
+    on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
+) -> LiveResult:
+    if max_seconds is not None and max_seconds <= 0:
+        raise ValueError(f"max_seconds must be positive, got {max_seconds}")
+    if warmup_bars is not None and (isinstance(warmup_bars, bool) or int(warmup_bars) <= 0):
+        raise ValueError(f"warmup_bars must be a positive integer or None, got {warmup_bars!r}")
+
+    hl_adapter, ox_adapter, tradfi_adapters, warmup_adapters, raw_adapters = _extract_adapters(
+        strategy
+    )
+    if hl_adapter is None:
+        hl_adapter = _infer_default_hl_adapter(
+            symbol=symbol, symbols=symbols, instruments=instruments
+        )
+
+    inst_map, traded_syms, ref_syms = _build_live_instrument_map(
+        strategy,
+        hl_adapter,
+        instruments,
+        symbol,
+        symbols=symbols,
+        raw_adapters=raw_adapters,
+        timeframe=timeframe,
+    )
+    if not traded_syms:
+        raise CompilationError(
+            "No Hyperliquid traded instruments resolved for live/paper execution. "
+            "Pass instruments={'xyz:XYZ100': 'xyz:XYZ100-USD-PERP.HYPERLIQUID'} or attach "
+            ".use(nt.Hyperliquid(hip3=True))."
+        )
+
+    plan = strategy.inspect(timeframe=timeframe, instruments=inst_map)
+    sub_plan = build_live_subscription_plan(
+        plan.required_streams,
+        min_resolution=plan.min_resolution,
+        settle_funding=settle_funding and mode == "paper",
+        has_tradfi_adapters=bool(tradfi_adapters),
+        has_oxarchive_adapter=ox_adapter is not None,
+    )
+
+    state_root = Path(state_dir) if state_dir is not None else None
+    state_path = (state_root / "state.json") if state_root is not None else None
+    strategy_state_path = (state_root / "strategy_state.json") if state_root is not None else None
+    events_path = (state_root / "events.jsonl") if state_root is not None else None
+
+    with contextlib.ExitStack() as stack:
+        if state_root is not None:
+            stack.enter_context(StateDirLock(state_root))
+
+        event_logger = _JsonlEventLogger(events_path)
+        stack.callback(event_logger.close)
+        stack.callback(hl_adapter.close)
+
+        compiled: NaughtyStrategy = strategy.compile(
+            instruments=inst_map,
+            timeframe=timeframe,
+            ffill_limit=ffill_limit,
+            reference_only=ref_syms,
+        )
+
+        funding_ledger: FundingLedgerFSM | None = None
+        if strategy_state_path is not None and strategy_state_path.is_file():
+            saved_strat_bytes, saved_ledger = load_strategy_state(strategy_state_path)
+            if saved_strat_bytes is not None:
+                compiled.on_load(saved_strat_bytes)
+                event_logger.log("state_restored", path=str(strategy_state_path))
+            if saved_ledger is not None:
+                funding_ledger = saved_ledger
+
+        if funding_ledger is None and settle_funding and mode == "paper":
+            funding_ledger = FundingLedgerFSM(initial_watermark_ns=floor_hour_ns(time.time_ns()))
+
+        compiled.naughty_set_subscribed_bar_types(
+            tuple(
+                bt
+                for bt in compiled._subscribe_bar_types
+                if str(bt.instrument_id).endswith(".HYPERLIQUID")
+            )
+        )
+
+        warmup_bars_loaded, seeded_aux, seeded_prices = _hydrate_live_warmup(
+            compiled,
+            plan=plan,
+            timeframe=timeframe,
+            traded_syms=traded_syms,
+            ref_syms=ref_syms,
+            hydrate_warmup=hydrate_warmup,
+            warmup_minutes=warmup_minutes,
+            warmup_bars=warmup_bars,
+            warmup_adapters=warmup_adapters,
+            ox_adapter=ox_adapter,
+            tradfi_adapters=tradfi_adapters,
+            event_logger=event_logger,
+        )
+
+        node = _build_nautilus_live_node(
+            mode=mode,
+            trader_id=trader_id,
+            hl_adapter=hl_adapter,
+            capital=capital,
+            fees=fees,
+            fee_model=fee_model,
+            private_key=private_key,
+            account_address=account_address,
+            vault_address=vault_address,
+            timeout_connection_secs=timeout_connection_secs,
+        )
+
+        symbol_by_inst_id = {InstrumentId.from_str(inst_map[sym]): sym for sym in traded_syms}
+        bridge = _LiveAuxBridgeStrategy(NautilusStrategyConfig())
+        bridge.configure(
+            compiled_strategy=compiled,
+            symbol_by_inst_id=symbol_by_inst_id,
+            hl_adapter=hl_adapter,
+            tradfi_adapters=tradfi_adapters,
+            event_logger=event_logger,
+            state_path=state_path,
+            mode=mode,
+            strategy_name=strategy.name,
+            trader_id=trader_id,
+            timeframe=timeframe,
+            traded_symbols=traded_syms,
+            reference_symbols=ref_syms,
+            subscription_plan=sub_plan,
+            funding_ledger=funding_ledger,
+            strategy_state_path=strategy_state_path,
+            ox_adapter=ox_adapter,
+            on_bar_step=on_bar_step,
+        )
+        for sym, vals in seeded_aux.items():
+            bridge.last_aux[sym] = dict(vals)
+        for sym_k, px_v in seeded_prices.items():
+            bridge.last_prices[sym_k] = px_v
+
+        node.add_strategy(bridge)
+        node.add_strategy(compiled)
+
+        handle = node.handle()
+        timer: threading.Timer | None = None
+        stop_watcher: threading.Thread | None = None
+        watcher_done = threading.Event()
+        t0 = time.monotonic()
+
+        def _safe_stop() -> None:
+            with contextlib.suppress(Exception):
+                handle.stop()
+
+        if max_seconds is not None:
+            timer = threading.Timer(float(max_seconds), _safe_stop)
+            timer.daemon = True
+            timer.start()
+
+        if stop_event is not None:
+
+            def _watch_stop_event() -> None:
+                while not watcher_done.is_set():
+                    if stop_event.wait(timeout=_STOP_WATCHER_POLL_SECS):
+                        _safe_stop()
+                        return
+
+            stop_watcher = threading.Thread(
+                target=_watch_stop_event,
+                name=f"naughty-stop-watcher-{trader_id}",
+                daemon=True,
+            )
+            stop_watcher.start()
+
+        try:
+            node.run()
+        finally:
+            watcher_done.set()
+            if timer is not None:
+                timer.cancel()
+            if stop_watcher is not None and stop_watcher.is_alive():
+                stop_watcher.join(timeout=1.0)
+            bridge.shutdown(reason="shutdown")
+            if strategy_state_path is not None:
+                try:
+                    save_strategy_state(strategy_state_path, compiled, funding_ledger)
+                except Exception as exc:
+                    event_logger.log("checkpoint_warning", reason="shutdown", error=str(exc))
+            node.dispose()
+
+        elapsed = time.monotonic() - t0
+
+        if sub_plan.poll_asset_ctxs and not any("oi" in v for v in bridge.last_aux.values()):
+            try:
+                ctxs = hl_adapter.fetch_asset_ctxs(
+                    traded_syms, timeout=_FINAL_CTX_SNAPSHOT_TIMEOUT_SECS
+                )
+                for sym, vals in ctxs.items():
+                    if vals:
+                        bridge.last_aux.setdefault(sym, {}).update(vals)
+                        bridge.aux_updates += 1
+                        event_logger.log("aux_snapshot", symbol=sym, values=vals)
+            except Exception as exc:
+                logger.debug("Final Hyperliquid asset_ctxs snapshot failed: %s", exc)
+
+        result = LiveResult(
+            mode=mode,
+            strategy_name=strategy.name,
+            trader_id=trader_id,
+            timeframe=timeframe,
+            environment=hl_adapter.environment,
+            traded_symbols=traded_syms,
+            reference_symbols=ref_syms,
+            elapsed_seconds=elapsed,
+            quotes_received=bridge.quotes_received,
+            trades_received=bridge.trades_received,
+            bars_received=bridge.bars_received,
+            mark_updates=bridge.mark_updates,
+            index_updates=bridge.index_updates,
+            funding_updates=bridge.funding_updates,
+            aux_updates=bridge.aux_updates,
+            warmup_bars_loaded=warmup_bars_loaded,
+            last_prices=dict(bridge.last_prices),
+            last_aux={k: dict(v) for k, v in bridge.last_aux.items()},
+            state_path=state_path,
+            events_path=events_path,
+            funding_pnl=(funding_ledger.cumulative_funding if funding_ledger is not None else 0.0),
+            funding_settlements=(
+                funding_ledger.settlement_seq if funding_ledger is not None else 0
+            ),
+            strategy_state_path=strategy_state_path,
+        )
+
+        if state_path is not None:
+            state_payload = {
+                "saved_at_utc": datetime.now(tz=UTC).isoformat(),
+                **{k: (str(v) if isinstance(v, Path) else v) for k, v in asdict(result).items()},
+                "coin_ids": [canonical_hl_coin(s) for s in traded_syms],
+            }
+            _atomic_write_json(state_path, state_payload)
+
+        return result
+
+
+def paper(
+    strategy: Strategy,
+    *,
+    timeframe: str = "1m",
+    instruments: InstrumentsInput | None = None,
+    symbol: str | None = None,
+    symbols: Sequence[str] | None = None,
+    capital: float = 100_000.0,
+    fees: Fees | None = None,
+    fee_model: FeeModel | None = None,
+    settle_funding: bool = True,
+    ffill_limit: int | None = None,
+    state_dir: str | Path | None = None,
+    max_seconds: float | None = None,
+    hydrate_warmup: bool = False,
+    warmup_minutes: int = 90,
+    warmup_bars: int | None = None,
+    trader_id: str = "NAUGHTY-PAPER",
+    timeout_connection_secs: int = 12,
+    stop_event: threading.Event | None = None,
+    on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
+) -> LiveResult:
+    """Run ``strategy`` in paper-trading mode against live exchange market data + Nautilus Sandbox.
+
+    Uses NautilusTrader v2's native Rust ``HyperliquidDataClient`` paired with
+    ``SandboxExecutionClient``, capability-driven market data subscriptions,
+    ``FundingLedgerFSM`` for hourly ``:00`` perpetual funding accounting, and
+    atomic ``state_dir`` persistence protected by an exclusive ``.lock`` file.
+    """
+    return _run_node(
+        strategy,
+        mode="paper",
+        timeframe=timeframe,
+        instruments=instruments,
+        symbol=symbol,
+        symbols=symbols,
+        capital=capital,
+        fees=fees,
+        fee_model=fee_model,
+        settle_funding=settle_funding,
+        ffill_limit=ffill_limit,
+        state_dir=state_dir,
+        max_seconds=max_seconds,
+        hydrate_warmup=hydrate_warmup,
+        warmup_minutes=warmup_minutes,
+        warmup_bars=warmup_bars,
+        trader_id=trader_id,
+        timeout_connection_secs=timeout_connection_secs,
+        stop_event=stop_event,
+        on_bar_step=on_bar_step,
+    )
+
+
+def live(
+    strategy: Strategy,
+    *,
+    timeframe: str = "1m",
+    instruments: InstrumentsInput | None = None,
+    symbol: str | None = None,
+    symbols: Sequence[str] | None = None,
+    settle_funding: bool = True,
+    ffill_limit: int | None = None,
+    state_dir: str | Path | None = None,
+    max_seconds: float | None = None,
+    hydrate_warmup: bool = False,
+    warmup_minutes: int = 90,
+    warmup_bars: int | None = None,
+    trader_id: str = "NAUGHTY-LIVE",
+    private_key: str | None = None,
+    account_address: str | None = None,
+    vault_address: str | None = None,
+    confirm_live: bool = False,
+    timeout_connection_secs: int = 12,
+    stop_event: threading.Event | None = None,
+    on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
+) -> LiveResult:
+    """Run ``strategy`` live with real capital on NautilusTrader v2 ``HyperliquidExecutionClient``.
+
+    Safety guard: requires explicit ``confirm_live=True`` to prevent accidental live order routing.
+    """
+    if not confirm_live:
+        raise RuntimeError(
+            "nt.live() places real orders with real capital. "
+            "Pass confirm_live=True explicitly (or use nt.paper() for simulated execution)."
+        )
+    return _run_node(
+        strategy,
+        mode="live",
+        timeframe=timeframe,
+        instruments=instruments,
+        symbol=symbol,
+        symbols=symbols,
+        settle_funding=settle_funding,
+        ffill_limit=ffill_limit,
+        state_dir=state_dir,
+        max_seconds=max_seconds,
+        hydrate_warmup=hydrate_warmup,
+        warmup_minutes=warmup_minutes,
+        warmup_bars=warmup_bars,
+        trader_id=trader_id,
+        private_key=private_key,
+        account_address=account_address,
+        vault_address=vault_address,
+        timeout_connection_secs=timeout_connection_secs,
+        stop_event=stop_event,
+        on_bar_step=on_bar_step,
+    )
+
+
+__all__ = [
+    "LiveModeLiteral",
+    "LiveResult",
+    "_build_live_instrument_map",
+    "live",
+    "paper",
+]

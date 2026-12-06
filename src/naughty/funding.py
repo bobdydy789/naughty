@@ -13,19 +13,63 @@ Provides two complementary components:
 from __future__ import annotations
 
 import json
+import logging
 import math
-from collections.abc import Mapping
+from collections import deque
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
-from enum import Enum
-from typing import Any, Final
+from enum import StrEnum
+from typing import Final, TypedDict
 
 import numpy as np
 from nautilus_trader.backtest import SimulationModule, SimulationModuleContext
 from nautilus_trader.model import Bar, Currency, InstrumentId, Money
 
+logger = logging.getLogger(__name__)
+
 _HOUR_NS: Final[int] = 3_600 * 1_000_000_000
 _MIN_TS_NS: Final[int] = -(1 << 62)
 _MAX_TS_NS: Final[int] = 1 << 62
+_DEFAULT_MAX_RECORDS: Final[int] = 10_000
+
+
+class PendingPositionSnapshotDict(TypedDict):
+    cutoff_ns: int
+    quantities: dict[str, float]
+
+
+class FundingSettlementRecordDict(TypedDict):
+    seq: int
+    ts_event: int
+    symbol: str
+    rate: float
+    signed_qty: float
+    mark_price: float
+    cashflow: float
+    attributed_via_snapshot: bool
+
+
+class FundingLedgerSnapshotDict(TypedDict):
+    version: int
+    phase: str
+    watermark_ns: int
+    settlement_seq: int
+    cumulative_funding: float
+    pending_snapshots: list[PendingPositionSnapshotDict]
+    settled_ts_by_symbol: dict[str, int]
+
+
+def _compute_funding_cashflow(
+    signed_qty: float,
+    mark_price: float,
+    rate: float,
+    *,
+    multiplier: float = 1.0,
+    is_inverse: bool = False,
+) -> float:
+    """Compute perpetual funding cashflow ``-signed_qty * unit_notional(mark_px) * rate``."""
+    unit_notional = (multiplier / mark_price) if is_inverse else (mark_price * multiplier)
+    return -signed_qty * unit_notional * rate
 
 
 def floor_hour_ns(ts_ns: int) -> int:
@@ -79,6 +123,78 @@ class _PendingVenueAdjustment:
     event_count: int
 
 
+type _FundingSchedule = tuple[tuple[int, dict[InstrumentId, tuple[float, float]]], ...]
+
+
+def _build_funding_schedule(
+    series_by_instrument: (
+        Mapping[InstrumentId, FundingSeriesInput]
+        | Mapping[str, FundingSeriesInput]
+        | Mapping[InstrumentId | str, FundingSeriesInput]
+    ),
+) -> tuple[_FundingSchedule, bool]:
+    """Build a compact, timestamp-grouped funding schedule filtering out NaN/zero rates."""
+    needs_bar_fallback = False
+    parsed_entries: list[tuple[InstrumentId, np.ndarray, np.ndarray, np.ndarray, bool]] = []
+    for raw_key, raw_series in series_by_instrument.items():
+        iid = raw_key if isinstance(raw_key, InstrumentId) else InstrumentId.from_str(str(raw_key))
+        if isinstance(raw_series, InstrumentFundingSeries):
+            series = raw_series
+        else:
+            ts_a, rate_a, mark_a = raw_series
+            series = InstrumentFundingSeries(
+                instrument_id=iid,
+                ts_event=ts_a,
+                funding_rate=rate_a,
+                mark_price=mark_a,
+            )
+        nz_mask = np.isfinite(series.funding_rate) & (series.funding_rate != 0.0)
+        if not bool(nz_mask.any()):
+            continue
+        nz_ts = series.ts_event[nz_mask]
+        nz_rates = series.funding_rate[nz_mask]
+        nz_marks_raw = series.mark_price[nz_mask]
+        marks_ok = np.isfinite(nz_marks_raw) & (nz_marks_raw > 0.0)
+        if not bool(marks_ok.all()):
+            needs_bar_fallback = True
+            nz_marks = np.where(marks_ok, nz_marks_raw, np.nan)
+        else:
+            nz_marks = nz_marks_raw
+        has_dups = nz_ts.size > 1 and bool(np.any(nz_ts[1:] == nz_ts[:-1]))
+        parsed_entries.append((iid, nz_ts, nz_rates, nz_marks, has_dups))
+
+    if len(parsed_entries) == 1 and not parsed_entries[0][4]:
+        iid, nz_ts, nz_rates, nz_marks, _ = parsed_entries[0]
+        schedule: _FundingSchedule = tuple(
+            (ts_i, {iid: (rate_f, mark_f)})
+            for ts_i, rate_f, mark_f in zip(
+                nz_ts.tolist(), nz_rates.tolist(), nz_marks.tolist(), strict=True
+            )
+        )
+        return schedule, needs_bar_fallback
+
+    buckets: dict[int, dict[InstrumentId, tuple[float, float]]] = {}
+    isfinite = math.isfinite
+    for iid, nz_ts, nz_rates, nz_marks, has_dups in parsed_entries:
+        for ts_i, rate_f, mark_f in zip(
+            nz_ts.tolist(), nz_rates.tolist(), nz_marks.tolist(), strict=True
+        ):
+            slot = buckets.get(ts_i)
+            if slot is None:
+                buckets[ts_i] = {iid: (rate_f, mark_f)}
+            elif not has_dups:
+                slot[iid] = (rate_f, mark_f)
+            else:
+                prev = slot.get(iid)
+                if prev is None:
+                    slot[iid] = (rate_f, mark_f)
+                else:
+                    # Sum coincident duplicate rates for the same instrument/timestamp.
+                    merged_mark = mark_f if isfinite(mark_f) else prev[1]
+                    slot[iid] = (prev[0] + rate_f, merged_mark)
+    return tuple(sorted(buckets.items(), key=lambda item: item[0])), needs_bar_fallback
+
+
 class PerpFundingModule(SimulationModule):
     """NautilusTrader v2 ``SimulationModule`` settling perpetual swap funding cashflows.
 
@@ -113,90 +229,16 @@ class PerpFundingModule(SimulationModule):
             else Currency.from_str(settlement_currency)
         )
         self._settle_on_carried = bool(settle_on_carried_position)
-
-        # Build a compact, timestamp-grouped funding schedule filtering out NaN/zero rates.
-        needs_bar_fallback = False
-        parsed_entries: list[tuple[InstrumentId, np.ndarray, np.ndarray, np.ndarray, bool]] = []
-        for raw_key, raw_series in series_by_instrument.items():
-            iid = (
-                raw_key
-                if isinstance(raw_key, InstrumentId)
-                else InstrumentId.from_str(str(raw_key))
-            )
-            if isinstance(raw_series, InstrumentFundingSeries):
-                series = raw_series
-            else:
-                ts_a, rate_a, mark_a = raw_series
-                series = InstrumentFundingSeries(
-                    instrument_id=iid,
-                    ts_event=ts_a,
-                    funding_rate=rate_a,
-                    mark_price=mark_a,
-                )
-            nz_mask = np.isfinite(series.funding_rate) & (series.funding_rate != 0.0)
-            if not bool(nz_mask.any()):
-                continue
-            nz_ts = series.ts_event[nz_mask]
-            nz_rates = series.funding_rate[nz_mask]
-            nz_marks_raw = series.mark_price[nz_mask]
-            marks_ok = np.isfinite(nz_marks_raw) & (nz_marks_raw > 0.0)
-            if not bool(marks_ok.all()):
-                needs_bar_fallback = True
-                nz_marks = np.where(marks_ok, nz_marks_raw, np.nan)
-            else:
-                nz_marks = nz_marks_raw
-            has_dups = nz_ts.size > 1 and bool(np.any(nz_ts[1:] == nz_ts[:-1]))
-            parsed_entries.append((iid, nz_ts, nz_rates, nz_marks, has_dups))
-
-        if len(parsed_entries) == 1 and not parsed_entries[0][4]:
-            iid, nz_ts, nz_rates, nz_marks, _ = parsed_entries[0]
-            self._schedule: tuple[tuple[int, dict[InstrumentId, tuple[float, float]]], ...] = tuple(
-                (ts_i, {iid: (rate_f, mark_f)})
-                for ts_i, rate_f, mark_f in zip(
-                    nz_ts.tolist(), nz_rates.tolist(), nz_marks.tolist(), strict=True
-                )
-            )
-        else:
-            buckets: dict[int, dict[InstrumentId, tuple[float, float]]] = {}
-            for iid, nz_ts, nz_rates, nz_marks, has_dups in parsed_entries:
-                if not has_dups:
-                    for ts_i, rate_f, mark_f in zip(
-                        nz_ts.tolist(), nz_rates.tolist(), nz_marks.tolist(), strict=True
-                    ):
-                        slot = buckets.get(ts_i)
-                        if slot is None:
-                            buckets[ts_i] = {iid: (rate_f, mark_f)}
-                        else:
-                            slot[iid] = (rate_f, mark_f)
-                else:
-                    isfinite = math.isfinite
-                    for ts_i, rate_f, mark_f in zip(
-                        nz_ts.tolist(), nz_rates.tolist(), nz_marks.tolist(), strict=True
-                    ):
-                        slot = buckets.get(ts_i)
-                        if slot is None:
-                            buckets[ts_i] = {iid: (rate_f, mark_f)}
-                        else:
-                            prev = slot.get(iid)
-                            if prev is None:
-                                slot[iid] = (rate_f, mark_f)
-                            else:
-                                # Sum coincident duplicate rates for the same instrument/timestamp.
-                                merged_mark = mark_f if isfinite(mark_f) else prev[1]
-                                slot[iid] = (prev[0] + rate_f, merged_mark)
-            self._schedule = tuple(sorted(buckets.items(), key=lambda item: item[0]))
-
-        self._needs_bar_fallback: bool = needs_bar_fallback
+        self._schedule, self._needs_bar_fallback = _build_funding_schedule(series_by_instrument)
         self._snap_ts: tuple[int, ...] | None = None
+        self._init_runtime_state()
 
-        # Mutable simulation state (fully reset by ``reset()``).
+    def _init_runtime_state(self) -> None:
+        """Initialize all mutable simulation fields (shared by ``__init__`` and ``clone``)."""
         self._schedule_idx: int = 0
-        self._next_funding_ts: int = self._schedule[0][0] if self._schedule else _MAX_TS_NS
-        self._next_snap_ts: int = (
-            (_MIN_TS_NS if self._settle_on_carried else self._next_funding_ts)
-            if self._schedule
-            else _MAX_TS_NS
-        )
+        self._next_funding_ts: int = _MAX_TS_NS
+        self._next_snap_ts: int = _MAX_TS_NS
+        self._sync_next_thresholds()
         self._carried_qty: dict[InstrumentId, float] = {}
         self._last_bar_close: dict[InstrumentId, float] = {}
         self._inst_meta: dict[InstrumentId, tuple[float, bool, Currency, str]] = {}
@@ -266,9 +308,7 @@ class PerpFundingModule(SimulationModule):
             return
         bar_ts = np.asarray(sorted_bar_ts_ns, dtype=np.int64)
         if bar_ts.ndim != 1:
-            raise ValueError(
-                f"sorted_bar_ts_ns must be a 1D array, got shape {bar_ts.shape}."
-            )
+            raise ValueError(f"sorted_bar_ts_ns must be a 1D array, got shape {bar_ts.shape}.")
         if bar_ts.size == 0:
             self._snap_ts = None
             self._sync_next_thresholds()
@@ -308,21 +348,10 @@ class PerpFundingModule(SimulationModule):
         inst._schedule = self._schedule
         inst._needs_bar_fallback = self._needs_bar_fallback
         inst._snap_ts = self._snap_ts
-        inst._schedule_idx = 0
-        inst._sync_next_thresholds()
-        inst._carried_qty = {}
-        inst._last_bar_close = {}
-        inst._inst_meta = {}
-        inst._pending = []
-        inst._total_funding_pnl = 0.0
-        inst._funding_by_instrument = {}
-        inst._settlement_count = 0
-        inst._failed_adjustments = 0
-        inst._last_settled_ts_ns = -1
-        inst._last_batch_funding_pnl = 0.0
+        inst._init_runtime_state()
         return inst
 
-    def pre_process(self, _data: Any) -> None:
+    def pre_process(self, _data: object) -> None:
         if not self._needs_bar_fallback:
             return
         if isinstance(_data, Bar):
@@ -424,8 +453,9 @@ class PerpFundingModule(SimulationModule):
                 if not (isfinite(mark_px) and mark_px > 0.0):
                     continue
                 mult, is_inv, ccy, iid_str = self._resolve_inst_meta(iid, _context)
-                unit_notional = (mult / mark_px) if is_inv else (mark_px * mult)
-                cashflow = -sq * unit_notional * rate
+                cashflow = _compute_funding_cashflow(
+                    sq, mark_px, rate, multiplier=mult, is_inverse=is_inv
+                )
                 if not isfinite(cashflow) or cashflow == 0.0:
                     continue
                 if ccy_totals is None:
@@ -472,8 +502,12 @@ class PerpFundingModule(SimulationModule):
         self._pending = pending
         return adjustments
 
-    def acknowledge(self, _outcomes: Any) -> None:
+    def acknowledge(self, _outcomes: object) -> None:
         if not self._pending:
+            return
+        if not isinstance(_outcomes, Iterable):
+            logger.warning("Unexpected funding acknowledge outcomes payload: %r", _outcomes)
+            self._pending.clear()
             return
         batch_pnl = 0.0
         batch_ts = -1
@@ -489,13 +523,23 @@ class PerpFundingModule(SimulationModule):
                     )
             else:
                 self._failed_adjustments += 1
+                logger.warning(
+                    "Funding adjustment failed at ts_ns=%d amount=%.6f",
+                    pending_adj.ts_ns,
+                    pending_adj.amount,
+                )
         if batch_ts >= 0:
             self._last_settled_ts_ns = batch_ts
             self._last_batch_funding_pnl = batch_pnl
         self._pending.clear()
 
     def log_diagnostics(self) -> None:
-        return None
+        logger.debug(
+            "PerpFundingModule diagnostics: settlements=%d failed=%d total_pnl=%.6f",
+            self._settlement_count,
+            self._failed_adjustments,
+            self._total_funding_pnl,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -503,7 +547,7 @@ class PerpFundingModule(SimulationModule):
 # ---------------------------------------------------------------------------
 
 
-class FundingLedgerPhase(Enum):
+class FundingLedgerPhase(StrEnum):
     """Explicit algebraic phase of the live/paper perpetual funding ledger."""
 
     IDLE = "idle"
@@ -526,17 +570,20 @@ class PendingPositionSnapshot:
     def symbols(self) -> tuple[str, ...]:
         return tuple(sym for sym, _ in self.quantities)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> PendingPositionSnapshotDict:
         return {
             "cutoff_ns": int(self.cutoff_ns),
             "quantities": {sym: float(qty) for sym, qty in self.quantities},
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> PendingPositionSnapshot:
+    def from_dict(cls, data: Mapping[str, object]) -> PendingPositionSnapshot:
         raw_qty = data.get("quantities", {})
         pairs = _clean_nonzero_qty_pairs(raw_qty) if isinstance(raw_qty, Mapping) else ()
-        return cls(cutoff_ns=int(data["cutoff_ns"]), quantities=pairs)
+        raw_cutoff = data["cutoff_ns"]
+        if isinstance(raw_cutoff, bool) or not isinstance(raw_cutoff, int | float | str):
+            raise ValueError(f"Invalid cutoff_ns in PendingPositionSnapshot: {raw_cutoff!r}.")
+        return cls(cutoff_ns=int(raw_cutoff), quantities=pairs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -552,7 +599,7 @@ class FundingSettlementRecord:
     cashflow: float
     attributed_via_snapshot: bool
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> FundingSettlementRecordDict:
         return {
             "seq": int(self.seq),
             "ts_event": int(self.ts_event),
@@ -565,15 +612,15 @@ class FundingSettlementRecord:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> FundingSettlementRecord:
+    def from_dict(cls, data: Mapping[str, object]) -> FundingSettlementRecord:
         return cls(
-            seq=int(data["seq"]),
-            ts_event=int(data["ts_event"]),
+            seq=_coerce_int(data["seq"], "seq"),
+            ts_event=_coerce_int(data["ts_event"], "ts_event"),
             symbol=str(data["symbol"]),
-            rate=float(data["rate"]),
-            signed_qty=float(data["signed_qty"]),
-            mark_price=float(data["mark_price"]),
-            cashflow=float(data["cashflow"]),
+            rate=_coerce_float(data["rate"], "rate"),
+            signed_qty=_coerce_float(data["signed_qty"], "signed_qty"),
+            mark_price=_coerce_float(data["mark_price"], "mark_price"),
+            cashflow=_coerce_float(data["cashflow"], "cashflow"),
             attributed_via_snapshot=bool(data["attributed_via_snapshot"]),
         )
 
@@ -595,6 +642,8 @@ class FundingSettlementEvent:
     rate: float
     mark_price: float
     current_qty: Mapping[str, float]
+    multiplier: float = 1.0
+    is_inverse: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -625,7 +674,7 @@ class FundingLedgerSnapshot:
                 return ts
         return -1
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> FundingLedgerSnapshotDict:
         return {
             "version": 1,
             "phase": self.phase.value,
@@ -637,33 +686,51 @@ class FundingLedgerSnapshot:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> FundingLedgerSnapshot:
+    def from_dict(cls, data: Mapping[str, object]) -> FundingLedgerSnapshot:
         raw_snaps = data.get("pending_snapshots", [])
-        snaps = tuple(
-            sorted(
-                (
-                    PendingPositionSnapshot.from_dict(item)
-                    for item in raw_snaps
-                    if isinstance(item, Mapping)
-                ),
-                key=lambda s: s.cutoff_ns,
+        snaps = (
+            tuple(
+                sorted(
+                    (
+                        PendingPositionSnapshot.from_dict(item)
+                        for item in raw_snaps
+                        if isinstance(item, Mapping)
+                    ),
+                    key=lambda s: s.cutoff_ns,
+                )
             )
+            if isinstance(raw_snaps, list | tuple)
+            else ()
         )
         raw_settled = data.get("settled_ts_by_symbol", {})
         settled_pairs: list[tuple[str, int]] = []
         if isinstance(raw_settled, Mapping):
-            settled_pairs = sorted((str(sym), int(ts)) for sym, ts in raw_settled.items())
-        cum_f = float(data.get("cumulative_funding", 0.0))
+            settled_pairs = sorted(
+                (str(sym), _coerce_int(ts, "settled_ts")) for sym, ts in raw_settled.items()
+            )
+        cum_f = _coerce_float(data.get("cumulative_funding", 0.0), "cumulative_funding")
         if not math.isfinite(cum_f):
             raise ValueError(f"Non-finite cumulative_funding in ledger state: {cum_f!r}.")
         return cls(
             phase=_phase_for(snaps),
-            watermark_ns=int(data.get("watermark_ns", -1)),
-            settlement_seq=int(data.get("settlement_seq", 0)),
+            watermark_ns=_coerce_int(data.get("watermark_ns", -1), "watermark_ns"),
+            settlement_seq=_coerce_int(data.get("settlement_seq", 0), "settlement_seq"),
             cumulative_funding=cum_f,
             pending_snapshots=snaps,
             settled_ts_by_symbol=tuple(settled_pairs),
         )
+
+
+def _coerce_int(raw: object, field_name: str) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int | float | str):
+        raise ValueError(f"Expected integer for {field_name}, got {raw!r}.")
+    return int(raw)
+
+
+def _coerce_float(raw: object, field_name: str) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, int | float | str):
+        raise ValueError(f"Expected float for {field_name}, got {raw!r}.")
+    return float(raw)
 
 
 def _has_nonzero_qty(qty_map: Mapping[str, float]) -> bool:
@@ -674,9 +741,11 @@ def _has_nonzero_qty(qty_map: Mapping[str, float]) -> bool:
     return False
 
 
-def _clean_nonzero_qty_pairs(qty_map: Mapping[str, float]) -> tuple[tuple[str, float], ...]:
+def _clean_nonzero_qty_pairs[K](qty_map: Mapping[K, object]) -> tuple[tuple[str, float], ...]:
     items: list[tuple[str, float]] = []
-    for sym, raw_q in sorted(qty_map.items()):
+    for sym, raw_q in sorted(qty_map.items(), key=lambda kv: str(kv[0])):
+        if isinstance(raw_q, bool) or not isinstance(raw_q, int | float | str):
+            continue
         q_f = float(raw_q)
         if math.isfinite(q_f) and q_f != 0.0:
             items.append((str(sym), q_f))
@@ -802,7 +871,16 @@ def _handle_funding_settlement(
             None,
         )
 
-    cashflow = -signed_qty * mark_px * rate
+    mult = float(event.multiplier)
+    if not math.isfinite(mult) or mult <= 0.0:
+        mult = 1.0
+    cashflow = _compute_funding_cashflow(
+        signed_qty,
+        mark_px,
+        rate,
+        multiplier=mult,
+        is_inverse=bool(event.is_inverse),
+    )
     if not math.isfinite(cashflow):
         return state, None
 
@@ -886,7 +964,14 @@ class FundingLedgerFSM:
         initial_state: FundingLedgerSnapshot | None = None,
         *,
         initial_watermark_ns: int = -1,
+        max_records: int | None = _DEFAULT_MAX_RECORDS,
     ) -> None:
+        if max_records is not None and (
+            isinstance(max_records, bool) or not isinstance(max_records, int) or max_records < 1
+        ):
+            raise ValueError(
+                f"max_records must be a positive integer or None, got {max_records!r}."
+            )
         if initial_state is not None:
             self._state = initial_state
         else:
@@ -894,7 +979,7 @@ class FundingLedgerFSM:
                 phase=FundingLedgerPhase.IDLE,
                 watermark_ns=int(initial_watermark_ns),
             )
-        self._records: list[FundingSettlementRecord] = []
+        self._records: deque[FundingSettlementRecord] = deque(maxlen=max_records)
 
     @property
     def state(self) -> FundingLedgerSnapshot:
@@ -944,6 +1029,8 @@ class FundingLedgerFSM:
         rate: float,
         mark_price: float,
         current_qty: Mapping[str, float],
+        multiplier: float = 1.0,
+        is_inverse: bool = False,
     ) -> FundingSettlementRecord | None:
         return self.transition(
             FundingSettlementEvent(
@@ -952,6 +1039,8 @@ class FundingLedgerFSM:
                 rate=rate,
                 mark_price=mark_price,
                 current_qty=current_qty,
+                multiplier=multiplier,
+                is_inverse=is_inverse,
             )
         )
 
@@ -962,24 +1051,34 @@ class FundingLedgerFSM:
     ) -> None:
         self.transition(AdvanceClockEvent(now_ns=now_ns, current_qty=current_qty))
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> FundingLedgerSnapshotDict:
         return self._state.to_dict()
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> FundingLedgerFSM:
-        return cls(initial_state=FundingLedgerSnapshot.from_dict(data))
+    def from_dict(
+        cls,
+        data: Mapping[str, object],
+        *,
+        max_records: int | None = _DEFAULT_MAX_RECORDS,
+    ) -> FundingLedgerFSM:
+        return cls(initial_state=FundingLedgerSnapshot.from_dict(data), max_records=max_records)
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), sort_keys=True, allow_nan=False)
 
     @classmethod
-    def from_json(cls, raw: str) -> FundingLedgerFSM:
+    def from_json(
+        cls,
+        raw: str,
+        *,
+        max_records: int | None = _DEFAULT_MAX_RECORDS,
+    ) -> FundingLedgerFSM:
         parsed = json.loads(raw)
         if not isinstance(parsed, Mapping):
             raise ValueError(
                 f"Expected JSON object for FundingLedgerFSM, got {type(parsed).__name__}."
             )
-        return cls.from_dict(parsed)
+        return cls.from_dict(parsed, max_records=max_records)
 
 
 __all__ = [
