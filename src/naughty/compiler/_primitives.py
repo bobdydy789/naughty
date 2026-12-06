@@ -1,0 +1,519 @@
+"""Shared low-level constants, helpers, metadata, and indicator factories for the compiler."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime, time, timedelta
+from decimal import ROUND_DOWN, Decimal
+from enum import StrEnum
+from math import isfinite as _isfinite
+from math import nan as _NAN
+from types import MappingProxyType
+from typing import Any, Final, Protocol
+
+import numpy as np
+from nautilus_trader.common import Clock
+from nautilus_trader.indicators import (
+    AdaptiveMovingAverage,
+    AverageTrueRange,
+    BollingerBands,
+    DonchianChannel,
+    DoubleExponentialMovingAverage,
+    ExponentialMovingAverage,
+    HullMovingAverage,
+    KeltnerChannel,
+    MovingAverageConvergenceDivergence,
+    MovingAverageType,
+    RelativeStrengthIndex,
+    SimpleMovingAverage,
+    Stochastics,
+    StochasticsDMethod,
+    WeightedMovingAverage,
+    WilderMovingAverage,
+)
+from nautilus_trader.model import (
+    AggregationSource,
+    BarAggregation,
+    BarSpecification,
+    BarType,
+    ClientOrderId,
+    Currency,
+    InstrumentId,
+    OrderSide,
+    PriceType,
+    Quantity,
+    Venue,
+)
+
+from naughty.expr import (
+    CompilationError,
+    InvalidExprError,
+    parse_clock_time_sec,
+    parse_timeframe_spec,
+    resolve_zoneinfo,
+)
+from naughty.portfolio import BarHistoryEntry, BarSnapshot
+from naughty.strategy import OrderKind, PriceRuleKind, SessionFlattenSpec
+from naughty.ta import (
+    AdxExpr,
+    AtrExpr,
+    BBandsNode,
+    DemaExpr,
+    DonchianNode,
+    EmaExpr,
+    EwmaExpr,
+    HmaExpr,
+    KamaExpr,
+    KeltnerNode,
+    MacdNode,
+    MultiOutputRoot,
+    RetExpr,
+    RetVolExpr,
+    RmaExpr,
+    RollingBetaExpr,
+    RollingStatExpr,
+    RsiExpr,
+    SmaExpr,
+    StochNode,
+    StreamingAdx,
+    StreamingEwma,
+    StreamingRollingBeta,
+    StreamingRollingStats,
+    StreamingUdf,
+    UdfExpr,
+    WmaExpr,
+    compute_bbands_width,
+)
+
+_BAR_FIELD_COL: Final[dict[str, int]] = {
+    "open": 0,
+    "high": 1,
+    "low": 2,
+    "close": 3,
+    "volume": 4,
+}
+
+_UNIT_TO_BAR_AGG: Final[dict[str, BarAggregation]] = {
+    "s": BarAggregation.SECOND,
+    "m": BarAggregation.MINUTE,
+    "h": BarAggregation.HOUR,
+    "d": BarAggregation.DAY,
+    "w": BarAggregation.WEEK,
+}
+
+_DIAGNOSTIC_KEYS: Final[tuple[str, ...]] = (
+    "stop_hits",
+    "tp_hits",
+    "trail_hits",
+    "max_hold_exits",
+    "signal_exits",
+    "session_flattens",
+    "scale_outs",
+    "rebalances",
+    "dust_skips",
+    "conflict_skips",
+    "late_bars",
+)
+
+_STATE_BLOB_KEY: Final[str] = "naughty_state_v1"
+_COOLDOWN_NEVER_FIRED: Final[int] = -1_000_000_000
+_EMPTY_FLOAT_MAP: Final[Mapping[str, float]] = MappingProxyType({})
+_EMPTY_HISTORY_MAP: Final[Mapping[str, tuple[BarHistoryEntry, ...]]] = MappingProxyType({})
+_NS_PER_SEC: Final[int] = 1_000_000_000
+_DAY_NS: Final[int] = 86_400 * _NS_PER_SEC
+_WEEK_NS: Final[int] = 7 * _DAY_NS
+_MONDAY_EPOCH_OFFSET_NS: Final[int] = 4 * _DAY_NS  # 1970-01-05T00:00:00Z (ISO Monday)
+
+_QTY_EPS: Final[float] = 1e-12
+_NOTIONAL_EPS: Final[float] = 1e-9
+_MAX_VEC_WINDOW: Final[int] = 512
+
+_SINGLE_PERIOD_NAUTILUS: Final[dict[type[Any], Any]] = {
+    SmaExpr: SimpleMovingAverage,
+    EmaExpr: ExponentialMovingAverage,
+    RmaExpr: WilderMovingAverage,
+    WmaExpr: WeightedMovingAverage,
+    DemaExpr: DoubleExponentialMovingAverage,
+    HmaExpr: HullMovingAverage,
+    RsiExpr: RelativeStrengthIndex,
+}
+
+
+class _MultiKind(StrEnum):
+    BBANDS = "bbands"
+    MACD = "macd"
+    STOCH = "stoch"
+    KELTNER = "keltner"
+    DONCHIAN = "donchian"
+
+
+class _NautilusScalarIndicator(Protocol):
+    initialized: bool
+    value: float
+
+    def update_raw(self, *args: float) -> None: ...
+    def reset(self) -> None: ...
+
+
+class _StreamingEvaluator(Protocol):
+    def update(self, *args: float) -> float: ...
+    def reset(self) -> None: ...
+
+
+def _is_timeframe_boundary(ts_event: int, tf_ns: int) -> bool:
+    """Return ``True`` when ``ts_event`` aligns to ``tf_ns`` (ISO Monday 00:00 UTC for ``w``)."""
+    if tf_ns % _WEEK_NS == 0:
+        return (ts_event - _MONDAY_EPOCH_OFFSET_NS) % tf_ns == 0
+    return ts_event % tf_ns == 0
+
+
+def _next_flatten_ts_ns(after_ts_ns: int, spec: SessionFlattenSpec) -> int:
+    """Compute the next DST-aware flatten bell UTC timestamp strictly after ``after_ts_ns``."""
+    zone = resolve_zoneinfo(spec.tz)
+    _, target_sec = parse_clock_time_sec(spec.time)
+    hh, rem = divmod(target_sec, 3600)
+    mm, ss = divmod(rem, 60)
+    target_t = time(hh, mm, ss)
+
+    after_sec, _ = divmod(after_ts_ns, _NS_PER_SEC)
+    dt_local = datetime.fromtimestamp(after_sec, tz=UTC).astimezone(zone)
+    cand_day = dt_local.date()
+    cand_local = datetime.combine(cand_day, target_t, tzinfo=zone)
+    cand_ns = int(cand_local.astimezone(UTC).timestamp()) * _NS_PER_SEC
+    if cand_ns <= after_ts_ns:
+        cand_local = datetime.combine(cand_day + timedelta(days=1), target_t, tzinfo=zone)
+        cand_ns = int(cand_local.astimezone(UTC).timestamp()) * _NS_PER_SEC
+    return cand_ns
+
+
+def _resolve_price_rule(
+    rule_kind: PriceRuleKind,
+    val: float,
+    side: OrderSide,
+    anchor_px: float,
+    *,
+    favorable: bool,
+    strict_side: bool,
+) -> float:
+    if not math.isfinite(val) or not math.isfinite(anchor_px) or anchor_px <= 0.0:
+        return math.nan
+    sign = 1.0 if (side is OrderSide.BUY) == favorable else -1.0
+    match rule_kind:
+        case PriceRuleKind.AT:
+            px = val
+        case PriceRuleKind.OFFSET:
+            if val <= 0.0:
+                return math.nan
+            px = anchor_px + sign * val
+        case PriceRuleKind.PCT:
+            if val <= 0.0:
+                return math.nan
+            px = anchor_px * (1.0 + sign * val)
+    if not math.isfinite(px) or px <= 0.0:
+        return math.nan
+    if strict_side and ((sign > 0.0 and px <= anchor_px) or (sign < 0.0 and px >= anchor_px)):
+        return math.nan
+    return px
+
+
+def _resolve_target_price_unrestricted(
+    rule_kind: PriceRuleKind,
+    val: float,
+    side: OrderSide,
+    anchor_px: float,
+) -> float:
+    """Resolve target price allowing dynamic AT prices that have crossed entry."""
+    return _resolve_price_rule(rule_kind, val, side, anchor_px, favorable=True, strict_side=False)
+
+
+def _compute_sl_price(
+    rule_kind: PriceRuleKind,
+    frozen_val: float,
+    side: OrderSide,
+    anchor_px: float,
+) -> float:
+    return _resolve_price_rule(
+        rule_kind, frozen_val, side, anchor_px, favorable=False, strict_side=True
+    )
+
+
+def _compute_tp_price(
+    rule_kind: PriceRuleKind,
+    frozen_val: float,
+    side: OrderSide,
+    anchor_px: float,
+) -> float:
+    return _resolve_price_rule(
+        rule_kind, frozen_val, side, anchor_px, favorable=True, strict_side=True
+    )
+
+
+def _eval_entry_order_price(
+    kind: OrderKind,
+    rule_kind: PriceRuleKind,
+    rule_val: float,
+    side: OrderSide,
+    close_px: float,
+) -> float:
+    if not math.isfinite(rule_val) or not math.isfinite(close_px) or close_px <= 0.0:
+        return math.nan
+    if rule_kind is PriceRuleKind.AT:
+        return rule_val
+    if rule_val < 0.0:
+        return math.nan
+    sign = -1.0 if (kind is OrderKind.LIMIT) == (side is OrderSide.BUY) else 1.0
+    if rule_kind is PriceRuleKind.OFFSET:
+        return close_px + sign * rule_val
+    return close_px * (1.0 + sign * rule_val)
+
+
+def _make_external_bar_type(instrument_id: InstrumentId, timeframe: str) -> BarType:
+    step, unit = parse_timeframe_spec(timeframe)
+    spec = BarSpecification(step, _UNIT_TO_BAR_AGG[unit], PriceType.LAST)
+    return BarType(instrument_id, spec, AggregationSource.EXTERNAL)
+
+
+def _encode_opt_float(val: float) -> float | None:
+    return val if math.isfinite(val) else None
+
+
+def _decode_opt_float(val: object) -> float:
+    if isinstance(val, int | float) and not isinstance(val, bool):
+        return float(val)
+    return math.nan
+
+
+def _parse_cid(val: object) -> ClientOrderId | None:
+    return ClientOrderId(str(val)) if isinstance(val, str) and val else None
+
+
+def _fmt_cid(cid: ClientOrderId | None) -> str | None:
+    return str(cid) if cid else None
+
+
+def _cancel_timer_if_active(clock: Clock, name: str | None) -> None:
+    if name is not None and name in clock.timer_names():
+        clock.cancel_timer(name)
+
+
+def _bar_snapshot_from_row(ohlcv_tf: np.ndarray, sym_i: int, *, is_ffilled: bool) -> BarSnapshot:
+    row = ohlcv_tf[sym_i]
+    return BarSnapshot(
+        open=float(row[0]),
+        high=float(row[1]),
+        low=float(row[2]),
+        close=float(row[3]),
+        volume=float(row[4]),
+        is_ffilled=is_ffilled,
+    )
+
+
+def _safe_scalar_pow(a: float, b: float) -> float:
+    if not (_isfinite(a) and _isfinite(b)):
+        return _NAN
+    if a < 0.0 and not b.is_integer():
+        return _NAN
+    if a == 0.0 and b < 0.0:
+        return _NAN
+    try:
+        res = math.pow(a, b)
+    except OverflowError, ValueError:
+        return _NAN
+    return res if _isfinite(res) else _NAN
+
+
+def _require_nonneg_int(val: object, name: str, *, allow_none: bool = False) -> None:
+    if allow_none and val is None:
+        return
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        suffix = " or None" if allow_none else ""
+        raise InvalidExprError(f"{name} must be a non-negative integer{suffix}, got {val!r}.")
+
+
+# --- Immutable Instrument & Venue Metadata + Unified Sizing Helpers ---
+
+
+@dataclass(frozen=True, slots=True)
+class _InstMeta:
+    """Cached immutable instrument metadata eliminating per-bar getattr/Decimal churn."""
+
+    inst: Any
+    multiplier: float
+    is_inverse: bool
+    size_inc_dec: Decimal
+    size_precision: int
+    is_pow10_size_inc: bool
+    min_qty: float
+    has_min_qty: bool
+    min_notional: float
+    has_min_notional: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _VenueEquityMeta:
+    """Cached immutable per-venue settlement currency & account-type metadata."""
+
+    venue: Venue
+    quote_ccy: Currency
+    quote_prec: int
+    is_cash_account: bool
+    fast_linear_unreal: bool
+
+
+def _instrument_multiplier(inst: Any) -> float:
+    mult = getattr(inst, "multiplier", None)
+    if mult is None:
+        return 1.0
+    as_double = getattr(mult, "as_double", None)
+    val = float(as_double()) if callable(as_double) else float(mult)
+    return val if val > 0.0 else 1.0
+
+
+def _build_inst_meta(inst: Any) -> _InstMeta:
+    mult = _instrument_multiplier(inst)
+    is_inv = bool(getattr(inst, "is_inverse", False))
+    s_prec = int(getattr(inst, "size_precision", 6))
+    size_inc_obj = getattr(inst, "size_increment", None)
+    inc_dec = Decimal(str(size_inc_obj)) if size_inc_obj is not None else (Decimal(10) ** (-s_prec))
+    if inc_dec <= 0:
+        inc_dec = Decimal("0.000001")
+    is_pow10_size = inc_dec == (Decimal(10) ** (-s_prec))
+    min_qty_obj = getattr(inst, "min_quantity", None)
+    has_min_qty = min_qty_obj is not None
+    min_qty_f = float(min_qty_obj.as_double()) if has_min_qty else 0.0
+    min_not_obj = getattr(inst, "min_notional", None)
+    has_min_not = min_not_obj is not None
+    min_not_f = float(min_not_obj.as_double()) if has_min_not else 0.0
+    return _InstMeta(
+        inst=inst,
+        multiplier=mult,
+        is_inverse=is_inv,
+        size_inc_dec=inc_dec,
+        size_precision=s_prec,
+        is_pow10_size_inc=is_pow10_size,
+        min_qty=min_qty_f,
+        has_min_qty=has_min_qty,
+        min_notional=min_not_f,
+        has_min_notional=has_min_not,
+    )
+
+
+def _unit_notional(meta: _InstMeta, price: float) -> float:
+    if not _isfinite(price) or price <= 0.0:
+        return _NAN
+    if meta.is_inverse:
+        return meta.multiplier / price
+    return price * meta.multiplier
+
+
+def _quantize_qty_down(meta: _InstMeta, raw_qty: float) -> tuple[float, Quantity | None]:
+    """Quantize ``raw_qty`` toward zero using cached ``_InstMeta``."""
+    if not _isfinite(raw_qty) or raw_qty <= 0.0:
+        return 0.0, None
+    inc_dec = meta.size_inc_dec
+    raw_dec = Decimal(f"{raw_qty:.12f}")
+    steps = (raw_dec / inc_dec).to_integral_value(rounding=ROUND_DOWN)
+    floored_dec = steps * inc_dec
+    if floored_dec <= 0:
+        return 0.0, None
+    if meta.is_pow10_size_inc:
+        qty_f = float(floored_dec)
+        if qty_f <= 0.0:
+            return 0.0, None
+        return qty_f, Quantity(qty_f, meta.size_precision)
+    qty_obj = meta.inst.make_qty(floored_dec)
+    qty_f = float(qty_obj.as_double())
+    if qty_f <= 0.0:
+        return 0.0, None
+    return qty_f, qty_obj
+
+
+def _meets_min_limits(meta: _InstMeta, qty_f: float, ref_price: float) -> bool:
+    if qty_f <= 0.0 or not _isfinite(ref_price) or ref_price <= 0.0:
+        return False
+    if meta.has_min_qty and qty_f + _QTY_EPS < meta.min_qty:
+        return False
+    if meta.has_min_notional:
+        notional = qty_f * _unit_notional(meta, ref_price)
+        if notional + _NOTIONAL_EPS < meta.min_notional:
+            return False
+    return True
+
+
+# --- Unified Indicator Factories & Multi-Output Value Extraction ---
+
+
+def _make_nautilus_scalar_indicator(expr: Any) -> Any:
+    if isinstance(expr, KamaExpr):
+        return AdaptiveMovingAverage(expr.period, expr.fast_period, expr.slow_period)
+    if isinstance(expr, AtrExpr):
+        ma_t = (
+            MovingAverageType.Simple
+            if expr.method == "sma"
+            else (
+                MovingAverageType.Exponential if expr.method == "ema" else MovingAverageType.Wilder
+            )
+        )
+        return AverageTrueRange(expr.period, ma_t)
+    return _SINGLE_PERIOD_NAUTILUS[type(expr)](expr.period)
+
+
+def _make_multi_output_spec(
+    expr: MultiOutputRoot,
+) -> tuple[_MultiKind, int, int, Callable[[], Any]]:
+    if isinstance(expr, BBandsNode):
+        bb_ma = MovingAverageType.Exponential if expr.ma == "ema" else MovingAverageType.Simple
+        p, k = expr.period, expr.k
+        return _MultiKind.BBANDS, 4, p, lambda: BollingerBands(p, k, bb_ma)
+    if isinstance(expr, KeltnerNode):
+        p, m = expr.period, expr.mult
+        return _MultiKind.KELTNER, 3, p, lambda: KeltnerChannel(p, m)
+    if isinstance(expr, DonchianNode):
+        p = expr.period
+        return _MultiKind.DONCHIAN, 3, p, lambda: DonchianChannel(p)
+    if isinstance(expr, MacdNode):
+        f, s, sig = expr.fast, expr.slow, expr.signal
+        return (
+            _MultiKind.MACD,
+            3,
+            s + sig - 1,
+            lambda: MovingAverageConvergenceDivergence(f, s, sig),
+        )
+    if isinstance(expr, StochNode):
+        pk, pd = expr.period_k, expr.period_d
+        return (
+            _MultiKind.STOCH,
+            2,
+            pk + pd - 1,
+            lambda: Stochastics(pk, pd, 1, MovingAverageType.Simple, StochasticsDMethod.Ratio),
+        )
+    raise CompilationError(f"Unsupported MultiOutputRoot subclass {type(expr).__name__}.")
+
+
+def _extract_multi_output_values(kind: _MultiKind, ind: Any) -> tuple[float, ...]:
+    match kind:
+        case _MultiKind.BBANDS:
+            u, m, lo = float(ind.upper), float(ind.middle), float(ind.lower)
+            return (u, m, lo, compute_bbands_width(u, m, lo))
+        case _MultiKind.MACD:
+            return (float(ind.value), float(ind.signal), float(ind.histogram))
+        case _MultiKind.STOCH:
+            return (float(ind.value_k), float(ind.value_d))
+        case _MultiKind.KELTNER | _MultiKind.DONCHIAN:
+            return (float(ind.middle), float(ind.upper), float(ind.lower))
+
+
+def _make_streaming_evaluator(expr: Any) -> Any:
+    if isinstance(expr, EwmaExpr):
+        return StreamingEwma(expr.alpha, expr.min_periods)
+    if isinstance(expr, AdxExpr):
+        return StreamingAdx(expr.period)
+    if isinstance(expr, RollingBetaExpr):
+        return StreamingRollingBeta.from_expr(expr)
+    if isinstance(expr, UdfExpr):
+        return StreamingUdf.from_expr(expr)
+    if isinstance(expr, (RetExpr, RetVolExpr, RollingStatExpr)):
+        return StreamingRollingStats.from_expr(expr)
+    raise CompilationError(f"Unsupported streaming evaluator node: {type(expr).__name__}.")

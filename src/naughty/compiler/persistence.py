@@ -1,0 +1,227 @@
+"""Strategy state serialization, restoration, and live open-state reconciliation."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping
+from typing import Any
+
+import numpy as np
+from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide, OrderType, StrategyId
+
+from naughty.compiler._primitives import (
+    _DIAGNOSTIC_KEYS,
+    _QTY_EPS,
+    _STATE_BLOB_KEY,
+    _decode_opt_float,
+    _encode_opt_float,
+)
+from naughty.compiler.barrier import BarrierFSM, BarrierPhase
+from naughty.compiler.hydration import sync_timeframe_bridges
+from naughty.compiler.lifecycle import LifecycleContext, LifecycleFSM, LifecycleState
+from naughty.compiler.precompute import PrecomputedTapeState, sync_precomp_final_state_to_tape
+from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM
+from naughty.compiler.tape import CompiledTape
+from naughty.portfolio import PortfolioModel
+from naughty.strategy import StrategyMode
+
+
+def _load_2d_array(raw: object, target: np.ndarray, cast_fn: Callable[[Any], Any]) -> None:
+    if isinstance(raw, list) and len(raw) == target.shape[0]:
+        for r_i, row in enumerate(raw):
+            if isinstance(row, list) and len(row) == target.shape[1]:
+                for c_i, v in enumerate(row):
+                    target[r_i, c_i] = cast_fn(v)
+
+
+def save_strategy_state(
+    *,
+    strategy_name: str,
+    tape: CompiledTape,
+    precomp: PrecomputedTapeState,
+    barrier: BarrierFSM,
+    tradable_symbols: tuple[str, ...],
+    lifecycles: tuple[LifecycleFSM, ...],
+    rebalancer: RebalancerFSM,
+    mode_b_next_flatten_ns: int | None,
+    diagnostics: dict[str, int],
+    portfolio_model: PortfolioModel | None,
+) -> dict[str, bytes]:
+    sync_precomp_final_state_to_tape(precomp, tape)
+    payload: dict[str, Any] = {
+        "version": 1,
+        "strategy_name": strategy_name,
+        "last_flushed_ts_event": barrier.ctx.last_flushed_ts_event,
+        "prev_close": [
+            [_encode_opt_float(float(v)) for v in row] for row in tape.prev_close.tolist()
+        ],
+        "has_init_bar": tape.has_init_bar.tolist(),
+        "missing_streak": tape.missing_streak.tolist(),
+        "stale_expired": tape.stale_expired.tolist(),
+        "hold_latches": tape.dump_hold_state(),
+        "cooldown_states": tape.dump_cooldown_state(),
+        "udf_states": tape.dump_udf_state(),
+        "lifecycles": {
+            sym: lfsm.ctx.to_dict() for sym, lfsm in zip(tradable_symbols, lifecycles, strict=True)
+        },
+        "rebalancer": rebalancer.ctx.to_dict(),
+        "mode_b_next_flatten_ns": mode_b_next_flatten_ns,
+        "diagnostics": diagnostics,
+    }
+    if portfolio_model is not None:
+        payload["portfolio_model"] = portfolio_model.save_state()
+    return {_STATE_BLOB_KEY: json.dumps(payload, allow_nan=False).encode("utf-8")}
+
+
+def load_strategy_state(
+    state: dict[str, bytes],
+    *,
+    tape: CompiledTape,
+    barrier: BarrierFSM,
+    tradable_symbols: tuple[str, ...],
+    lifecycles: tuple[LifecycleFSM, ...],
+    order_to_tradable_idx: dict[ClientOrderId, int],
+    rebalancer: RebalancerFSM,
+    diagnostics: dict[str, int],
+    portfolio_model: PortfolioModel | None,
+) -> tuple[bool, int, int | None]:
+    """Restore persisted strategy state.
+
+    Returns ``(loaded_ok, last_flushed_ts, mode_b_next_flatten_ns)``.
+    """
+    raw_bytes = state.get(_STATE_BLOB_KEY)
+    if raw_bytes is None:
+        return False, -1, None
+    payload = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(payload, dict):
+        return False, -1, None
+
+    last_ts = int(payload.get("last_flushed_ts_event", -1))
+    barrier.ctx.last_flushed_ts_event = last_ts
+    if last_ts >= 0:
+        barrier.ctx.phase = BarrierPhase.FLUSHED
+
+    _load_2d_array(payload.get("prev_close"), tape.prev_close, _decode_opt_float)
+    _load_2d_array(payload.get("has_init_bar"), tape.has_init_bar, bool)
+    _load_2d_array(payload.get("missing_streak"), tape.missing_streak, int)
+    _load_2d_array(payload.get("stale_expired"), tape.stale_expired, bool)
+
+    hold_raw = payload.get("hold_latches")
+    if isinstance(hold_raw, dict):
+        tape.load_hold_state(hold_raw)
+
+    cd_raw = payload.get("cooldown_states")
+    if isinstance(cd_raw, dict):
+        tape.load_cooldown_state(cd_raw)
+
+    udf_raw = payload.get("udf_states")
+    if isinstance(udf_raw, dict):
+        tape.load_udf_state(udf_raw)
+
+    sync_timeframe_bridges(tape)
+
+    lc_map = payload.get("lifecycles")
+    order_to_tradable_idx.clear()
+    if isinstance(lc_map, dict):
+        for idx, (sym, lfsm) in enumerate(zip(tradable_symbols, lifecycles, strict=True)):
+            sym_raw = lc_map.get(sym)
+            if isinstance(sym_raw, dict):
+                lfsm.ctx = LifecycleContext.from_dict(sym_raw)
+                for cid in lfsm.ctx.tracked_order_ids():
+                    order_to_tradable_idx[cid] = idx
+
+    reb_raw = payload.get("rebalancer")
+    if isinstance(reb_raw, Mapping):
+        rebalancer.ctx.load_from_dict(reb_raw)
+        rebalancer.rebuild_stop_index()
+
+    mb_flat_raw = payload.get("mode_b_next_flatten_ns")
+    mode_b_next_flatten_ns = (
+        int(mb_flat_raw)
+        if isinstance(mb_flat_raw, int) and not isinstance(mb_flat_raw, bool)
+        else None
+    )
+
+    diag_raw = payload.get("diagnostics")
+    if isinstance(diag_raw, dict):
+        for k in _DIAGNOSTIC_KEYS:
+            if k in diag_raw:
+                diagnostics[k] = int(diag_raw[k])
+        barrier.late_bars = diagnostics["late_bars"]
+
+    if portfolio_model is not None:
+        pm_raw = payload.get("portfolio_model")
+        if isinstance(pm_raw, Mapping):
+            portfolio_model.load_state(pm_raw)
+
+    return True, last_ts, mode_b_next_flatten_ns
+
+
+def reconcile_open_state(
+    *,
+    mode: StrategyMode,
+    tradable_inst_ids: tuple[InstrumentId, ...],
+    lifecycles: tuple[LifecycleFSM, ...],
+    order_to_tradable_idx: dict[ClientOrderId, int],
+    rebalancer: RebalancerFSM,
+    loaded_from_state: bool,
+    cache: Any,
+    portfolio: Any,
+    clock: Any,
+    strategy_id: StrategyId,
+) -> None:
+    """Reconcile persisted/fresh OMS FSM state against live venue open positions and orders."""
+    if mode is StrategyMode.MODE_B:
+        ctx = rebalancer.ctx
+        if ctx.phase is not RebalancePhase.IDLE:
+            ctx.pending_p1_ids = {cid for cid in ctx.pending_p1_ids if cache.is_order_open(cid)}
+            ctx.pending_p2_ids = {cid for cid in ctx.pending_p2_ids if cache.is_order_open(cid)}
+            if (ctx.phase is RebalancePhase.PHASE1_REDUCING and not ctx.pending_p1_ids) or (
+                ctx.phase is RebalancePhase.PHASE2_INCREASING and not ctx.pending_p2_ids
+            ):
+                ctx.pending_p2_targets.clear()
+                ctx.timeout_alert_name = None
+                ctx.dispatching_batch = False
+                ctx.phase = RebalancePhase.IDLE
+        changed_stops = False
+        for leg in ctx.legs:
+            if leg.stop_close_order_id is not None and not cache.is_order_open(
+                leg.stop_close_order_id
+            ):
+                leg.stop_close_order_id = None
+                changed_stops = True
+        if changed_stops:
+            rebalancer.rebuild_stop_index()
+        return
+
+    for idx, iid in enumerate(tradable_inst_ids):
+        lfsm = lifecycles[idx]
+        net_qty = float(portfolio.net_position(iid))
+        open_orders = cache.orders_open(instrument_id=iid, strategy_id=strategy_id)
+
+        if abs(net_qty) > _QTY_EPS:
+            side = OrderSide.BUY if net_qty > 0.0 else OrderSide.SELL
+            open_pos = cache.positions_open(instrument_id=iid, strategy_id=strategy_id)
+            avg_px = float(open_pos[0].avg_px_open) if open_pos else lfsm.ctx.avg_entry_px
+            lfsm.ctx.side = side
+            lfsm.ctx.filled_qty = abs(net_qty)
+            lfsm.ctx.avg_entry_px = avg_px
+            if lfsm.ctx.state in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT):
+                lfsm.ctx.opened_ts_event = clock.timestamp_ns()
+                lfsm.ctx.state = LifecycleState.OPEN_PROTECTED
+            for o in open_orders:
+                cid = o.client_order_id
+                order_to_tradable_idx[cid] = idx
+                if o.order_type is OrderType.STOP_MARKET and bool(o.is_reduce_only):
+                    lfsm.ctx.sl_order_id = cid
+                elif o.order_type is OrderType.LIMIT and bool(o.is_reduce_only):
+                    lfsm.ctx.tp_order_id = cid
+                elif o.order_type is OrderType.TRAILING_STOP_MARKET:
+                    lfsm.ctx.trail_order_id = cid
+        elif (
+            not loaded_from_state
+            and not open_orders
+            and lfsm.ctx.state not in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT)
+        ):
+            lfsm.ctx.clear_position_fields()
+            lfsm.ctx.state = LifecycleState.FLAT_READY
