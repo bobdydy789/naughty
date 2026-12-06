@@ -7,9 +7,11 @@ import logging
 import threading
 from datetime import UTC, date, datetime, timedelta
 from email.utils import format_datetime
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 import httpx
 import polars as pl
@@ -442,7 +444,7 @@ def test_oxarchive_ws_stop_does_not_mask_stuck_thread() -> None:
 
 def test_base_adapter_is_abstract() -> None:
     with pytest.raises(TypeError, match="abstract"):
-        cast(Any, BaseAdapter)()
+        cast("Any", BaseAdapter)()
 
 
 def test_oxarchive_module_exposes_compat_exports() -> None:

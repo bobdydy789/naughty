@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import gc
 import math
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 import numpy as np
 import polars as pl
@@ -96,6 +99,8 @@ def test_e2e_mode_a_momentum_pullback_watch_sweep_and_live_compile() -> None:
     assert watched.height == 260
     assert {"ts_event", "symbol", "fast", "slow"}.issubset(set(watched.columns))
 
+    # Collect main-thread PyO3 objects before spawning sweep worker threads
+    gc.collect()
     # Parallel / parent-filtered parameter sweep (`fast_n < slow_n`: (10,20), (10,40), (20,40) = 3)
     grid = nt.sweep(
         _showcase_momentum_pullback,

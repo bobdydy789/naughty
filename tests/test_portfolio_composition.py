@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping, Sequence
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
 
 import polars as pl
 import pytest
@@ -131,9 +133,9 @@ def _make_ctx(
     active_mask: Mapping[str, bool] | None = None,
     bar_history: Mapping[str, tuple[BarHistoryEntry, ...]] | None = None,
 ) -> PortfolioContext:
-    pos = dict(positions) if positions is not None else {s: 0.0 for s in symbols}
-    act_w = dict(actual_weights) if actual_weights is not None else {s: 0.0 for s in symbols}
-    mask = dict(active_mask) if active_mask is not None else {s: True for s in symbols}
+    pos = dict(positions) if positions is not None else dict.fromkeys(symbols, 0.0)
+    act_w = dict(actual_weights) if actual_weights is not None else dict.fromkeys(symbols, 0.0)
+    mask = dict(active_mask) if active_mask is not None else dict.fromkeys(symbols, True)
     bars = {
         s: BarSnapshot(open=closes[s], high=closes[s], low=closes[s], close=closes[s], volume=10.0)
         for s in symbols
@@ -143,7 +145,7 @@ def _make_ctx(
         ts_event=ts_event,
         symbols=symbols,
         close=dict(closes),
-        volume={s: 10.0 for s in symbols},
+        volume=dict.fromkeys(symbols, 10.0),
         aux={s: {} for s in symbols},
         positions=pos,
         actual_weights=act_w,

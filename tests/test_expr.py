@@ -156,8 +156,8 @@ def test_bool_literals_and_exprs_rejected_in_arithmetic_and_unary_math() -> None
         lambda: -cond,
         lambda: +cond,
         lambda: abs(cond),
-        lambda: cond.abs(),
-        lambda: cond.log(),
+        cond.abs,
+        cond.log,
     ]:
         with pytest.raises(InvalidExprError):
             bad()
@@ -246,8 +246,8 @@ def test_logical_dunders_combinators_and_type_guards() -> None:
     assert all_of(True).structural_eq(as_expr(True))
 
     for bad in [
-        lambda: all_of(),
-        lambda: any_of(),
+        all_of,
+        any_of,
         lambda: all_of(c1, cast("Any", close)),
         lambda: all_of(cast("Any", 1)),
         lambda: any_of(cast("Any", 0)),
@@ -286,7 +286,7 @@ def test_clip_expr_bounds_normalization_and_validation() -> None:
     assert c_neg_zero.structural_eq(close.clip(0.0, 0.0))
 
     for bad in [
-        lambda: close.clip(),
+        close.clip,
         lambda: close.clip(5.0, 2.0),
         lambda: close.clip(cast("Any", True), 2.0),
         lambda: close.clip(0.0, cast("Any", False)),

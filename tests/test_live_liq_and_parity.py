@@ -10,9 +10,8 @@ import threading
 import time
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import numpy as np
@@ -41,8 +40,12 @@ from naughty.live import (
     paper,
     verify_parity,
 )
-from naughty.portfolio import BarSnapshot, PortfolioContext
 from naughty.strategy import StrategyMode
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from naughty.portfolio import BarSnapshot, PortfolioContext
 
 # ---------------------------------------------------------------------------
 # 1. OxArchive REST fetch_liquidations_window & Live WS Stream
@@ -628,7 +631,7 @@ class _StatefulMomentumModel:
 
     def target_weights(self, ctx: PortfolioContext) -> Mapping[str, float]:
         if self._steps < 3:
-            return {sym: 0.0 for sym in ctx.symbols}
+            return dict.fromkeys(ctx.symbols, 0.0)
         out: dict[str, float] = {}
         for sym in ctx.symbols:
             c = ctx.close.get(sym, math.nan)

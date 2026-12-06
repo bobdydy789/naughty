@@ -10,6 +10,7 @@ from typing import Annotated, Any, Self, cast
 import pytest
 from nautilus_trader.model import InstrumentId
 
+from naughty.compiler import NaughtyStrategy
 from naughty.expr import (
     CompilationError,
     Expr,
@@ -917,8 +918,6 @@ def test_cse_deduplicates_shared_expressions_and_isolates_scopes() -> None:
 
 
 def test_strategy_compile_delegates_to_compiler() -> None:
-    from naughty.compiler import NaughtyStrategy
-
     strat = (
         Strategy("real_compile").long(enter=close > open_, exit=close < open_).size(pct_equity=0.5)
     )

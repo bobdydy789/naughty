@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import json
 import math
-from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
-import polars as pl
 import pytest
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    import polars as pl
 from nautilus_trader.model import (
     AggregationSource,
     AggressorSide,
@@ -29,6 +32,7 @@ from nautilus_trader.model import (
 from nautilus_trader.trading import StrategyConfig as NautilusStrategyConfig
 
 import naughty as nt
+from conftest import make_bar_df
 from naughty.adapters.hyperliquid import Hyperliquid
 from naughty.compiler import LifecycleState, NaughtyStrategy
 from naughty.expr import CompilationError
@@ -56,31 +60,16 @@ def _make_bar_df(
     lows: list[float] | None = None,
     extra_cols: dict[str, list[float]] | None = None,
 ) -> pl.DataFrame:
-    ts_list = [
-        int((start + timedelta(minutes=step_minutes * (i + 1))).timestamp() * 1_000_000_000)
-        for i in range(n_bars)
-    ]
-    c_vals = closes if closes is not None else [100.0 + float(i) for i in range(n_bars)]
-    o_vals = [c_vals[0], *c_vals[:-1]]
-    h_vals = (
-        highs
-        if highs is not None
-        else [max(o, c) + 0.5 for o, c in zip(o_vals, c_vals, strict=True)]
+    return make_bar_df(
+        start,
+        n_bars,
+        step_minutes=step_minutes,
+        prices=closes if closes is not None else [100.0 + float(i) for i in range(n_bars)],
+        highs=highs,
+        lows=lows,
+        aux_cols=extra_cols,
+        flat_volume=10.0,
     )
-    l_vals = (
-        lows if lows is not None else [min(o, c) - 0.5 for o, c in zip(o_vals, c_vals, strict=True)]
-    )
-    data: dict[str, Any] = {
-        "ts_event": ts_list,
-        "open": o_vals,
-        "high": h_vals,
-        "low": l_vals,
-        "close": c_vals,
-        "volume": [10.0] * n_bars,
-    }
-    if extra_cols:
-        data.update(extra_cols)
-    return pl.DataFrame(data)
 
 
 def _make_nautilus_bar(
@@ -225,7 +214,7 @@ def test_build_live_instrument_map_handles_empty_traded_and_none_tradable_symbol
             )
 
     res_stub, traded_stub, refs_stub = _build_live_instrument_map(
-        cast(Any, _StubStrategy()), Hyperliquid(hip3=True), None, None
+        cast("Any", _StubStrategy()), Hyperliquid(hip3=True), None, None
     )
     assert traded_stub == ("xyz:XYZ100",)
     assert refs_stub == ()
@@ -354,7 +343,7 @@ def test_warmup_hydration_warms_indicators_and_skips_double_step(
         ts_event=last_warm_ts,
         ohlcv=(closes[-1], closes[-1], closes[-1], closes[-1], 10.0),
         now_ns=last_warm_ts,
-        clock=cast(Any, None),
+        clock=cast("Any", None),
         alert_cb=lambda _e: None,
     )
     assert dup_batches == ()
@@ -372,7 +361,7 @@ def test_warmup_hydration_warms_indicators_and_skips_double_step(
         ts_event=bar0_ts,
         ohlcv=(closes[-1], bar0_close + 1.0, bar0_close - 1.0, bar0_close, 12.0),
         now_ns=bar0_ts,
-        clock=cast(Any, None),
+        clock=cast("Any", None),
         alert_cb=lambda _e: None,
     )
     assert len(bar0_batches) == 1
@@ -533,7 +522,7 @@ def test_reference_bar_seeding_idempotency_and_bridge_routing() -> None:
         ts_event=base_ts,
         ohlcv=(20_150.0, 20_160.0, 20_140.0, 20_155.0, 5.0),
         now_ns=base_ts,
-        clock=cast(Any, None),
+        clock=cast("Any", None),
         alert_cb=lambda _e: None,
     )
     assert len(flush_batch) == 1

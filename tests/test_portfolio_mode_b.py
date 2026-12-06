@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
 from decimal import Decimal
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
 
 import numpy as np
 import polars as pl
@@ -15,22 +17,20 @@ from nautilus_trader.config import BacktestEngineConfig, LoggerConfig
 from nautilus_trader.execution import DefaultFillModel, MakerTakerFeeModel
 from nautilus_trader.model import (
     AccountType,
-    AggregationSource,
     Bar,
-    BarAggregation,
-    BarSpecification,
     BarType,
     CryptoPerpetual,
     Currency,
-    InstrumentId,
     Money,
     OmsType,
     Price,
-    PriceType,
     Quantity,
-    Symbol,
 )
 
+from conftest import HOUR_NS as _HOUR_NS
+from conftest import T0_NS as _T0_NS
+from conftest import make_bar_type as _bar_type
+from conftest import make_linear_perp
 from naughty import (
     BarFreshness,
     BarSnapshot,
@@ -45,19 +45,6 @@ from naughty.expr import CompilationError, InvalidExprError
 from naughty.strategy import DriftMode, StrategyMode
 from naughty.streams import AdapterCapabilities, AdapterDataBundle
 
-_T0_NS = 1_704_067_200_000_000_000  # 2024-01-01T00:00:00Z
-_HOUR_NS = 3_600_000_000_000
-
-
-def _bar_type(
-    inst_id: InstrumentId, step: int = 1, agg: BarAggregation = BarAggregation.HOUR
-) -> BarType:
-    return BarType(
-        inst_id,
-        BarSpecification(step, agg, PriceType.LAST),
-        AggregationSource.EXTERNAL,
-    )
-
 
 def _make_perp(
     symbol: str,
@@ -66,28 +53,14 @@ def _make_perp(
     min_qty: str = "0.001",
     min_notional: float = 5.0,
 ) -> CryptoPerpetual:
-    inst_id = InstrumentId.from_str(f"{symbol}.{venue_name}")
-    base_code = symbol[:-4] if symbol.endswith("USDT") else symbol
-    usdt = Currency.from_str("USDT")
-    return CryptoPerpetual(
-        instrument_id=inst_id,
-        raw_symbol=Symbol(symbol),
-        base_currency=Currency.from_str(base_code),
-        quote_currency=usdt,
-        settlement_currency=usdt,
-        is_inverse=False,
-        price_precision=2,
-        size_precision=3,
-        price_increment=Price.from_str("0.01"),
-        size_increment=Quantity.from_str("0.001"),
-        multiplier=Quantity.from_str("1"),
-        lot_size=Quantity.from_str("0.001"),
-        min_quantity=Quantity.from_str(min_qty),
-        min_notional=Money(min_notional, usdt),
-        margin_init=Decimal("0.1"),
-        margin_maint=Decimal("0.05"),
-        ts_event=0,
-        ts_init=0,
+    return make_linear_perp(
+        symbol,
+        venue_name,
+        min_qty=min_qty,
+        min_notional=min_notional,
+        margin_init="0.1",
+        margin_maint="0.05",
+        lot_size="0.001",
     )
 
 

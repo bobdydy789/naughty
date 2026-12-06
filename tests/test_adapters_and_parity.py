@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -46,11 +47,17 @@ from naughty.live import load_live_state
 from naughty.streams import ask_sz, bid_sz, buy_vol, oi, premium, sell_vol
 from naughty.ta import bbands, close, high, low, sma
 
-LEGACY_DATA_DIR = Path("/home/this_pc/nq-absorption-fade/data")
-TRADFI_2026_DIR = LEGACY_DATA_DIR / "tradfi_2026"
+_LEGACY_DATA_ENV = os.environ.get("NAUGHTY_LEGACY_DATA_DIR")
+LEGACY_DATA_DIR: Path | None = Path(_LEGACY_DATA_ENV) if _LEGACY_DATA_ENV else None
+TRADFI_2026_DIR: Path | None = (
+    (LEGACY_DATA_DIR / "tradfi_2026") if LEGACY_DATA_DIR is not None else None
+)
 HAS_LEGACY_DATA = (
-    LEGACY_DATA_DIR / "bars_hl_weeknight_full2026"
-).is_dir() and TRADFI_2026_DIR.is_dir()
+    LEGACY_DATA_DIR is not None
+    and TRADFI_2026_DIR is not None
+    and (LEGACY_DATA_DIR / "bars_hl_weeknight_full2026").is_dir()
+    and TRADFI_2026_DIR.is_dir()
+)
 
 
 # ---------------------------------------------------------------------------
@@ -352,9 +359,9 @@ def test_hyperliquid_presets_normalization_and_asset_ctx_parsing() -> None:
     assert custom.fee_preset_name == "custom"
     assert "testnet" in custom.info_url
     with pytest.raises(ValueError, match="environment"):
-        Hyperliquid(environment=cast(Any, "staging"))
+        Hyperliquid(environment=cast("Any", "staging"))
     with pytest.raises(ValueError, match="fee_preset"):
-        Hyperliquid(fee_preset=cast(Any, "invalid_tier"))
+        Hyperliquid(fee_preset=cast("Any", "invalid_tier"))
 
     # AssetCtx parsing: fallback premium, explicit premium preservation, zero-oracle guard
     parsed = parse_asset_ctx_entry(
@@ -644,6 +651,7 @@ def test_oxarchive_local_cache_legacy_scaling_and_warmup_fallback(tmp_path: Path
         api_key=secret,
         legacy_nq_dir=tmp_path,
         transport=httpx.MockTransport(lambda req: httpx.Response(503, text="offline")),
+        sleeper=lambda _: None,
     )
     assert secret not in repr(ox)
     assert "configured" in repr(ox)
@@ -889,7 +897,7 @@ def test_parquet_tradfi_causal_timestamps_aliases_and_errors(tmp_path: Path) -> 
         bad_ptf.load_backtest(plan=None, timeframe="1d", symbols=["^VIX"])
 
     with pytest.raises(TypeError, match="directory path or symbol mapping"):
-        ParquetTradFi(cast(Any, 123))
+        ParquetTradFi(cast("Any", 123))
 
 
 def test_yahoo_tradfi_mock_cache_malformed_and_smart_factory(tmp_path: Path) -> None:
@@ -1009,6 +1017,7 @@ def _build_hl_xyz100_fade(*, exit_mode: str = "v1a") -> nt.Strategy:
     enter_short = nt.all_of(short_3m_close, doi_6m_ok, premium > 0.0, l1_60m_ok, vix_ok)
     enter_long = nt.all_of(long_3m_close, doi_6m_ok, premium < 0.0, l1_60m_ok, vix_ok)
 
+    assert LEGACY_DATA_DIR is not None and TRADFI_2026_DIR is not None
     adapters = (
         Hyperliquid(hip3=True, fee_preset="retail_tt"),
         OxArchive(legacy_nq_dir=LEGACY_DATA_DIR),
@@ -1052,7 +1061,11 @@ def _build_hl_xyz100_fade(*, exit_mode: str = "v1a") -> nt.Strategy:
     )
 
 
-@pytest.mark.skipif(not HAS_LEGACY_DATA, reason="Local nq-absorption-fade/data cache not present")
+@pytest.mark.slow
+@pytest.mark.skipif(
+    not HAS_LEGACY_DATA,
+    reason="Set NAUGHTY_LEGACY_DATA_DIR to local nq-absorption-fade/data cache",
+)
 def test_188_night_hl_xyz100_fade_v1a_and_v1b(tmp_path: Path) -> None:
     strat_a = _build_hl_xyz100_fade(exit_mode="v1a")
     plan_a = strat_a.inspect(timeframe="1m")
@@ -1084,6 +1097,11 @@ def test_188_night_hl_xyz100_fade_v1a_and_v1b(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.live
+@pytest.mark.skipif(
+    not os.environ.get("NAUGHTY_RUN_LIVE_TESTS"),
+    reason="live mainnet smoke test (set NAUGHTY_RUN_LIVE_TESTS=1 to run)",
+)
 def test_live_paper_hyperliquid_mainnet_smoke(tmp_path: Path) -> None:
     strat = (
         nt.Strategy("hl_paper_smoke")

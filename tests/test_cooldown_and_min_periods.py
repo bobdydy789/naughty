@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 import numpy as np
 import polars as pl
@@ -16,23 +18,32 @@ from nautilus_trader.config import BacktestEngineConfig, LoggerConfig
 from nautilus_trader.execution import DefaultFillModel, MakerTakerFeeModel
 from nautilus_trader.model import (
     AccountType,
-    AggregationSource,
     Bar,
     BarAggregation,
-    BarSpecification,
-    BarType,
-    CryptoPerpetual,
     Currency,
-    InstrumentId,
     Money,
     OmsType,
-    Price,
-    PriceType,
-    Quantity,
-    Symbol,
 )
 
 import naughty as nt
+from conftest import (
+    HOUR_NS as _HOUR_NS,
+)
+from conftest import (
+    MIN_NS as _MIN_NS,
+)
+from conftest import (
+    T0_NS as _T0_NS,
+)
+from conftest import (
+    make_bars_from_closes as _make_bars,
+)
+from conftest import (
+    make_linear_perp as _make_linear_perp,
+)
+from conftest import (
+    run_engine as _run_engine,
+)
 from naughty.compiler import NaughtyStrategy
 from naughty.expr import (
     CooldownExpr,
@@ -46,111 +57,6 @@ from naughty.expr import (
 )
 from naughty.strategy import Strategy
 from naughty.ta import StreamingUdf, UdfExpr, indicator, sma
-
-_T0_NS = 1_704_067_200_000_000_000  # 2024-01-01T00:00:00Z
-_MIN_NS = 60_000_000_000
-_HOUR_NS = 3_600_000_000_000
-
-
-def _bar_type(
-    inst_id: InstrumentId,
-    step: int = 1,
-    agg: BarAggregation = BarAggregation.HOUR,
-) -> BarType:
-    return BarType(
-        inst_id,
-        BarSpecification(step, agg, PriceType.LAST),
-        AggregationSource.EXTERNAL,
-    )
-
-
-def _make_linear_perp(symbol: str = "BTCUSDT", venue_name: str = "BINANCE") -> CryptoPerpetual:
-    inst_id = InstrumentId.from_str(f"{symbol}.{venue_name}")
-    base_code = symbol[:-4] if symbol.endswith("USDT") else symbol
-    usdt = Currency.from_str("USDT")
-    return CryptoPerpetual(
-        instrument_id=inst_id,
-        raw_symbol=Symbol(symbol),
-        base_currency=Currency.from_str(base_code),
-        quote_currency=usdt,
-        settlement_currency=usdt,
-        is_inverse=False,
-        price_precision=2,
-        size_precision=3,
-        price_increment=Price.from_str("0.01"),
-        size_increment=Quantity.from_str("0.001"),
-        ts_event=0,
-        ts_init=0,
-        multiplier=Quantity.from_str("1.000"),
-        min_quantity=Quantity.from_str("0.001"),
-        min_notional=Money(5.0, usdt),
-        margin_init=Decimal("0.05"),
-        margin_maint=Decimal("0.025"),
-    )
-
-
-def _make_bars(
-    inst: CryptoPerpetual,
-    closes: Sequence[float],
-    *,
-    start_ns: int = _T0_NS,
-    step_ns: int = _HOUR_NS,
-    step: int = 1,
-    agg: BarAggregation = BarAggregation.HOUR,
-) -> list[Bar]:
-    bt = _bar_type(inst.id, step=step, agg=agg)
-    out: list[Bar] = []
-    for idx, c_px in enumerate(closes):
-        ts = start_ns + (idx + 1) * step_ns
-        out.append(
-            Bar(
-                bt,
-                inst.make_price(c_px),
-                inst.make_price(c_px + 1.0),
-                inst.make_price(max(0.01, c_px - 1.0)),
-                inst.make_price(c_px),
-                inst.make_qty(1_000.0),
-                ts,
-                ts,
-            )
-        )
-    return out
-
-
-def _run_engine(
-    strategy: NaughtyStrategy,
-    *,
-    instruments: Sequence[CryptoPerpetual],
-    bars: Sequence[Bar],
-) -> dict[str, Any]:
-    engine = BacktestEngine(BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True)))
-    try:
-        venues = list(dict.fromkeys(inst.id.venue for inst in instruments))
-        usdt = Currency.from_str("USDT")
-        for v in venues:
-            engine.add_venue(
-                venue=v,
-                oms_type=OmsType.NETTING,
-                account_type=AccountType.MARGIN,
-                starting_balances=[Money(100_000.0, usdt)],
-                base_currency=usdt,
-                fill_model=DefaultFillModel(1.0, 0.0),
-                fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
-                allow_cash_borrowing=False,
-            )
-        for inst in instruments:
-            engine.add_instrument(inst)
-        engine.add_data(list(bars))
-        engine.add_strategy(strategy)
-        engine.run()
-        positions = [*engine.cache.position_snapshots(), *engine.cache.positions()]
-        return {
-            "watched": strategy.naughty_watched_records(),
-            "diagnostics": strategy.naughty_diagnostics(),
-            "positions": positions,
-        }
-    finally:
-        engine.dispose()
 
 
 def _make_polars_bars(closes: Sequence[float], *, start: datetime | None = None) -> pl.DataFrame:

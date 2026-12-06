@@ -20,6 +20,7 @@ from nautilus_trader.model import (
 )
 
 import naughty as nt
+import naughty.compiler as comp
 from naughty.compiler import (
     BarFreshness,
     BarrierPhase,
@@ -200,7 +201,7 @@ def test_scale_out_breakeven_sl_not_clobbered_by_order_accepted_or_recovery(
     # Trim fills -> net_position drops to 10.0; BE SL gets OrderAccepted
     net_pos["qty"] = 10.0
     modified.clear()
-    compiled.on_order_accepted(cast(Any, SimpleNamespace(client_order_id=be_cid)))
+    compiled.on_order_accepted(cast("Any", SimpleNamespace(client_order_id=be_cid)))
     assert modified == [], "on_order_accepted must NOT clobber post-scale-out BE SL"
 
     # Even explicit recovery (e.g. after rejected exit order) must keep qty=10 and BE price=102
@@ -335,7 +336,7 @@ def test_scale_out_resizes_tp_and_trail_and_handles_reject_fill_close_reload(
     modified.clear()
     open_orders.pop(trim_cid, None)
     compiled.on_order_rejected(
-        cast(Any, SimpleNamespace(client_order_id=trim_cid, instrument_id=iid))
+        cast("Any", SimpleNamespace(client_order_id=trim_cid, instrument_id=iid))
     )
     assert ctx.scale_out_done is False
     assert ctx.scale_out_order_id is None
@@ -351,7 +352,7 @@ def test_scale_out_resizes_tp_and_trail_and_handles_reject_fill_close_reload(
     assert trim_cid in canceled
 
     compiled.on_order_filled(
-        cast(Any, SimpleNamespace(client_order_id=trim_cid, instrument_id=iid))
+        cast("Any", SimpleNamespace(client_order_id=trim_cid, instrument_id=iid))
     )
     assert ctx.scale_out_order_id is None
 
@@ -468,11 +469,12 @@ def test_fast_barrier_flushes_incomplete_t1_before_advancing_to_t2(
     assert compiled._precomp.fast_barrier_ready is True
 
     flushed: list[int] = []
-    monkeypatch.setattr(
-        compiled,
-        "_process_precomputed_step",
-        lambda ts_event, *, allow_orders: flushed.append(ts_event),
-    )
+
+    def _record_step(ts_event: int, *, allow_orders: bool) -> None:
+        del allow_orders
+        flushed.append(ts_event)
+
+    monkeypatch.setattr(compiled, "_process_precomputed_step", _record_step)
 
     bt_btc: BarType = compiled._feed_to_bar_type[(0, 0)]
     bt_eth: BarType = compiled._feed_to_bar_type[(0, 1)]
@@ -520,8 +522,6 @@ def test_next_flatten_ts_ns_exact_nanosecond_precision() -> None:
 
 def test_compiler_subpackage_exports_and_strenum() -> None:
     """P1/P2: Verify backward-compatible __all__ exports, _is_timeframe_boundary, and StrEnum."""
-    import naughty.compiler as comp
-
     assert len(comp.__all__) == 22
     assert callable(_is_timeframe_boundary)
     for enum_cls in (

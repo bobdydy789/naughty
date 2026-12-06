@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any, cast
 
@@ -17,10 +16,8 @@ from nautilus_trader.execution import DefaultFillModel, MakerTakerFeeModel
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import (
     AccountType,
-    AggregationSource,
     Bar,
     BarAggregation,
-    BarSpecification,
     BarType,
     ClientOrderId,
     ContingencyType,
@@ -35,13 +32,27 @@ from nautilus_trader.model import (
     OrderStatus,
     OrderType,
     Price,
-    PriceType,
     Quantity,
     Symbol,
     TraderId,
 )
 
 import naughty.cs  # noqa: F401  # Registers Expr.cs CrossSection namespace
+from conftest import (
+    HOUR_NS as _HOUR_NS,
+)
+from conftest import (
+    T0_NS as _T0_NS,
+)
+from conftest import (
+    make_bars as _make_bars,
+)
+from conftest import (
+    make_linear_perp as _make_linear_perp,
+)
+from conftest import (
+    run_engine as _run_engine,
+)
 from naughty.compiler import (
     BarrierFSM,
     BarrierPhase,
@@ -82,51 +93,7 @@ from naughty.ta import (
     zscore,
 )
 
-_T0_NS = 1_704_067_200_000_000_000  # 2024-01-01T00:00:00Z (divisible by 1h, 4h, 1d)
-_HOUR_NS = 3_600_000_000_000
 _FOUR_HOUR_NS = 4 * _HOUR_NS
-
-
-def _bar_type(
-    inst_id: InstrumentId, step: int = 1, agg: BarAggregation = BarAggregation.HOUR
-) -> BarType:
-    return BarType(
-        inst_id,
-        BarSpecification(step, agg, PriceType.LAST),
-        AggregationSource.EXTERNAL,
-    )
-
-
-def _make_linear_perp(
-    symbol: str = "BTCUSDT",
-    venue_name: str = "BINANCE",
-    *,
-    multiplier: float = 1.0,
-    min_qty: str = "0.001",
-    min_notional: float = 5.0,
-) -> CryptoPerpetual:
-    inst_id = InstrumentId.from_str(f"{symbol}.{venue_name}")
-    base_code = symbol[:-4] if symbol.endswith("USDT") else symbol
-    usdt = Currency.from_str("USDT")
-    return CryptoPerpetual(
-        instrument_id=inst_id,
-        raw_symbol=Symbol(symbol),
-        base_currency=Currency.from_str(base_code),
-        quote_currency=usdt,
-        settlement_currency=usdt,
-        is_inverse=False,
-        price_precision=2,
-        size_precision=3,
-        price_increment=Price.from_str("0.01"),
-        size_increment=Quantity.from_str("0.001"),
-        ts_event=0,
-        ts_init=0,
-        multiplier=Quantity.from_str(f"{multiplier:.3f}"),
-        min_quantity=Quantity.from_str(min_qty),
-        min_notional=Money(min_notional, usdt),
-        margin_init=Decimal("0.05"),
-        margin_maint=Decimal("0.025"),
-    )
 
 
 def _make_inverse_perp(
@@ -181,102 +148,6 @@ def _make_spot_pair(
         min_quantity=Quantity.from_str("0.0001"),
         min_notional=Money(min_notional, usdt),
     )
-
-
-def _make_bars(
-    inst: CryptoPerpetual | CurrencyPair,
-    ohlcv_rows: Sequence[tuple[int, float, float, float, float, float]],
-    *,
-    step: int = 1,
-    agg: BarAggregation = BarAggregation.HOUR,
-) -> list[Bar]:
-    bt = _bar_type(inst.id, step=step, agg=agg)
-    out: list[Bar] = []
-    for ts, o_px, h_px, l_px, c_px, vol in ohlcv_rows:
-        hi = max(h_px, o_px, c_px)
-        lo = min(l_px, o_px, c_px)
-        out.append(
-            Bar(
-                bt,
-                inst.make_price(o_px),
-                inst.make_price(hi),
-                inst.make_price(lo),
-                inst.make_price(c_px),
-                inst.make_qty(vol),
-                ts,
-                ts,
-            )
-        )
-    return out
-
-
-def _run_engine(
-    strategy: NaughtyStrategy,
-    *,
-    instruments: Sequence[CryptoPerpetual | CurrencyPair],
-    bars: Sequence[Bar],
-    capital: float = 100_000.0,
-    base_currency_code: str = "USDT",
-    account_type: AccountType = AccountType.MARGIN,
-    oms_type: OmsType = OmsType.NETTING,
-    maker_fee: str = "0",
-    taker_fee: str = "0",
-) -> dict[str, Any]:
-    engine = BacktestEngine(BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True)))
-    try:
-        venues = list(dict.fromkeys(inst.id.venue for inst in instruments))
-        ccy = Currency.from_str(base_currency_code)
-        for v in venues:
-            engine.add_venue(
-                venue=v,
-                oms_type=oms_type,
-                account_type=account_type,
-                starting_balances=[Money(capital, ccy)],
-                base_currency=None if account_type is AccountType.CASH else ccy,
-                fill_model=DefaultFillModel(1.0, 0.0),
-                fee_model=MakerTakerFeeModel(Decimal(maker_fee), Decimal(taker_fee)),
-                allow_cash_borrowing=False,
-            )
-        for inst in instruments:
-            engine.add_instrument(inst)
-        engine.add_data(list(bars))
-        engine.add_strategy(strategy)
-        engine.run()
-
-        positions = [*engine.cache.position_snapshots(), *engine.cache.positions()]
-        dedup_pos: list[Any] = []
-        seen: set[tuple[str, int]] = set()
-        for p in sorted(positions, key=lambda x: (int(x.ts_opened), str(x.id))):
-            k = (str(p.instrument_id), int(p.ts_opened))
-            if k not in seen:
-                seen.add(k)
-                dedup_pos.append(p)
-
-        orders = list(engine.cache.orders())
-        net_positions = {
-            str(inst.id): float(engine.portfolio.net_position(inst.id)) for inst in instruments
-        }
-        eq_pts = strategy.naughty_equity_points()
-        account = engine.portfolio.account(venues[0])
-        if account is not None and bool(account.is_cash_account()):
-            final_eq = eq_pts[-1][1] if eq_pts else capital
-        else:
-            bal = account.balance_total(ccy) if account is not None else None
-            unreal = engine.portfolio.unrealized_pnls(venues[0]).get(ccy)
-            final_eq = (float(bal.as_double()) if bal is not None else 0.0) + (
-                float(unreal.as_double()) if unreal is not None else 0.0
-            )
-        return {
-            "positions": dedup_pos,
-            "orders": orders,
-            "net_positions": net_positions,
-            "final_equity": final_eq,
-            "diagnostics": strategy.naughty_diagnostics(),
-            "watched": strategy.naughty_watched_records(),
-            "equity_points": eq_pts,
-        }
-    finally:
-        engine.dispose()
 
 
 # ============================================================================
@@ -1527,7 +1398,7 @@ def test_weekly_1w_iso_monday_utc_boundary_alignment() -> None:
     strat_htf = compile_strategy(spec_htf, instruments={"BTCUSDT": inst.id}, timeframe="1d")
     htf_daily = _make_bars(
         inst,
-        [(_T0_NS + d * day_ns, 100.0, 101.0, 99.0, 100.0 + d, 1_000.0) for d in range(0, 8)],
+        [(_T0_NS + d * day_ns, 100.0, 101.0, 99.0, 100.0 + d, 1_000.0) for d in range(8)],
         step=1,
         agg=BarAggregation.DAY,
     )
@@ -1543,7 +1414,7 @@ def test_weekly_1w_iso_monday_utc_boundary_alignment() -> None:
     res_htf = _run_engine(strat_htf, instruments=[inst], bars=[*htf_daily, *htf_weekly])
     watched = res_htf["watched"]
     # d=0..6 have only 1 weekly bar (warmup=2 -> NaN), even across Thursday d=3!
-    for d in range(0, 7):
+    for d in range(7):
         assert math.isnan(watched[d]["w_sma"])
     # On Monday d=7, 2nd weekly bar (100, 107) completes -> sma(2) == 103.5!
     assert watched[7]["w_sma"] == pytest.approx(103.5)

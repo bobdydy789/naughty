@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import math
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import numpy as np
 import pandas as pd
+import polars as pl
 import pytest
 
+import naughty as nt
 from naughty.expr import (
     BarField,
     BinaryExpr,
@@ -20,6 +23,7 @@ from naughty.expr import (
     UnaryExpr,
     UnaryOp,
 )
+from naughty.strategy import Strategy
 from naughty.ta import (
     AdxExpr,
     AtrExpr,
@@ -1021,8 +1025,6 @@ def test_streaming_factories_reset_and_domain_guards() -> None:
 
 
 def test_strategy_inspect_cse_integration_across_ta_nodes() -> None:
-    from naughty.strategy import Strategy
-
     @indicator(window="period", warmup="period")
     def hurst_udf(x: np.ndarray, period: int = 30) -> float:
         return float(np.mean(x))
@@ -1065,8 +1067,6 @@ def test_strategy_inspect_cse_integration_across_ta_nodes() -> None:
 
 
 def test_bbands_pct_b_preserves_source_and_tf_on_wrappers() -> None:
-    from naughty.strategy import Strategy
-
     bb_vol = bbands(volume, 20)
     bb_vol_tf = bb_vol.tf("1h")
     bb_vol_on = bb_vol.on("ETH")
@@ -1174,12 +1174,6 @@ def test_bbands_pct_b_preserves_source_and_tf_on_wrappers() -> None:
 
 
 def test_bbands_pct_b_tf_and_on_numerical_evaluation() -> None:
-    from datetime import UTC, datetime, timedelta
-
-    import polars as pl
-
-    import naughty as nt
-
     n_bars = 40  # 40 x 15m = 10 closed 1h bars
     t0 = datetime(2025, 1, 1, 0, 0, tzinfo=UTC)
     ts = [t0 + timedelta(minutes=15 * i) for i in range(n_bars)]

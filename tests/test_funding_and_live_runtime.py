@@ -7,9 +7,8 @@ import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 import numpy as np
@@ -49,7 +48,6 @@ from naughty.live import (
     load_strategy_state,
     save_strategy_state,
 )
-from naughty.portfolio import BarSnapshot, PortfolioContext
 from naughty.streams import (
     AdapterCapabilities,
     AdapterDataBundle,
@@ -62,6 +60,11 @@ from naughty.streams import (
     oracle_px,
     premium,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from naughty.portfolio import BarSnapshot, PortfolioContext
 
 _HOUR_NS = 3_600 * 1_000_000_000
 

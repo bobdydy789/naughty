@@ -14,18 +14,16 @@ Covers:
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
-from typing import Any
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-import polars as pl
 import pytest
 
 import naughty as nt
+from conftest import make_bar_df as _make_bar_df
 from naughty.expr import CompilationError, InvalidExprError, StreamField
 from naughty.runner import Fees
-from naughty.strategy import StrategyPlan
 from naughty.streams import (
     AUX_RESAMPLE_AGG,
     STANDARD_AUX_STREAMS,
@@ -36,43 +34,12 @@ from naughty.streams import (
     ResolutionLiteral,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from naughty.strategy import StrategyPlan
+
 _NY = ZoneInfo("America/New_York")
-
-
-def _make_bar_df(
-    start_dt: datetime,
-    n_bars: int,
-    step_minutes: int = 3,
-    *,
-    base_price: float = 100.0,
-    prices: Sequence[float] | None = None,
-    aux_cols: dict[str, Sequence[float]] | None = None,
-) -> pl.DataFrame:
-    ts_list = [
-        int((start_dt + timedelta(minutes=step_minutes * (i + 1))).timestamp() * 1_000_000_000)
-        for i in range(n_bars)
-    ]
-    closes = (
-        [float(p) for p in prices]
-        if prices is not None
-        else [base_price + 0.5 * math.sin(i * 0.4) + 0.1 * i for i in range(n_bars)]
-    )
-    opens = [closes[0], *closes[:-1]]
-    highs = [max(o, c) + 0.5 for o, c in zip(opens, closes, strict=True)]
-    lows = [min(o, c) - 0.5 for o, c in zip(opens, closes, strict=True)]
-    vols = [10.0 + float(i % 5) for i in range(n_bars)]
-    data: dict[str, Any] = {
-        "ts_event": pl.Series("ts_event", ts_list, dtype=pl.Int64),
-        "open": opens,
-        "high": highs,
-        "low": lows,
-        "close": closes,
-        "volume": vols,
-    }
-    if aux_cols:
-        for k, vals in aux_cols.items():
-            data[k] = [float(v) for v in vals]
-    return pl.DataFrame(data)
 
 
 def _ts_ny(y: int, mo: int, d: int, h: int, mi: int, sec: int = 0) -> int:

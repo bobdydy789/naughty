@@ -6,10 +6,12 @@ import json
 import logging
 import os
 import threading
-from collections.abc import Mapping
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from pathlib import Path
 
 import numpy as np
 import pytest
@@ -251,7 +253,7 @@ def test_build_live_instrument_map_propagates_universe_api_failure_and_forwards_
             )
 
     _build_live_instrument_map(
-        cast(Any, _SpyStrategy()),
+        cast("Any", _SpyStrategy()),
         hl_std,
         None,
         None,
@@ -317,8 +319,10 @@ def test_bridge_shutdown_idempotent_and_partial_on_start_cleans_up_poller(tmp_pa
             symbols: Any = None,
             *,
             timeout: float = 4.0,
+            transport: Any = None,
+            client: Any = None,
         ) -> dict[str, dict[str, float]]:
-            del symbols, timeout
+            del symbols, timeout, transport, client
             started_event.set()
             return {"BTC": {"oi": 123.0}}
 
@@ -367,7 +371,7 @@ def test_bridge_shutdown_idempotent_and_partial_on_start_cleans_up_poller(tmp_pa
             poll_asset_ctxs=True,
             liquidations=True,
         ),
-        ox_adapter=cast(Any, _FailingLiqOx()),
+        ox_adapter=cast("Any", _FailingLiqOx()),
         strategy_state_path=tmp_path / "strategy_state.json",
     )
 
