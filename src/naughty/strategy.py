@@ -12,6 +12,7 @@ from decimal import Decimal
 from enum import Enum
 from types import SimpleNamespace
 from typing import (
+    TYPE_CHECKING,
     Annotated,
     Any,
     Final,
@@ -24,7 +25,9 @@ from typing import (
 )
 
 from nautilus_trader.model import InstrumentId
-from nautilus_trader.trading import Strategy as NautilusStrategy
+
+if TYPE_CHECKING:
+    from naughty.compiler import NaughtyStrategy
 
 from naughty.expr import (
     CompilationError,
@@ -2260,8 +2263,8 @@ class Strategy:
         rebalance_timeout_ms: int = 5_000,
         strategy_id: str | None = None,
         reference_only: Sequence[str] = (),
-    ) -> NautilusStrategy:
-        """Compile this ``Strategy`` into a native ``nautilus_trader.trading.Strategy``."""
+    ) -> NaughtyStrategy:
+        """Compile this ``Strategy`` into a native ``NaughtyStrategy``."""
         from naughty.compiler import compile_strategy
 
         return compile_strategy(

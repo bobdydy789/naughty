@@ -1119,6 +1119,7 @@ class UdfExpr(Expr[float]):
     params: tuple[tuple[str, Any], ...]
     window: int
     warmup: int
+    min_periods: int | None = None
 
     def __post_init__(self) -> None:
         if not callable(self.fn):
@@ -1137,10 +1138,21 @@ class UdfExpr(Expr[float]):
             _ensure_hashable_scalar(item[1], item[0])
         _require_int_ge(self.window, 1, "window", "UdfExpr")
         _require_int_ge(self.warmup, 1, "warmup", "UdfExpr")
-        if self.warmup < self.window:
-            raise InvalidExprError(
-                f"UdfExpr warmup ({self.warmup}) must be >= window ({self.window})."
-            )
+        if self.min_periods is None:
+            if self.warmup < self.window:
+                raise InvalidExprError(
+                    f"UdfExpr warmup ({self.warmup}) must be >= window ({self.window})."
+                )
+        else:
+            _require_int_ge(self.min_periods, 1, "min_periods", "UdfExpr")
+            if self.min_periods > self.window:
+                raise InvalidExprError(
+                    f"UdfExpr min_periods ({self.min_periods}) must be <= window ({self.window})."
+                )
+            if self.warmup < self.min_periods:
+                raise InvalidExprError(
+                    f"UdfExpr warmup ({self.warmup}) must be >= min_periods ({self.min_periods})."
+                )
 
     @property
     def dtype(self) -> ExprDType:
@@ -1163,6 +1175,7 @@ class UdfExpr(Expr[float]):
             params=self.params,
             window=self.window,
             warmup=self.warmup,
+            min_periods=self.min_periods,
         )
 
 
@@ -1215,11 +1228,12 @@ def _resolve_window_spec(
 
 @dataclass(frozen=True, slots=True)
 class UdfIndicator:
-    """Immutable callable wrapper produced by ``@indicator(window=..., warmup=...)``."""
+    """Immutable callable wrapper produced by ``@indicator(window=..., min_periods=...)``."""
 
     fn: Callable[..., float]
     window: WindowSpec
     warmup: WindowSpec | None = None
+    min_periods: WindowSpec | None = None
 
     def __post_init__(self) -> None:
         if not callable(self.fn):
@@ -1227,6 +1241,8 @@ class UdfIndicator:
         _validate_window_spec(self.window, "window")
         if self.warmup is not None:
             _validate_window_spec(self.warmup, "warmup")
+        if self.min_periods is not None:
+            _validate_window_spec(self.min_periods, "min_periods")
 
     @property
     def __name__(self) -> str:
@@ -1292,17 +1308,35 @@ class UdfIndicator:
 
         params_dict = dict(params_list)
         win_val = _resolve_window_spec(self.window, params_dict, label="window", fn_name=fn_name)
-        if self.warmup is None:
-            warm_val = win_val
+        resolved_mp: int | None = None
+        if self.min_periods is None:
+            if self.warmup is None:
+                warm_val = win_val
+            else:
+                warm_val = _resolve_window_spec(
+                    self.warmup, params_dict, label="warmup", fn_name=fn_name
+                )
+            if warm_val < win_val:
+                raise InvalidExprError(
+                    f"Indicator {fn_name!r} resolved warmup ({warm_val}) < window ({win_val}); "
+                    "warmup must be >= window."
+                )
         else:
-            warm_val = _resolve_window_spec(
-                self.warmup, params_dict, label="warmup", fn_name=fn_name
+            resolved_mp = _resolve_window_spec(
+                self.min_periods, params_dict, label="min_periods", fn_name=fn_name
             )
-        if warm_val < win_val:
-            raise InvalidExprError(
-                f"Indicator {fn_name!r} resolved warmup ({warm_val}) < window ({win_val}); "
-                "warmup must be >= window."
-            )
+            if resolved_mp > win_val:
+                raise InvalidExprError(
+                    f"Indicator {fn_name!r} resolved min_periods ({resolved_mp}) > "
+                    f"window ({win_val}); min_periods must be <= window."
+                )
+            if self.warmup is None:
+                warm_val = resolved_mp
+            else:
+                explicit_warm = _resolve_window_spec(
+                    self.warmup, params_dict, label="warmup", fn_name=fn_name
+                )
+                warm_val = max(resolved_mp, explicit_warm)
 
         return UdfExpr(
             fn=self.fn,
@@ -1310,20 +1344,25 @@ class UdfIndicator:
             params=tuple(params_list),
             window=win_val,
             warmup=warm_val,
+            min_periods=resolved_mp,
         )
 
 
 def indicator(
     window: WindowSpec,
     warmup: WindowSpec | None = None,
+    *,
+    min_periods: WindowSpec | None = None,
 ) -> Callable[[Callable[..., float]], UdfIndicator]:
     """Decorate ``fn(*arrays: np.ndarray, **params) -> float`` into a DSL ``UdfIndicator``."""
     _validate_window_spec(window, "window")
     if warmup is not None:
         _validate_window_spec(warmup, "warmup")
+    if min_periods is not None:
+        _validate_window_spec(min_periods, "min_periods")
 
     def _decorator(fn: Callable[..., float]) -> UdfIndicator:
-        return UdfIndicator(fn=fn, window=window, warmup=warmup)
+        return UdfIndicator(fn=fn, window=window, warmup=warmup, min_periods=min_periods)
 
     return _decorator
 
@@ -2628,6 +2667,7 @@ class StreamingUdf:
     window: int
     warmup: int
     params: tuple[tuple[str, Any], ...] = ()
+    min_periods: int | None = None
     _buffers: tuple[RingBuffer, ...] = field(init=False, repr=False, compare=False)
     _slices: tuple[np.ndarray, ...] = field(init=False, repr=False, compare=False)
     _views: tuple[np.ndarray, ...] = field(init=False, repr=False, compare=False)
@@ -2642,18 +2682,35 @@ class StreamingUdf:
         window: int,
         warmup: int | None = None,
         params: Mapping[str, Any] | tuple[tuple[str, Any], ...] = (),
+        *,
+        min_periods: int | None = None,
     ) -> None:
         if not callable(fn):
             raise InvalidExprError(f"StreamingUdf fn must be callable, got {fn!r}.")
         checked_inputs = _require_int_ge(num_inputs, 1, "num_inputs", "StreamingUdf")
         checked_win = _require_int_ge(window, 1, "window", "StreamingUdf")
-        checked_warm = (
-            checked_win if warmup is None else _require_int_ge(warmup, 1, "warmup", "StreamingUdf")
-        )
-        if checked_warm < checked_win:
-            raise InvalidExprError(
-                f"StreamingUdf warmup ({checked_warm}) must be >= window ({checked_win})."
+        checked_mp: int | None = None
+        if min_periods is None:
+            checked_warm = (
+                checked_win
+                if warmup is None
+                else _require_int_ge(warmup, 1, "warmup", "StreamingUdf")
             )
+            if checked_warm < checked_win:
+                raise InvalidExprError(
+                    f"StreamingUdf warmup ({checked_warm}) must be >= window ({checked_win})."
+                )
+        else:
+            checked_mp = _require_int_ge(min_periods, 1, "min_periods", "StreamingUdf")
+            if checked_mp > checked_win:
+                raise InvalidExprError(
+                    f"StreamingUdf min_periods ({checked_mp}) must be <= window ({checked_win})."
+                )
+            if warmup is None:
+                checked_warm = checked_mp
+            else:
+                explicit_warm = _require_int_ge(warmup, 1, "warmup", "StreamingUdf")
+                checked_warm = max(checked_mp, explicit_warm)
         params_tup = tuple(params.items()) if isinstance(params, Mapping) else tuple(params)
         kwargs_dict = dict(params_tup)
         buffers = tuple(RingBuffer(checked_win) for _ in range(checked_inputs))
@@ -2669,6 +2726,7 @@ class StreamingUdf:
         object.__setattr__(self, "window", checked_win)
         object.__setattr__(self, "warmup", checked_warm)
         object.__setattr__(self, "params", params_tup)
+        object.__setattr__(self, "min_periods", checked_mp)
         object.__setattr__(self, "_buffers", buffers)
         object.__setattr__(self, "_slices", slices)
         object.__setattr__(self, "_views", tuple(views))
@@ -2687,6 +2745,7 @@ class StreamingUdf:
             window=expr.window,
             warmup=expr.warmup,
             params=expr.params,
+            min_periods=expr.min_periods,
         )
 
     @property
@@ -2720,13 +2779,53 @@ class StreamingUdf:
             self._fstate[0] = math.nan
             return math.nan
 
-        for buf, scratch in zip(self._buffers, self._slices, strict=True):
-            buf.to_array(scratch)
+        eff_len = self._buffers[0].count
+        if eff_len < self.window:
+            for buf, scratch in zip(self._buffers, self._slices, strict=True):
+                buf.to_array(scratch[:eff_len])
+            views = tuple(v[:eff_len] for v in self._views)
+        else:
+            for buf, scratch in zip(self._buffers, self._slices, strict=True):
+                buf.to_array(scratch)
+            views = self._views
 
-        raw = float(self.fn(*self._views, **self._kwargs))
+        raw = float(self.fn(*views, **self._kwargs))
         out = raw if math.isfinite(raw) else math.nan
         self._fstate[0] = out
         return out
+
+    def save_state(self) -> dict[str, Any]:
+        """Serialize ring buffers, valid counter, and last output into JSON-safe state."""
+        last_val = float(self._fstate[0])
+        return {
+            "valid_count": int(self._istate[0]),
+            "last_value": last_val if math.isfinite(last_val) else None,
+            "buffers": [buf.to_array().tolist() for buf in self._buffers],
+        }
+
+    def load_state(self, state: Mapping[str, Any]) -> None:
+        """Restore ring buffers, valid counter, and last output from serialized state."""
+        self.reset()
+        raw_bufs = state.get("buffers")
+        if isinstance(raw_bufs, list) and len(raw_bufs) == len(self._buffers):
+            for buf, items in zip(self._buffers, raw_bufs, strict=True):
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, int | float) and not isinstance(item, bool):
+                            fval = float(item)
+                            if math.isfinite(fval):
+                                buf.push(fval)
+        raw_cnt = state.get("valid_count")
+        if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) and raw_cnt >= 0:
+            self._istate[0] = raw_cnt
+        else:
+            self._istate[0] = self._buffers[0].count if self._buffers else 0
+        raw_last = state.get("last_value")
+        if isinstance(raw_last, int | float) and not isinstance(raw_last, bool):
+            fval = float(raw_last)
+            self._fstate[0] = fval if math.isfinite(fval) else math.nan
+        else:
+            self._fstate[0] = math.nan
 
     def reset(self) -> None:
         """Reset all input ring buffers and warmup counter."""

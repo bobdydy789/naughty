@@ -379,6 +379,11 @@ class Expr[T: (float, bool)]:
         """Shift this expression backward by ``steps`` (>= 1) causal evaluation bars."""
         return LagExpr(self, steps)
 
+    def cooldown(self, bars: int) -> CooldownExpr:
+        """Suppress re-triggers for ``bars - 1`` causal steps after each valid ``True``."""
+        self._require_bool("cooldown")
+        return CooldownExpr(cast("Expr[bool]", self), bars)
+
     def as_float(self) -> Expr[float]:
         """Explicitly cast ``Expr[bool]`` to ``Expr[float]`` (``True -> 1.0``, ``False -> 0.0``)."""
         if self.dtype is ExprDType.FLOAT:
@@ -1302,6 +1307,33 @@ class HoldExpr(Expr[bool]):
 
 
 @dataclass(frozen=True, slots=True, eq=False)
+class CooldownExpr(Expr[bool]):
+    """Causal greedy non-retriggering refractory cooldown on ``Expr[bool]``."""
+
+    source: Expr[bool]
+    bars: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source, Expr) or self.source.dtype is not ExprDType.BOOL:
+            raise InvalidExprError("CooldownExpr source must be Expr[bool].")
+        if isinstance(self.bars, bool) or not isinstance(self.bars, int) or self.bars < 1:
+            raise InvalidExprError(f"cooldown(bars) requires an integer >= 1, got {self.bars!r}.")
+
+    @property
+    def dtype(self) -> ExprDType:
+        return ExprDType.BOOL
+
+    def children(self) -> tuple[Expr[Any], ...]:
+        return (self.source,)
+
+    def rebind_symbol(self, symbol: str) -> Self:
+        validate_symbol(symbol)
+        if not self.has_unbound_leaves():
+            return self
+        return type(self)(self.source.rebind_symbol(symbol), self.bars)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
 class WhenExpr[T: (float, bool)](Expr[T]):
     """Exhaustive piecewise conditional expression ``when(c1, v1)...otherwise(default)``."""
 
@@ -1529,6 +1561,11 @@ def hold(
     return HoldExpr(enter=enter_expr, exit=exit_expr, on_conflict=conflict_enum)
 
 
+def cooldown(source: Expr[bool], bars: int) -> CooldownExpr:
+    """Construct a causal greedy ``CooldownExpr`` suppressing re-triggers for ``bars - 1`` bars."""
+    return CooldownExpr(source=source, bars=bars)
+
+
 __all__ = [
     "ARITHMETIC_BINARY_OPS",
     "COMPARISON_BINARY_OPS",
@@ -1541,6 +1578,7 @@ __all__ = [
     "BinaryOp",
     "ClipExpr",
     "CompilationError",
+    "CooldownExpr",
     "CrossDirection",
     "CrossExpr",
     "Expr",
@@ -1567,6 +1605,7 @@ __all__ = [
     "as_expr",
     "bps",
     "close",
+    "cooldown",
     "high",
     "hold",
     "in_session",
