@@ -58,9 +58,7 @@ class InstrumentFundingSeries:
             )
         if ts.size > 1 and not bool(np.all(ts[1:] >= ts[:-1])):
             order = np.argsort(ts, kind="mergesort")
-            ts = np.ascontiguousarray(ts[order], dtype=np.int64)
-            rates = np.ascontiguousarray(rates[order], dtype=np.float64)
-            marks = np.ascontiguousarray(marks[order], dtype=np.float64)
+            ts, rates, marks = ts[order], rates[order], marks[order]
         object.__setattr__(self, "ts_event", np.ascontiguousarray(ts, dtype=np.int64))
         object.__setattr__(self, "funding_rate", np.ascontiguousarray(rates, dtype=np.float64))
         object.__setattr__(self, "mark_price", np.ascontiguousarray(marks, dtype=np.float64))
@@ -74,7 +72,6 @@ class _PendingVenueAdjustment:
     """Pending balance adjustment awaiting ``SimulationModule.acknowledge`` confirmation."""
 
     ts_ns: int
-    currency: Currency
     amount: float
     inst_deltas: tuple[tuple[str, float], ...]
     event_count: int
@@ -315,7 +312,6 @@ class PerpFundingModule(SimulationModule):
             pending.append(
                 _PendingVenueAdjustment(
                     ts_ns=ts_now,
-                    currency=ccy,
                     amount=quantized,
                     inst_deltas=tuple(ccy_inst_deltas.get(ccy, {}).items()),
                     event_count=ccy_counts.get(ccy, 0),
@@ -389,15 +385,9 @@ class PendingPositionSnapshot:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PendingPositionSnapshot:
-        cutoff_ns = int(data["cutoff_ns"])
         raw_qty = data.get("quantities", {})
-        items: list[tuple[str, float]] = []
-        if isinstance(raw_qty, Mapping):
-            for sym, val in sorted(raw_qty.items()):
-                q_f = float(val)
-                if math.isfinite(q_f) and q_f != 0.0:
-                    items.append((str(sym), q_f))
-        return cls(cutoff_ns=cutoff_ns, quantities=tuple(items))
+        pairs = _clean_nonzero_qty_pairs(raw_qty) if isinstance(raw_qty, Mapping) else ()
+        return cls(cutoff_ns=int(data["cutoff_ns"]), quantities=pairs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -514,23 +504,11 @@ class FundingLedgerSnapshot:
         settled_pairs: list[tuple[str, int]] = []
         if isinstance(raw_settled, Mapping):
             settled_pairs = sorted((str(sym), int(ts)) for sym, ts in raw_settled.items())
-        derived_phase = (
-            FundingLedgerPhase.AWAITING_DELAYED_SETTLEMENT if snaps else FundingLedgerPhase.IDLE
-        )
-        raw_phase = data.get("phase")
-        valid_phases = (
-            FundingLedgerPhase.IDLE.value,
-            FundingLedgerPhase.AWAITING_DELAYED_SETTLEMENT.value,
-        )
-        phase = FundingLedgerPhase(str(raw_phase)) if raw_phase in valid_phases else derived_phase
-        # Enforce phase invariant: AWAITING_DELAYED_SETTLEMENT iff pending_snapshots non-empty.
-        if bool(snaps) != (phase is FundingLedgerPhase.AWAITING_DELAYED_SETTLEMENT):
-            phase = derived_phase
         cum_f = float(data.get("cumulative_funding", 0.0))
         if not math.isfinite(cum_f):
             raise ValueError(f"Non-finite cumulative_funding in ledger state: {cum_f!r}.")
         return cls(
-            phase=phase,
+            phase=_phase_for(snaps),
             watermark_ns=int(data.get("watermark_ns", -1)),
             settlement_seq=int(data.get("settlement_seq", 0)),
             cumulative_funding=cum_f,
@@ -723,18 +701,17 @@ def step_funding_ledger(
     event: FundingEvent,
 ) -> tuple[FundingLedgerSnapshot, FundingSettlementRecord | None]:
     """Pure algebraic state transition ``(state, event) -> (next_state, optional_record)``."""
-    match (state.phase, event):
-        case (FundingLedgerPhase.IDLE, RebalanceCutoffEvent()):
+    match event:
+        case RebalanceCutoffEvent():
             return _handle_rebalance_cutoff(state, event)
-        case (FundingLedgerPhase.AWAITING_DELAYED_SETTLEMENT, RebalanceCutoffEvent()):
-            return _handle_rebalance_cutoff(state, event)
-        case (FundingLedgerPhase.IDLE, FundingSettlementEvent()):
-            return _handle_funding_settlement(state, event, allow_snapshot_attribution=False)
-        case (FundingLedgerPhase.AWAITING_DELAYED_SETTLEMENT, FundingSettlementEvent()):
-            return _handle_funding_settlement(state, event, allow_snapshot_attribution=True)
-        case (FundingLedgerPhase.IDLE, AdvanceClockEvent()):
-            return _handle_advance_clock(state, event)
-        case (FundingLedgerPhase.AWAITING_DELAYED_SETTLEMENT, AdvanceClockEvent()):
+        case FundingSettlementEvent():
+            return _handle_funding_settlement(
+                state,
+                event,
+                allow_snapshot_attribution=state.phase
+                is FundingLedgerPhase.AWAITING_DELAYED_SETTLEMENT,
+            )
+        case AdvanceClockEvent():
             return _handle_advance_clock(state, event)
 
 

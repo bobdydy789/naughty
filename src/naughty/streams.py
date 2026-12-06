@@ -18,37 +18,23 @@ type AuxAggLiteral = Literal["sum", "last", "mean"]
 
 OHLCV_STREAMS: Final[tuple[str, ...]] = ("open", "high", "low", "close", "volume")
 
-STANDARD_AUX_STREAMS: Final[tuple[str, ...]] = (
-    "oi",
-    "premium",
-    "funding",
-    "oracle_px",
-    "mark_px",
-    "spread",
-    "buy_vol",
-    "sell_vol",
-    "bid_sz",
-    "ask_sz",
-    "l1_depth_usd",
-    "liq_buy_usd",
-    "liq_sell_usd",
-)
-
 AUX_RESAMPLE_AGG: Final[dict[str, AuxAggLiteral]] = {
-    "buy_vol": "sum",
-    "sell_vol": "sum",
-    "liq_buy_usd": "sum",
-    "liq_sell_usd": "sum",
     "oi": "last",
     "premium": "last",
     "funding": "last",
     "oracle_px": "last",
     "mark_px": "last",
     "spread": "last",
+    "buy_vol": "sum",
+    "sell_vol": "sum",
     "bid_sz": "last",
     "ask_sz": "last",
     "l1_depth_usd": "last",
+    "liq_buy_usd": "sum",
+    "liq_sell_usd": "sum",
 }
+
+STANDARD_AUX_STREAMS: Final[tuple[str, ...]] = tuple(AUX_RESAMPLE_AGG)
 
 # Pre-defined standard auxiliary stream leaf expressions
 oi: StreamField = StreamField("oi")

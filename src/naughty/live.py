@@ -33,7 +33,6 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any, Final, Literal, Self
 
 import numpy as np
@@ -62,15 +61,10 @@ from naughty.adapters.oxarchive import (
     OxArchiveLiveLiquidationStream,
 )
 from naughty.adapters.tradfi import ParquetTradFi, YahooTradFi
-from naughty.compiler import BarrierPhase, FlushBatch, _is_timeframe_boundary
+from naughty.compiler import BarrierPhase, FlushBatch, NaughtyStrategy, _is_timeframe_boundary
 from naughty.expr import CompilationError, parse_timeframe_ns
 from naughty.funding import FundingLedgerFSM, floor_hour_ns
-from naughty.portfolio import (
-    BarHistoryEntry,
-    BarSnapshot,
-    PortfolioContext,
-    model_exclude_symbols,
-)
+from naughty.portfolio import model_exclude_symbols
 from naughty.runner import (
     BarArraySeries,
     Fees,
@@ -330,10 +324,6 @@ class _JsonlEventLogger:
         if self._path is not None:
             self._path.parent.mkdir(parents=True, exist_ok=True)
 
-    @property
-    def path(self) -> Path | None:
-        return self._path
-
     def log(self, event: str, **fields: Any) -> None:
         if self._path is None:
             return
@@ -345,6 +335,18 @@ class _JsonlEventLogger:
         line = json.dumps(record, sort_keys=True, default=str) + "\n"
         with self._lock, self._path.open("a", encoding="utf-8") as fh:
             fh.write(line)
+
+
+_DEFAULT_FULL_SUB_PLAN: Final[LiveSubscriptionPlan] = LiveSubscriptionPlan(
+    quotes=True,
+    trades=True,
+    mark_prices=True,
+    index_prices=True,
+    funding_rates=True,
+    poll_asset_ctxs=True,
+    poll_tradfi=False,
+    liquidations=False,
+)
 
 
 class _LiveAuxBridgeStrategy(NautilusStrategy):
@@ -363,7 +365,6 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
         self._ox: OxArchive | None = None
         self._tradfi_adapters: tuple[YahooTradFi | ParquetTradFi, ...] = ()
         self._logger: _JsonlEventLogger = _JsonlEventLogger(None)
-        self._state_path: Path | None = None
         self._strategy_state_path: Path | None = None
         self._mode: LiveModeLiteral = "paper"
         self._strategy_name: str = ""
@@ -376,16 +377,7 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
         self._subscribe_bar_types: tuple[Any, ...] = ()
         self._bar_type_to_tf: dict[Any, str] = {}
         self._htf_tf_specs: tuple[tuple[str, int], ...] = ()
-        self._sub_plan: LiveSubscriptionPlan = LiveSubscriptionPlan(
-            quotes=True,
-            trades=True,
-            mark_prices=True,
-            index_prices=True,
-            funding_rates=True,
-            poll_asset_ctxs=True,
-            poll_tradfi=False,
-            liquidations=False,
-        )
+        self._sub_plan: LiveSubscriptionPlan = _DEFAULT_FULL_SUB_PLAN
         self._funding_ledger: FundingLedgerFSM | None = None
         self._on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None
         self._last_cutoff_ts_ns: int = -1
@@ -420,10 +412,6 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
     def subscription_plan(self) -> LiveSubscriptionPlan:
         return self._sub_plan
 
-    @property
-    def funding_ledger(self) -> FundingLedgerFSM | None:
-        return self._funding_ledger
-
     def configure(
         self,
         *,
@@ -432,7 +420,7 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
         hl_adapter: Hyperliquid,
         tradfi_adapters: tuple[YahooTradFi | ParquetTradFi, ...],
         event_logger: _JsonlEventLogger,
-        state_path: Path | None,
+        state_path: Path | None = None,
         mode: LiveModeLiteral,
         strategy_name: str,
         trader_id: str,
@@ -445,13 +433,13 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
         ox_adapter: OxArchive | None = None,
         on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
     ) -> None:
+        del state_path
         self._compiled = compiled_strategy
         self._symbol_by_inst_id = dict(symbol_by_inst_id)
         self._hl = hl_adapter
         self._ox = ox_adapter
         self._tradfi_adapters = tradfi_adapters
         self._logger = event_logger
-        self._state_path = state_path
         self._strategy_state_path = strategy_state_path
         self._mode = mode
         self._strategy_name = strategy_name
@@ -480,16 +468,7 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
                 has_oxarchive_adapter=ox_adapter is not None,
             )
         else:
-            self._sub_plan = LiveSubscriptionPlan(
-                quotes=True,
-                trades=True,
-                mark_prices=True,
-                index_prices=True,
-                funding_rates=True,
-                poll_asset_ctxs=True,
-                poll_tradfi=bool(tradfi_adapters),
-                liquidations=False,
-            )
+            self._sub_plan = replace(_DEFAULT_FULL_SUB_PLAN, poll_tradfi=bool(tradfi_adapters))
 
         self._subscribe_bar_types = tuple(getattr(compiled_strategy, "_subscribe_bar_types", ()))
         self._bar_type_to_tf = {}
@@ -706,32 +685,48 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
             )
             self._liq_stream.start()
 
+    def _record_multi_tf_flow(
+        self,
+        base_store: dict[str, dict[int, tuple[float, float]]],
+        htf_store: dict[tuple[str, str], dict[int, tuple[float, float]]],
+        *,
+        sym: str,
+        ts_ns: int,
+        size: float,
+        is_buy: bool,
+    ) -> tuple[float, float]:
+        cur = self._record_flow_bucket(
+            base_store.setdefault(sym, {}),
+            ts_ns=ts_ns,
+            tf_ns=self._tf_ns,
+            size=size,
+            is_buy=is_buy,
+        )
+        for htf_str, htf_ns in self._htf_tf_specs:
+            self._record_flow_bucket(
+                htf_store.setdefault((sym, htf_str), {}),
+                ts_ns=ts_ns,
+                tf_ns=htf_ns,
+                size=size,
+                is_buy=is_buy,
+            )
+        return cur
+
     def _record_liquidation_tick(self, tick: LiquidationTick) -> None:
         sym = self._coin_to_symbol.get(tick.coin)
         if sym is None:
             return
         self.liquidations_received += 1
-        ts_ns = int(tick.ts_ms) * 1_000_000
         # side == "short" -> forced buy closing short -> liq_buy_usd
         # side == "long"  -> forced sell closing long -> liq_sell_usd
-        is_liq_buy = tick.side == "short"
-        sym_buckets = self._liq_buckets.setdefault(sym, {})
-        self._record_flow_bucket(
-            sym_buckets,
-            ts_ns=ts_ns,
-            tf_ns=self._tf_ns,
+        self._record_multi_tf_flow(
+            self._liq_buckets,
+            self._htf_liq_buckets,
+            sym=sym,
+            ts_ns=int(tick.ts_ms) * 1_000_000,
             size=float(tick.usd),
-            is_buy=is_liq_buy,
+            is_buy=tick.side == "short",
         )
-        for htf_str, htf_ns in self._htf_tf_specs:
-            htf_buckets = self._htf_liq_buckets.setdefault((sym, htf_str), {})
-            self._record_flow_bucket(
-                htf_buckets,
-                ts_ns=ts_ns,
-                tf_ns=htf_ns,
-                size=float(tick.usd),
-                is_buy=is_liq_buy,
-            )
 
     def _drain_liquidation_stream(self) -> None:
         if self._liq_stream is None:
@@ -764,9 +759,22 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
         except Exception as exc:
             self._logger.log("on_bar_step_warning", ts_event=ts_event, error=str(exc))
 
-    def on_quote(self, quote: Any) -> None:
+    def _resolve_event_symbol(self, event: Any) -> str | None:
         self._drain_poll_queue()
-        sym = self._symbol_by_inst_id.get(quote.instrument_id)
+        return self._symbol_by_inst_id.get(event.instrument_id)
+
+    def _update_last_price_from_bar(self, sym: str, bar: Any) -> None:
+        raw_close = getattr(bar, "close", None)
+        if raw_close is None:
+            return
+        close_px = (
+            float(raw_close.as_double()) if hasattr(raw_close, "as_double") else float(raw_close)
+        )
+        if math.isfinite(close_px) and close_px > 0.0:
+            self.last_prices[sym] = close_px
+
+    def on_quote(self, quote: Any) -> None:
+        sym = self._resolve_event_symbol(quote)
         if sym is None:
             return
         self.quotes_received += 1
@@ -813,47 +821,28 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
         return updated
 
     def on_trade(self, trade: Any) -> None:
-        self._drain_poll_queue()
-        sym = self._symbol_by_inst_id.get(trade.instrument_id)
+        sym = self._resolve_event_symbol(trade)
         if sym is None:
             return
         self.trades_received += 1
         px = float(trade.price.as_double())
         sz = float(trade.size.as_double())
         ts_ns = int(trade.ts_event)
-        is_buy = trade.aggressor_side == AggressorSide.BUY
-        sym_buckets = self._flow_buckets.setdefault(sym, {})
-        cur_buy, cur_sell = self._record_flow_bucket(
-            sym_buckets,
+        cur_buy, cur_sell = self._record_multi_tf_flow(
+            self._flow_buckets,
+            self._htf_flow_buckets,
+            sym=sym,
             ts_ns=ts_ns,
-            tf_ns=self._tf_ns,
             size=sz,
-            is_buy=is_buy,
+            is_buy=trade.aggressor_side == AggressorSide.BUY,
         )
-        for htf_str, htf_ns in self._htf_tf_specs:
-            htf_buckets = self._htf_flow_buckets.setdefault((sym, htf_str), {})
-            self._record_flow_bucket(
-                htf_buckets,
-                ts_ns=ts_ns,
-                tf_ns=htf_ns,
-                size=sz,
-                is_buy=is_buy,
-            )
         self.last_prices[sym] = px
-        self._emit_aux(
-            sym,
-            {
-                "buy_vol": cur_buy,
-                "sell_vol": cur_sell,
-            },
-            ts_event=ts_ns,
-        )
+        self._emit_aux(sym, {"buy_vol": cur_buy, "sell_vol": cur_sell}, ts_event=ts_ns)
         if self.trades_received <= 3 or self.trades_received % 50 == 0:
             self._logger.log("trade", symbol=sym, price=px, size=sz, side=str(trade.aggressor_side))
 
     def on_mark_price(self, mark_price: Any) -> None:
-        self._drain_poll_queue()
-        sym = self._symbol_by_inst_id.get(mark_price.instrument_id)
+        sym = self._resolve_event_symbol(mark_price)
         if sym is None:
             return
         self.mark_updates += 1
@@ -862,8 +851,7 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
         self._emit_aux(sym, {"mark_px": px}, ts_event=int(mark_price.ts_event))
 
     def on_index_price(self, index_price: Any) -> None:
-        self._drain_poll_queue()
-        sym = self._symbol_by_inst_id.get(index_price.instrument_id)
+        sym = self._resolve_event_symbol(index_price)
         if sym is None:
             return
         self.index_updates += 1
@@ -871,8 +859,7 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
         self._emit_aux(sym, {"oracle_px": px}, ts_event=int(index_price.ts_event))
 
     def on_funding_rate(self, funding_rate: Any) -> None:
-        self._drain_poll_queue()
-        sym = self._symbol_by_inst_id.get(funding_rate.instrument_id)
+        sym = self._resolve_event_symbol(funding_rate)
         if sym is None:
             return
         self.funding_updates += 1
@@ -911,15 +898,7 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
 
         bar_tf = self._bar_type_to_tf.get(bar_type)
         if bar_tf is not None and bar_tf != self._timeframe:
-            raw_close = getattr(bar, "close", None)
-            if raw_close is not None:
-                close_px = (
-                    float(raw_close.as_double())
-                    if hasattr(raw_close, "as_double")
-                    else float(raw_close)
-                )
-                if math.isfinite(close_px) and close_px > 0.0:
-                    self.last_prices[sym] = close_px
+            self._update_last_price_from_bar(sym, bar)
             if self._sub_plan.trades:
                 b_buy, b_sell = self._htf_flow_buckets.get((sym, bar_tf), {}).get(
                     bar_ts, (0.0, 0.0)
@@ -956,15 +935,7 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
             self._emit_bar_step(self._last_bar_ts_seen)
             self._bar_step_seen_syms.clear()
 
-        raw_close = getattr(bar, "close", None)
-        if raw_close is not None:
-            close_px = (
-                float(raw_close.as_double())
-                if hasattr(raw_close, "as_double")
-                else float(raw_close)
-            )
-            if math.isfinite(close_px) and close_px > 0.0:
-                self.last_prices[sym] = close_px
+        self._update_last_price_from_bar(sym, bar)
 
         # Before compiled processes an hourly :00 bar (which may trigger a rebalance), capture
         # pre-rebalance open quantities so delayed :00 funding settlements attribute accurately.
@@ -1241,7 +1212,7 @@ def _run_node(
 
         event_logger = _JsonlEventLogger(events_path)
 
-        compiled: Any = strategy.compile(
+        compiled: NaughtyStrategy = strategy.compile(
             instruments=inst_map,
             timeframe=timeframe,
             ffill_limit=ffill_limit,
@@ -1253,7 +1224,7 @@ def _run_node(
         funding_ledger: FundingLedgerFSM | None = None
         if strategy_state_path is not None and strategy_state_path.is_file():
             saved_strat_bytes, saved_ledger = load_strategy_state(strategy_state_path)
-            if saved_strat_bytes is not None and hasattr(compiled, "on_load"):
+            if saved_strat_bytes is not None:
                 compiled.on_load(saved_strat_bytes)
                 event_logger.log("state_restored", path=str(strategy_state_path))
             if saved_ledger is not None:
@@ -1264,15 +1235,13 @@ def _run_node(
 
         # Filter subscribed bar types so Nautilus LiveNode never tries to subscribe to a
         # non-existent TRADFI venue data client and BarrierFSM does not wait for ref feeds.
-        raw_sub_bts = getattr(compiled, "_subscribe_bar_types", None)
-        if raw_sub_bts is not None:
-            hl_sub_bts = tuple(
-                bt for bt in raw_sub_bts if str(bt.instrument_id).endswith(".HYPERLIQUID")
+        compiled.naughty_set_subscribed_bar_types(
+            tuple(
+                bt
+                for bt in compiled._subscribe_bar_types
+                if str(bt.instrument_id).endswith(".HYPERLIQUID")
             )
-            if hasattr(compiled, "naughty_set_subscribed_bar_types"):
-                compiled.naughty_set_subscribed_bar_types(hl_sub_bts)
-            else:
-                compiled._subscribe_bar_types = hl_sub_bts
+        )
 
         # Optional historical warmup hydration (prefer WarmupAdapterProtocol bulk path).
         warmup_bars_loaded = 0
@@ -1281,7 +1250,7 @@ def _run_node(
         tf_ns = parse_timeframe_ns(timeframe)
 
         if hydrate_warmup and warmup_adapters:
-            plan_warmup = int(getattr(plan, "warmup_by_tf", {}).get(timeframe, 0))
+            plan_warmup = int(plan.warmup_by_tf.get(timeframe, 0))
             min_bars = max(1, math.ceil((warmup_minutes * 60 * 1_000_000_000) / tf_ns))
             lookback_bars = (
                 int(warmup_bars) if warmup_bars is not None else max(plan_warmup, min_bars)
@@ -1295,22 +1264,9 @@ def _run_node(
                 )
                 if not frames:
                     continue
-                if hasattr(compiled, "naughty_hydrate_warmup_frames"):
-                    warmup_bars_loaded += int(
-                        compiled.naughty_hydrate_warmup_frames(frames, base_timeframe=timeframe)
-                    )
-                else:
-                    for sym, wdf in frames.items():
-                        if wdf.is_empty():
-                            continue
-                        if hasattr(compiled, "naughty_hydrate_warmup_frame"):
-                            warmup_bars_loaded += int(
-                                compiled.naughty_hydrate_warmup_frame(
-                                    sym, wdf, base_timeframe=timeframe
-                                )
-                            )
-                        else:
-                            warmup_bars_loaded += len(wdf)
+                warmup_bars_loaded += int(
+                    compiled.naughty_hydrate_warmup_frames(frames, base_timeframe=timeframe)
+                )
                 for sym, wdf in frames.items():
                     _seed_from_warmup_frame(sym, wdf, seeded_aux, seeded_prices)
         elif hydrate_warmup and ox_adapter is not None:
@@ -1328,29 +1284,13 @@ def _run_node(
                     or frozenset({"oi", "premium", "l1_depth_usd"}),
                 )
                 if not wdf.is_empty():
-                    if hasattr(compiled, "naughty_hydrate_warmup_frame"):
-                        warmup_bars_loaded += int(
-                            compiled.naughty_hydrate_warmup_frame(
-                                sym,
-                                wdf,
-                                base_timeframe=timeframe,
-                            )
-                        )
-                    else:
-                        warmup_bars_loaded += len(wdf)
+                    warmup_bars_loaded += int(
+                        compiled.naughty_hydrate_warmup_frame(sym, wdf, base_timeframe=timeframe)
+                    )
                     _seed_from_warmup_frame(sym, wdf, seeded_aux, seeded_prices)
-                    if (
-                        sym in seeded_aux
-                        and not hasattr(compiled, "naughty_hydrate_warmup_frame")
-                        and hasattr(compiled, "naughty_set_aux")
-                    ):
-                        last_row = wdf.row(-1, named=True)
-                        compiled.naughty_set_aux(
-                            sym, seeded_aux[sym], ts_event=int(last_row["ts_event"])
-                        )
 
         # Seed TradFi / data-only reference symbols before LiveNode starts.
-        if ref_syms and tradfi_adapters and hasattr(compiled, "naughty_hydrate_warmup_frame"):
+        if ref_syms and tradfi_adapters:
             for tf_ad in tradfi_adapters:
                 try:
                     bundle = tf_ad.load_backtest(plan, timeframe=timeframe, symbols=ref_syms)
@@ -1701,31 +1641,6 @@ def _clone_strategy_fresh(strategy: Strategy) -> Strategy:
         return strategy
 
 
-def _bar_series_to_polars(
-    series: BarArraySeries,
-    *,
-    ts_min: int | None = None,
-    ts_max_exclusive: int | None = None,
-) -> pl.DataFrame:
-    ts = series.ts_event
-    mask = np.ones(len(ts), dtype=np.bool_)
-    if ts_min is not None:
-        mask &= ts >= int(ts_min)
-    if ts_max_exclusive is not None:
-        mask &= ts < int(ts_max_exclusive)
-    cols: dict[str, Any] = {
-        "ts_event": ts[mask],
-        "open": series.open[mask],
-        "high": series.high[mask],
-        "low": series.low[mask],
-        "close": series.close[mask],
-        "volume": series.volume[mask],
-    }
-    for k, arr in series.aux.items():
-        cols[k] = arr[mask]
-    return pl.DataFrame(cols)
-
-
 def _slice_bar_series(
     series: BarArraySeries,
     *,
@@ -1746,6 +1661,26 @@ def _slice_bar_series(
         close=np.ascontiguousarray(series.close[mask], dtype=np.float64),
         volume=np.ascontiguousarray(series.volume[mask], dtype=np.float64),
         aux={k: np.ascontiguousarray(arr[mask], dtype=np.float64) for k, arr in series.aux.items()},
+    )
+
+
+def _bar_series_to_polars(
+    series: BarArraySeries,
+    *,
+    ts_min: int | None = None,
+    ts_max_exclusive: int | None = None,
+) -> pl.DataFrame:
+    s = _slice_bar_series(series, ts_min=ts_min, ts_max_exclusive=ts_max_exclusive)
+    return pl.DataFrame(
+        {
+            "ts_event": s.ts_event,
+            "open": s.open,
+            "high": s.high,
+            "low": s.low,
+            "close": s.close,
+            "volume": s.volume,
+            **s.aux,
+        }
     )
 
 
@@ -1771,17 +1706,6 @@ def _slice_prepared_dataset(
         instrument_specs=dict(dataset.instrument_specs),
         ticks_by_symbol={},
     )
-
-
-def _build_aux_payload(
-    dataset: _PreparedDataset,
-) -> dict[tuple[str, str], tuple[np.ndarray, dict[str, np.ndarray]]]:
-    payload: dict[tuple[str, str], tuple[np.ndarray, dict[str, np.ndarray]]] = {}
-    for sym, tf_map in dataset.bars_by_symbol_tf.items():
-        for tf_key, series in tf_map.items():
-            if series.aux:
-                payload[(sym, tf_key)] = (series.ts_event, series.aux)
-    return payload
 
 
 def _index_dataset_bars_by_ts(
@@ -1817,7 +1741,7 @@ def _index_dataset_bars_by_ts(
 
 
 def _capture_step_snapshot(
-    compiled: Any,
+    compiled: NaughtyStrategy,
     ts_event: int,
     *,
     capital: float,
@@ -1826,19 +1750,15 @@ def _capture_step_snapshot(
     plan = compiled._plan
     fbuf = tape.fbuf
     bbuf = tape.bbuf
-    base_idx = tape.base_tf_idx
-    ohlcv_base = tape.ohlcv[base_idx]
-    base_active = tape.step_active[base_idx]
-    base_ffilled = tape.bar_is_ffilled[base_idx]
     tradable_syms: tuple[str, ...] = compiled._tradable_symbols
 
     watched: dict[str, dict[str, float | bool]] = {}
     if compiled._watch_items:
         for sym_i, sym in enumerate(tradable_syms):
-            w_rec: dict[str, float | bool] = {}
-            for w_name, sid, is_bool in compiled._watch_items:
-                w_rec[w_name] = bool(bbuf[sid, sym_i]) if is_bool else float(fbuf[sid, sym_i])
-            watched[sym] = w_rec
+            watched[sym] = {
+                w_name: bool(bbuf[sid, sym_i]) if is_bool else float(fbuf[sid, sym_i])
+                for w_name, sid, is_bool in compiled._watch_items
+            }
 
     weights: dict[str, float] = {}
     signals: dict[str, dict[str, float | bool]] = {}
@@ -1849,67 +1769,14 @@ def _capture_step_snapshot(
         should_eval = every_ns is None or _is_timeframe_boundary(ts_event, every_ns)
         if should_eval and w_spec is not None:
             if w_spec.is_model and compiled._portfolio_model is not None:
-                close_map: dict[str, float] = {}
-                vol_map: dict[str, float] = {}
-                aux_map: dict[str, Mapping[str, float]] = {}
-                pos_map: dict[str, float] = {}
-                act_w_map: dict[str, float] = {}
-                active_map: dict[str, bool] = {}
-                bars_map: dict[str, BarSnapshot] = {}
-                empty_map: Mapping[str, float] = MappingProxyType({})
-                for idx, sym in enumerate(tradable_syms):
-                    is_act = bool(base_active[idx])
-                    active_map[sym] = is_act
-                    pos_map[sym] = 0.0
-                    act_w_map[sym] = 0.0
-                    if is_act:
-                        o_v = float(ohlcv_base[idx, 0])
-                        h_v = float(ohlcv_base[idx, 1])
-                        l_v = float(ohlcv_base[idx, 2])
-                        c_v = float(ohlcv_base[idx, 3])
-                        v_v = float(ohlcv_base[idx, 4])
-                        close_map[sym] = c_v
-                        vol_map[sym] = v_v
-                        bars_map[sym] = BarSnapshot(
-                            open=o_v,
-                            high=h_v,
-                            low=l_v,
-                            close=c_v,
-                            volume=v_v,
-                            is_ffilled=bool(base_ffilled[idx]),
-                        )
-                        sym_aux = compiled._extract_sym_aux(ohlcv_base, idx)
-                        aux_map[sym] = MappingProxyType(sym_aux) if sym_aux else empty_map
-                    else:
-                        close_map[sym] = math.nan
-                        vol_map[sym] = 0.0
-                        aux_map[sym] = empty_map
-                hist_proxy: Mapping[str, tuple[BarHistoryEntry, ...]] = (
-                    MappingProxyType({s: tuple(compiled._bar_history[s]) for s in tradable_syms})
-                    if compiled._model_history_window > 0
-                    else MappingProxyType({})
-                )
-                ctx = PortfolioContext(
-                    ts_event=ts_event,
-                    symbols=tradable_syms,
-                    close=MappingProxyType(close_map),
-                    volume=MappingProxyType(vol_map),
-                    aux=MappingProxyType(aux_map),
-                    positions=MappingProxyType(pos_map),
-                    actual_weights=MappingProxyType(act_w_map),
-                    equity=float(capital),
-                    active_mask=MappingProxyType(active_map),
-                    bars=MappingProxyType(bars_map),
-                    bar_history=hist_proxy,
-                )
+                ctx = compiled._build_portfolio_context(ts_event, equity=float(capital))
                 raw_targets = compiled._portfolio_model.target_weights(ctx)
                 for sym in tradable_syms:
                     val = float(raw_targets.get(sym, 0.0))
                     weights[sym] = val if math.isfinite(val) else 0.0
             elif w_spec.is_dict:
                 for idx, sym in enumerate(tradable_syms):
-                    sid = plan.leg_weight_slots[sym]
-                    weights[sym] = float(fbuf[sid, idx])
+                    weights[sym] = float(fbuf[plan.leg_weight_slots[sym], idx])
             elif plan.weights_slot is not None:
                 for idx, sym in enumerate(tradable_syms):
                     weights[sym] = float(fbuf[plan.weights_slot, idx])
@@ -1929,13 +1796,12 @@ def _capture_step_snapshot(
             ("trailing_stop", plan.trailing_stop_slot),
         )
         for idx, sym in enumerate(tradable_syms):
-            s_rec: dict[str, float | bool] = {}
-            for name, sid in bool_slots:
-                if sid is not None:
-                    s_rec[name] = bool(bbuf[sid, idx])
-            for name, sid in float_slots:
-                if sid is not None:
-                    s_rec[name] = float(fbuf[sid, idx])
+            s_rec: dict[str, float | bool] = {
+                name: bool(bbuf[sid, idx]) for name, sid in bool_slots if sid is not None
+            }
+            s_rec.update(
+                {name: float(fbuf[sid, idx]) for name, sid in float_slots if sid is not None}
+            )
             signals[sym] = s_rec
 
     return _StepSnapshot(
@@ -1948,15 +1814,20 @@ def _capture_step_snapshot(
 
 
 def _step_compiled_range(
-    compiled: Any,
+    compiled: NaughtyStrategy,
     dataset: _PreparedDataset,
     ts_list: Sequence[int],
     *,
     record_from_ts: int,
     capital: float,
 ) -> list[_StepSnapshot]:
-    aux_payload = _build_aux_payload(dataset)
-    if aux_payload and hasattr(compiled, "naughty_ingest_aux_series"):
+    aux_payload = {
+        (sym, tf_key): (series.ts_event, series.aux)
+        for sym, tf_map in dataset.bars_by_symbol_tf.items()
+        for tf_key, series in tf_map.items()
+        if series.aux
+    }
+    if aux_payload:
         compiled.naughty_ingest_aux_series(aux_payload)
 
     bars_by_ts = _index_dataset_bars_by_ts(compiled, dataset)
@@ -2037,6 +1908,26 @@ def _compare_step_traces(
         mismatches.append(
             f"{label}: step count mismatch (ref={len(ref_trace)} vs {label}={len(other_trace)})"
         )
+
+    def _check_map(
+        ts: int,
+        kind: str,
+        ref_map: Mapping[str, float | bool],
+        oth_map: Mapping[str, float | bool],
+        prefix: str = "",
+    ) -> None:
+        nonlocal max_diff
+        for key in sorted(set(ref_map) | set(oth_map)):
+            tag = f"{kind}[{prefix}{key}]"
+            if key not in ref_map or key not in oth_map:
+                mismatches.append(f"{label} ts={ts} {tag} missing")
+                continue
+            ok, diff = _compare_numeric_or_bool(ref_map[key], oth_map[key], atol=atol)
+            if math.isfinite(diff):
+                max_diff = max(max_diff, diff)
+            if not ok:
+                mismatches.append(f"{label} ts={ts} {tag} ref={ref_map[key]} != {oth_map[key]}")
+
     for ref_s, oth_s in zip(ref_trace, other_trace, strict=False):
         if ref_s.ts_event != oth_s.ts_event:
             mismatches.append(
@@ -2044,50 +1935,15 @@ def _compare_step_traces(
             )
             continue
         ts = ref_s.ts_event
-        # 1. Watched expressions
         for sym in sorted(set(ref_s.watched) | set(oth_s.watched)):
-            rw = ref_s.watched.get(sym, {})
-            ow = oth_s.watched.get(sym, {})
-            for w_name in sorted(set(rw) | set(ow)):
-                if w_name not in rw or w_name not in ow:
-                    mismatches.append(f"{label} ts={ts} watch[{sym}.{w_name}] missing")
-                    continue
-                ok, diff = _compare_numeric_or_bool(rw[w_name], ow[w_name], atol=atol)
-                if math.isfinite(diff):
-                    max_diff = max(max_diff, diff)
-                if not ok:
-                    mismatches.append(
-                        f"{label} ts={ts} watch[{sym}.{w_name}] ref={rw[w_name]} != {ow[w_name]}"
-                    )
-        # 2. Mode B weights
-        for sym in sorted(set(ref_s.weights) | set(oth_s.weights)):
-            if sym not in ref_s.weights or sym not in oth_s.weights:
-                mismatches.append(f"{label} ts={ts} weight[{sym}] missing")
-                continue
-            ok, diff = _compare_numeric_or_bool(ref_s.weights[sym], oth_s.weights[sym], atol=atol)
-            if math.isfinite(diff):
-                max_diff = max(max_diff, diff)
-            if not ok:
-                mismatches.append(
-                    f"{label} ts={ts} weight[{sym}] "
-                    f"ref={ref_s.weights[sym]} != {oth_s.weights[sym]}"
-                )
-        # 3. Mode A signals
+            _check_map(
+                ts, "watch", ref_s.watched.get(sym, {}), oth_s.watched.get(sym, {}), f"{sym}."
+            )
+        _check_map(ts, "weight", ref_s.weights, oth_s.weights)
         for sym in sorted(set(ref_s.signals) | set(oth_s.signals)):
-            rs = ref_s.signals.get(sym, {})
-            os_ = oth_s.signals.get(sym, {})
-            for s_name in sorted(set(rs) | set(os_)):
-                if s_name not in rs or s_name not in os_:
-                    mismatches.append(f"{label} ts={ts} signal[{sym}.{s_name}] missing")
-                    continue
-                ok, diff = _compare_numeric_or_bool(rs[s_name], os_[s_name], atol=atol)
-                if math.isfinite(diff):
-                    max_diff = max(max_diff, diff)
-                if not ok:
-                    mismatches.append(
-                        f"{label} ts={ts} signal[{sym}.{s_name}] ref={rs[s_name]} != {os_[s_name]}"
-                    )
-        # 4. Hold latches
+            _check_map(
+                ts, "signal", ref_s.signals.get(sym, {}), oth_s.signals.get(sym, {}), f"{sym}."
+            )
         if ref_s.hold_latches != oth_s.hold_latches:
             mismatches.append(
                 f"{label} ts={ts} hold_latches ref={ref_s.hold_latches} != {oth_s.hold_latches}"
@@ -2189,38 +2045,29 @@ def verify_parity(
     ts_r = ts_list[r_idx]
     eval_ts = ts_list[w_idx:]
 
-    frames_0_w = {
-        sym: _bar_series_to_polars(
-            full_dataset.bars_by_symbol_tf[sym][timeframe],
-            ts_max_exclusive=ts_w,
-        )
-        for sym in full_dataset.instrument_id_strs
-    }
-    frames_0_r = {
-        sym: _bar_series_to_polars(
-            full_dataset.bars_by_symbol_tf[sym][timeframe],
-            ts_max_exclusive=ts_r,
-        )
-        for sym in full_dataset.instrument_id_strs
-    }
-    post_warmup_dataset = _slice_prepared_dataset(full_dataset, ts_min=ts_w)
-    pre_restart_post_w_dataset = _slice_prepared_dataset(
-        full_dataset,
-        ts_min=ts_w,
-        ts_max_exclusive=ts_r,
-    )
+    def _frames_before(ts_excl: int) -> dict[str, pl.DataFrame]:
+        return {
+            sym: _bar_series_to_polars(
+                full_dataset.bars_by_symbol_tf[sym][timeframe],
+                ts_max_exclusive=ts_excl,
+            )
+            for sym in full_dataset.instrument_id_strs
+        }
 
+    frames_0_w = _frames_before(ts_w)
+    frames_0_r = _frames_before(ts_r)
+    post_warmup_dataset = _slice_prepared_dataset(full_dataset, ts_min=ts_w)
     inst_ids = full_dataset.instrument_id_strs
 
-    def _compile_fresh(strat_in: Strategy) -> Any:
-        return strat_in.compile(
+    def _compile_fresh() -> NaughtyStrategy:
+        return _clone_strategy_fresh(strategy).compile(
             instruments=inst_ids,
             timeframe=timeframe,
             reference_only=ref_tuple,
         )
 
     # Path (a): Full batch step-by-step on [0 .. N) + BacktestEngine sanity check
-    comp_a = _compile_fresh(_clone_strategy_fresh(strategy))
+    comp_a = _compile_fresh()
     trace_a = _step_compiled_range(
         comp_a,
         full_dataset,
@@ -2229,7 +2076,7 @@ def verify_parity(
         capital=capital,
     )
 
-    comp_a_bt = _compile_fresh(_clone_strategy_fresh(strategy))
+    comp_a_bt = _compile_fresh()
     batch_lifecycles = (
         _attach_lifecycle_recorder(comp_a_bt, record_from_ts=ts_w)
         if pre_plan.mode is StrategyMode.MODE_A
@@ -2250,7 +2097,7 @@ def verify_parity(
     )
 
     # Path (b): Hydrated [0 .. W) -> incremental [W .. N) + BacktestEngine trade check
-    comp_b = _compile_fresh(_clone_strategy_fresh(strategy))
+    comp_b = _compile_fresh()
     comp_b.naughty_hydrate_warmup_frames(frames_0_w, base_timeframe=timeframe)
     trace_b = _step_compiled_range(
         comp_b,
@@ -2260,7 +2107,7 @@ def verify_parity(
         capital=capital,
     )
 
-    comp_b_bt = _compile_fresh(_clone_strategy_fresh(strategy))
+    comp_b_bt = _compile_fresh()
     comp_b_bt.naughty_hydrate_warmup_frames(frames_0_w, base_timeframe=timeframe)
     hydrated_lifecycles = (
         _attach_lifecycle_recorder(comp_b_bt, record_from_ts=ts_w)
@@ -2276,7 +2123,7 @@ def verify_parity(
     hydrated_trades = int(hydrated_res.metrics["trade_count"])
 
     # Path (c): Hydrated [0 .. W) -> [W .. R) -> on_save() -> brand-new on_load() -> [R .. N)
-    comp_c1 = _compile_fresh(_clone_strategy_fresh(strategy))
+    comp_c1 = _compile_fresh()
     comp_c1.naughty_hydrate_warmup_frames(frames_0_w, base_timeframe=timeframe)
     trace_c1 = _step_compiled_range(
         comp_c1,
@@ -2287,7 +2134,7 @@ def verify_parity(
     )
     saved_blob = comp_c1.on_save()
 
-    comp_c2 = _compile_fresh(_clone_strategy_fresh(strategy))
+    comp_c2 = _compile_fresh()
     comp_c2.on_load(saved_blob)
     comp_c2.naughty_hydrate_warmup_frames(frames_0_r, base_timeframe=timeframe)
     trace_c2 = _step_compiled_range(
@@ -2300,13 +2147,8 @@ def verify_parity(
     trace_c = [*trace_c1, *trace_c2]
 
     mismatches: list[str] = []
-    max_diff = 0.0
     max_diff = max(
-        max_diff,
         _compare_step_traces("hydrated", trace_a, trace_b, atol=eff_atol, mismatches=mismatches),
-    )
-    max_diff = max(
-        max_diff,
         _compare_step_traces("checkpoint", trace_a, trace_c, atol=eff_atol, mismatches=mismatches),
     )
 
@@ -2327,7 +2169,12 @@ def verify_parity(
 
     # Verify Mode A lifecycle context round-trips losslessly across on_save() -> on_load() at R.
     if pre_plan.mode is StrategyMode.MODE_A:
-        comp_c1_bt = _compile_fresh(_clone_strategy_fresh(strategy))
+        pre_restart_post_w_dataset = _slice_prepared_dataset(
+            full_dataset,
+            ts_min=ts_w,
+            ts_max_exclusive=ts_r,
+        )
+        comp_c1_bt = _compile_fresh()
         comp_c1_bt.naughty_hydrate_warmup_frames(frames_0_w, base_timeframe=timeframe)
         execute_nautilus_backtest(
             comp_c1_bt,
@@ -2336,7 +2183,7 @@ def verify_parity(
             strategy_name=strategy.name,
         )
         bt_blob = comp_c1_bt.on_save()
-        comp_c2_bt = _compile_fresh(_clone_strategy_fresh(strategy))
+        comp_c2_bt = _compile_fresh()
         comp_c2_bt.on_load(bt_blob)
         for sym, l1, l2 in zip(
             comp_c1_bt._tradable_symbols,

@@ -83,6 +83,16 @@ def _date_to_close_ns(date_str: str, close_hour_et: int = 16) -> int:
     return round(dt_ny.astimezone(UTC).timestamp() * 1_000_000_000)
 
 
+def _utc_midnight_sec(d: date) -> int:
+    return int(datetime(d.year, d.month, d.day, tzinfo=UTC).timestamp())
+
+
+def _to_utc_ns_expr(col: str, dtype: pl.DataType) -> pl.Expr:
+    if isinstance(dtype, pl.Datetime):
+        return pl.col(col).dt.convert_time_zone("UTC").dt.cast_time_unit("ns").cast(pl.Int64)
+    return pl.col(col).cast(pl.Int64)
+
+
 def _standardize_tradfi_frame(
     raw_df: pl.DataFrame,
     *,
@@ -106,36 +116,15 @@ def _standardize_tradfi_frame(
     step_ns = timeframe_to_ns(tf)
 
     if "ts_event" in df.columns:
-        ts_col = df["ts_event"]
-        if isinstance(ts_col.dtype, pl.Datetime):
-            ts_expr = (
-                pl.col("ts_event")
-                .dt.convert_time_zone("UTC")
-                .dt.cast_time_unit("ns")
-                .cast(pl.Int64)
-            )
-        else:
-            ts_expr = pl.col("ts_event").cast(pl.Int64)
-        df = df.with_columns(ts_expr.alias("ts_event"))
+        df = df.with_columns(_to_utc_ns_expr("ts_event", df["ts_event"].dtype).alias("ts_event"))
     elif "ts_ny" in df.columns:
         # Intraday Yahoo/parquet convention: ts_ny is bar OPEN in America/New_York.
         # Shift by +step_ns so ts_event is the exact causal bar CLOSE in UTC ns!
-        ts_open_ns = (
-            pl.col("ts_ny").dt.convert_time_zone("UTC").dt.cast_time_unit("ns").cast(pl.Int64)
+        df = df.with_columns(
+            (_to_utc_ns_expr("ts_ny", df["ts_ny"].dtype) + step_ns).alias("ts_event")
         )
-        df = df.with_columns((ts_open_ns + step_ns).alias("ts_event"))
     elif "timestamp" in df.columns:
-        ts_col = df["timestamp"]
-        if isinstance(ts_col.dtype, pl.Datetime):
-            ts_expr = (
-                pl.col("timestamp")
-                .dt.convert_time_zone("UTC")
-                .dt.cast_time_unit("ns")
-                .cast(pl.Int64)
-            )
-        else:
-            ts_expr = pl.col("timestamp").cast(pl.Int64)
-        df = df.with_columns(ts_expr.alias("ts_event"))
+        df = df.with_columns(_to_utc_ns_expr("timestamp", df["timestamp"].dtype).alias("ts_event"))
     elif "date" in df.columns:
         # Daily US close: stamp at 16:00 America/New_York -> UTC ns (strictly causal).
         ts_vals = [_date_to_close_ns(str(d), close_hour_et) for d in df["date"].to_list()]
@@ -187,17 +176,47 @@ def _filter_date_range(
     out = df
     if start is not None:
         # Include a small prior lookback buffer so prior-day daily closes exist on day 1.
-        d0 = coerce_date(start) - timedelta(days=lookback_days)
-        t0 = int(datetime(d0.year, d0.month, d0.day, tzinfo=UTC).timestamp() * 1_000_000_000)
+        t0 = _utc_midnight_sec(coerce_date(start) - timedelta(days=lookback_days)) * 1_000_000_000
         out = out.filter(pl.col("ts_event") >= t0)
     if end is not None:
-        d1 = coerce_date(end) + timedelta(days=2)
-        t1 = int(datetime(d1.year, d1.month, d1.day, tzinfo=UTC).timestamp() * 1_000_000_000)
+        t1 = _utc_midnight_sec(coerce_date(end) + timedelta(days=2)) * 1_000_000_000
         out = out.filter(pl.col("ts_event") <= t1)
     return out
 
 
-class ParquetTradFi(BaseAdapter):
+class _TradFiBaseAdapter(BaseAdapter):
+    """Shared base for data-only TradFi reference adapters (always ``tradeable=False``)."""
+
+    _supports_live: bool = False
+    _symbols: frozenset[str] | None = None
+
+    def capabilities(self) -> AdapterCapabilities:
+        return AdapterCapabilities(
+            name=self._name,
+            provides_ohlcv=True,
+            provides_streams=frozenset(),
+            resolutions=frozenset({"bar"}),
+            supports_execution=False,
+            supports_live=self._supports_live,
+            tradeable=False,
+            symbols=self._symbols,
+        )
+
+    @staticmethod
+    def _build_tradfi_bundle(
+        bars: dict[str, dict[str, pl.DataFrame]],
+    ) -> AdapterDataBundle | None:
+        if not bars:
+            return None
+        return AdapterDataBundle(
+            bars=bars,
+            instruments={sym: f"{_normalize_symbol_stem(sym).upper()}.TRADFI" for sym in bars},
+            tradeable_symbols=frozenset(),
+            reference_symbols=frozenset(bars),
+        )
+
+
+class ParquetTradFi(_TradFiBaseAdapter):
     """Local Parquet data-only reference adapter for TradFi (``^VIX``, ``^VXN``, ``NQ=F``, ``QQQ``).
 
     Always sets ``tradeable=False`` so TradFi reference symbols are routed strictly as
@@ -272,18 +291,6 @@ class ParquetTradFi(BaseAdapter):
             return f"ParquetTradFi(dir={str(self._dir)!r}, default_tf={self._default_tf!r})"
         return f"ParquetTradFi(symbols={sorted(self._explicit_map)!r})"
 
-    def capabilities(self) -> AdapterCapabilities:
-        return AdapterCapabilities(
-            name=self._name,
-            provides_ohlcv=True,
-            provides_streams=frozenset(),
-            resolutions=frozenset({"bar"}),
-            supports_execution=False,
-            supports_live=False,
-            tradeable=False,
-            symbols=self._symbols,
-        )
-
     def _resolve_sources_for_symbol(self, symbol: str) -> dict[str, Path | pl.DataFrame]:
         if symbol in self._explicit_map:
             return self._explicit_map[symbol]
@@ -322,9 +329,6 @@ class ParquetTradFi(BaseAdapter):
             requested_tfs.update(str(tf).strip().lower() for tf in plan_tfs)
 
         bars: dict[str, dict[str, pl.DataFrame]] = {}
-        instruments: dict[str, str] = {}
-        ref_syms: set[str] = set()
-
         for sym in target_syms:
             sources = self._resolve_sources_for_symbol(sym)
             if not sources:
@@ -334,14 +338,12 @@ class ParquetTradFi(BaseAdapter):
             # macro ratios (^VIX/^VXN) stay on identical frequency unless .tf("1h") is used.
             chosen_tfs = [tf for tf in sources if tf in requested_tfs]
             if not chosen_tfs:
-                if self._default_tf in sources:
-                    chosen_tfs = [self._default_tf]
-                elif "1d" in sources:
-                    chosen_tfs = ["1d"]
-                elif "1h" in sources:
-                    chosen_tfs = ["1h"]
+                for cand in (self._default_tf, "1d", "1h"):
+                    if cand in sources:
+                        chosen_tfs = [cand]
+                        break
                 else:
-                    chosen_tfs = [sorted(sources.keys(), key=timeframe_to_ns)[0]]
+                    chosen_tfs = [sorted(sources, key=timeframe_to_ns)[0]]
 
             sym_frames: dict[str, pl.DataFrame] = {}
             for tf in chosen_tfs:
@@ -354,19 +356,8 @@ class ParquetTradFi(BaseAdapter):
 
             if sym_frames:
                 bars[sym] = sym_frames
-                clean_id = _normalize_symbol_stem(sym).upper()
-                instruments[sym] = f"{clean_id}.TRADFI"
-                ref_syms.add(sym)
 
-        if not bars:
-            return None
-
-        return AdapterDataBundle(
-            bars=bars,
-            instruments=instruments,
-            tradeable_symbols=frozenset(),
-            reference_symbols=frozenset(ref_syms),
-        )
+        return self._build_tradfi_bundle(bars)
 
 
 def _parse_yahoo_chart_polars(payload: Mapping[str, Any], *, interval: str) -> pl.DataFrame:
@@ -385,38 +376,26 @@ def _parse_yahoo_chart_polars(payload: Mapping[str, Any], *, interval: str) -> p
     quote = quotes[0]
     iv = interval.strip().lower()
     if iv == "1d":
-        dates = [
-            datetime.fromtimestamp(int(ts), tz=UTC).astimezone(NY_TZ).date().isoformat()
-            for ts in timestamps
-        ]
-        raw = pl.DataFrame(
-            {
-                "date": dates,
-                "open": quote.get("open"),
-                "high": quote.get("high"),
-                "low": quote.get("low"),
-                "close": quote.get("close"),
-                "volume": quote.get("volume"),
-            }
+        time_col: tuple[str, list[Any]] = (
+            "date",
+            [
+                datetime.fromtimestamp(int(ts), tz=UTC).astimezone(NY_TZ).date().isoformat()
+                for ts in timestamps
+            ],
         )
-        return _standardize_tradfi_frame(raw, tf="1d")
-
-    step_ns = timeframe_to_ns(iv)
-    ts_close_ns = [int(ts) * 1_000_000_000 + step_ns for ts in timestamps]
+    else:
+        step_ns = timeframe_to_ns(iv)
+        time_col = ("ts_event", [int(ts) * 1_000_000_000 + step_ns for ts in timestamps])
     raw = pl.DataFrame(
         {
-            "ts_event": ts_close_ns,
-            "open": quote.get("open"),
-            "high": quote.get("high"),
-            "low": quote.get("low"),
-            "close": quote.get("close"),
-            "volume": quote.get("volume"),
+            time_col[0]: time_col[1],
+            **{k: quote.get(k) for k in ("open", "high", "low", "close", "volume")},
         }
     )
     return _standardize_tradfi_frame(raw, tf=iv)
 
 
-class YahooTradFi(BaseAdapter):
+class YahooTradFi(_TradFiBaseAdapter):
     """Yahoo Finance data-only reference adapter for TradFi (``^VIX``, ``^VXN``, ``NQ=F``, ``QQQ``).
 
     Always sets ``tradeable=False``. Supports local Parquet caching (``cache_dir``) and
@@ -424,6 +403,7 @@ class YahooTradFi(BaseAdapter):
     """
 
     _name = "yahoo_tradfi"
+    _supports_live = True
 
     def __init__(
         self,
@@ -449,18 +429,6 @@ class YahooTradFi(BaseAdapter):
         return (
             f"YahooTradFi(symbols={list(self._symbols_tuple)!r}, "
             f"interval={self._interval!r}, cache_dir={str(self._cache_dir)!r})"
-        )
-
-    def capabilities(self) -> AdapterCapabilities:
-        return AdapterCapabilities(
-            name=self._name,
-            provides_ohlcv=True,
-            provides_streams=frozenset(),
-            resolutions=frozenset({"bar"}),
-            supports_execution=False,
-            supports_live=True,
-            tradeable=False,
-            symbols=self._symbols,
         )
 
     def _cache_path(self, symbol: str, interval: str) -> Path | None:
@@ -489,14 +457,8 @@ class YahooTradFi(BaseAdapter):
             if not filtered.is_empty():
                 return filtered
 
-        d_start = coerce_date(start_date) - timedelta(days=10)
-        d_end = coerce_date(end_date)
-        t1 = int(datetime(d_start.year, d_start.month, d_start.day, tzinfo=UTC).timestamp())
-        t2 = int(
-            (
-                datetime(d_end.year, d_end.month, d_end.day, tzinfo=UTC) + timedelta(days=2)
-            ).timestamp()
-        )
+        t1 = _utc_midnight_sec(coerce_date(start_date) - timedelta(days=10))
+        t2 = _utc_midnight_sec(coerce_date(end_date) + timedelta(days=2))
         quoted = urllib.parse.quote(symbol, safe="")
         url = f"{YAHOO_CHART_BASE_URL}/{quoted}"
         params = {"period1": t1, "period2": t2, "interval": iv, "includePrePost": "false"}
@@ -531,12 +493,8 @@ class YahooTradFi(BaseAdapter):
                 if not df.is_empty():
                     last = df.row(-1, named=True)
                     out[sym] = {
-                        "open": float(last["open"]),
-                        "high": float(last["high"]),
-                        "low": float(last["low"]),
-                        "close": float(last["close"]),
-                        "volume": float(last["volume"]),
-                        "ts_event": float(last["ts_event"]),
+                        k: float(last[k])
+                        for k in ("open", "high", "low", "close", "volume", "ts_event")
                     }
             except Exception:
                 continue
@@ -552,7 +510,7 @@ class YahooTradFi(BaseAdapter):
         end: str | None = None,
     ) -> AdapterDataBundle | None:
         target_syms = (
-            [s for s in symbols if s in self._symbols]
+            [s for s in symbols if self._symbols is not None and s in self._symbols]
             if symbols is not None
             else list(self._symbols_tuple)
         )
@@ -568,26 +526,12 @@ class YahooTradFi(BaseAdapter):
         end_d = coerce_date(end) if end is not None else today
 
         bars: dict[str, dict[str, pl.DataFrame]] = {}
-        instruments: dict[str, str] = {}
-        ref_syms: set[str] = set()
-
         for sym in target_syms:
             df = self.fetch_symbol(sym, start_d, end_d)
             if not df.is_empty():
                 bars[sym] = {self._interval: df}
-                clean_id = _normalize_symbol_stem(sym).upper()
-                instruments[sym] = f"{clean_id}.TRADFI"
-                ref_syms.add(sym)
 
-        if not bars:
-            return None
-
-        return AdapterDataBundle(
-            bars=bars,
-            instruments=instruments,
-            tradeable_symbols=frozenset(),
-            reference_symbols=frozenset(ref_syms),
-        )
+        return self._build_tradfi_bundle(bars)
 
 
 def TradFi(

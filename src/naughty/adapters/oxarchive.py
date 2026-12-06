@@ -196,7 +196,6 @@ class OxArchiveClient:
             raise ValueError("api_key must be non-empty")
         self._api_key = resolved_key
         self._base_url = base_url.rstrip("/")
-        self._default_symbol = default_symbol
         self._retries = max(1, int(retries))
         self._bucket = TokenBucket(
             rate_per_sec=min(float(max_rps), MAX_ALLOWED_RPS),
@@ -319,11 +318,13 @@ class OxArchiveClient:
     def _endpoint_prefix(self, symbol: str) -> str:
         return "/v1/hyperliquid/hip3" if ":" in symbol else "/v1/hyperliquid"
 
-    def fetch_trades_raw(self, symbol: str, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
+    def _symbol_path(self, endpoint: str, symbol: str, suffix: str = "") -> str:
         q_sym = urllib.parse.quote(symbol, safe="")
-        prefix = self._endpoint_prefix(symbol)
+        return f"{self._endpoint_prefix(symbol)}/{endpoint}/{q_sym}{suffix}"
+
+    def fetch_trades_raw(self, symbol: str, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
         return self.fetch_paginated(
-            f"{prefix}/trades/{q_sym}",
+            self._symbol_path("trades", symbol),
             start_ms,
             end_ms,
             limit=50_000,
@@ -339,9 +340,7 @@ class OxArchiveClient:
         pre_seed_ms: int = 600_000,
         slice_minutes: int = 150,
     ) -> list[dict[str, Any]]:
-        q_sym = urllib.parse.quote(symbol, safe="")
-        prefix = self._endpoint_prefix(symbol)
-        path = f"{prefix}/orderbook/{q_sym}/history"
+        path = self._symbol_path("orderbook", symbol, "/history")
         query_start = int(start_ms) - max(0, int(pre_seed_ms))
         step_ms = max(1, int(slice_minutes)) * 60_000
         rows: list[dict[str, Any]] = []
@@ -364,10 +363,8 @@ class OxArchiveClient:
     def fetch_open_interest_raw(
         self, symbol: str, start_ms: int, end_ms: int
     ) -> list[dict[str, Any]]:
-        q_sym = urllib.parse.quote(symbol, safe="")
-        prefix = self._endpoint_prefix(symbol)
         return self.fetch_paginated(
-            f"{prefix}/openinterest/{q_sym}",
+            self._symbol_path("openinterest", symbol),
             start_ms,
             end_ms,
             limit=1000,
@@ -375,10 +372,8 @@ class OxArchiveClient:
         )
 
     def fetch_funding_raw(self, symbol: str, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
-        q_sym = urllib.parse.quote(symbol, safe="")
-        prefix = self._endpoint_prefix(symbol)
         return self.fetch_paginated(
-            f"{prefix}/funding/{q_sym}",
+            self._symbol_path("funding", symbol),
             start_ms,
             end_ms,
             limit=1000,
@@ -388,10 +383,8 @@ class OxArchiveClient:
     def fetch_liquidations_raw(
         self, symbol: str, start_ms: int, end_ms: int
     ) -> list[dict[str, Any]]:
-        q_sym = urllib.parse.quote(symbol, safe="")
-        prefix = self._endpoint_prefix(symbol)
         return self.fetch_paginated(
-            f"{prefix}/liquidations/{q_sym}",
+            self._symbol_path("liquidations", symbol),
             start_ms,
             end_ms,
             limit=1000,
@@ -461,61 +454,38 @@ class OxArchiveClient:
             "l1_depth_usd": (bid_sz + ask_sz) * close,
         }
 
-        if (
-            "oi" in required_streams
-            or "oracle_px" in required_streams
-            or "mark_px" in required_streams
-        ):
-            oi_rows = self.fetch_open_interest_raw(symbol, start_aligned - 600_000, end_aligned)
-            if oi_rows:
-                ts_oi = np.array([parse_ts_ms(r["timestamp"]) for r in oi_rows], dtype=np.int64)
-                if "oi" in required_streams:
-                    oi_vals = np.array(
-                        [_first_float(r, "open_interest", "oi") for r in oi_rows],
-                        dtype=np.float64,
-                    )
-                    cols["oi"] = align_series_backward(ts_oi, oi_vals, boundaries_ms)
-                if "oracle_px" in required_streams:
-                    ora_vals = np.array(
-                        [_first_float(r, "oracle_price", "oracle", "oracle_px") for r in oi_rows],
-                        dtype=np.float64,
-                    )
-                    cols["oracle_px"] = align_series_backward(ts_oi, ora_vals, boundaries_ms)
-                if "mark_px" in required_streams:
-                    mrk_vals = np.array(
-                        [_first_float(r, "mark_price", "mark", "mark_px") for r in oi_rows],
-                        dtype=np.float64,
-                    )
-                    cols["mark_px"] = align_series_backward(ts_oi, mrk_vals, boundaries_ms)
-            else:
-                if "oi" in required_streams:
-                    cols["oi"] = np.full(n_minutes, np.nan, dtype=np.float64)
-                if "oracle_px" in required_streams:
-                    cols["oracle_px"] = np.full(n_minutes, np.nan, dtype=np.float64)
-                if "mark_px" in required_streams:
-                    cols["mark_px"] = np.full(n_minutes, np.nan, dtype=np.float64)
+        def _populate_aligned(
+            fetch_fn: Callable[[str, int, int], list[dict[str, Any]]],
+            specs: Sequence[tuple[str, tuple[str, ...]]],
+        ) -> None:
+            active = [(name, keys) for name, keys in specs if name in required_streams]
+            if not active:
+                return
+            rows = fetch_fn(symbol, start_aligned - 600_000, end_aligned)
+            if not rows:
+                for name, _ in active:
+                    cols[name] = np.full(n_minutes, np.nan, dtype=np.float64)
+                return
+            ts = np.array([parse_ts_ms(r["timestamp"]) for r in rows], dtype=np.int64)
+            for name, keys in active:
+                vals = np.array([_first_float(r, *keys) for r in rows], dtype=np.float64)
+                cols[name] = align_series_backward(ts, vals, boundaries_ms)
 
-        if "premium" in required_streams or "funding" in required_streams:
-            fr_rows = self.fetch_funding_raw(symbol, start_aligned - 600_000, end_aligned)
-            if fr_rows:
-                ts_fr = np.array([parse_ts_ms(r["timestamp"]) for r in fr_rows], dtype=np.int64)
-                if "premium" in required_streams:
-                    prem_vals = np.array(
-                        [_first_float(r, "premium") for r in fr_rows],
-                        dtype=np.float64,
-                    )
-                    cols["premium"] = align_series_backward(ts_fr, prem_vals, boundaries_ms)
-                if "funding" in required_streams:
-                    fr_vals = np.array(
-                        [_first_float(r, "funding_rate", "funding") for r in fr_rows],
-                        dtype=np.float64,
-                    )
-                    cols["funding"] = align_series_backward(ts_fr, fr_vals, boundaries_ms)
-            else:
-                if "premium" in required_streams:
-                    cols["premium"] = np.full(n_minutes, np.nan, dtype=np.float64)
-                if "funding" in required_streams:
-                    cols["funding"] = np.full(n_minutes, np.nan, dtype=np.float64)
+        _populate_aligned(
+            self.fetch_open_interest_raw,
+            (
+                ("oi", ("open_interest", "oi")),
+                ("oracle_px", ("oracle_price", "oracle", "oracle_px")),
+                ("mark_px", ("mark_price", "mark", "mark_px")),
+            ),
+        )
+        _populate_aligned(
+            self.fetch_funding_raw,
+            (
+                ("premium", ("premium",)),
+                ("funding", ("funding_rate", "funding")),
+            ),
+        )
 
         if "liq_buy_usd" in required_streams or "liq_sell_usd" in required_streams:
             liq_rows = self.fetch_liquidations_raw(symbol, start_aligned, end_aligned)
@@ -655,20 +625,16 @@ class OxArchiveLiveLiquidationStream:
     def _resolve_api_key(self) -> str:
         if self._api_key:
             return self._api_key
-        if self._ws_connect is not None:
-            try:
-                return load_env_secret(
-                    OXARCHIVE_API_KEY_ENV_NAMES,
-                    env_file=self._env_file,
-                    label="0xArchive API key",
-                )
-            except RuntimeError:
+        try:
+            return load_env_secret(
+                OXARCHIVE_API_KEY_ENV_NAMES,
+                env_file=self._env_file,
+                label="0xArchive API key",
+            )
+        except RuntimeError:
+            if self._ws_connect is not None:
                 return ""
-        return load_env_secret(
-            OXARCHIVE_API_KEY_ENV_NAMES,
-            env_file=self._env_file,
-            label="0xArchive API key",
-        )
+            raise
 
     @staticmethod
     def _redact_error(exc: BaseException, key: str) -> str:
@@ -907,12 +873,15 @@ def _load_one_session_polars(
         else:
             ts_ns = weeknight_session_close_ms(session_date, n_minutes=n) * 1_000_000
 
-    close_arr = bdf["close"].to_numpy().astype(np.float64, copy=False)
-    high_arr = bdf["high"].to_numpy().astype(np.float64, copy=False)
-    low_arr = bdf["low"].to_numpy().astype(np.float64, copy=False)
-    vol_arr = bdf["volume"].to_numpy().astype(np.float64, copy=False)
+    def _f64(df: pl.DataFrame, col: str) -> np.ndarray:
+        return df[col].to_numpy().astype(np.float64, copy=False)
+
+    def _want(stream: str) -> bool:
+        return not requested_streams or stream in requested_streams
+
+    close_arr = _f64(bdf, "close")
     if "open" in bdf.columns:
-        open_arr = bdf["open"].to_numpy().astype(np.float64, copy=False)
+        open_arr = _f64(bdf, "open")
     else:
         open_arr = np.empty(n, dtype=np.float64)
         open_arr[0] = close_arr[0]
@@ -922,41 +891,34 @@ def _load_one_session_polars(
     cols: dict[str, Any] = {
         "ts_event": ts_ns,
         "open": open_arr,
-        "high": high_arr,
-        "low": low_arr,
+        "high": _f64(bdf, "high"),
+        "low": _f64(bdf, "low"),
         "close": close_arr,
-        "volume": vol_arr,
+        "volume": _f64(bdf, "volume"),
     }
 
     # Include spread whenever available (needed for spread-aware fee models and tick synthesis).
     if "spread" in bdf.columns:
-        cols["spread"] = bdf["spread"].to_numpy().astype(np.float64, copy=False)
+        cols["spread"] = _f64(bdf, "spread")
 
     # Orderflow & L1 book streams (scaled back to native unscaled coins if legacy NQ files).
     inv_scale = 1.0 / book_scale
-    need_book = bool(requested_streams & {"bid_sz", "ask_sz", "l1_depth_usd"}) or (
-        "bid_sz" in bdf.columns and "ask_sz" in bdf.columns
-    )
-    if need_book and "bid_sz" in bdf.columns and "ask_sz" in bdf.columns:
-        bid_sz = bdf["bid_sz"].to_numpy().astype(np.float64, copy=False) * inv_scale
-        ask_sz = bdf["ask_sz"].to_numpy().astype(np.float64, copy=False) * inv_scale
-        if "bid_sz" in requested_streams or not requested_streams:
+    if "bid_sz" in bdf.columns and "ask_sz" in bdf.columns:
+        bid_sz = _f64(bdf, "bid_sz") * inv_scale
+        ask_sz = _f64(bdf, "ask_sz") * inv_scale
+        if _want("bid_sz"):
             cols["bid_sz"] = bid_sz
-        if "ask_sz" in requested_streams or not requested_streams:
+        if _want("ask_sz"):
             cols["ask_sz"] = ask_sz
-        if "l1_depth_usd" in requested_streams or not requested_streams:
+        if _want("l1_depth_usd"):
             cols["l1_depth_usd"] = (bid_sz + ask_sz) * close_arr
 
-    if "buy_vol" in requested_streams or not requested_streams:
-        if "buy_vol" in bdf.columns:
-            cols["buy_vol"] = bdf["buy_vol"].to_numpy().astype(np.float64, copy=False)
-        elif "buy" in bdf.columns:
-            cols["buy_vol"] = bdf["buy"].to_numpy().astype(np.float64, copy=False)
-    if "sell_vol" in requested_streams or not requested_streams:
-        if "sell_vol" in bdf.columns:
-            cols["sell_vol"] = bdf["sell_vol"].to_numpy().astype(np.float64, copy=False)
-        elif "sell" in bdf.columns:
-            cols["sell_vol"] = bdf["sell"].to_numpy().astype(np.float64, copy=False)
+    for target, fallback in (("buy_vol", "buy"), ("sell_vol", "sell")):
+        if _want(target):
+            for cand in (target, fallback):
+                if cand in bdf.columns:
+                    cols[target] = _f64(bdf, cand)
+                    break
 
     # Derivatives streams (loaded ONLY if requested or when deriv file is available and requested).
     if want_deriv and ddf_in is not None and len(ddf_in) == n:
@@ -970,10 +932,10 @@ def _load_one_session_polars(
             ("liq_sell_usd", ("liq_sell_usd",)),
         )
         for target_name, candidates in deriv_map:
-            if target_name in requested_streams or not requested_streams:
+            if _want(target_name):
                 for cand in candidates:
                     if cand in ddf_in.columns:
-                        cols[target_name] = ddf_in[cand].to_numpy().astype(np.float64, copy=False)
+                        cols[target_name] = _f64(ddf_in, cand)
                         break
 
     return pl.DataFrame(cols)

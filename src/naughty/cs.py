@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Self
+from typing import Any
 
 import numpy as np
 
@@ -13,8 +13,11 @@ from naughty.expr import (
     Expr,
     ExprDType,
     InvalidExprError,
+    _require_bool_flag,
+    _require_float_expr,
+    _require_int_ge,
+    _require_positive_finite_float,
     register_cs_factory,
-    validate_symbol,
 )
 
 
@@ -45,75 +48,34 @@ class CsExpr[T: (float, bool)](Expr[T]):
     def __post_init__(self) -> None:
         if not isinstance(self.op, CsOp):
             raise InvalidExprError(f"Expected CsOp, got {self.op!r}.")
-        if not isinstance(self.operand, Expr) or self.operand.dtype is not ExprDType.FLOAT:
-            raise InvalidExprError(
-                f"Cross-sectional op {self.op.value!r} requires an Expr[float] operand."
-            )
-        if not isinstance(self.pct, bool):
-            raise InvalidExprError(f"rank(pct=...) requires a bool, got {self.pct!r}.")
+        _require_float_expr(self.operand, f"Cross-sectional op {self.op.value!r}")
+        _require_bool_flag(self.pct, "rank(pct=...)")
 
         if isinstance(self.p, bool) or not isinstance(self.p, int | float):
             raise InvalidExprError(f"winsorize(p=...) requires a float, got {self.p!r}.")
         fp = float(self.p)
         if not math.isfinite(fp) or fp < 0.0 or fp >= 0.5:
             raise InvalidExprError(f"winsorize(p) requires 0.0 <= p < 0.5, got {self.p!r}.")
-        if fp == 0.0:
-            fp = 0.0
-        object.__setattr__(self, "p", fp)
+        object.__setattr__(self, "p", 0.0 if fp == 0.0 else fp)
 
-        if isinstance(self.k, bool) or not isinstance(self.k, int) or self.k < 1:
-            raise InvalidExprError(
-                f"{self.op.value}(k) requires an integer k >= 1, got {self.k!r}."
-            )
-
-        if isinstance(self.gross, bool) or not isinstance(self.gross, int | float):
-            raise InvalidExprError(
-                f"scale(gross=...) requires a positive float, got {self.gross!r}."
-            )
-        fgross = float(self.gross)
-        if not math.isfinite(fgross) or fgross <= 0.0:
-            raise InvalidExprError(
-                f"scale(gross=...) requires finite gross > 0, got {self.gross!r}."
-            )
-        object.__setattr__(self, "gross", fgross)
-
+        _require_int_ge(self.k, f"{self.op.value}(k)", 1)
+        object.__setattr__(
+            self, "gross", _require_positive_finite_float(self.gross, "scale(gross)")
+        )
         if self.max_abs is not None:
-            if isinstance(self.max_abs, bool) or not isinstance(self.max_abs, int | float):
-                raise InvalidExprError(
-                    f"scale(max_abs=...) requires a positive float or None, got {self.max_abs!r}."
-                )
-            fmax = float(self.max_abs)
-            if not math.isfinite(fmax) or fmax <= 0.0:
-                raise InvalidExprError(
-                    f"scale(max_abs=...) requires finite max_abs > 0, got {self.max_abs!r}."
-                )
-            object.__setattr__(self, "max_abs", fmax)
+            object.__setattr__(
+                self, "max_abs", _require_positive_finite_float(self.max_abs, "scale(max_abs)")
+            )
 
     @property
     def dtype(self) -> ExprDType:
-        if self.op in (CsOp.TOP, CsOp.BOTTOM):
-            return ExprDType.BOOL
-        return ExprDType.FLOAT
+        return ExprDType.BOOL if self.op in (CsOp.TOP, CsOp.BOTTOM) else ExprDType.FLOAT
 
     def is_cs_node(self) -> bool:
         return True
 
     def children(self) -> tuple[Expr[Any], ...]:
         return (self.operand,)
-
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(
-            op=self.op,
-            operand=self.operand.rebind_symbol(symbol),
-            pct=self.pct,
-            p=self.p,
-            k=self.k,
-            gross=self.gross,
-            max_abs=self.max_abs,
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,10 +167,7 @@ def _scale_waterfill_1d(active: np.ndarray, *, gross: float, max_abs: float | No
         pinned |= over
         rem_gross = max(0.0, gross - float(np.sum(np.abs(w[pinned]))))
         free = (~pinned) & (active != 0.0)
-        if not np.any(free) or rem_gross == 0.0:
-            w[~pinned] = 0.0
-            break
-        free_l1 = float(np.sum(np.abs(active[free])))
+        free_l1 = float(np.sum(np.abs(active[free]))) if rem_gross > 0.0 else 0.0
         if free_l1 == 0.0:
             w[~pinned] = 0.0
             break
@@ -249,72 +208,49 @@ def eval_cs_op(
     match node.op:
         case CsOp.TOP | CsOp.BOTTOM:
             out_bool = np.zeros(n_total, dtype=np.bool_)
-            if n_valid == 0:
-                return out_bool
-            active = vals[valid]
-            valid_idx = np.flatnonzero(valid)
-            take = min(node.k, n_valid)
-            key = -active if node.op is CsOp.TOP else active
-            order = np.argsort(key, kind="mergesort")
-            out_bool[valid_idx[order[:take]]] = True
+            if n_valid > 0:
+                active = vals[valid]
+                valid_idx = np.flatnonzero(valid)
+                take = min(node.k, n_valid)
+                order = np.argsort(-active if node.op is CsOp.TOP else active, kind="mergesort")
+                out_bool[valid_idx[order[:take]]] = True
             return out_bool
 
         case CsOp.SCALE:
             out_scale = np.zeros(n_total, dtype=np.float64)
-            if n_valid == 0:
-                return out_scale
-            out_scale[valid] = _scale_waterfill_1d(
-                vals[valid],
-                gross=node.gross,
-                max_abs=node.max_abs,
-            )
+            if n_valid > 0:
+                out_scale[valid] = _scale_waterfill_1d(
+                    vals[valid],
+                    gross=node.gross,
+                    max_abs=node.max_abs,
+                )
             return out_scale
 
-        case CsOp.RANK:
-            out_rank = np.full(n_total, np.nan, dtype=np.float64)
+        case _:
+            out = np.full(n_total, np.nan, dtype=np.float64)
             if n_valid == 0:
-                return out_rank
-            out_rank[valid] = _rank_average_ties_1d(vals[valid], pct=node.pct)
-            return out_rank
-
-        case CsOp.DEMEAN:
-            out_demean = np.full(n_total, np.nan, dtype=np.float64)
-            if n_valid == 0:
-                return out_demean
+                return out
             active = vals[valid]
-            out_demean[valid] = active - float(np.mean(active))
-            return out_demean
-
-        case CsOp.ZSCORE:
-            out_z = np.full(n_total, np.nan, dtype=np.float64)
-            if n_valid == 0:
-                return out_z
-            if n_valid == 1:
-                out_z[valid] = 0.0
-                return out_z
-            active = vals[valid]
-            if float(np.ptp(active)) == 0.0:
-                out_z[valid] = 0.0
-                return out_z
-            mean = float(np.mean(active))
-            std = float(np.std(active, ddof=1))
-            if not math.isfinite(std) or std == 0.0:
-                out_z[valid] = 0.0
-                return out_z
-            out_z[valid] = (active - mean) / std
-            return out_z
-
-        case CsOp.WINSORIZE:
-            out_win = np.full(n_total, np.nan, dtype=np.float64)
-            if n_valid == 0:
-                return out_win
-            active = vals[valid]
-            if node.p == 0.0 or n_valid == 1:
-                out_win[valid] = active
-                return out_win
-            lo, hi = np.quantile(active, [node.p, 1.0 - node.p])
-            out_win[valid] = np.clip(active, float(lo), float(hi))
-            return out_win
+            if node.op is CsOp.RANK:
+                out[valid] = _rank_average_ties_1d(active, pct=node.pct)
+            elif node.op is CsOp.DEMEAN:
+                out[valid] = active - float(np.mean(active))
+            elif node.op is CsOp.ZSCORE:
+                if n_valid == 1 or float(np.ptp(active)) == 0.0:
+                    out[valid] = 0.0
+                else:
+                    mean = float(np.mean(active))
+                    std = float(np.std(active, ddof=1))
+                    out[valid] = (
+                        0.0 if (not math.isfinite(std) or std == 0.0) else (active - mean) / std
+                    )
+            else:  # CsOp.WINSORIZE
+                if node.p == 0.0 or n_valid == 1:
+                    out[valid] = active
+                else:
+                    lo, hi = np.quantile(active, [node.p, 1.0 - node.p])
+                    out[valid] = np.clip(active, float(lo), float(hi))
+            return out
 
 
 register_cs_factory(CrossSection)

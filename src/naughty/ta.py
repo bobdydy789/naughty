@@ -8,7 +8,7 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Literal, NamedTuple, Self, cast, overload
+from typing import Any, ClassVar, Literal, NamedTuple, cast, overload
 
 import numpy as np
 
@@ -24,8 +24,19 @@ from naughty.expr import (
     low,
     open_,
     register_ta_methods,
-    validate_symbol,
     volume,
+)
+from naughty.expr import (
+    _require_bool_flag as _expr_require_bool_flag,
+)
+from naughty.expr import (
+    _require_float_expr as _expr_require_float_expr,
+)
+from naughty.expr import (
+    _require_int_ge as _expr_require_int_ge,
+)
+from naughty.expr import (
+    _require_positive_finite_float as _expr_require_positive_finite_float,
 )
 
 type WindowSpec = int | str | Callable[..., int]
@@ -33,15 +44,14 @@ type AtrMethodLiteral = Literal["wilder", "sma", "ema"]
 type BBandsMaLiteral = Literal["sma", "ema"]
 type StreamingOpLiteral = Literal["ret", "ret_vol", "std", "zscore", "min", "max", "median", "sum"]
 
+_UNSET: Any = object()
+
 
 # --- Validation helpers ---
 
 
 def _require_float_expr(val: object, op_name: str) -> Expr[float]:
-    if not isinstance(val, Expr) or val.dtype is not ExprDType.FLOAT:
-        got = f"Expr[{val.dtype.value}]" if isinstance(val, Expr) else type(val).__name__
-        raise InvalidExprError(f"{op_name} requires an Expr[float] operand, got {got}.")
-    return cast("Expr[float]", val)
+    return _expr_require_float_expr(val, op_name)
 
 
 def _coerce_float_expr(val: object, op_name: str) -> Expr[float]:
@@ -55,17 +65,11 @@ def _coerce_float_expr(val: object, op_name: str) -> Expr[float]:
 
 
 def _require_int_ge(val: object, min_val: int, param_name: str, op_name: str) -> int:
-    if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
-        raise InvalidExprError(
-            f"{op_name} parameter {param_name!r} must be an int >= {min_val}, got {val!r}."
-        )
-    return val
+    return _expr_require_int_ge(val, f"{op_name} parameter {param_name!r}", min_val)
 
 
 def _require_bool_flag(val: object, param_name: str, op_name: str) -> bool:
-    if not isinstance(val, bool):
-        raise InvalidExprError(f"{op_name} parameter {param_name!r} must be a bool, got {val!r}.")
-    return val
+    return _expr_require_bool_flag(val, f"{op_name} parameter {param_name!r}")
 
 
 def _require_ddof(val: object, op_name: str) -> int:
@@ -75,16 +79,21 @@ def _require_ddof(val: object, op_name: str) -> int:
 
 
 def _require_positive_finite_float(val: object, param_name: str, op_name: str) -> float:
-    if isinstance(val, bool) or not isinstance(val, int | float):
-        raise InvalidExprError(
-            f"{op_name} parameter {param_name!r} must be a positive finite float, got {val!r}."
-        )
-    fval = float(val)
-    if not math.isfinite(fval) or fval <= 0.0:
-        raise InvalidExprError(
-            f"{op_name} parameter {param_name!r} must be finite and > 0.0, got {val!r}."
-        )
-    return fval
+    return _expr_require_positive_finite_float(val, f"{op_name} parameter {param_name!r}")
+
+
+def _validate_ohlc(h: Expr[float], l_: Expr[float], c: Expr[float], name: str) -> None:
+    _require_float_expr(h, f"{name}.high")
+    _require_float_expr(l_, f"{name}.low")
+    _require_float_expr(c, f"{name}.close")
+
+
+def _bind_if_single_symbol(leaf: BarField, ref_expr: Expr[Any]) -> Expr[float]:
+    if not ref_expr.has_unbound_leaves():
+        syms = ref_expr.referenced_symbols()
+        if len(syms) == 1:
+            return leaf.on(next(iter(syms)))
+    return leaf
 
 
 def _ensure_hashable_scalar(val: object, param_name: str) -> None:
@@ -152,175 +161,64 @@ def _resolve_source_and_int(
 
 
 @dataclass(frozen=True, slots=True)
-class SmaExpr(Expr[float]):
+class _FloatTaExpr(Expr[float]):
+    @property
+    def dtype(self) -> ExprDType:
+        return ExprDType.FLOAT
+
+
+@dataclass(frozen=True, slots=True)
+class _SinglePeriodTaExpr(_FloatTaExpr):
+    _min_period: ClassVar[int] = 1
+    source: Expr[float]
+    period: int
+
+    def __post_init__(self) -> None:
+        name = type(self).__name__
+        _require_float_expr(self.source, name)
+        _require_int_ge(self.period, self._min_period, "period", name)
+
+    def children(self) -> tuple[Expr[Any], ...]:
+        return (self.source,)
+
+    def intrinsic_warmup(self) -> int:
+        return self.period
+
+
+@dataclass(frozen=True, slots=True)
+class SmaExpr(_SinglePeriodTaExpr):
     """Simple Moving Average AST node over ``period >= 1`` bars."""
 
-    source: Expr[float]
-    period: int
-
-    def __post_init__(self) -> None:
-        _require_float_expr(self.source, "SmaExpr")
-        _require_int_ge(self.period, 1, "period", "SmaExpr")
-
-    @property
-    def dtype(self) -> ExprDType:
-        return ExprDType.FLOAT
-
-    def children(self) -> tuple[Expr[Any], ...]:
-        return (self.source,)
-
-    def intrinsic_warmup(self) -> int:
-        return self.period
-
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(self.source.rebind_symbol(symbol), self.period)
-
 
 @dataclass(frozen=True, slots=True)
-class EmaExpr(Expr[float]):
+class EmaExpr(_SinglePeriodTaExpr):
     """Exponential Moving Average AST node over ``period >= 1`` bars."""
 
-    source: Expr[float]
-    period: int
-
-    def __post_init__(self) -> None:
-        _require_float_expr(self.source, "EmaExpr")
-        _require_int_ge(self.period, 1, "period", "EmaExpr")
-
-    @property
-    def dtype(self) -> ExprDType:
-        return ExprDType.FLOAT
-
-    def children(self) -> tuple[Expr[Any], ...]:
-        return (self.source,)
-
-    def intrinsic_warmup(self) -> int:
-        return self.period
-
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(self.source.rebind_symbol(symbol), self.period)
-
 
 @dataclass(frozen=True, slots=True)
-class RmaExpr(Expr[float]):
+class RmaExpr(_SinglePeriodTaExpr):
     """Wilder's Moving Average (RMA) AST node backed by Nautilus Rust ``WilderMovingAverage``."""
 
-    source: Expr[float]
-    period: int
-
-    def __post_init__(self) -> None:
-        _require_float_expr(self.source, "RmaExpr")
-        _require_int_ge(self.period, 1, "period", "RmaExpr")
-
-    @property
-    def dtype(self) -> ExprDType:
-        return ExprDType.FLOAT
-
-    def children(self) -> tuple[Expr[Any], ...]:
-        return (self.source,)
-
-    def intrinsic_warmup(self) -> int:
-        return self.period
-
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(self.source.rebind_symbol(symbol), self.period)
-
 
 @dataclass(frozen=True, slots=True)
-class WmaExpr(Expr[float]):
+class WmaExpr(_SinglePeriodTaExpr):
     """Weighted Moving Average AST node backed by Nautilus Rust ``WeightedMovingAverage``."""
 
-    source: Expr[float]
-    period: int
-
-    def __post_init__(self) -> None:
-        _require_float_expr(self.source, "WmaExpr")
-        _require_int_ge(self.period, 1, "period", "WmaExpr")
-
-    @property
-    def dtype(self) -> ExprDType:
-        return ExprDType.FLOAT
-
-    def children(self) -> tuple[Expr[Any], ...]:
-        return (self.source,)
-
-    def intrinsic_warmup(self) -> int:
-        return self.period
-
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(self.source.rebind_symbol(symbol), self.period)
-
 
 @dataclass(frozen=True, slots=True)
-class DemaExpr(Expr[float]):
+class DemaExpr(_SinglePeriodTaExpr):
     """Double Exponential Moving Average backed by Rust ``DoubleExponentialMovingAverage``."""
 
-    source: Expr[float]
-    period: int
-
-    def __post_init__(self) -> None:
-        _require_float_expr(self.source, "DemaExpr")
-        _require_int_ge(self.period, 1, "period", "DemaExpr")
-
-    @property
-    def dtype(self) -> ExprDType:
-        return ExprDType.FLOAT
-
-    def children(self) -> tuple[Expr[Any], ...]:
-        return (self.source,)
-
-    def intrinsic_warmup(self) -> int:
-        return self.period
-
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(self.source.rebind_symbol(symbol), self.period)
-
 
 @dataclass(frozen=True, slots=True)
-class HmaExpr(Expr[float]):
+class HmaExpr(_SinglePeriodTaExpr):
     """Hull Moving Average backed by Nautilus Rust ``HullMovingAverage``."""
 
-    source: Expr[float]
-    period: int
-
-    def __post_init__(self) -> None:
-        _require_float_expr(self.source, "HmaExpr")
-        _require_int_ge(self.period, 2, "period", "HmaExpr")
-
-    @property
-    def dtype(self) -> ExprDType:
-        return ExprDType.FLOAT
-
-    def children(self) -> tuple[Expr[Any], ...]:
-        return (self.source,)
-
-    def intrinsic_warmup(self) -> int:
-        return self.period
-
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(self.source.rebind_symbol(symbol), self.period)
+    _min_period: ClassVar[int] = 2
 
 
 @dataclass(frozen=True, slots=True)
-class KamaExpr(Expr[float]):
+class KamaExpr(_FloatTaExpr):
     """Kaufman Adaptive Moving Average backed by Nautilus Rust ``AdaptiveMovingAverage``."""
 
     source: Expr[float]
@@ -334,30 +232,15 @@ class KamaExpr(Expr[float]):
         _require_int_ge(self.fast_period, 1, "fast_period", "KamaExpr")
         _require_int_ge(self.slow_period, 2, "slow_period", "KamaExpr")
 
-    @property
-    def dtype(self) -> ExprDType:
-        return ExprDType.FLOAT
-
     def children(self) -> tuple[Expr[Any], ...]:
         return (self.source,)
 
     def intrinsic_warmup(self) -> int:
         return self.period
 
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(
-            self.source.rebind_symbol(symbol),
-            self.period,
-            self.fast_period,
-            self.slow_period,
-        )
-
 
 @dataclass(frozen=True, slots=True)
-class EwmaExpr(Expr[float]):
+class EwmaExpr(_FloatTaExpr):
     """Exact exponentially weighted moving average parameterized by float ``alpha in (0, 1]``."""
 
     source: Expr[float]
@@ -372,56 +255,23 @@ class EwmaExpr(Expr[float]):
         object.__setattr__(self, "alpha", a)
         _require_int_ge(self.min_periods, 1, "min_periods", "EwmaExpr")
 
-    @property
-    def dtype(self) -> ExprDType:
-        return ExprDType.FLOAT
-
     def children(self) -> tuple[Expr[Any], ...]:
         return (self.source,)
 
     def intrinsic_warmup(self) -> int:
         return self.min_periods
 
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(self.source.rebind_symbol(symbol), self.alpha, self.min_periods)
-
 
 @dataclass(frozen=True, slots=True)
-class RsiExpr(Expr[float]):
+class RsiExpr(_SinglePeriodTaExpr):
     """Relative Strength Index (0..100 scale) AST node over ``period >= 1`` bars."""
-
-    source: Expr[float]
-    period: int
-
-    def __post_init__(self) -> None:
-        _require_float_expr(self.source, "RsiExpr")
-        _require_int_ge(self.period, 1, "period", "RsiExpr")
-
-    @property
-    def dtype(self) -> ExprDType:
-        return ExprDType.FLOAT
-
-    def children(self) -> tuple[Expr[Any], ...]:
-        return (self.source,)
-
-    def intrinsic_warmup(self) -> int:
-        return self.period
-
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(self.source.rebind_symbol(symbol), self.period)
 
 
 # --- OHLC implicit-scope TA AST nodes ---
 
 
 @dataclass(frozen=True, slots=True)
-class AtrExpr(Expr[float]):
+class AtrExpr(_FloatTaExpr):
     """Average True Range AST node bound to ``(high, low, close)`` of enclosing scope."""
 
     high: Expr[float]
@@ -431,18 +281,12 @@ class AtrExpr(Expr[float]):
     method: AtrMethodLiteral = "wilder"
 
     def __post_init__(self) -> None:
-        _require_float_expr(self.high, "AtrExpr.high")
-        _require_float_expr(self.low, "AtrExpr.low")
-        _require_float_expr(self.close, "AtrExpr.close")
+        _validate_ohlc(self.high, self.low, self.close, "AtrExpr")
         _require_int_ge(self.period, 1, "period", "AtrExpr")
         if self.method not in ("wilder", "sma", "ema"):
             raise InvalidExprError(
                 f"AtrExpr.method must be 'wilder', 'sma', or 'ema', got {self.method!r}."
             )
-
-    @property
-    def dtype(self) -> ExprDType:
-        return ExprDType.FLOAT
 
     @property
     def symbol(self) -> str | None:
@@ -455,21 +299,9 @@ class AtrExpr(Expr[float]):
     def intrinsic_warmup(self) -> int:
         return self.period
 
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(
-            self.high.rebind_symbol(symbol),
-            self.low.rebind_symbol(symbol),
-            self.close.rebind_symbol(symbol),
-            self.period,
-            self.method,
-        )
-
 
 @dataclass(frozen=True, slots=True)
-class AdxExpr(Expr[float]):
+class AdxExpr(_FloatTaExpr):
     """Wilder Average Directional Index (0..100 scale) AST node (``warmup = period * 2``)."""
 
     high: Expr[float]
@@ -478,14 +310,8 @@ class AdxExpr(Expr[float]):
     period: int = 14
 
     def __post_init__(self) -> None:
-        _require_float_expr(self.high, "AdxExpr.high")
-        _require_float_expr(self.low, "AdxExpr.low")
-        _require_float_expr(self.close, "AdxExpr.close")
+        _validate_ohlc(self.high, self.low, self.close, "AdxExpr")
         _require_int_ge(self.period, 1, "period", "AdxExpr")
-
-    @property
-    def dtype(self) -> ExprDType:
-        return ExprDType.FLOAT
 
     @property
     def symbol(self) -> str | None:
@@ -498,28 +324,13 @@ class AdxExpr(Expr[float]):
     def intrinsic_warmup(self) -> int:
         return self.period * 2
 
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(
-            self.high.rebind_symbol(symbol),
-            self.low.rebind_symbol(symbol),
-            self.close.rebind_symbol(symbol),
-            self.period,
-        )
-
 
 # --- Multi-output CSE root nodes & OutputFieldExpr ---
 
 
 @dataclass(frozen=True, slots=True)
-class MultiOutputRoot(Expr[float]):
+class MultiOutputRoot(_FloatTaExpr):
     """Abstract shared CSE core node backing multi-output indicator structs."""
-
-    @property
-    def dtype(self) -> ExprDType:
-        return ExprDType.FLOAT
 
     def output_fields(self) -> tuple[str, ...]:
         """Return valid scalar output field names emitted by this multi-output node."""
@@ -539,8 +350,7 @@ class BBandsNode(MultiOutputRoot):
     def __post_init__(self) -> None:
         _require_float_expr(self.source, "BBandsNode")
         _require_int_ge(self.period, 1, "period", "BBandsNode")
-        norm_k = _require_positive_finite_float(self.k, "k", "BBandsNode")
-        object.__setattr__(self, "k", norm_k)
+        object.__setattr__(self, "k", _require_positive_finite_float(self.k, "k", "BBandsNode"))
         _require_ddof(self.ddof, "BBandsNode")
         if self.ma not in ("sma", "ema"):
             raise InvalidExprError(f"BBandsNode.ma must be 'sma' or 'ema', got {self.ma!r}.")
@@ -554,14 +364,6 @@ class BBandsNode(MultiOutputRoot):
     def intrinsic_warmup(self) -> int:
         return self.period
 
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(
-            self.source.rebind_symbol(symbol), self.period, self.k, self.ddof, self.ma
-        )
-
 
 @dataclass(frozen=True, slots=True)
 class KeltnerNode(MultiOutputRoot):
@@ -574,12 +376,11 @@ class KeltnerNode(MultiOutputRoot):
     mult: float = 2.0
 
     def __post_init__(self) -> None:
-        _require_float_expr(self.high, "KeltnerNode.high")
-        _require_float_expr(self.low, "KeltnerNode.low")
-        _require_float_expr(self.close, "KeltnerNode.close")
+        _validate_ohlc(self.high, self.low, self.close, "KeltnerNode")
         _require_int_ge(self.period, 1, "period", "KeltnerNode")
-        m = _require_positive_finite_float(self.mult, "mult", "KeltnerNode")
-        object.__setattr__(self, "mult", m)
+        object.__setattr__(
+            self, "mult", _require_positive_finite_float(self.mult, "mult", "KeltnerNode")
+        )
 
     def output_fields(self) -> tuple[str, ...]:
         return ("middle", "upper", "lower")
@@ -589,18 +390,6 @@ class KeltnerNode(MultiOutputRoot):
 
     def intrinsic_warmup(self) -> int:
         return self.period
-
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(
-            self.high.rebind_symbol(symbol),
-            self.low.rebind_symbol(symbol),
-            self.close.rebind_symbol(symbol),
-            self.period,
-            self.mult,
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -624,16 +413,6 @@ class DonchianNode(MultiOutputRoot):
 
     def intrinsic_warmup(self) -> int:
         return self.period
-
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(
-            self.high.rebind_symbol(symbol),
-            self.low.rebind_symbol(symbol),
-            self.period,
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -676,17 +455,6 @@ class MacdNode(MultiOutputRoot):
     def intrinsic_warmup(self) -> int:
         return self.slow + self.signal - 1
 
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(
-            self.source.rebind_symbol(symbol),
-            self.fast,
-            self.slow,
-            self.signal,
-        )
-
 
 @dataclass(frozen=True, slots=True)
 class StochNode(MultiOutputRoot):
@@ -699,9 +467,7 @@ class StochNode(MultiOutputRoot):
     period_d: int = 3
 
     def __post_init__(self) -> None:
-        _require_float_expr(self.high, "StochNode.high")
-        _require_float_expr(self.low, "StochNode.low")
-        _require_float_expr(self.close, "StochNode.close")
+        _validate_ohlc(self.high, self.low, self.close, "StochNode")
         _require_int_ge(self.period_k, 1, "period_k", "StochNode")
         _require_int_ge(self.period_d, 1, "period_d", "StochNode")
 
@@ -719,21 +485,9 @@ class StochNode(MultiOutputRoot):
     def intrinsic_warmup(self) -> int:
         return self.period_k + self.period_d - 1
 
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(
-            self.high.rebind_symbol(symbol),
-            self.low.rebind_symbol(symbol),
-            self.close.rebind_symbol(symbol),
-            self.period_k,
-            self.period_d,
-        )
-
 
 @dataclass(frozen=True, slots=True)
-class OutputFieldExpr(Expr[float]):
+class OutputFieldExpr(_FloatTaExpr):
     """Zero-lag scalar projection of ``field_name`` from a shared ``MultiOutputRoot`` CSE node."""
 
     root: MultiOutputRoot
@@ -751,21 +505,8 @@ class OutputFieldExpr(Expr[float]):
                 f"expected one of {valid}."
             )
 
-    @property
-    def dtype(self) -> ExprDType:
-        return ExprDType.FLOAT
-
     def children(self) -> tuple[Expr[Any], ...]:
         return (self.root,)
-
-    def intrinsic_warmup(self) -> int:
-        return 0
-
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(self.root.rebind_symbol(symbol), self.field_name)
 
 
 def _rebind_multi_output_fields(
@@ -773,28 +514,27 @@ def _rebind_multi_output_fields(
     symbol: str,
 ) -> tuple[Expr[float], ...]:
     """Rebind multi-output struct fields to ``symbol`` while preserving shared CSE roots."""
-    if all(isinstance(expr, OutputFieldExpr) for expr in exprs):
-        of_exprs = cast("tuple[OutputFieldExpr, ...]", exprs)
+    tf_name: str | None = None
+    inner = exprs
+    if all(isinstance(expr, TimeframeExpr) for expr in exprs):
+        tf_exprs = cast("tuple[TimeframeExpr[float], ...]", exprs)
+        if len({e.timeframe for e in tf_exprs}) == 1:
+            tf_name = tf_exprs[0].timeframe
+            inner = tuple(e.operand for e in tf_exprs)
+    if all(isinstance(expr, OutputFieldExpr) for expr in inner):
+        of_exprs = cast("tuple[OutputFieldExpr, ...]", inner)
         root = of_exprs[0].root
         if all(expr.root is root for expr in of_exprs[1:]):
             bound_root = root.on(symbol)
-            return tuple(OutputFieldExpr(bound_root, expr.field_name) for expr in of_exprs)
-    if all(isinstance(expr, TimeframeExpr) for expr in exprs):
-        tf_exprs = cast("tuple[TimeframeExpr[float], ...]", exprs)
-        tf_name = tf_exprs[0].timeframe
-        if all(
-            expr.timeframe == tf_name and isinstance(expr.operand, OutputFieldExpr)
-            for expr in tf_exprs
-        ):
-            of_ops = cast("tuple[OutputFieldExpr, ...]", tuple(expr.operand for expr in tf_exprs))
-            root = of_ops[0].root
-            if all(op.root is root for op in of_ops[1:]):
-                bound_root = root.on(symbol)
-                return tuple(
-                    TimeframeExpr(OutputFieldExpr(bound_root, op.field_name), tf_name)
-                    for op in of_ops
-                )
+            rebound = tuple(OutputFieldExpr(bound_root, expr.field_name) for expr in of_exprs)
+            if tf_name is not None:
+                return tuple(TimeframeExpr(expr, tf_name) for expr in rebound)
+            return rebound
     return tuple(expr.on(symbol) for expr in exprs)
+
+
+def _project_outputs[NT: tuple[Any, ...]](out_cls: type[NT], root: MultiOutputRoot) -> NT:
+    return cast("Any", out_cls)._make(OutputFieldExpr(root, f) for f in root.output_fields())
 
 
 class BBandsOutput(NamedTuple):
@@ -827,11 +567,7 @@ class BBandsOutput(NamedTuple):
         if isinstance(upper_node, OutputFieldExpr) and isinstance(upper_node.root, BBandsNode):
             src: Expr[float] = upper_node.root.source
         else:
-            src = close
-            if not upper_node.has_unbound_leaves():
-                syms = upper_node.referenced_symbols()
-                if len(syms) == 1:
-                    src = close.on(next(iter(syms)))
+            src = _bind_if_single_symbol(close, upper_node)
 
         if tf_name is not None:
             src = src.tf(tf_name)
@@ -839,19 +575,11 @@ class BBandsOutput(NamedTuple):
 
     def on(self, symbol: str) -> BBandsOutput:
         """Scope all unbound leaves in ``(upper, mid, lower, width)`` to ``symbol``."""
-        u, m, lo, w = _rebind_multi_output_fields(
-            (self.upper, self.mid, self.lower, self.width), symbol
-        )
-        return BBandsOutput(upper=u, mid=m, lower=lo, width=w)
+        return self._make(_rebind_multi_output_fields(self, symbol))
 
     def tf(self, timeframe: str) -> BBandsOutput:
         """Evaluate all Bollinger Band outputs on closed ``timeframe`` bars."""
-        return BBandsOutput(
-            upper=self.upper.tf(timeframe),
-            mid=self.mid.tf(timeframe),
-            lower=self.lower.tf(timeframe),
-            width=self.width.tf(timeframe),
-        )
+        return self._make(e.tf(timeframe) for e in self)
 
 
 class MacdOutput(NamedTuple):
@@ -863,16 +591,11 @@ class MacdOutput(NamedTuple):
 
     def on(self, symbol: str) -> MacdOutput:
         """Scope all unbound leaves in ``(line, signal, hist)`` to ``symbol``."""
-        ln, sig, h = _rebind_multi_output_fields((self.line, self.signal, self.hist), symbol)
-        return MacdOutput(line=ln, signal=sig, hist=h)
+        return self._make(_rebind_multi_output_fields(self, symbol))
 
     def tf(self, timeframe: str) -> MacdOutput:
         """Evaluate all MACD outputs on closed ``timeframe`` bars."""
-        return MacdOutput(
-            line=self.line.tf(timeframe),
-            signal=self.signal.tf(timeframe),
-            hist=self.hist.tf(timeframe),
-        )
+        return self._make(e.tf(timeframe) for e in self)
 
 
 class StochOutput(NamedTuple):
@@ -883,12 +606,11 @@ class StochOutput(NamedTuple):
 
     def on(self, symbol: str) -> StochOutput:
         """Scope all unbound OHLC leaves in ``(k, d)`` to ``symbol``."""
-        k, d = _rebind_multi_output_fields((self.k, self.d), symbol)
-        return StochOutput(k=k, d=d)
+        return self._make(_rebind_multi_output_fields(self, symbol))
 
     def tf(self, timeframe: str) -> StochOutput:
         """Evaluate all Stochastic outputs on closed ``timeframe`` bars."""
-        return StochOutput(k=self.k.tf(timeframe), d=self.d.tf(timeframe))
+        return self._make(e.tf(timeframe) for e in self)
 
 
 class KeltnerOutput(NamedTuple):
@@ -905,16 +627,11 @@ class KeltnerOutput(NamedTuple):
 
     def on(self, symbol: str) -> KeltnerOutput:
         """Scope all unbound leaves in ``(middle, upper, lower)`` to ``symbol``."""
-        m, u, lo = _rebind_multi_output_fields((self.middle, self.upper, self.lower), symbol)
-        return KeltnerOutput(middle=m, upper=u, lower=lo)
+        return self._make(_rebind_multi_output_fields(self, symbol))
 
     def tf(self, timeframe: str) -> KeltnerOutput:
         """Evaluate all Keltner Channel outputs on closed ``timeframe`` bars."""
-        return KeltnerOutput(
-            middle=self.middle.tf(timeframe),
-            upper=self.upper.tf(timeframe),
-            lower=self.lower.tf(timeframe),
-        )
+        return self._make(e.tf(timeframe) for e in self)
 
 
 class DonchianOutput(NamedTuple):
@@ -931,28 +648,45 @@ class DonchianOutput(NamedTuple):
 
     def on(self, symbol: str) -> DonchianOutput:
         """Scope all unbound leaves in ``(middle, upper, lower)`` to ``symbol``."""
-        m, u, lo = _rebind_multi_output_fields((self.middle, self.upper, self.lower), symbol)
-        return DonchianOutput(middle=m, upper=u, lower=lo)
+        return self._make(_rebind_multi_output_fields(self, symbol))
 
     def tf(self, timeframe: str) -> DonchianOutput:
         """Evaluate all Donchian Channel outputs on closed ``timeframe`` bars."""
-        return DonchianOutput(
-            middle=self.middle.tf(timeframe),
-            upper=self.upper.tf(timeframe),
-            lower=self.lower.tf(timeframe),
-        )
+        return self._make(e.tf(timeframe) for e in self)
 
 
 # --- Rolling & return statistical AST nodes ---
 
 
 @dataclass(frozen=True, slots=True)
-class RetExpr(Expr[float]):
+class _RetBaseExpr(_FloatTaExpr):
+    _min_n: ClassVar[int] = 1
+    source: Expr[float]
+    n: int
+    is_log: bool = False
+
+    def _init_ret(self, source: Expr[float], n: int, log: bool, is_log: bool | None) -> None:
+        name = type(self).__name__
+        resolved_log = log if is_log is None else is_log
+        _require_float_expr(source, name)
+        _require_int_ge(n, self._min_n, "n", name)
+        _require_bool_flag(resolved_log, "log", name)
+        object.__setattr__(self, "source", source)
+        object.__setattr__(self, "n", n)
+        object.__setattr__(self, "is_log", resolved_log)
+
+    def children(self) -> tuple[Expr[Any], ...]:
+        return (self.source,)
+
+    def intrinsic_warmup(self) -> int:
+        return self.n
+
+
+@dataclass(frozen=True, slots=True)
+class RetExpr(_RetBaseExpr):
     """Causal ``n``-bar simple or log return AST node (``n >= 1``, ``warmup = n``)."""
 
-    source: Expr[float]
     n: int = 1
-    is_log: bool = False
 
     def __init__(
         self,
@@ -962,38 +696,14 @@ class RetExpr(Expr[float]):
         *,
         is_log: bool | None = None,
     ) -> None:
-        resolved_log = log if is_log is None else is_log
-        _require_float_expr(source, "RetExpr")
-        _require_int_ge(n, 1, "n", "RetExpr")
-        _require_bool_flag(resolved_log, "log", "RetExpr")
-        object.__setattr__(self, "source", source)
-        object.__setattr__(self, "n", n)
-        object.__setattr__(self, "is_log", resolved_log)
-
-    @property
-    def dtype(self) -> ExprDType:
-        return ExprDType.FLOAT
-
-    def children(self) -> tuple[Expr[Any], ...]:
-        return (self.source,)
-
-    def intrinsic_warmup(self) -> int:
-        return self.n
-
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(self.source.rebind_symbol(symbol), self.n, self.is_log)
+        self._init_ret(source, n, log, is_log)
 
 
 @dataclass(frozen=True, slots=True)
-class RetVolExpr(Expr[float]):
+class RetVolExpr(_RetBaseExpr):
     """Rolling per-bar sample std (``ddof=1``) of 1-bar returns over ``n >= 2`` bars."""
 
-    source: Expr[float]
-    n: int
-    is_log: bool = False
+    _min_n: ClassVar[int] = 2
 
     def __init__(
         self,
@@ -1003,29 +713,7 @@ class RetVolExpr(Expr[float]):
         *,
         is_log: bool | None = None,
     ) -> None:
-        resolved_log = log if is_log is None else is_log
-        _require_float_expr(source, "RetVolExpr")
-        _require_int_ge(n, 2, "n", "RetVolExpr")
-        _require_bool_flag(resolved_log, "log", "RetVolExpr")
-        object.__setattr__(self, "source", source)
-        object.__setattr__(self, "n", n)
-        object.__setattr__(self, "is_log", resolved_log)
-
-    @property
-    def dtype(self) -> ExprDType:
-        return ExprDType.FLOAT
-
-    def children(self) -> tuple[Expr[Any], ...]:
-        return (self.source,)
-
-    def intrinsic_warmup(self) -> int:
-        return self.n
-
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(self.source.rebind_symbol(symbol), self.n, self.is_log)
+        self._init_ret(source, n, log, is_log)
 
 
 class RollingOp(Enum):
@@ -1040,7 +728,7 @@ class RollingOp(Enum):
 
 
 @dataclass(frozen=True, slots=True)
-class RollingStatExpr(Expr[float]):
+class RollingStatExpr(_FloatTaExpr):
     """Univariate rolling statistical AST node (std, zscore, min, max, median, sum)."""
 
     source: Expr[float]
@@ -1056,25 +744,15 @@ class RollingStatExpr(Expr[float]):
         min_w = 2 if (self.op in (RollingOp.STD, RollingOp.ZSCORE) and self.ddof == 1) else 1
         _require_int_ge(self.window, min_w, "window", f"RollingStatExpr({self.op.value})")
 
-    @property
-    def dtype(self) -> ExprDType:
-        return ExprDType.FLOAT
-
     def children(self) -> tuple[Expr[Any], ...]:
         return (self.source,)
 
     def intrinsic_warmup(self) -> int:
         return self.window
 
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(self.source.rebind_symbol(symbol), self.op, self.window, self.ddof)
-
 
 @dataclass(frozen=True, slots=True)
-class RollingBetaExpr(Expr[float]):
+class RollingBetaExpr(_FloatTaExpr):
     """Rolling OLS slope ``Cov_n(y, x) / Var_n(x)`` AST node (``ddof=1``, ``window >= 2``)."""
 
     y: Expr[float]
@@ -1086,32 +764,42 @@ class RollingBetaExpr(Expr[float]):
         _require_float_expr(self.x, "RollingBetaExpr.x")
         _require_int_ge(self.window, 2, "window", "RollingBetaExpr")
 
-    @property
-    def dtype(self) -> ExprDType:
-        return ExprDType.FLOAT
-
     def children(self) -> tuple[Expr[Any], ...]:
         return (self.y, self.x)
 
     def intrinsic_warmup(self) -> int:
         return self.window
 
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(
-            self.y.rebind_symbol(symbol),
-            self.x.rebind_symbol(symbol),
-            self.window,
-        )
-
 
 # --- Custom UDF AST node & @indicator decorator ---
 
 
+def _resolve_udf_warmup(
+    window: int,
+    warmup: int | None,
+    min_periods: int | None,
+    label: str,
+    *,
+    clamp_warmup: bool = True,
+) -> tuple[int, int | None]:
+    if min_periods is None:
+        warm = window if warmup is None else _require_int_ge(warmup, 1, "warmup", label)
+        if warm < window:
+            raise InvalidExprError(f"{label} warmup ({warm}) must be >= window ({window}).")
+        return warm, None
+    mp = _require_int_ge(min_periods, 1, "min_periods", label)
+    if mp > window:
+        raise InvalidExprError(f"{label} min_periods ({mp}) must be <= window ({window}).")
+    if warmup is None:
+        return mp, mp
+    explicit_warm = _require_int_ge(warmup, 1, "warmup", label)
+    if not clamp_warmup and explicit_warm < mp:
+        raise InvalidExprError(f"{label} warmup ({explicit_warm}) must be >= min_periods ({mp}).")
+    return max(mp, explicit_warm), mp
+
+
 @dataclass(frozen=True, slots=True)
-class UdfExpr(Expr[float]):
+class UdfExpr(_FloatTaExpr):
     """Custom rolling NumPy user-defined indicator AST node."""
 
     fn: Callable[..., float]
@@ -1137,26 +825,9 @@ class UdfExpr(Expr[float]):
                 )
             _ensure_hashable_scalar(item[1], item[0])
         _require_int_ge(self.window, 1, "window", "UdfExpr")
-        _require_int_ge(self.warmup, 1, "warmup", "UdfExpr")
-        if self.min_periods is None:
-            if self.warmup < self.window:
-                raise InvalidExprError(
-                    f"UdfExpr warmup ({self.warmup}) must be >= window ({self.window})."
-                )
-        else:
-            _require_int_ge(self.min_periods, 1, "min_periods", "UdfExpr")
-            if self.min_periods > self.window:
-                raise InvalidExprError(
-                    f"UdfExpr min_periods ({self.min_periods}) must be <= window ({self.window})."
-                )
-            if self.warmup < self.min_periods:
-                raise InvalidExprError(
-                    f"UdfExpr warmup ({self.warmup}) must be >= min_periods ({self.min_periods})."
-                )
-
-    @property
-    def dtype(self) -> ExprDType:
-        return ExprDType.FLOAT
+        _resolve_udf_warmup(
+            self.window, self.warmup, self.min_periods, "UdfExpr", clamp_warmup=False
+        )
 
     def children(self) -> tuple[Expr[Any], ...]:
         return self.inputs
@@ -1164,26 +835,20 @@ class UdfExpr(Expr[float]):
     def intrinsic_warmup(self) -> int:
         return self.warmup
 
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        rebound_inputs = tuple(inp.rebind_symbol(symbol) for inp in self.inputs)
-        return type(self)(
-            fn=self.fn,
-            inputs=rebound_inputs,
-            params=self.params,
-            window=self.window,
-            warmup=self.warmup,
-            min_periods=self.min_periods,
-        )
-
 
 def _validate_window_spec(spec: object, name: str) -> None:
     if isinstance(spec, bool) or not (isinstance(spec, int | str) or callable(spec)):
         raise InvalidExprError(
             f"@indicator {name} must be an int, parameter name str, or Callable, got {spec!r}."
         )
+
+
+def _validate_udf_specs(window: object, warmup: object | None, min_periods: object | None) -> None:
+    _validate_window_spec(window, "window")
+    if warmup is not None:
+        _validate_window_spec(warmup, "warmup")
+    if min_periods is not None:
+        _validate_window_spec(min_periods, "min_periods")
 
 
 def _resolve_window_spec(
@@ -1238,11 +903,7 @@ class UdfIndicator:
     def __post_init__(self) -> None:
         if not callable(self.fn):
             raise InvalidExprError(f"@indicator target must be callable, got {self.fn!r}.")
-        _validate_window_spec(self.window, "window")
-        if self.warmup is not None:
-            _validate_window_spec(self.warmup, "warmup")
-        if self.min_periods is not None:
-            _validate_window_spec(self.min_periods, "min_periods")
+        _validate_udf_specs(self.window, self.warmup, self.min_periods)
 
     @property
     def __name__(self) -> str:
@@ -1308,35 +969,21 @@ class UdfIndicator:
 
         params_dict = dict(params_list)
         win_val = _resolve_window_spec(self.window, params_dict, label="window", fn_name=fn_name)
-        resolved_mp: int | None = None
-        if self.min_periods is None:
-            if self.warmup is None:
-                warm_val = win_val
-            else:
-                warm_val = _resolve_window_spec(
-                    self.warmup, params_dict, label="warmup", fn_name=fn_name
-                )
-            if warm_val < win_val:
-                raise InvalidExprError(
-                    f"Indicator {fn_name!r} resolved warmup ({warm_val}) < window ({win_val}); "
-                    "warmup must be >= window."
-                )
-        else:
-            resolved_mp = _resolve_window_spec(
+        raw_warm = (
+            None
+            if self.warmup is None
+            else _resolve_window_spec(self.warmup, params_dict, label="warmup", fn_name=fn_name)
+        )
+        raw_mp = (
+            None
+            if self.min_periods is None
+            else _resolve_window_spec(
                 self.min_periods, params_dict, label="min_periods", fn_name=fn_name
             )
-            if resolved_mp > win_val:
-                raise InvalidExprError(
-                    f"Indicator {fn_name!r} resolved min_periods ({resolved_mp}) > "
-                    f"window ({win_val}); min_periods must be <= window."
-                )
-            if self.warmup is None:
-                warm_val = resolved_mp
-            else:
-                explicit_warm = _resolve_window_spec(
-                    self.warmup, params_dict, label="warmup", fn_name=fn_name
-                )
-                warm_val = max(resolved_mp, explicit_warm)
+        )
+        warm_val, resolved_mp = _resolve_udf_warmup(
+            win_val, raw_warm, raw_mp, f"Indicator {fn_name!r}"
+        )
 
         return UdfExpr(
             fn=self.fn,
@@ -1355,11 +1002,7 @@ def indicator(
     min_periods: WindowSpec | None = None,
 ) -> Callable[[Callable[..., float]], UdfIndicator]:
     """Decorate ``fn(*arrays: np.ndarray, **params) -> float`` into a DSL ``UdfIndicator``."""
-    _validate_window_spec(window, "window")
-    if warmup is not None:
-        _validate_window_spec(warmup, "warmup")
-    if min_periods is not None:
-        _validate_window_spec(min_periods, "min_periods")
+    _validate_udf_specs(window, warmup, min_periods)
 
     def _decorator(fn: Callable[..., float]) -> UdfIndicator:
         return UdfIndicator(fn=fn, window=window, warmup=warmup, min_periods=min_periods)
@@ -1520,11 +1163,7 @@ def vwma(source: Expr[float], period: int) -> Expr[float]: ...
 def vwma(source: Expr[float] | int = close, period: int | None = None) -> Expr[float]:
     """Volume-weighted moving average ``sum(price * volume, n) / sum(volume, n)``."""
     src, p = _resolve_source_and_int(source, period, min_val=1, param_name="period", op_name="vwma")
-    vol_expr: Expr[float] = volume
-    if not src.has_unbound_leaves():
-        syms = src.referenced_symbols()
-        if len(syms) == 1:
-            vol_expr = volume.on(next(iter(syms)))
+    vol_expr = _bind_if_single_symbol(volume, src)
     return sum_(src * vol_expr, p) / sum_(vol_expr, p)
 
 
@@ -1607,8 +1246,52 @@ def bbands(
     ddof: int = 1,
     ma: BBandsMaLiteral = "sma",
 ) -> BBandsOutput: ...
+def _resolve_source_and_params(
+    op_name: str,
+    first: object,
+    pos_rest: tuple[object, ...],
+    kw_source: Expr[float] | None,
+    kw_params: tuple[tuple[str, object, object], ...],
+) -> tuple[Expr[float], tuple[object, ...]]:
+    """Resolve optional leading ``Expr`` source plus positional/keyword scalar parameters."""
+    if first is _UNSET:
+        src = close if kw_source is None else _require_float_expr(kw_source, op_name)
+        pos_vals: tuple[object, ...] = pos_rest
+    elif isinstance(first, Expr):
+        if kw_source is not None and kw_source is not first:
+            raise InvalidExprError(f"{op_name}() received both positional and keyword 'source'.")
+        src = _require_float_expr(first, op_name)
+        pos_vals = pos_rest
+    elif not isinstance(first, bool) and isinstance(first, int):
+        if kw_source is not None:
+            raise InvalidExprError(
+                f"{op_name}() cannot combine positional {kw_params[0][0]} with keyword 'source'."
+            )
+        if pos_rest and pos_rest[-1] is not None:
+            names = ", ".join(p[0] for p in kw_params)
+            raise InvalidExprError(
+                f"{op_name}() takes at most {len(kw_params)} positional arguments ({names}) "
+                "when source is omitted."
+            )
+        src = close
+        pos_vals = (first, *pos_rest[:-1])
+    else:
+        raise InvalidExprError(
+            f"{op_name}() first argument must be Expr[float] or int {kw_params[0][0]}, "
+            f"got {first!r}."
+        )
+    resolved: list[object] = []
+    for pos_v, (p_name, kw_v, default_v) in zip(pos_vals, kw_params, strict=True):
+        if pos_v is not None and kw_v is not None:
+            raise InvalidExprError(
+                f"{op_name}() received {p_name!r} both positionally and by keyword."
+            )
+        resolved.append(kw_v if kw_v is not None else (default_v if pos_v is None else pos_v))
+    return src, tuple(resolved)
+
+
 def bbands(
-    source_or_period: Expr[float] | int = close,
+    source_or_period: Expr[float] | int = _UNSET,
     period_or_k: int | float | None = None,
     k_arg: float | None = None,
     /,
@@ -1620,51 +1303,18 @@ def bbands(
     ma: BBandsMaLiteral = "sma",
 ) -> BBandsOutput:
     """Bollinger Bands ``(upper, mid, lower, width)`` backed by a single ``BBandsNode``."""
-    if isinstance(source_or_period, Expr):
-        if source is not None and source is not source_or_period:
-            raise InvalidExprError("bbands() received both positional and keyword 'source'.")
-        src = _require_float_expr(source_or_period, "bbands")
-        if period_or_k is not None and period is not None:
-            raise InvalidExprError("bbands() received both positional and keyword 'period'.")
-        if k_arg is not None and k is not None:
-            raise InvalidExprError("bbands() received both positional and keyword 'k'.")
-        raw_period: object = (
-            period if period is not None else (20 if period_or_k is None else period_or_k)
-        )
-        raw_k: object = k if k is not None else (2.0 if k_arg is None else k_arg)
-    elif not isinstance(source_or_period, bool) and isinstance(source_or_period, int):
-        if source is not None:
-            raise InvalidExprError(
-                "bbands() cannot combine positional period with keyword 'source'."
-            )
-        if k_arg is not None:
-            raise InvalidExprError(
-                "bbands() takes at most 2 positional arguments (period, k) when source is omitted."
-            )
-        if period is not None:
-            raise InvalidExprError("bbands() received period both positionally and by keyword.")
-        if period_or_k is not None and k is not None:
-            raise InvalidExprError("bbands() received 'k' both positionally and by keyword.")
-        src = close
-        raw_period = source_or_period
-        raw_k = period_or_k if period_or_k is not None else (2.0 if k is None else k)
-    else:
-        raise InvalidExprError(
-            f"bbands() first argument must be Expr[float] or int period, got {source_or_period!r}."
-        )
-
-    if source is not None:
-        src = _require_float_expr(source, "bbands")
-
+    src, (raw_period, raw_k) = _resolve_source_and_params(
+        "bbands",
+        source_or_period,
+        (period_or_k, k_arg),
+        source,
+        (("period", period, 20), ("k", k, 2.0)),
+    )
     p = _require_int_ge(raw_period, 1, "period", "bbands")
     mult = _require_positive_finite_float(raw_k, "k", "bbands")
     checked_ddof = _require_ddof(ddof, "bbands")
-    root = BBandsNode(source=src, period=p, k=mult, ddof=checked_ddof, ma=ma)
-    return BBandsOutput(
-        upper=OutputFieldExpr(root, "upper"),
-        mid=OutputFieldExpr(root, "mid"),
-        lower=OutputFieldExpr(root, "lower"),
-        width=OutputFieldExpr(root, "width"),
+    return _project_outputs(
+        BBandsOutput, BBandsNode(source=src, period=p, k=mult, ddof=checked_ddof, ma=ma)
     )
 
 
@@ -1673,11 +1323,8 @@ def keltner(period: int = 20, mult: float = 2.0, atr_period: int | None = None) 
     p = _require_int_ge(period, 1, "period", "keltner")
     m = _require_positive_finite_float(mult, "mult", "keltner")
     if atr_period is None or atr_period == p:
-        root = KeltnerNode(high=high, low=low, close=close, period=p, mult=m)
-        return KeltnerOutput(
-            middle=OutputFieldExpr(root, "middle"),
-            upper=OutputFieldExpr(root, "upper"),
-            lower=OutputFieldExpr(root, "lower"),
+        return _project_outputs(
+            KeltnerOutput, KeltnerNode(high=high, low=low, close=close, period=p, mult=m)
         )
     ap = _require_int_ge(atr_period, 1, "atr_period", "keltner")
     mid = EmaExpr(source=close, period=p)
@@ -1688,12 +1335,7 @@ def keltner(period: int = 20, mult: float = 2.0, atr_period: int | None = None) 
 def donchian(period: int = 20) -> DonchianOutput:
     """Donchian Channel ``(middle, upper, lower)`` backed by Rust ``DonchianChannel``."""
     p = _require_int_ge(period, 1, "period", "donchian")
-    root = DonchianNode(high=high, low=low, period=p)
-    return DonchianOutput(
-        middle=OutputFieldExpr(root, "middle"),
-        upper=OutputFieldExpr(root, "upper"),
-        lower=OutputFieldExpr(root, "lower"),
-    )
+    return _project_outputs(DonchianOutput, DonchianNode(high=high, low=low, period=p))
 
 
 @overload
@@ -1724,7 +1366,7 @@ def macd(
     signal: int = 9,
 ) -> MacdOutput: ...
 def macd(
-    source_or_fast: Expr[float] | int = close,
+    source_or_fast: Expr[float] | int = _UNSET,
     fast_or_slow: int | None = None,
     slow_or_signal: int | None = None,
     signal_arg: int | None = None,
@@ -1736,68 +1378,26 @@ def macd(
     signal: int | None = None,
 ) -> MacdOutput:
     """MACD ``(line, signal, hist)`` backed by a single ``MacdNode``."""
-    if isinstance(source_or_fast, Expr):
-        if source is not None and source is not source_or_fast:
-            raise InvalidExprError("macd() received both positional and keyword 'source'.")
-        src = _require_float_expr(source_or_fast, "macd")
-        if fast_or_slow is not None and fast is not None:
-            raise InvalidExprError("macd() received both positional and keyword 'fast'.")
-        if slow_or_signal is not None and slow is not None:
-            raise InvalidExprError("macd() received both positional and keyword 'slow'.")
-        if signal_arg is not None and signal is not None:
-            raise InvalidExprError("macd() received both positional and keyword 'signal'.")
-        f_val: object = fast if fast is not None else (12 if fast_or_slow is None else fast_or_slow)
-        s_val: object = (
-            slow if slow is not None else (26 if slow_or_signal is None else slow_or_signal)
-        )
-        sig_val: object = (
-            signal if signal is not None else (9 if signal_arg is None else signal_arg)
-        )
-    elif not isinstance(source_or_fast, bool) and isinstance(source_or_fast, int):
-        if source is not None:
-            raise InvalidExprError("macd() cannot combine positional fast with keyword 'source'.")
-        if signal_arg is not None:
-            raise InvalidExprError(
-                "macd() takes at most 3 integer arguments (fast, slow, signal) "
-                "when source is omitted."
-            )
-        if fast is not None:
-            raise InvalidExprError("macd() received 'fast' both positionally and by keyword.")
-        if fast_or_slow is not None and slow is not None:
-            raise InvalidExprError("macd() received 'slow' both positionally and by keyword.")
-        if slow_or_signal is not None and signal is not None:
-            raise InvalidExprError("macd() received 'signal' both positionally and by keyword.")
-        src = close
-        f_val = source_or_fast
-        s_val = slow if slow is not None else (26 if fast_or_slow is None else fast_or_slow)
-        sig_val = (
-            signal if signal is not None else (9 if slow_or_signal is None else slow_or_signal)
-        )
-    else:
-        raise InvalidExprError(
-            f"macd() first argument must be Expr[float] or int fast, got {source_or_fast!r}."
-        )
-
-    if source is not None:
-        src = _require_float_expr(source, "macd")
-
+    src, (f_val, s_val, sig_val) = _resolve_source_and_params(
+        "macd",
+        source_or_fast,
+        (fast_or_slow, slow_or_signal, signal_arg),
+        source,
+        (("fast", fast, 12), ("slow", slow, 26), ("signal", signal, 9)),
+    )
     f_int = _require_int_ge(f_val, 1, "fast", "macd")
     s_int = _require_int_ge(s_val, 2, "slow", "macd")
     sig_int = _require_int_ge(sig_val, 1, "signal", "macd")
-    root = MacdNode(source=src, fast=f_int, slow=s_int, signal=sig_int)
-    return MacdOutput(
-        line=OutputFieldExpr(root, "line"),
-        signal=OutputFieldExpr(root, "signal"),
-        hist=OutputFieldExpr(root, "hist"),
+    return _project_outputs(
+        MacdOutput, MacdNode(source=src, fast=f_int, slow=s_int, signal=sig_int)
     )
 
 
 def stoch(period_k: int = 14, period_d: int = 3) -> StochOutput:
     """Stochastic Oscillator ``(k, d)`` on enclosing ``(high, low, close)``."""
-    root = StochNode(high=high, low=low, close=close, period_k=period_k, period_d=period_d)
-    return StochOutput(
-        k=OutputFieldExpr(root, "k"),
-        d=OutputFieldExpr(root, "d"),
+    return _project_outputs(
+        StochOutput,
+        StochNode(high=high, low=low, close=close, period_k=period_k, period_d=period_d),
     )
 
 
@@ -1957,69 +1557,60 @@ def compute_bbands_width(upper: float, mid: float, lower: float) -> float:
 # --- Standalone NaN-gated O(1) / Ring-Buffer Streaming Evaluators ---
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class RingBuffer:
     """Pre-allocated contiguous ``float64`` circular buffer with O(1) push and lag access."""
 
     capacity: int
     _buf: np.ndarray = field(init=False, repr=False, compare=False)
-    _state: np.ndarray = field(init=False, repr=False, compare=False)
+    _head: int = field(init=False, repr=False, compare=False, default=0)
+    _count: int = field(init=False, repr=False, compare=False, default=0)
 
     def __post_init__(self) -> None:
         _require_int_ge(self.capacity, 1, "capacity", "RingBuffer")
-        object.__setattr__(self, "_buf", np.full(self.capacity, np.nan, dtype=np.float64))
-        # _state[0] = head (next write index), _state[1] = count
-        object.__setattr__(self, "_state", np.zeros(2, dtype=np.int64))
+        self._buf = np.full(self.capacity, np.nan, dtype=np.float64)
 
     @property
     def count(self) -> int:
         """Number of valid elements currently stored (``0 <= count <= capacity``)."""
-        return int(self._state[1])
+        return self._count
 
     @property
     def full(self) -> bool:
         """Return ``True`` iff ``count == capacity``."""
-        return int(self._state[1]) == self.capacity
+        return self._count == self.capacity
 
     def push(self, value: float) -> float:
         """Push ``value`` in O(1), returning the evicted oldest value if full else ``NaN``."""
-        head = int(self._state[0])
-        cnt = int(self._state[1])
-        evicted = float(self._buf[head]) if cnt == self.capacity else math.nan
+        head = self._head
+        evicted = float(self._buf[head]) if self._count == self.capacity else math.nan
         self._buf[head] = value
-        self._state[0] = (head + 1) % self.capacity
-        if cnt < self.capacity:
-            self._state[1] = cnt + 1
+        self._head = (head + 1) % self.capacity
+        if self._count < self.capacity:
+            self._count += 1
         return evicted
 
     def oldest(self) -> float:
         """Return the oldest element in the buffer, or ``NaN`` if empty."""
-        cnt = int(self._state[1])
-        if cnt == 0:
+        if self._count == 0:
             return math.nan
-        if cnt < self.capacity:
-            return float(self._buf[0])
-        return float(self._buf[int(self._state[0])])
+        return float(self._buf[0] if self._count < self.capacity else self._buf[self._head])
 
     def latest(self) -> float:
         """Return the most recently pushed element, or ``NaN`` if empty."""
-        cnt = int(self._state[1])
-        if cnt == 0:
+        if self._count == 0:
             return math.nan
-        idx = (int(self._state[0]) - 1) % self.capacity
-        return float(self._buf[idx])
+        return float(self._buf[(self._head - 1) % self.capacity])
 
     def lag(self, steps: int) -> float:
         """Return element ``steps`` bars back (``0`` = latest), or ``NaN`` if unavailable."""
-        cnt = int(self._state[1])
-        if steps < 0 or steps >= cnt:
+        if steps < 0 or steps >= self._count:
             return math.nan
-        idx = (int(self._state[0]) - 1 - steps) % self.capacity
-        return float(self._buf[idx])
+        return float(self._buf[(self._head - 1 - steps) % self.capacity])
 
     def to_array(self, out: np.ndarray | None = None) -> np.ndarray:
         """Extract stored values in chronological order ``oldest -> newest``."""
-        cnt = int(self._state[1])
+        cnt = self._count
         if cnt == 0:
             return np.empty(0, dtype=np.float64)
         if cnt < self.capacity:
@@ -2027,7 +1618,7 @@ class RingBuffer:
                 np.copyto(out, self._buf[:cnt])
                 return out
             return self._buf[:cnt].copy()
-        head = int(self._state[0])
+        head = self._head
         target = (
             out
             if (out is not None and out.shape == (self.capacity,))
@@ -2044,7 +1635,8 @@ class RingBuffer:
     def reset(self) -> None:
         """Clear all stored elements and reset cursor state."""
         self._buf.fill(np.nan)
-        self._state.fill(0)
+        self._head = 0
+        self._count = 0
 
 
 class StreamingStatOp(Enum):
@@ -2075,7 +1667,7 @@ def _normalize_streaming_op(
     raise InvalidExprError(f"Unsupported StreamingRollingStats op {op!r}.")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class StreamingRollingStats:
     """NaN-gated streaming evaluator for ret, ret_vol, std, zscore, min, max, median, sum."""
 
@@ -2085,9 +1677,17 @@ class StreamingRollingStats:
     ddof: int = 1
     _buf: RingBuffer = field(init=False, repr=False, compare=False)
     _scratch: np.ndarray = field(init=False, repr=False, compare=False)
-    _fstate: np.ndarray = field(init=False, repr=False, compare=False)
-    _istate: np.ndarray = field(init=False, repr=False, compare=False)
     _deque: deque[tuple[int, float]] = field(init=False, repr=False, compare=False)
+    _mean: float = field(init=False, repr=False, compare=False, default=0.0)
+    _m2: float = field(init=False, repr=False, compare=False, default=0.0)
+    _prev_price: float = field(init=False, repr=False, compare=False, default=math.nan)
+    _value: float = field(init=False, repr=False, compare=False, default=math.nan)
+    _prev_wx: float = field(init=False, repr=False, compare=False, default=math.nan)
+    _peak_m2: float = field(init=False, repr=False, compare=False, default=0.0)
+    _step_count: int = field(init=False, repr=False, compare=False, default=0)
+    _resync_counter: int = field(init=False, repr=False, compare=False, default=0)
+    _initialized: bool = field(init=False, repr=False, compare=False, default=False)
+    _flat_run: int = field(init=False, repr=False, compare=False, default=0)
 
     def __init__(
         self,
@@ -2110,22 +1710,14 @@ class StreamingRollingStats:
         checked_win = _require_int_ge(
             window, min_w, "window", f"StreamingRollingStats({norm_op.value})"
         )
-        checked_log = _require_bool_flag(log, "log", "StreamingRollingStats")
-        object.__setattr__(self, "op", norm_op)
-        object.__setattr__(self, "window", checked_win)
-        object.__setattr__(self, "log", checked_log)
-        object.__setattr__(self, "ddof", checked_ddof)
-        object.__setattr__(self, "_buf", RingBuffer(checked_win))
-        object.__setattr__(self, "_scratch", np.empty(checked_win, dtype=np.float64))
-        # _fstate: [mean, m2, prev_price, last_value, prev_wx, peak_m2]
-        object.__setattr__(
-            self,
-            "_fstate",
-            np.array([0.0, 0.0, math.nan, math.nan, math.nan, 0.0], dtype=np.float64),
-        )
-        # _istate: [step_count, resync_counter, initialized, flat_run]
-        object.__setattr__(self, "_istate", np.zeros(4, dtype=np.int64))
-        object.__setattr__(self, "_deque", deque())
+        self.op = norm_op
+        self.window = checked_win
+        self.log = _require_bool_flag(log, "log", "StreamingRollingStats")
+        self.ddof = checked_ddof
+        self._buf = RingBuffer(checked_win)
+        self._scratch = np.empty(checked_win, dtype=np.float64)
+        self._deque = deque()
+        self.reset()
 
     @classmethod
     def for_ret(cls, n: int = 1, *, log: bool = False) -> StreamingRollingStats:
@@ -2157,54 +1749,53 @@ class StreamingRollingStats:
 
     @property
     def initialized(self) -> bool:
-        return bool(self._istate[2])
+        return self._initialized
 
     @property
     def value(self) -> float:
-        return float(self._fstate[3])
+        return self._value
 
     def _welford_push_and_std(self, x: float) -> tuple[bool, float, float]:
         """Push finite ``x`` into Welford ring buffer; return ``(ready, mean, sample_std)``."""
         win = self.window
-        prev_wx = float(self._fstate[4])
-        flat_run = int(self._istate[3]) + 1 if x == prev_wx else 1
-        self._fstate[4] = x
-        self._istate[3] = flat_run
+        self._flat_run = self._flat_run + 1 if x == self._prev_wx else 1
+        self._prev_wx = x
 
         if not self._buf.full:
             self._buf.push(x)
             cnt = self._buf.count
-            mean = float(self._fstate[0])
-            delta = x - mean
-            new_mean = mean + delta / cnt
-            m2 = float(self._fstate[1]) + delta * (x - new_mean)
-            self._fstate[0] = new_mean
-            self._fstate[1] = m2
-            self._fstate[5] = max(float(self._fstate[5]), m2)
+            delta = x - self._mean
+            new_mean = self._mean + delta / cnt
+            m2 = self._m2 + delta * (x - new_mean)
+            self._mean = new_mean
+            self._m2 = m2
+            self._peak_m2 = max(self._peak_m2, m2)
             if cnt < win:
                 return False, new_mean, math.nan
         else:
             old_x = self._buf.push(x)
-            old_mean = float(self._fstate[0])
+            old_mean = self._mean
             dx = x - old_x
             new_mean = old_mean + dx / win
-            m2 = float(self._fstate[1]) + dx * ((x - new_mean) + (old_x - old_mean))
-            self._fstate[0] = new_mean
-            self._fstate[1] = m2
+            m2 = self._m2 + dx * ((x - new_mean) + (old_x - old_mean))
+            self._mean = new_mean
+            self._m2 = m2
 
-        if flat_run >= win:
-            self._fstate[0] = x
-            self._fstate[1] = 0.0
-            self._fstate[5] = 0.0
-            self._istate[1] = 0
+        if self._flat_run >= win:
+            self._mean = x
+            self._m2 = 0.0
+            self._peak_m2 = 0.0
+            self._resync_counter = 0
             return True, x, 0.0
 
-        peak_m2 = max(float(self._fstate[5]), m2)
-        self._fstate[5] = peak_m2
-        resync_cnt = int(self._istate[1]) + 1
-        resync_period = max(256, 4 * win)
+        self._peak_m2 = max(self._peak_m2, m2)
+        self._resync_counter += 1
         scale_guard = 1e-22 * max(1.0, new_mean * new_mean) * win
-        if resync_cnt >= resync_period or m2 <= scale_guard or m2 <= 1e-10 * peak_m2:
+        if (
+            self._resync_counter >= max(256, 4 * win)
+            or m2 <= scale_guard
+            or m2 <= 1e-10 * self._peak_m2
+        ):
             arr = self._buf.to_array(self._scratch)
             if bool(np.all(arr == arr[0])):
                 new_mean = float(arr[0])
@@ -2213,11 +1804,10 @@ class StreamingRollingStats:
                 new_mean = float(np.mean(arr))
                 diff = arr - new_mean
                 m2 = float(np.dot(diff, diff))
-            self._fstate[0] = new_mean
-            self._fstate[1] = m2
-            self._fstate[5] = m2
-            resync_cnt = 0
-        self._istate[1] = resync_cnt
+            self._mean = new_mean
+            self._m2 = m2
+            self._peak_m2 = m2
+            self._resync_counter = 0
 
         denom = win - self.ddof
         var = max(0.0, m2) / denom if denom > 0 else 0.0
@@ -2225,151 +1815,113 @@ class StreamingRollingStats:
 
     def _compute_return(self, curr: float, prev: float) -> float:
         if self.log:
-            if curr <= 0.0 or prev <= 0.0:
-                return math.nan
-            return math.log(curr / prev)
-        if prev == 0.0:
-            return math.nan
-        return curr / prev - 1.0
+            return math.nan if (curr <= 0.0 or prev <= 0.0) else math.log(curr / prev)
+        return math.nan if prev == 0.0 else curr / prev - 1.0
 
     def update(self, x: float) -> float:
         """Ingest one step value (NaN-gated) and return current indicator output."""
         if not math.isfinite(x):
-            self._fstate[3] = math.nan
+            self._value = math.nan
             return math.nan
+
+        out = math.nan
+        mark_init = False
 
         match self.op:
             case StreamingStatOp.RET:
                 was_full = self._buf.full
                 prev = self._buf.oldest() if was_full else math.nan
                 self._buf.push(x)
-                if not was_full:
-                    self._fstate[3] = math.nan
-                    return math.nan
-                out = self._compute_return(x, prev)
-                if math.isfinite(out):
-                    self._istate[2] = 1
-                self._fstate[3] = out
-                return out
+                if was_full:
+                    out = self._compute_return(x, prev)
+                    mark_init = math.isfinite(out)
 
             case StreamingStatOp.SUM:
                 evicted = self._buf.push(x)
-                run_sum = float(self._fstate[0]) + x - (evicted if math.isfinite(evicted) else 0.0)
-                self._fstate[0] = run_sum
-                if not self._buf.full:
-                    self._fstate[3] = math.nan
-                    return math.nan
-                resync_cnt = int(self._istate[1]) + 1
-                if resync_cnt >= max(256, 4 * self.window):
-                    run_sum = float(np.sum(self._buf.to_array(self._scratch)))
-                    self._fstate[0] = run_sum
-                    resync_cnt = 0
-                self._istate[1] = resync_cnt
-                self._istate[2] = 1
-                self._fstate[3] = run_sum
-                return run_sum
+                run_sum = self._mean + x - (evicted if math.isfinite(evicted) else 0.0)
+                self._mean = run_sum
+                if self._buf.full:
+                    self._resync_counter += 1
+                    if self._resync_counter >= max(256, 4 * self.window):
+                        run_sum = float(np.sum(self._buf.to_array(self._scratch)))
+                        self._mean = run_sum
+                        self._resync_counter = 0
+                    out = run_sum
+                    mark_init = True
 
             case StreamingStatOp.RET_VOL:
-                prev_px = float(self._fstate[2])
-                self._fstate[2] = x
-                if not math.isfinite(prev_px):
-                    self._fstate[3] = math.nan
-                    return math.nan
-                r = self._compute_return(x, prev_px)
-                if not math.isfinite(r):
-                    self._fstate[3] = math.nan
-                    return math.nan
-                ready, _, s_std = self._welford_push_and_std(r)
-                if not ready:
-                    self._fstate[3] = math.nan
-                    return math.nan
-                self._istate[2] = 1
-                self._fstate[3] = s_std
-                return s_std
+                prev_px = self._prev_price
+                self._prev_price = x
+                if math.isfinite(prev_px):
+                    r = self._compute_return(x, prev_px)
+                    if math.isfinite(r):
+                        ready, _, s_std = self._welford_push_and_std(r)
+                        if ready:
+                            out = s_std
+                            mark_init = True
 
-            case StreamingStatOp.STD:
-                ready, _, s_std = self._welford_push_and_std(x)
-                if not ready:
-                    self._fstate[3] = math.nan
-                    return math.nan
-                self._istate[2] = 1
-                self._fstate[3] = s_std
-                return s_std
-
-            case StreamingStatOp.ZSCORE:
+            case StreamingStatOp.STD | StreamingStatOp.ZSCORE:
                 ready, mean, s_std = self._welford_push_and_std(x)
-                if not ready:
-                    self._fstate[3] = math.nan
-                    return math.nan
-                self._istate[2] = 1
-                out = math.nan if s_std == 0.0 else (x - mean) / s_std
-                self._fstate[3] = out
-                return out
+                if ready:
+                    mark_init = True
+                    if self.op is StreamingStatOp.STD:
+                        out = s_std
+                    else:
+                        out = math.nan if s_std == 0.0 else (x - mean) / s_std
 
-            case StreamingStatOp.MIN:
-                step = int(self._istate[0])
+            case StreamingStatOp.MIN | StreamingStatOp.MAX:
+                step = self._step_count
                 cutoff = step - self.window
                 dq = self._deque
                 while dq and dq[0][0] <= cutoff:
                     dq.popleft()
-                while dq and dq[-1][1] >= x:
-                    dq.pop()
+                if self.op is StreamingStatOp.MIN:
+                    while dq and dq[-1][1] >= x:
+                        dq.pop()
+                else:
+                    while dq and dq[-1][1] <= x:
+                        dq.pop()
                 dq.append((step, x))
-                step += 1
-                self._istate[0] = step
-                if step < self.window:
-                    self._fstate[3] = math.nan
-                    return math.nan
-                self._istate[2] = 1
-                out = dq[0][1]
-                self._fstate[3] = out
-                return out
+                self._step_count = step + 1
+                if self._step_count >= self.window:
+                    out = dq[0][1]
+                    mark_init = True
 
             case StreamingStatOp.MEDIAN:
                 self._buf.push(x)
-                if not self._buf.full:
-                    self._fstate[3] = math.nan
-                    return math.nan
-                arr = self._buf.to_array(self._scratch)
-                mid = self.window // 2
-                if self.window % 2 == 1:
-                    arr.partition(mid)
-                    out = float(arr[mid])
-                else:
-                    arr.partition((mid - 1, mid))
-                    out = 0.5 * (float(arr[mid - 1]) + float(arr[mid]))
-                self._istate[2] = 1
-                self._fstate[3] = out
-                return out
+                if self._buf.full:
+                    arr = self._buf.to_array(self._scratch)
+                    mid = self.window // 2
+                    if self.window % 2 == 1:
+                        arr.partition(mid)
+                        out = float(arr[mid])
+                    else:
+                        arr.partition((mid - 1, mid))
+                        out = 0.5 * (float(arr[mid - 1]) + float(arr[mid]))
+                    mark_init = True
 
-            case StreamingStatOp.MAX:
-                step = int(self._istate[0])
-                cutoff = step - self.window
-                dq = self._deque
-                while dq and dq[0][0] <= cutoff:
-                    dq.popleft()
-                while dq and dq[-1][1] <= x:
-                    dq.pop()
-                dq.append((step, x))
-                step += 1
-                self._istate[0] = step
-                if step < self.window:
-                    self._fstate[3] = math.nan
-                    return math.nan
-                self._istate[2] = 1
-                out = dq[0][1]
-                self._fstate[3] = out
-                return out
+        if mark_init:
+            self._initialized = True
+        self._value = out
+        return out
 
     def reset(self) -> None:
         """Reset all streaming buffers and running accumulators."""
         self._buf.reset()
-        self._fstate[:] = [0.0, 0.0, math.nan, math.nan, math.nan, 0.0]
-        self._istate.fill(0)
+        self._mean = 0.0
+        self._m2 = 0.0
+        self._prev_price = math.nan
+        self._value = math.nan
+        self._prev_wx = math.nan
+        self._peak_m2 = 0.0
+        self._step_count = 0
+        self._resync_counter = 0
+        self._initialized = False
+        self._flat_run = 0
         self._deque.clear()
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class StreamingRollingBeta:
     """NaN-gated O(1) bivariate Welford streaming evaluator for ``Cov_n(y, x) / Var_n(x)``."""
 
@@ -2378,23 +1930,23 @@ class StreamingRollingBeta:
     _buf_x: RingBuffer = field(init=False, repr=False, compare=False)
     _scratch_y: np.ndarray = field(init=False, repr=False, compare=False)
     _scratch_x: np.ndarray = field(init=False, repr=False, compare=False)
-    _fstate: np.ndarray = field(init=False, repr=False, compare=False)
-    _istate: np.ndarray = field(init=False, repr=False, compare=False)
+    _mean_y: float = field(init=False, repr=False, compare=False, default=0.0)
+    _mean_x: float = field(init=False, repr=False, compare=False, default=0.0)
+    _m2_x: float = field(init=False, repr=False, compare=False, default=0.0)
+    _cov_xy: float = field(init=False, repr=False, compare=False, default=0.0)
+    _value: float = field(init=False, repr=False, compare=False, default=math.nan)
+    _prev_x: float = field(init=False, repr=False, compare=False, default=math.nan)
+    _peak_m2_x: float = field(init=False, repr=False, compare=False, default=0.0)
+    _resync_counter: int = field(init=False, repr=False, compare=False, default=0)
+    _initialized: bool = field(init=False, repr=False, compare=False, default=False)
+    _flat_run_x: int = field(init=False, repr=False, compare=False, default=0)
 
     def __post_init__(self) -> None:
         _require_int_ge(self.window, 2, "window", "StreamingRollingBeta")
-        object.__setattr__(self, "_buf_y", RingBuffer(self.window))
-        object.__setattr__(self, "_buf_x", RingBuffer(self.window))
-        object.__setattr__(self, "_scratch_y", np.empty(self.window, dtype=np.float64))
-        object.__setattr__(self, "_scratch_x", np.empty(self.window, dtype=np.float64))
-        # _fstate: [mean_y, mean_x, m2_x, cov_xy, last_value, prev_x, peak_m2_x]
-        object.__setattr__(
-            self,
-            "_fstate",
-            np.array([0.0, 0.0, 0.0, 0.0, math.nan, math.nan, 0.0], dtype=np.float64),
-        )
-        # _istate: [resync_counter, initialized, flat_run_x]
-        object.__setattr__(self, "_istate", np.zeros(3, dtype=np.int64))
+        self._buf_y = RingBuffer(self.window)
+        self._buf_x = RingBuffer(self.window)
+        self._scratch_y = np.empty(self.window, dtype=np.float64)
+        self._scratch_x = np.empty(self.window, dtype=np.float64)
 
     @classmethod
     def from_expr(cls, expr: Expr[Any]) -> StreamingRollingBeta:
@@ -2405,139 +1957,136 @@ class StreamingRollingBeta:
 
     @property
     def initialized(self) -> bool:
-        return bool(self._istate[1])
+        return self._initialized
 
     @property
     def value(self) -> float:
-        return float(self._fstate[4])
+        return self._value
 
     def update(self, y: float, x: float) -> float:
         """Ingest synchronized ``(y, x)`` pair (NaN-gated) and return OLS beta."""
         if not (math.isfinite(y) and math.isfinite(x)):
-            self._fstate[4] = math.nan
+            self._value = math.nan
             return math.nan
 
         win = self.window
-        prev_x = float(self._fstate[5])
-        flat_run_x = int(self._istate[2]) + 1 if x == prev_x else 1
-        self._fstate[5] = x
-        self._istate[2] = flat_run_x
+        self._flat_run_x = self._flat_run_x + 1 if x == self._prev_x else 1
+        self._prev_x = x
 
         if not self._buf_x.full:
             self._buf_y.push(y)
             self._buf_x.push(x)
             cnt = self._buf_x.count
-            mean_y = float(self._fstate[0])
-            mean_x = float(self._fstate[1])
-            dx = x - mean_x
-            new_mean_x = mean_x + dx / cnt
-            dy = y - mean_y
-            new_mean_y = mean_y + dy / cnt
-            m2_x = float(self._fstate[2]) + dx * (x - new_mean_x)
-            cov_xy = float(self._fstate[3]) + dx * (y - new_mean_y)
-            self._fstate[0] = new_mean_y
-            self._fstate[1] = new_mean_x
-            self._fstate[2] = m2_x
-            self._fstate[3] = cov_xy
-            self._fstate[6] = max(float(self._fstate[6]), m2_x)
+            dx = x - self._mean_x
+            new_mean_x = self._mean_x + dx / cnt
+            dy = y - self._mean_y
+            new_mean_y = self._mean_y + dy / cnt
+            m2_x = self._m2_x + dx * (x - new_mean_x)
+            cov_xy = self._cov_xy + dx * (y - new_mean_y)
+            self._mean_y = new_mean_y
+            self._mean_x = new_mean_x
+            self._m2_x = m2_x
+            self._cov_xy = cov_xy
+            self._peak_m2_x = max(self._peak_m2_x, m2_x)
             if cnt < win:
-                self._fstate[4] = math.nan
+                self._value = math.nan
                 return math.nan
         else:
             old_y = self._buf_y.push(y)
             old_x = self._buf_x.push(x)
-            old_mean_y = float(self._fstate[0])
-            old_mean_x = float(self._fstate[1])
-            u_n = x - old_mean_x
-            u_o = old_x - old_mean_x
-            v_n = y - old_mean_y
-            v_o = old_y - old_mean_y
+            u_n = x - self._mean_x
+            u_o = old_x - self._mean_x
+            v_n = y - self._mean_y
+            v_o = old_y - self._mean_y
             du = u_n - u_o
             dv = v_n - v_o
-            new_mean_x = old_mean_x + du / win
-            new_mean_y = old_mean_y + dv / win
-            m2_x = float(self._fstate[2]) + (u_n * u_n - u_o * u_o) - (du * du) / win
-            cov_xy = float(self._fstate[3]) + (u_n * v_n - u_o * v_o) - (du * dv) / win
-            self._fstate[0] = new_mean_y
-            self._fstate[1] = new_mean_x
-            self._fstate[2] = m2_x
-            self._fstate[3] = cov_xy
+            new_mean_x = self._mean_x + du / win
+            new_mean_y = self._mean_y + dv / win
+            m2_x = self._m2_x + (u_n * u_n - u_o * u_o) - (du * du) / win
+            cov_xy = self._cov_xy + (u_n * v_n - u_o * v_o) - (du * dv) / win
+            self._mean_y = new_mean_y
+            self._mean_x = new_mean_x
+            self._m2_x = m2_x
+            self._cov_xy = cov_xy
 
-        if flat_run_x >= win:
-            self._fstate[1] = x
-            self._fstate[2] = 0.0
-            self._fstate[3] = 0.0
-            self._fstate[4] = math.nan
-            self._fstate[6] = 0.0
-            self._istate[0] = 0
-            self._istate[1] = 1
+        if self._flat_run_x >= win:
+            self._mean_x = x
+            self._m2_x = 0.0
+            self._cov_xy = 0.0
+            self._value = math.nan
+            self._peak_m2_x = 0.0
+            self._resync_counter = 0
+            self._initialized = True
             return math.nan
 
-        peak_m2_x = max(float(self._fstate[6]), m2_x)
-        self._fstate[6] = peak_m2_x
-        resync_cnt = int(self._istate[0]) + 1
-        resync_period = max(256, 4 * win)
+        self._peak_m2_x = max(self._peak_m2_x, m2_x)
+        self._resync_counter += 1
         scale_guard = 1e-22 * max(1.0, new_mean_x * new_mean_x) * win
-        if resync_cnt >= resync_period or m2_x <= scale_guard or m2_x <= 1e-10 * peak_m2_x:
+        if (
+            self._resync_counter >= max(256, 4 * win)
+            or m2_x <= scale_guard
+            or m2_x <= 1e-10 * self._peak_m2_x
+        ):
             arr_x = self._buf_x.to_array(self._scratch_x)
             arr_y = self._buf_y.to_array(self._scratch_y)
+            new_mean_y = float(np.mean(arr_y))
             if bool(np.all(arr_x == arr_x[0])):
                 new_mean_x = float(arr_x[0])
-                new_mean_y = float(np.mean(arr_y))
                 m2_x = 0.0
                 cov_xy = 0.0
             else:
                 new_mean_x = float(np.mean(arr_x))
-                new_mean_y = float(np.mean(arr_y))
                 dx_arr = arr_x - new_mean_x
                 dy_arr = arr_y - new_mean_y
                 m2_x = float(np.dot(dx_arr, dx_arr))
                 cov_xy = float(np.dot(dx_arr, dy_arr))
-            self._fstate[0] = new_mean_y
-            self._fstate[1] = new_mean_x
-            self._fstate[2] = m2_x
-            self._fstate[3] = cov_xy
-            self._fstate[6] = m2_x
-            resync_cnt = 0
-        self._istate[0] = resync_cnt
-        self._istate[1] = 1
+            self._mean_y = new_mean_y
+            self._mean_x = new_mean_x
+            self._m2_x = m2_x
+            self._cov_xy = cov_xy
+            self._peak_m2_x = m2_x
+            self._resync_counter = 0
 
-        out = math.nan if m2_x <= 0.0 else cov_xy / m2_x
-        self._fstate[4] = out
-        return out
+        self._initialized = True
+        self._value = math.nan if m2_x <= 0.0 else cov_xy / m2_x
+        return self._value
 
     def reset(self) -> None:
         """Reset streaming buffers and bivariate accumulators."""
         self._buf_y.reset()
         self._buf_x.reset()
-        self._fstate[:] = [0.0, 0.0, 0.0, 0.0, math.nan, math.nan, 0.0]
-        self._istate.fill(0)
+        self._mean_y = 0.0
+        self._mean_x = 0.0
+        self._m2_x = 0.0
+        self._cov_xy = 0.0
+        self._value = math.nan
+        self._prev_x = math.nan
+        self._peak_m2_x = 0.0
+        self._resync_counter = 0
+        self._initialized = False
+        self._flat_run_x = 0
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class StreamingAdx:
     """NaN-gated O(1) Wilder Average Directional Index evaluator (0..100 scale)."""
 
     period: int = 14
-    _fstate: np.ndarray = field(init=False, repr=False, compare=False)
-    _istate: np.ndarray = field(init=False, repr=False, compare=False)
+    _prev_h: float = field(init=False, repr=False, compare=False, default=math.nan)
+    _prev_l: float = field(init=False, repr=False, compare=False, default=math.nan)
+    _prev_c: float = field(init=False, repr=False, compare=False, default=math.nan)
+    _tr_smooth: float = field(init=False, repr=False, compare=False, default=0.0)
+    _pdm_smooth: float = field(init=False, repr=False, compare=False, default=0.0)
+    _mdm_smooth: float = field(init=False, repr=False, compare=False, default=0.0)
+    _dx_sum: float = field(init=False, repr=False, compare=False, default=0.0)
+    _value: float = field(init=False, repr=False, compare=False, default=math.nan)
+    _plus_di: float = field(init=False, repr=False, compare=False, default=math.nan)
+    _minus_di: float = field(init=False, repr=False, compare=False, default=math.nan)
+    _valid_bars: int = field(init=False, repr=False, compare=False, default=0)
+    _initialized: bool = field(init=False, repr=False, compare=False, default=False)
 
     def __post_init__(self) -> None:
         _require_int_ge(self.period, 1, "period", "StreamingAdx")
-        # _fstate:
-        # [0]=prev_h, [1]=prev_l, [2]=prev_c,
-        # [3]=tr_smooth, [4]=plus_dm_smooth, [5]=minus_dm_smooth,
-        # [6]=dx_sum, [7]=adx_val, [8]=plus_di, [9]=minus_di
-        object.__setattr__(
-            self,
-            "_fstate",
-            np.array(
-                [math.nan, math.nan, math.nan, 0.0, 0.0, 0.0, 0.0, math.nan, math.nan, math.nan],
-                dtype=np.float64,
-            ),
-        )
-        # _istate: [valid_bar_count, initialized]
-        object.__setattr__(self, "_istate", np.zeros(2, dtype=np.int64))
 
     @classmethod
     def from_expr(cls, expr: Expr[Any]) -> StreamingAdx:
@@ -2548,117 +2097,87 @@ class StreamingAdx:
 
     @property
     def initialized(self) -> bool:
-        return bool(self._istate[1])
+        return self._initialized
 
     @property
     def value(self) -> float:
-        return float(self._fstate[7])
+        return self._value
 
     @property
     def plus_di(self) -> float:
-        return float(self._fstate[8])
+        return self._plus_di
 
     @property
     def minus_di(self) -> float:
-        return float(self._fstate[9])
+        return self._minus_di
 
     def update(self, high_px: float, low_px: float, close_px: float) -> float:
         """Ingest one OHLC bar (NaN-gated) and return Wilder ADX (``NaN`` during warmup)."""
         if not (math.isfinite(high_px) and math.isfinite(low_px) and math.isfinite(close_px)):
             return math.nan
 
-        cnt = int(self._istate[0])
         p = self.period
-
-        if cnt == 0:
-            self._fstate[0] = high_px
-            self._fstate[1] = low_px
-            self._fstate[2] = close_px
-            self._istate[0] = 1
+        if self._valid_bars == 0:
+            self._prev_h, self._prev_l, self._prev_c = high_px, low_px, close_px
+            self._valid_bars = 1
             return math.nan
 
-        prev_h = float(self._fstate[0])
-        prev_l = float(self._fstate[1])
-        prev_c = float(self._fstate[2])
-        self._fstate[0] = high_px
-        self._fstate[1] = low_px
-        self._fstate[2] = close_px
-
-        up_move = high_px - prev_h
-        down_move = prev_l - low_px
+        up_move = high_px - self._prev_h
+        down_move = self._prev_l - low_px
         plus_dm = up_move if (up_move > down_move and up_move > 0.0) else 0.0
         minus_dm = down_move if (down_move > up_move and down_move > 0.0) else 0.0
-        tr = max(high_px - low_px, abs(high_px - prev_c), abs(low_px - prev_c))
+        tr = max(high_px - low_px, abs(high_px - self._prev_c), abs(low_px - self._prev_c))
+        self._prev_h, self._prev_l, self._prev_c = high_px, low_px, close_px
 
-        transitions = cnt
-        cnt += 1
-        self._istate[0] = cnt
+        transitions = self._valid_bars
+        self._valid_bars += 1
 
         if transitions <= p:
-            tr_s = float(self._fstate[3]) + tr
-            pdm_s = float(self._fstate[4]) + plus_dm
-            mdm_s = float(self._fstate[5]) + minus_dm
-            self._fstate[3] = tr_s
-            self._fstate[4] = pdm_s
-            self._fstate[5] = mdm_s
+            self._tr_smooth += tr
+            self._pdm_smooth += plus_dm
+            self._mdm_smooth += minus_dm
             if transitions < p:
                 return math.nan
         else:
-            prev_tr = float(self._fstate[3])
-            prev_pdm = float(self._fstate[4])
-            prev_mdm = float(self._fstate[5])
-            tr_s = prev_tr - (prev_tr / p) + tr
-            pdm_s = prev_pdm - (prev_pdm / p) + plus_dm
-            mdm_s = prev_mdm - (prev_mdm / p) + minus_dm
-            self._fstate[3] = tr_s
-            self._fstate[4] = pdm_s
-            self._fstate[5] = mdm_s
+            self._tr_smooth = self._tr_smooth - (self._tr_smooth / p) + tr
+            self._pdm_smooth = self._pdm_smooth - (self._pdm_smooth / p) + plus_dm
+            self._mdm_smooth = self._mdm_smooth - (self._mdm_smooth / p) + minus_dm
 
-        if tr_s <= 0.0:
-            pdi = 0.0
-            mdi = 0.0
+        if self._tr_smooth <= 0.0:
+            self._plus_di = self._minus_di = 0.0
         else:
-            pdi = min(100.0, max(0.0, 100.0 * (pdm_s / tr_s)))
-            mdi = min(100.0, max(0.0, 100.0 * (mdm_s / tr_s)))
-        self._fstate[8] = pdi
-        self._fstate[9] = mdi
+            self._plus_di = min(100.0, max(0.0, 100.0 * (self._pdm_smooth / self._tr_smooth)))
+            self._minus_di = min(100.0, max(0.0, 100.0 * (self._mdm_smooth / self._tr_smooth)))
 
-        dm_sum = pdm_s + mdm_s
-        dx = 0.0 if dm_sum <= 0.0 else min(100.0, max(0.0, 100.0 * abs(pdm_s - mdm_s) / dm_sum))
+        dm_sum = self._pdm_smooth + self._mdm_smooth
+        dx = (
+            0.0
+            if dm_sum <= 0.0
+            else min(100.0, max(0.0, 100.0 * abs(self._pdm_smooth - self._mdm_smooth) / dm_sum))
+        )
 
         dx_count = transitions - p + 1
         if dx_count < p:
-            self._fstate[6] = float(self._fstate[6]) + dx
+            self._dx_sum += dx
             return math.nan
         if dx_count == p:
-            adx_val = min(100.0, max(0.0, (float(self._fstate[6]) + dx) / p))
-            self._fstate[7] = adx_val
-            self._istate[1] = 1
-            return adx_val
+            self._value = min(100.0, max(0.0, (self._dx_sum + dx) / p))
+            self._initialized = True
+            return self._value
 
-        prev_adx = float(self._fstate[7])
-        adx_val = min(100.0, max(0.0, ((prev_adx * (p - 1)) + dx) / p))
-        self._fstate[7] = adx_val
-        return adx_val
+        self._value = min(100.0, max(0.0, ((self._value * (p - 1)) + dx) / p))
+        return self._value
 
     def reset(self) -> None:
         """Reset all Wilder smoothing accumulators."""
-        self._fstate[:] = [
-            math.nan,
-            math.nan,
-            math.nan,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            math.nan,
-            math.nan,
-            math.nan,
-        ]
-        self._istate.fill(0)
+        self._prev_h = self._prev_l = self._prev_c = math.nan
+        self._tr_smooth = self._pdm_smooth = self._mdm_smooth = self._dx_sum = 0.0
+        self._value = self._plus_di = self._minus_di = math.nan
+        self._valid_bars = 0
+        self._initialized = False
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class StreamingUdf:
     """NaN-gated ring-buffer streaming evaluator for ``@indicator`` user-defined functions."""
 
@@ -2672,8 +2191,8 @@ class StreamingUdf:
     _slices: tuple[np.ndarray, ...] = field(init=False, repr=False, compare=False)
     _views: tuple[np.ndarray, ...] = field(init=False, repr=False, compare=False)
     _kwargs: dict[str, Any] = field(init=False, repr=False, compare=False)
-    _istate: np.ndarray = field(init=False, repr=False, compare=False)
-    _fstate: np.ndarray = field(init=False, repr=False, compare=False)
+    _valid_count: int = field(init=False, repr=False, compare=False, default=0)
+    _value: float = field(init=False, repr=False, compare=False, default=math.nan)
 
     def __init__(
         self,
@@ -2689,31 +2208,10 @@ class StreamingUdf:
             raise InvalidExprError(f"StreamingUdf fn must be callable, got {fn!r}.")
         checked_inputs = _require_int_ge(num_inputs, 1, "num_inputs", "StreamingUdf")
         checked_win = _require_int_ge(window, 1, "window", "StreamingUdf")
-        checked_mp: int | None = None
-        if min_periods is None:
-            checked_warm = (
-                checked_win
-                if warmup is None
-                else _require_int_ge(warmup, 1, "warmup", "StreamingUdf")
-            )
-            if checked_warm < checked_win:
-                raise InvalidExprError(
-                    f"StreamingUdf warmup ({checked_warm}) must be >= window ({checked_win})."
-                )
-        else:
-            checked_mp = _require_int_ge(min_periods, 1, "min_periods", "StreamingUdf")
-            if checked_mp > checked_win:
-                raise InvalidExprError(
-                    f"StreamingUdf min_periods ({checked_mp}) must be <= window ({checked_win})."
-                )
-            if warmup is None:
-                checked_warm = checked_mp
-            else:
-                explicit_warm = _require_int_ge(warmup, 1, "warmup", "StreamingUdf")
-                checked_warm = max(checked_mp, explicit_warm)
+        checked_warm, checked_mp = _resolve_udf_warmup(
+            checked_win, warmup, min_periods, "StreamingUdf"
+        )
         params_tup = tuple(params.items()) if isinstance(params, Mapping) else tuple(params)
-        kwargs_dict = dict(params_tup)
-        buffers = tuple(RingBuffer(checked_win) for _ in range(checked_inputs))
         slices = tuple(np.empty(checked_win, dtype=np.float64) for _ in range(checked_inputs))
         views: list[np.ndarray] = []
         for s in slices:
@@ -2721,18 +2219,18 @@ class StreamingUdf:
             v.flags.writeable = False
             views.append(v)
 
-        object.__setattr__(self, "fn", fn)
-        object.__setattr__(self, "num_inputs", checked_inputs)
-        object.__setattr__(self, "window", checked_win)
-        object.__setattr__(self, "warmup", checked_warm)
-        object.__setattr__(self, "params", params_tup)
-        object.__setattr__(self, "min_periods", checked_mp)
-        object.__setattr__(self, "_buffers", buffers)
-        object.__setattr__(self, "_slices", slices)
-        object.__setattr__(self, "_views", tuple(views))
-        object.__setattr__(self, "_kwargs", kwargs_dict)
-        object.__setattr__(self, "_istate", np.zeros(1, dtype=np.int64))
-        object.__setattr__(self, "_fstate", np.array([math.nan], dtype=np.float64))
+        self.fn = fn
+        self.num_inputs = checked_inputs
+        self.window = checked_win
+        self.warmup = checked_warm
+        self.params = params_tup
+        self.min_periods = checked_mp
+        self._buffers = tuple(RingBuffer(checked_win) for _ in range(checked_inputs))
+        self._slices = slices
+        self._views = tuple(views)
+        self._kwargs = dict(params_tup)
+        self._valid_count = 0
+        self._value = math.nan
 
     @classmethod
     def from_expr(cls, expr: Expr[Any]) -> StreamingUdf:
@@ -2750,15 +2248,15 @@ class StreamingUdf:
 
     @property
     def valid_count(self) -> int:
-        return int(self._istate[0])
+        return self._valid_count
 
     @property
     def initialized(self) -> bool:
-        return int(self._istate[0]) >= self.warmup
+        return self._valid_count >= self.warmup
 
     @property
     def value(self) -> float:
-        return float(self._fstate[0])
+        return self._value
 
     def update(self, *values: float) -> float:
         """Ingest one synchronized tuple of input values (NaN-gated) and evaluate ``fn``."""
@@ -2767,16 +2265,15 @@ class StreamingUdf:
                 f"StreamingUdf expected {self.num_inputs} input values, got {len(values)}."
             )
         if not all(math.isfinite(v) for v in values):
-            self._fstate[0] = math.nan
+            self._value = math.nan
             return math.nan
 
         for buf, val in zip(self._buffers, values, strict=True):
             buf.push(val)
 
-        cnt = int(self._istate[0]) + 1
-        self._istate[0] = cnt
-        if cnt < self.warmup:
-            self._fstate[0] = math.nan
+        self._valid_count += 1
+        if self._valid_count < self.warmup:
+            self._value = math.nan
             return math.nan
 
         eff_len = self._buffers[0].count
@@ -2790,16 +2287,14 @@ class StreamingUdf:
             views = self._views
 
         raw = float(self.fn(*views, **self._kwargs))
-        out = raw if math.isfinite(raw) else math.nan
-        self._fstate[0] = out
-        return out
+        self._value = raw if math.isfinite(raw) else math.nan
+        return self._value
 
     def save_state(self) -> dict[str, Any]:
         """Serialize ring buffers, valid counter, and last output into JSON-safe state."""
-        last_val = float(self._fstate[0])
         return {
-            "valid_count": int(self._istate[0]),
-            "last_value": last_val if math.isfinite(last_val) else None,
+            "valid_count": self._valid_count,
+            "last_value": self._value if math.isfinite(self._value) else None,
             "buffers": [buf.to_array().tolist() for buf in self._buffers],
         }
 
@@ -2817,74 +2312,72 @@ class StreamingUdf:
                                 buf.push(fval)
         raw_cnt = state.get("valid_count")
         if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) and raw_cnt >= 0:
-            self._istate[0] = raw_cnt
+            self._valid_count = raw_cnt
         else:
-            self._istate[0] = self._buffers[0].count if self._buffers else 0
+            self._valid_count = self._buffers[0].count if self._buffers else 0
         raw_last = state.get("last_value")
         if isinstance(raw_last, int | float) and not isinstance(raw_last, bool):
             fval = float(raw_last)
-            self._fstate[0] = fval if math.isfinite(fval) else math.nan
-        else:
-            self._fstate[0] = math.nan
+            self._value = fval if math.isfinite(fval) else math.nan
 
     def reset(self) -> None:
         """Reset all input ring buffers and warmup counter."""
         for buf in self._buffers:
             buf.reset()
-        self._istate.fill(0)
-        self._fstate[0] = math.nan
+        self._valid_count = 0
+        self._value = math.nan
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class StreamingEwma:
     """NaN-gated O(1) exact exponentially weighted moving average evaluator."""
 
     alpha: float
     min_periods: int = 1
-    _fstate: np.ndarray = field(init=False, repr=False, compare=False)
-    _istate: np.ndarray = field(init=False, repr=False, compare=False)
+    _ewm: float = field(init=False, repr=False, compare=False, default=math.nan)
+    _value: float = field(init=False, repr=False, compare=False, default=math.nan)
+    _count: int = field(init=False, repr=False, compare=False, default=0)
+    _initialized: bool = field(init=False, repr=False, compare=False, default=False)
 
     def __post_init__(self) -> None:
         a = _require_positive_finite_float(self.alpha, "alpha", "StreamingEwma")
         if a > 1.0:
             raise InvalidExprError(f"StreamingEwma.alpha must be in (0.0, 1.0], got {a}.")
-        object.__setattr__(self, "alpha", a)
+        self.alpha = a
         _require_int_ge(self.min_periods, 1, "min_periods", "StreamingEwma")
-        object.__setattr__(self, "_fstate", np.array([math.nan, math.nan], dtype=np.float64))
-        object.__setattr__(self, "_istate", np.zeros(2, dtype=np.int64))
 
     @property
     def initialized(self) -> bool:
-        return bool(self._istate[1])
+        return self._initialized
 
     @property
     def value(self) -> float:
-        return float(self._fstate[1])
+        return self._value
 
     def update(self, x: float) -> float:
         """Ingest one finite value (NaN-gated) and return exact EWMA."""
         if not math.isfinite(x):
-            self._fstate[1] = math.nan
+            self._value = math.nan
             return math.nan
-        cnt = int(self._istate[0]) + 1
-        self._istate[0] = cnt
-        prev = float(self._fstate[0])
-        ewm = x if not math.isfinite(prev) else (self.alpha * x + (1.0 - self.alpha) * prev)
-        self._fstate[0] = ewm
-        if cnt < self.min_periods:
-            self._fstate[1] = math.nan
+        self._count += 1
+        self._ewm = (
+            x if not math.isfinite(self._ewm) else (self.alpha * x + (1.0 - self.alpha) * self._ewm)
+        )
+        if self._count < self.min_periods:
+            self._value = math.nan
             return math.nan
-        self._istate[1] = 1
-        self._fstate[1] = ewm
-        return ewm
+        self._initialized = True
+        self._value = self._ewm
+        return self._ewm
 
     def reset(self) -> None:
         """Reset EWMA accumulator."""
-        self._fstate[:] = [math.nan, math.nan]
-        self._istate.fill(0)
+        self._ewm = self._value = math.nan
+        self._count = 0
+        self._initialized = False
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class StreamingBBands:
     """NaN-gated O(1) Bollinger Bands evaluator used when ``ddof=1`` (sample std)."""
 
@@ -2902,20 +2395,16 @@ class StreamingBBands:
         if self.ma not in ("sma", "ema"):
             raise InvalidExprError(f"StreamingBBands.ma must be 'sma' or 'ema', got {self.ma!r}.")
         min_w = 2 if self.ddof == 1 else 1
-        if self.period < min_w:
-            object.__setattr__(self, "_stats", StreamingRollingStats(RollingOp.STD, 1, ddof=0))
-        else:
-            object.__setattr__(
-                self, "_stats", StreamingRollingStats(RollingOp.STD, self.period, ddof=self.ddof)
-            )
-        if self.ma == "ema":
-            object.__setattr__(
-                self,
-                "_ema",
-                StreamingEwma(alpha=2.0 / (self.period + 1.0), min_periods=self.period),
-            )
-        else:
-            object.__setattr__(self, "_ema", None)
+        self._stats = (
+            StreamingRollingStats(RollingOp.STD, 1, ddof=0)
+            if self.period < min_w
+            else StreamingRollingStats(RollingOp.STD, self.period, ddof=self.ddof)
+        )
+        self._ema = (
+            StreamingEwma(alpha=2.0 / (self.period + 1.0), min_periods=self.period)
+            if self.ma == "ema"
+            else None
+        )
 
     @property
     def initialized(self) -> bool:
@@ -2929,14 +2418,13 @@ class StreamingBBands:
         ready, mean, sd = self._stats._welford_push_and_std(x)
         if not ready:
             return math.nan, math.nan, math.nan, math.nan
-        self._stats._istate[2] = 1
+        self._stats._initialized = True
         mid = ema_val if self._ema is not None else mean
         if self.period == 1:
             sd = 0.0
         upper = mid + self.k * sd
         lower = mid - self.k * sd
-        width = compute_bbands_width(upper, mid, lower)
-        return upper, mid, lower, width
+        return upper, mid, lower, compute_bbands_width(upper, mid, lower)
 
     def reset(self) -> None:
         """Reset underlying Welford ring buffer (and EMA if configured)."""
@@ -2948,146 +2436,29 @@ class StreamingBBands:
 # --- Expr method registration ---
 
 
-def _method_sma(self_expr: Expr[float], period: int) -> SmaExpr:
-    return SmaExpr(source=self_expr, period=period)
-
-
-def _method_ema(self_expr: Expr[float], period: int) -> EmaExpr:
-    return EmaExpr(source=self_expr, period=period)
-
-
-def _method_ewma(
-    self_expr: Expr[float],
-    *,
-    alpha: float | None = None,
-    span: float | None = None,
-    halflife: float | None = None,
-    com: float | None = None,
-    min_periods: int = 1,
-) -> EwmaExpr:
-    return ewma(
-        self_expr, alpha=alpha, span=span, halflife=halflife, com=com, min_periods=min_periods
-    )
-
-
-def _method_rma(self_expr: Expr[float], period: int) -> RmaExpr:
-    return RmaExpr(source=self_expr, period=period)
-
-
-def _method_wma(self_expr: Expr[float], period: int) -> WmaExpr:
-    return WmaExpr(source=self_expr, period=period)
-
-
-def _method_dema(self_expr: Expr[float], period: int) -> DemaExpr:
-    return DemaExpr(source=self_expr, period=period)
-
-
-def _method_hma(self_expr: Expr[float], period: int) -> HmaExpr:
-    return HmaExpr(source=self_expr, period=period)
-
-
-def _method_kama(
-    self_expr: Expr[float],
-    period: int = 10,
-    fast_period: int = 2,
-    slow_period: int = 30,
-) -> KamaExpr:
-    return KamaExpr(
-        source=self_expr, period=period, fast_period=fast_period, slow_period=slow_period
-    )
-
-
-def _method_vwma(self_expr: Expr[float], period: int) -> Expr[float]:
-    return vwma(self_expr, period)
-
-
-def _method_rsi(self_expr: Expr[float], period: int = 14) -> RsiExpr:
-    return RsiExpr(source=self_expr, period=period)
-
-
-def _method_ret(self_expr: Expr[float], n: int = 1, *, log: bool = False) -> RetExpr:
-    return RetExpr(source=self_expr, n=n, log=log)
-
-
-def _method_ret_vol(self_expr: Expr[float], n: int, *, log: bool = False) -> RetVolExpr:
-    return RetVolExpr(source=self_expr, n=n, log=log)
-
-
-def _method_std(self_expr: Expr[float], n: int, *, ddof: int = 1) -> RollingStatExpr:
-    return RollingStatExpr(source=self_expr, op=RollingOp.STD, window=n, ddof=ddof)
-
-
-def _method_median(self_expr: Expr[float], n: int) -> RollingStatExpr:
-    return RollingStatExpr(source=self_expr, op=RollingOp.MEDIAN, window=n)
-
-
-def _method_sum(self_expr: Expr[float], n: int) -> RollingStatExpr:
-    return RollingStatExpr(source=self_expr, op=RollingOp.SUM, window=n)
-
-
-def _method_zscore(self_expr: Expr[float], n: int) -> RollingStatExpr:
-    return RollingStatExpr(source=self_expr, op=RollingOp.ZSCORE, window=n)
-
-
-def _method_min(self_expr: Expr[float], n: int) -> RollingStatExpr:
-    return RollingStatExpr(source=self_expr, op=RollingOp.MIN, window=n)
-
-
-def _method_max(self_expr: Expr[float], n: int) -> RollingStatExpr:
-    return RollingStatExpr(source=self_expr, op=RollingOp.MAX, window=n)
-
-
-def _method_rolling_beta(
-    self_expr: Expr[float],
-    other: Expr[float] | float | int,
-    n: int,
-) -> RollingBetaExpr:
-    return rolling_beta(self_expr, other, n)
-
-
-def _method_bbands(
-    self_expr: Expr[float],
-    period: int = 20,
-    k: float = 2.0,
-    *,
-    ddof: int = 1,
-    ma: BBandsMaLiteral = "sma",
-) -> BBandsOutput:
-    return bbands(self_expr, period, k, ddof=ddof, ma=ma)
-
-
-def _method_macd(
-    self_expr: Expr[float],
-    fast_period: int = 12,
-    slow_period: int = 26,
-    signal_period: int = 9,
-) -> MacdOutput:
-    return macd(self_expr, fast_period, slow_period, signal_period)
-
-
 register_ta_methods(
     {
-        "sma": _method_sma,
-        "ema": _method_ema,
-        "ewma": _method_ewma,
-        "rma": _method_rma,
-        "wma": _method_wma,
-        "dema": _method_dema,
-        "hma": _method_hma,
-        "kama": _method_kama,
-        "vwma": _method_vwma,
-        "rsi": _method_rsi,
-        "ret": _method_ret,
-        "ret_vol": _method_ret_vol,
-        "std": _method_std,
-        "median": _method_median,
-        "sum": _method_sum,
-        "zscore": _method_zscore,
-        "min": _method_min,
-        "max": _method_max,
-        "rolling_beta": _method_rolling_beta,
-        "bbands": _method_bbands,
-        "macd": _method_macd,
+        "sma": SmaExpr,
+        "ema": EmaExpr,
+        "ewma": ewma,
+        "rma": RmaExpr,
+        "wma": WmaExpr,
+        "dema": DemaExpr,
+        "hma": HmaExpr,
+        "kama": KamaExpr,
+        "vwma": vwma,
+        "rsi": rsi,
+        "ret": RetExpr,
+        "ret_vol": RetVolExpr,
+        "std": std,
+        "median": median,
+        "sum": sum_,
+        "zscore": zscore,
+        "min": rolling_min,
+        "max": rolling_max,
+        "rolling_beta": rolling_beta,
+        "bbands": bbands,
+        "macd": macd,
     }
 )
 

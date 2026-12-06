@@ -108,9 +108,22 @@ _UNIT_TO_BAR_AGG: Final[dict[str, BarAggregation]] = {
     "d": BarAggregation.DAY,
     "w": BarAggregation.WEEK,
 }
+_BAR_AGG_TO_UNIT: Final[dict[BarAggregation, str]] = {
+    agg: unit for unit, agg in _UNIT_TO_BAR_AGG.items()
+}
 
 
 # --- 1. Venue & Fee Presets ---
+
+
+def _validate_fee_float(value: object, name: str, lo: float, hi: float | None = None) -> float:
+    bounds = f"[{lo}, {hi})" if hi is not None else f">= {lo}"
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise InvalidExprError(f"Fees.{name} must be a finite float in {bounds}, got {value!r}.")
+    fval = float(value)
+    if not math.isfinite(fval) or fval < lo or (hi is not None and fval >= hi):
+        raise InvalidExprError(f"Fees.{name} must be finite and {bounds}, got {value!r}.")
+    return 0.0 if fval == 0.0 else fval
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,45 +136,17 @@ class Fees:
     stop_slip_offset: float = 0.0
 
     def __post_init__(self) -> None:
-        if isinstance(self.maker, bool) or not isinstance(self.maker, int | float):
-            raise InvalidExprError(
-                f"Fees.maker must be a finite float in [-0.0005, 1.0), got {self.maker!r}."
-            )
-        m_val = float(self.maker)
-        if not math.isfinite(m_val) or m_val < -0.0005 or m_val >= 1.0:
-            raise InvalidExprError(
-                f"Fees.maker must be in ratio scale [-0.0005, 1.0), got {self.maker!r}."
-            )
-        object.__setattr__(self, "maker", 0.0 if m_val == 0.0 else m_val)
-
-        if isinstance(self.taker, bool) or not isinstance(self.taker, int | float):
-            raise InvalidExprError(
-                f"Fees.taker must be a finite float in [0.0, 1.0), got {self.taker!r}."
-            )
-        t_val = float(self.taker)
-        if not math.isfinite(t_val) or t_val < 0.0 or t_val >= 1.0:
-            raise InvalidExprError(
-                f"Fees.taker must be in ratio scale [0.0, 1.0), got {self.taker!r}."
-            )
-        object.__setattr__(self, "taker", 0.0 if t_val == 0.0 else t_val)
-
+        object.__setattr__(self, "maker", _validate_fee_float(self.maker, "maker", -0.0005, 1.0))
+        object.__setattr__(self, "taker", _validate_fee_float(self.taker, "taker", 0.0, 1.0))
         if not isinstance(self.include_spread, bool):
             raise InvalidExprError(
                 f"Fees.include_spread must be a bool, got {self.include_spread!r}."
             )
-        if isinstance(self.stop_slip_offset, bool) or not isinstance(
-            self.stop_slip_offset, int | float
-        ):
-            raise InvalidExprError(
-                "Fees.stop_slip_offset must be a finite float >= 0.0, "
-                f"got {self.stop_slip_offset!r}."
-            )
-        s_val = float(self.stop_slip_offset)
-        if not math.isfinite(s_val) or s_val < 0.0:
-            raise InvalidExprError(
-                f"Fees.stop_slip_offset must be finite and >= 0.0, got {self.stop_slip_offset!r}."
-            )
-        object.__setattr__(self, "stop_slip_offset", 0.0 if s_val == 0.0 else s_val)
+        object.__setattr__(
+            self,
+            "stop_slip_offset",
+            _validate_fee_float(self.stop_slip_offset, "stop_slip_offset", 0.0),
+        )
 
 
 class AssetClass(Enum):
@@ -241,117 +226,49 @@ def _reconstruct_venue_spec(
     )
 
 
+_BINANCE_PERP_SPEC = VenueSpec(
+    name="BINANCE",
+    asset_class=AssetClass.CRYPTO_PERP,
+    base_currency="USDT",
+    fees=Fees(maker=0.0002, taker=0.0004),
+    symbol_suffix="-PERP",
+)
+_BINANCE_SPOT_SPEC = VenueSpec(
+    name="BINANCE",
+    asset_class=AssetClass.CRYPTO_SPOT,
+    account_type=AccountType.CASH,
+    base_currency="USDT",
+    fees=Fees(maker=0.001, taker=0.001),
+    margin_init=1.0,
+    margin_maint=1.0,
+)
+_EQUITY_SPEC = VenueSpec(
+    name="EQUITY",
+    asset_class=AssetClass.EQUITY,
+    base_currency="USD",
+    fees=Fees(maker=0.0, taker=0.0005),
+    margin_init=0.25,
+    margin_maint=0.125,
+)
+_HL_PERP_SPEC = VenueSpec(
+    name="HYPERLIQUID",
+    asset_class=AssetClass.CRYPTO_PERP,
+    base_currency="USDC",
+    fees=Fees(maker=0.00015, taker=0.00045),
+    symbol_suffix="-USD-PERP",
+)
+
 PRESET_VENUES: Final[dict[str, VenueSpec]] = {
-    "BINANCE_PERP": VenueSpec(
-        name="BINANCE",
-        asset_class=AssetClass.CRYPTO_PERP,
-        oms_type=OmsType.NETTING,
-        account_type=AccountType.MARGIN,
-        base_currency="USDT",
-        fees=Fees(maker=0.0002, taker=0.0004),
-        margin_init=0.05,
-        margin_maint=0.025,
-        symbol_suffix="-PERP",
-    ),
-    "BINANCE_SPOT": VenueSpec(
-        name="BINANCE",
-        asset_class=AssetClass.CRYPTO_SPOT,
-        oms_type=OmsType.NETTING,
-        account_type=AccountType.CASH,
-        base_currency="USDT",
-        fees=Fees(maker=0.001, taker=0.001),
-        margin_init=1.0,
-        margin_maint=1.0,
-        symbol_suffix="",
-    ),
-    "BINANCE": VenueSpec(
-        name="BINANCE",
-        asset_class=AssetClass.CRYPTO_SPOT,
-        oms_type=OmsType.NETTING,
-        account_type=AccountType.CASH,
-        base_currency="USDT",
-        fees=Fees(maker=0.001, taker=0.001),
-        margin_init=1.0,
-        margin_maint=1.0,
-        symbol_suffix="",
-    ),
-    "BYBIT_PERP": VenueSpec(
-        name="BYBIT",
-        asset_class=AssetClass.CRYPTO_PERP,
-        oms_type=OmsType.NETTING,
-        account_type=AccountType.MARGIN,
-        base_currency="USDT",
-        fees=Fees(maker=0.0002, taker=0.00055),
-        margin_init=0.05,
-        margin_maint=0.025,
-        symbol_suffix="-PERP",
-    ),
-    "EQUITY": VenueSpec(
-        name="EQUITY",
-        asset_class=AssetClass.EQUITY,
-        oms_type=OmsType.NETTING,
-        account_type=AccountType.MARGIN,
-        base_currency="USD",
-        fees=Fees(maker=0.0, taker=0.0005),
-        margin_init=0.25,
-        margin_maint=0.125,
-        symbol_suffix="",
-    ),
-    "NASDAQ": VenueSpec(
-        name="NASDAQ",
-        asset_class=AssetClass.EQUITY,
-        oms_type=OmsType.NETTING,
-        account_type=AccountType.MARGIN,
-        base_currency="USD",
-        fees=Fees(maker=0.0, taker=0.0005),
-        margin_init=0.25,
-        margin_maint=0.125,
-        symbol_suffix="",
-    ),
-    "NYSE": VenueSpec(
-        name="NYSE",
-        asset_class=AssetClass.EQUITY,
-        oms_type=OmsType.NETTING,
-        account_type=AccountType.MARGIN,
-        base_currency="USD",
-        fees=Fees(maker=0.0, taker=0.0005),
-        margin_init=0.25,
-        margin_maint=0.125,
-        symbol_suffix="",
-    ),
-    "HYPERLIQUID_PERP": VenueSpec(
-        name="HYPERLIQUID",
-        asset_class=AssetClass.CRYPTO_PERP,
-        oms_type=OmsType.NETTING,
-        account_type=AccountType.MARGIN,
-        base_currency="USDC",
-        fees=Fees(maker=0.00015, taker=0.00045),
-        margin_init=0.05,
-        margin_maint=0.025,
-        symbol_suffix="-USD-PERP",
-    ),
-    "HYPERLIQUID": VenueSpec(
-        name="HYPERLIQUID",
-        asset_class=AssetClass.CRYPTO_PERP,
-        oms_type=OmsType.NETTING,
-        account_type=AccountType.MARGIN,
-        base_currency="USDC",
-        fees=Fees(maker=0.00015, taker=0.00045),
-        margin_init=0.05,
-        margin_maint=0.025,
-        symbol_suffix="-USD-PERP",
-    ),
-    "HYPERLIQUID_HIP3": VenueSpec(
-        name="HYPERLIQUID",
-        asset_class=AssetClass.CRYPTO_PERP,
-        oms_type=OmsType.NETTING,
-        account_type=AccountType.MARGIN,
-        base_currency="USDC",
-        fees=Fees(maker=-0.00001, taker=0.00009),
-        margin_init=0.05,
-        margin_maint=0.025,
-        symbol_suffix="-USD-PERP",
-    ),
+    "BINANCE_PERP": _BINANCE_PERP_SPEC,
+    "BINANCE_SPOT": _BINANCE_SPOT_SPEC,
+    "BINANCE": _BINANCE_SPOT_SPEC,
+    "BYBIT_PERP": replace(_BINANCE_PERP_SPEC, name="BYBIT", fees=Fees(maker=0.0002, taker=0.00055)),
+    "EQUITY": _EQUITY_SPEC,
+    "NASDAQ": replace(_EQUITY_SPEC, name="NASDAQ"),
+    "NYSE": replace(_EQUITY_SPEC, name="NYSE"),
+    "HYPERLIQUID_PERP": _HL_PERP_SPEC,
+    "HYPERLIQUID": _HL_PERP_SPEC,
+    "HYPERLIQUID_HIP3": replace(_HL_PERP_SPEC, fees=Fees(maker=-0.00001, taker=0.00009)),
 }
 
 
@@ -443,12 +360,6 @@ def _extract_timestamps_ns(df: pl.DataFrame) -> np.ndarray:
     raise CompilationError(f"Unsupported timestamp column dtype {dtype} for column {ts_col!r}.")
 
 
-def _get_loaded_pandas() -> ModuleType | None:
-    """Return already-imported ``pandas`` without triggering an import."""
-    mod = sys.modules.get("pandas")
-    return mod if isinstance(mod, ModuleType) else None
-
-
 def _require_pandas(feature: str) -> Any:
     """Lazily import ``pandas`` when a pandas-only feature is invoked."""
     try:
@@ -463,13 +374,8 @@ def _require_pandas(feature: str) -> Any:
 
 
 def _is_pandas_dataframe(obj: object) -> TypeIs[pd.DataFrame]:
-    pd = _get_loaded_pandas()
-    return pd is not None and isinstance(obj, pd.DataFrame)
-
-
-def _is_pandas_series(obj: object) -> TypeIs[pd.Series]:
-    pd = _get_loaded_pandas()
-    return pd is not None and isinstance(obj, pd.Series)
+    mod = sys.modules.get("pandas")
+    return isinstance(mod, ModuleType) and isinstance(obj, mod.DataFrame)
 
 
 def _pandas_to_polars_no_pyarrow(pdf: pd.DataFrame) -> pl.DataFrame:
@@ -540,21 +446,12 @@ def normalize_ohlcv_frame(
     if bar_timestamps == "open":
         ts = ts + base_ns
 
-    o_arr = df.get_column(lower_map["open"]).cast(pl.Float64).to_numpy()
-    h_arr = df.get_column(lower_map["high"]).cast(pl.Float64).to_numpy()
-    l_arr = df.get_column(lower_map["low"]).cast(pl.Float64).to_numpy()
-    c_arr = df.get_column(lower_map["close"]).cast(pl.Float64).to_numpy()
-    v_arr = df.get_column(lower_map["volume"]).cast(pl.Float64).to_numpy()
-
-    if not (
-        np.all(np.isfinite(o_arr))
-        and np.all(np.isfinite(h_arr))
-        and np.all(np.isfinite(l_arr))
-        and np.all(np.isfinite(c_arr))
-        and np.all(np.isfinite(v_arr))
-    ):
+    ohlcv = {
+        col: df.get_column(lower_map[col]).cast(pl.Float64).to_numpy() for col in _REQUIRED_OHLCV
+    }
+    if not all(np.all(np.isfinite(arr)) for arr in ohlcv.values()):
         raise CompilationError("OHLCV columns cannot contain NaN or infinite values.")
-    if np.any(v_arr < 0.0):
+    if np.any(ohlcv["volume"] < 0.0):
         raise CompilationError("Volume column cannot contain negative values.")
 
     if ts.size <= 1 or bool(np.all(ts[1:] > ts[:-1])):
@@ -565,24 +462,25 @@ def normalize_ohlcv_frame(
         if ts.size > 1 and np.any(np.diff(ts) <= 0):
             raise CompilationError("Duplicate timestamps detected in single-symbol OHLCV series.")
 
+    def _ordered_f64(arr: np.ndarray) -> np.ndarray:
+        return np.ascontiguousarray(arr if order is None else arr[order], dtype=np.float64)
+
     skip_lower = set(_TIMESTAMP_CANDIDATES) | set(_REQUIRED_OHLCV) | {"symbol"}
-    aux_cols: dict[str, np.ndarray] = {}
-    for raw_col in df.columns:
-        if raw_col.lower() in skip_lower:
-            continue
-        col_s = df.get_column(raw_col)
-        if col_s.dtype.is_numeric():
-            arr = col_s.cast(pl.Float64).fill_null(math.nan).to_numpy()
-            arr_ordered = arr if order is None else arr[order]
-            aux_cols[raw_col] = np.ascontiguousarray(arr_ordered, dtype=np.float64)
+    aux_cols = {
+        raw_col: _ordered_f64(
+            df.get_column(raw_col).cast(pl.Float64).fill_null(math.nan).to_numpy()
+        )
+        for raw_col in df.columns
+        if raw_col.lower() not in skip_lower and df.get_column(raw_col).dtype.is_numeric()
+    }
 
     return BarArraySeries(
         ts_event=np.ascontiguousarray(ts, dtype=np.int64),
-        open=np.ascontiguousarray(o_arr if order is None else o_arr[order], dtype=np.float64),
-        high=np.ascontiguousarray(h_arr if order is None else h_arr[order], dtype=np.float64),
-        low=np.ascontiguousarray(l_arr if order is None else l_arr[order], dtype=np.float64),
-        close=np.ascontiguousarray(c_arr if order is None else c_arr[order], dtype=np.float64),
-        volume=np.ascontiguousarray(v_arr if order is None else v_arr[order], dtype=np.float64),
+        open=_ordered_f64(ohlcv["open"]),
+        high=_ordered_f64(ohlcv["high"]),
+        low=_ordered_f64(ohlcv["low"]),
+        close=_ordered_f64(ohlcv["close"]),
+        volume=_ordered_f64(ohlcv["volume"]),
         aux=aux_cols,
     )
 
@@ -592,17 +490,11 @@ def _align_reference_series_asof(
     target_ts: np.ndarray,
 ) -> BarArraySeries:
     """Causally project a coarser reference series onto ``target_ts`` (strict ``src_ts <= ts``)."""
-    if len(src) == 0 or target_ts.size == 0:
-        return BarArraySeries(
-            ts_event=np.empty(0, dtype=np.int64),
-            open=np.empty(0, dtype=np.float64),
-            high=np.empty(0, dtype=np.float64),
-            low=np.empty(0, dtype=np.float64),
-            close=np.empty(0, dtype=np.float64),
-            volume=np.empty(0, dtype=np.float64),
-            aux={k: np.empty(0, dtype=np.float64) for k in src.aux},
-        )
-    idx = np.searchsorted(src.ts_event, target_ts, side="right") - 1
+    idx = (
+        np.searchsorted(src.ts_event, target_ts, side="right") - 1
+        if len(src) and target_ts.size
+        else np.empty(0, dtype=np.intp)
+    )
     valid = idx >= 0
     if not bool(np.any(valid)):
         return BarArraySeries(
@@ -615,7 +507,6 @@ def _align_reference_series_asof(
             aux={k: np.empty(0, dtype=np.float64) for k in src.aux},
         )
     chosen = idx[valid]
-    aligned_aux = {k: np.ascontiguousarray(v[chosen], dtype=np.float64) for k, v in src.aux.items()}
     return BarArraySeries(
         ts_event=np.ascontiguousarray(target_ts[valid], dtype=np.int64),
         open=np.ascontiguousarray(src.open[chosen], dtype=np.float64),
@@ -623,7 +514,7 @@ def _align_reference_series_asof(
         low=np.ascontiguousarray(src.low[chosen], dtype=np.float64),
         close=np.ascontiguousarray(src.close[chosen], dtype=np.float64),
         volume=np.ascontiguousarray(src.volume[chosen], dtype=np.float64),
-        aux=aligned_aux,
+        aux={k: np.ascontiguousarray(v[chosen], dtype=np.float64) for k, v in src.aux.items()},
     )
 
 
@@ -960,17 +851,8 @@ def _bars_to_series(bars: Sequence[Bar]) -> BarArraySeries:
 
 def _bar_type_to_tf_str(bar_type: BarType) -> str | None:
     spec = bar_type.spec
-    agg = spec.aggregation
-    step = int(spec.step)
-    inv: dict[BarAggregation, str] = {
-        BarAggregation.SECOND: "s",
-        BarAggregation.MINUTE: "m",
-        BarAggregation.HOUR: "h",
-        BarAggregation.DAY: "d",
-        BarAggregation.WEEK: "w",
-    }
-    unit = inv.get(agg)
-    return f"{step}{unit}" if unit is not None else None
+    unit = _BAR_AGG_TO_UNIT.get(spec.aggregation)
+    return f"{int(spec.step)}{unit}" if unit is not None else None
 
 
 def _ingest_catalog(
@@ -1067,23 +949,15 @@ def _load_adapter_bundles(
     Fees | None,
 ]:
     """Query attached ``.use(*adapters)`` and merge their ``AdapterDataBundle`` outputs."""
-    explicit_traded: list[str] = []
+    explicit_parts: list[str] = []
     if symbol is not None:
-        explicit_traded.append(validate_symbol(symbol))
+        explicit_parts.append(validate_symbol(symbol))
     if symbols is not None:
-        for s in symbols:
-            vs = validate_symbol(s)
-            if vs not in explicit_traded:
-                explicit_traded.append(vs)
+        explicit_parts.extend(validate_symbol(s) for s in symbols)
     if instruments is not None:
-        for alias in resolve_instrument_map(instruments):
-            if alias not in explicit_traded:
-                explicit_traded.append(alias)
-
-    requested_all: list[str] = list(explicit_traded)
-    for ref_s in sorted(plan.referenced_symbols):
-        if ref_s not in requested_all:
-            requested_all.append(ref_s)
+        explicit_parts.extend(resolve_instrument_map(instruments))
+    explicit_traded = list(dict.fromkeys(explicit_parts))
+    requested_all = list(dict.fromkeys([*explicit_traded, *sorted(plan.referenced_symbols)]))
     req_syms: tuple[str, ...] | None = tuple(requested_all) if requested_all else None
 
     merged_bars: dict[str, dict[str, pl.DataFrame]] = {}
@@ -1175,16 +1049,14 @@ def _prepare_dataset(
     # 1. Normalize adapter-provided bar frames first
     if adapter_bars:
         for raw_sym, tf_map in adapter_bars.items():
-            sym_alias = validate_symbol(raw_sym)
-            norm_tfs: dict[str, BarArraySeries] = {}
-            for tf_key, tf_df in tf_map.items():
-                parse_timeframe_ns(tf_key)
-                norm_tfs[tf_key] = normalize_ohlcv_frame(
+            series_by_sym[validate_symbol(raw_sym)] = {
+                tf_key: normalize_ohlcv_frame(
                     tf_df,
                     timeframe=tf_key,
                     bar_timestamps=bar_timestamps,
                 )
-            series_by_sym[sym_alias] = norm_tfs
+                for tf_key, tf_df in tf_map.items()
+            }
 
     # 2. Merge explicit user `data` if supplied
     if data is not None:
@@ -1262,14 +1134,14 @@ def _prepare_dataset(
             for raw_sym, val in data.items():
                 sym_alias = validate_symbol(raw_sym)
                 if isinstance(val, Mapping):
-                    tf_map_u: dict[str, BarArraySeries] = {}
-                    for tf_key, tf_src in val.items():
-                        parse_timeframe_ns(tf_key)
-                        tf_map_u[tf_key] = normalize_ohlcv_frame(
+                    tf_map_u = {
+                        tf_key: normalize_ohlcv_frame(
                             tf_src,
                             timeframe=tf_key,
                             bar_timestamps=bar_timestamps,
                         )
+                        for tf_key, tf_src in val.items()
+                    }
                     if timeframe not in tf_map_u and sym_alias not in reference_symbols:
                         raise CompilationError(
                             f"Nested timeframe mapping for {sym_alias!r} missing base timeframe "
@@ -1288,10 +1160,7 @@ def _prepare_dataset(
             raise CompilationError(f"Unsupported data input type {type(data).__name__!r}.")
 
         for sym_k, tf_dict in user_series.items():
-            if sym_k in series_by_sym:
-                series_by_sym[sym_k].update(tf_dict)
-            else:
-                series_by_sym[sym_k] = dict(tf_dict)
+            series_by_sym.setdefault(sym_k, {}).update(tf_dict)
 
     if not series_by_sym:
         raise CompilationError(
@@ -1451,17 +1320,10 @@ class BacktestResult:
         if eq.height == 0:
             return pl.DataFrame(schema=schema)
 
-        eq_m = eq.with_columns(pl.col("timestamp").dt.strftime("%Y-%m").alias("month"))
-        months_ordered = eq_m.get_column("month").unique(maintain_order=True).to_list()
-        month_end_eq = eq_m.group_by("month", maintain_order=True).agg(
-            pl.col("equity").last().alias("end_eq")
-        )
-        end_eq_map = dict(
-            zip(
-                month_end_eq.get_column("month").to_list(),
-                month_end_eq.get_column("end_eq").to_list(),
-                strict=True,
-            )
+        month_end_eq = (
+            eq.with_columns(pl.col("timestamp").dt.strftime("%Y-%m").alias("month"))
+            .group_by("month", maintain_order=True)
+            .agg(pl.col("equity").last().alias("end_eq"))
         )
 
         # Group closed trades by close month
@@ -1470,16 +1332,19 @@ class BacktestResult:
             pl.col("is_closed") & pl.col("ts_closed").is_not_null()
         )
         if closed_trades.height > 0:
-            t_m = closed_trades.with_columns(
-                pl.from_epoch(pl.col("ts_closed"), time_unit="ns")
-                .dt.replace_time_zone("UTC")
-                .dt.strftime("%Y-%m")
-                .alias("month")
-            )
-            agg_t = t_m.group_by("month").agg(
-                pl.col("realized_pnl").sum().alias("pnl_sum"),
-                pl.len().alias("cnt"),
-                (pl.col("realized_pnl") > 0.0).sum().alias("wins"),
+            agg_t = (
+                closed_trades.with_columns(
+                    pl.from_epoch(pl.col("ts_closed"), time_unit="ns")
+                    .dt.replace_time_zone("UTC")
+                    .dt.strftime("%Y-%m")
+                    .alias("month")
+                )
+                .group_by("month")
+                .agg(
+                    pl.col("realized_pnl").sum().alias("pnl_sum"),
+                    pl.len().alias("cnt"),
+                    (pl.col("realized_pnl") > 0.0).sum().alias("wins"),
+                )
             )
             for row in agg_t.iter_rows(named=True):
                 trade_stats[str(row["month"])] = (
@@ -1490,18 +1355,17 @@ class BacktestResult:
 
         rows: list[dict[str, Any]] = []
         prev_eq = self.initial_capital
-        for m in months_ordered:
-            end_eq = float(end_eq_map[m])
+        for m, raw_end_eq in month_end_eq.iter_rows():
+            end_eq = float(raw_end_eq)
             ret_pct = ((end_eq / prev_eq) - 1.0) if prev_eq > 0.0 else 0.0
             t_pnl, t_cnt, t_wins = trade_stats.get(m, (end_eq - prev_eq, 0, 0))
-            win_r = (t_wins / t_cnt) if t_cnt > 0 else 0.0
             rows.append(
                 {
                     "month": str(m),
                     "return_pct": ret_pct,
-                    "net_pnl": t_pnl if t_cnt > 0 else (end_eq - prev_eq),
+                    "net_pnl": t_pnl,
                     "trade_count": t_cnt,
-                    "win_rate": win_r,
+                    "win_rate": (t_wins / t_cnt) if t_cnt > 0 else 0.0,
                 }
             )
             prev_eq = end_eq
@@ -2236,18 +2100,18 @@ def execute_nautilus_backtest(
         ):
             # PerpFundingModule settles after strategy.on_bar() at ts_now; align final MTM point.
             equity_points[-1] = (equity_points[-1][0], final_equity)
+        positions = [*engine.cache.position_snapshots(), *engine.cache.positions()]
         if not equity_points and base_ts_union:
             merged_ts = np.unique(np.concatenate(base_ts_union))
             if merged_ts.size == 1:
                 equity_points = [(int(merged_ts[0]), final_equity)]
             elif merged_ts.size >= 2:
                 # Reconstruct realized curve across base timestamps when strategy omits MTM hook
-                all_pos = [*engine.cache.position_snapshots(), *engine.cache.positions()]
                 equity_points = _reconstruct_fallback_equity(
                     merged_ts=merged_ts,
                     initial_capital=init_cap,
                     final_equity=final_equity,
-                    positions=all_pos,
+                    positions=positions,
                 )
 
         watched_fn = getattr(nautilus_strategy, "naughty_watched_records", None)
@@ -2256,7 +2120,6 @@ def execute_nautilus_backtest(
         diag_fn = getattr(nautilus_strategy, "naughty_diagnostics", None)
         raw_diagnostics: dict[str, int] = dict(diag_fn()) if callable(diag_fn) else {}
 
-        positions = [*engine.cache.position_snapshots(), *engine.cache.positions()]
         orders = list(engine.cache.orders())
 
         return _compute_metrics_and_frames(
@@ -2320,6 +2183,114 @@ def _reconstruct_fallback_equity(
 # --- 4. Top-level Public Execution API: run() & sweep() ---
 
 
+def _prepare_execution_dataset(
+    data: DataInput | None,
+    *,
+    adapters: Sequence[Any],
+    plan: StrategyPlan,
+    timeframe: str,
+    required_timeframes: Sequence[str],
+    referenced_symbols: frozenset[str],
+    base_reference_symbols: frozenset[str],
+    symbol: str | None,
+    symbols: Sequence[str] | None,
+    instruments: InstrumentsInput | None,
+    start: str | None,
+    end: str | None,
+    venue: str | VenueSpec | None,
+    fees: Fees | None,
+    bar_timestamps: BarTimestampAlignment,
+) -> _PreparedDataset:
+    adapter_bars: dict[str, dict[str, pl.DataFrame]] | None = None
+    adapter_insts: dict[str, str] | None = None
+    adapter_specs: dict[str, Any] | None = None
+    ticks_by_sym: dict[str, list[Any]] | None = None
+    adapter_venue: VenueSpec | None = None
+    adapter_fees: Fees | None = None
+    ref_syms = base_reference_symbols
+
+    if adapters:
+        (
+            adapter_bars,
+            adapter_insts,
+            adapter_specs,
+            bundle_refs,
+            ticks_by_sym,
+            adapter_venue,
+            adapter_fees,
+        ) = _load_adapter_bundles(
+            adapters,
+            plan=plan,
+            timeframe=timeframe,
+            symbol=symbol,
+            symbols=symbols,
+            instruments=instruments,
+            start=start,
+            end=end,
+        )
+        ref_syms = ref_syms | bundle_refs
+
+    effective_venue: str | VenueSpec = (
+        venue
+        if venue is not None
+        else (adapter_venue if adapter_venue is not None else "BINANCE_PERP")
+    )
+    venue_spec = resolve_venue_spec(
+        effective_venue,
+        fees=fees if fees is not None else adapter_fees,
+    )
+    return _prepare_dataset(
+        data,
+        timeframe=timeframe,
+        required_timeframes=required_timeframes,
+        venue_spec=venue_spec,
+        instruments=instruments,
+        symbol=symbol,
+        referenced_symbols=referenced_symbols,
+        bar_timestamps=bar_timestamps,
+        adapter_bars=adapter_bars,
+        adapter_instruments=adapter_insts,
+        adapter_instrument_specs=adapter_specs,
+        reference_symbols=ref_syms,
+        ticks_by_symbol=ticks_by_sym,
+    )
+
+
+def _compile_and_execute_prepared(
+    strat: Strategy,
+    *,
+    params: dict[str, Any],
+    dataset: _PreparedDataset,
+    capital: float,
+    missing_bar: MissingBarPolicy,
+    ffill_limit: int | None,
+    sync_grace_ms: int,
+    rebalance_timeout_ms: int,
+    fill_model: FillModel | None,
+    fee_model: FeeModel | None,
+    settle_funding: bool,
+) -> BacktestResult:
+    compiled = strat.compile(
+        instruments=dataset.instrument_id_strs,
+        timeframe=dataset.timeframe,
+        missing_bar=missing_bar,
+        ffill_limit=ffill_limit,
+        sync_grace_ms=sync_grace_ms,
+        rebalance_timeout_ms=rebalance_timeout_ms,
+        reference_only=tuple(sorted(dataset.reference_symbols)),
+    )
+    return execute_nautilus_backtest(
+        compiled,
+        dataset=dataset,
+        capital=capital,
+        strategy_name=strat.name,
+        params=params,
+        fill_model=fill_model,
+        fee_model=fee_model,
+        settle_funding=settle_funding,
+    )
+
+
 def _run_prepared_strategy_task(
     task: tuple[
         dict[str, Any],
@@ -2348,21 +2319,15 @@ def _run_prepared_strategy_task(
         fee_model,
         settle_funding,
     ) = task
-    compiled = strat.compile(
-        instruments=dataset.instrument_id_strs,
-        timeframe=dataset.timeframe,
+    return _compile_and_execute_prepared(
+        strat,
+        params=params,
+        dataset=dataset,
+        capital=capital,
         missing_bar=missing_bar,
         ffill_limit=ffill_limit,
         sync_grace_ms=sync_grace_ms,
         rebalance_timeout_ms=rebalance_timeout_ms,
-        reference_only=tuple(sorted(dataset.reference_symbols)),
-    )
-    return execute_nautilus_backtest(
-        compiled,
-        dataset=dataset,
-        capital=capital,
-        strategy_name=strat.name,
-        params=params,
         fill_model=fill_model,
         fee_model=fee_model,
         settle_funding=settle_funding,
@@ -2403,81 +2368,39 @@ def run(
         )
 
     pre_plan = strategy.inspect(timeframe=timeframe, symbol=symbol)
-    adapter_bars: dict[str, dict[str, pl.DataFrame]] | None = None
-    adapter_insts: dict[str, str] | None = None
-    adapter_specs: dict[str, Any] | None = None
-    ref_syms: frozenset[str] = frozenset(pre_plan.reference_symbols)
-    ticks_by_sym: dict[str, list[Any]] | None = None
-    adapter_venue: VenueSpec | None = None
-    adapter_fees: Fees | None = None
-
-    if strategy.adapters:
-        (
-            adapter_bars,
-            adapter_insts,
-            adapter_specs,
-            bundle_refs,
-            ticks_by_sym,
-            adapter_venue,
-            adapter_fees,
-        ) = _load_adapter_bundles(
-            strategy.adapters,
-            plan=pre_plan,
-            timeframe=timeframe,
-            symbol=symbol,
-            symbols=symbols,
-            instruments=instruments,
-            start=start,
-            end=end,
-        )
-        ref_syms = ref_syms | bundle_refs
-
-    effective_venue: str | VenueSpec = (
-        venue
-        if venue is not None
-        else (adapter_venue if adapter_venue is not None else "BINANCE_PERP")
-    )
-    effective_fees = fees if fees is not None else adapter_fees
-    venue_spec = resolve_venue_spec(effective_venue, fees=effective_fees)
-
-    dataset = _prepare_dataset(
+    dataset = _prepare_execution_dataset(
         data,
+        adapters=strategy.adapters,
+        plan=pre_plan,
         timeframe=timeframe,
         required_timeframes=pre_plan.timeframes,
-        venue_spec=venue_spec,
-        instruments=instruments,
-        symbol=symbol,
         referenced_symbols=pre_plan.referenced_symbols,
+        base_reference_symbols=frozenset(pre_plan.reference_symbols),
+        symbol=symbol,
+        symbols=symbols,
+        instruments=instruments,
+        start=start,
+        end=end,
+        venue=venue,
+        fees=fees,
         bar_timestamps=bar_timestamps,
-        adapter_bars=adapter_bars,
-        adapter_instruments=adapter_insts,
-        adapter_instrument_specs=adapter_specs,
-        reference_symbols=ref_syms,
-        ticks_by_symbol=ticks_by_sym,
     )
     # Full context inspection with resolved instrument mapping
-    ref_tuple = tuple(sorted(dataset.reference_symbols))
     strategy.inspect(
         timeframe=timeframe,
         instruments=dataset.instrument_id_strs,
         symbol=symbol,
-        reference_only=ref_tuple,
+        reference_only=tuple(sorted(dataset.reference_symbols)),
     )
-    compiled = strategy.compile(
-        instruments=dataset.instrument_id_strs,
-        timeframe=timeframe,
+    return _compile_and_execute_prepared(
+        strategy,
+        params={},
+        dataset=dataset,
+        capital=capital,
         missing_bar=missing_bar,
         ffill_limit=ffill_limit,
         sync_grace_ms=sync_grace_ms,
         rebalance_timeout_ms=rebalance_timeout_ms,
-        reference_only=ref_tuple,
-    )
-    return execute_nautilus_backtest(
-        compiled,
-        dataset=dataset,
-        capital=capital,
-        strategy_name=strategy.name,
-        params={},
         fill_model=fill_model,
         fee_model=fee_model,
         settle_funding=settle_funding,
@@ -2540,62 +2463,29 @@ def sweep[**P](
         union_streams.update(plan.required_streams)
         union_refs.update(plan.reference_symbols)
 
-    adapter_bars: dict[str, dict[str, pl.DataFrame]] | None = None
-    adapter_insts: dict[str, str] | None = None
-    adapter_specs: dict[str, Any] | None = None
-    ticks_by_sym: dict[str, list[Any]] | None = None
-    adapter_venue: VenueSpec | None = None
-    adapter_fees: Fees | None = None
-
-    if first_adapters and first_plan is not None:
-        union_plan = replace(
-            first_plan,
-            timeframes=tuple(union_tfs),
-            referenced_symbols=frozenset(union_syms),
-            required_streams=frozenset(union_streams),
-        )
-        (
-            adapter_bars,
-            adapter_insts,
-            adapter_specs,
-            bundle_refs,
-            ticks_by_sym,
-            adapter_venue,
-            adapter_fees,
-        ) = _load_adapter_bundles(
-            first_adapters,
-            plan=union_plan,
-            timeframe=timeframe,
-            symbol=symbol,
-            symbols=symbols,
-            instruments=instruments,
-            start=start,
-            end=end,
-        )
-        union_refs.update(bundle_refs)
-
-    effective_venue: str | VenueSpec = (
-        venue
-        if venue is not None
-        else (adapter_venue if adapter_venue is not None else "BINANCE_PERP")
+    assert first_plan is not None
+    union_plan = replace(
+        first_plan,
+        timeframes=tuple(union_tfs),
+        referenced_symbols=frozenset(union_syms),
+        required_streams=frozenset(union_streams),
     )
-    effective_fees = fees if fees is not None else adapter_fees
-    venue_spec = resolve_venue_spec(effective_venue, fees=effective_fees)
-
-    dataset = _prepare_dataset(
+    dataset = _prepare_execution_dataset(
         data,
+        adapters=first_adapters,
+        plan=union_plan,
         timeframe=timeframe,
         required_timeframes=union_tfs,
-        venue_spec=venue_spec,
-        instruments=instruments,
-        symbol=symbol,
         referenced_symbols=frozenset(union_syms),
+        base_reference_symbols=frozenset(union_refs),
+        symbol=symbol,
+        symbols=symbols,
+        instruments=instruments,
+        start=start,
+        end=end,
+        venue=venue,
+        fees=fees,
         bar_timestamps=bar_timestamps,
-        adapter_bars=adapter_bars,
-        adapter_instruments=adapter_insts,
-        adapter_instrument_specs=adapter_specs,
-        reference_symbols=frozenset(union_refs),
-        ticks_by_symbol=ticks_by_sym,
     )
 
     ref_tuple = tuple(sorted(dataset.reference_symbols))

@@ -159,31 +159,19 @@ class Range:
             and isinstance(self.stop, int)
             and isinstance(self.step, int)
         ):
-            ints: list[int] = []
-            cur_i = self.start
-            if self.step > 0:
-                while cur_i <= self.stop:
-                    ints.append(cur_i)
-                    cur_i += self.step
-            else:
-                while cur_i >= self.stop:
-                    ints.append(cur_i)
-                    cur_i += self.step
-            return tuple(ints)
+            return tuple(range(self.start, self.stop + (1 if self.step > 0 else -1), self.step))
 
         d_start = Decimal(str(self.start))
         d_stop = Decimal(str(self.stop))
         d_step = Decimal(str(self.step))
         floats: list[float] = []
         idx = 0
-        if d_step > 0:
-            while (cur_d := d_start + idx * d_step) <= d_stop:
-                floats.append(0.0 if cur_d == 0 else float(cur_d))
-                idx += 1
-        else:
-            while (cur_d := d_start + idx * d_step) >= d_stop:
-                floats.append(0.0 if cur_d == 0 else float(cur_d))
-                idx += 1
+        while True:
+            cur_d = d_start + idx * d_step
+            if (cur_d > d_stop) if d_step > 0 else (cur_d < d_stop):
+                break
+            floats.append(0.0 if cur_d == 0 else float(cur_d))
+            idx += 1
         return tuple(floats)
 
 
@@ -553,20 +541,13 @@ class Order:
     ) -> OrderSpec:
         """Create a limit entry order requiring exactly one of ``pct``, ``offset``, or ``at``."""
         rule = PriceRule.from_kwargs(
-            pct=pct,
-            offset=offset,
-            at=at,
-            allow_at=True,
-            context="Order.limit",
-        )
-        expire_spec = (
-            expire if isinstance(expire, DurationSpec) or expire is None else parse_duration(expire)
+            pct=pct, offset=offset, at=at, allow_at=True, context="Order.limit"
         )
         return OrderSpec(
             kind=OrderKind.LIMIT,
             price=rule,
             post_only=post_only,
-            expire=expire_spec,
+            expire=_parse_opt_duration(expire),
         )
 
     @staticmethod
@@ -579,16 +560,9 @@ class Order:
     ) -> OrderSpec:
         """Create a stop entry order requiring exactly one of ``pct``, ``offset``, or ``at``."""
         rule = PriceRule.from_kwargs(
-            pct=pct,
-            offset=offset,
-            at=at,
-            allow_at=True,
-            context="Order.stop",
+            pct=pct, offset=offset, at=at, allow_at=True, context="Order.stop"
         )
-        expire_spec = (
-            expire if isinstance(expire, DurationSpec) or expire is None else parse_duration(expire)
-        )
-        return OrderSpec(kind=OrderKind.STOP, price=rule, expire=expire_spec)
+        return OrderSpec(kind=OrderKind.STOP, price=rule, expire=_parse_opt_duration(expire))
 
 
 class StopAnchor(Enum):
@@ -723,57 +697,63 @@ class ScaleOutSpec:
             )
         object.__setattr__(self, "fraction", frac)
 
-        has_dir_target = self.long_target is not None or self.short_target is not None
-        if self.target is not None and has_dir_target:
-            raise InvalidExprError(
-                "scale_out() cannot combine target= with long_target= or short_target=."
-            )
-        if self.target is None and not has_dir_target:
-            raise InvalidExprError(
-                "scale_out() requires target= (or pct=/offset=/at=) or directional "
-                "long_target=/short_target=."
-            )
-        for label, rule in (
-            ("target", self.target),
-            ("long_target", self.long_target),
-            ("short_target", self.short_target),
-        ):
-            if rule is not None and not isinstance(rule, PriceRule):
-                raise InvalidExprError(f"scale_out.{label} must be a PriceRule, got {rule!r}.")
-
-        has_dir_be = self.long_be_trigger is not None or self.short_be_trigger is not None
-        if self.be_trigger is not None and has_dir_be:
-            raise InvalidExprError(
-                "scale_out() cannot combine be_trigger= with long_be_trigger= or short_be_trigger=."
-            )
-        for label, trig in (
-            ("be_trigger", self.be_trigger),
-            ("long_be_trigger", self.long_be_trigger),
-            ("short_be_trigger", self.short_be_trigger),
-        ):
-            if trig is not None and (
-                not isinstance(trig, Expr) or trig.dtype is not ExprDType.FLOAT
+        def _check_group(
+            base: str,
+            shared: Any,
+            long_v: Any,
+            short_v: Any,
+            validator: Callable[[str, Any], None],
+            *,
+            required: bool = False,
+        ) -> None:
+            has_dir = long_v is not None or short_v is not None
+            if shared is not None and has_dir:
+                raise InvalidExprError(
+                    f"scale_out() cannot combine {base}= with long_{base}= or short_{base}=."
+                )
+            if required and shared is None and not has_dir:
+                raise InvalidExprError(
+                    "scale_out() requires target= (or pct=/offset=/at=) or directional "
+                    "long_target=/short_target=."
+                )
+            for label, val in (
+                (base, shared),
+                (f"long_{base}", long_v),
+                (f"short_{base}", short_v),
             ):
+                if val is not None:
+                    validator(label, val)
+
+        def _check_rule(label: str, val: Any) -> None:
+            if not isinstance(val, PriceRule):
+                raise InvalidExprError(f"scale_out.{label} must be a PriceRule, got {val!r}.")
+
+        def _check_float_expr(label: str, val: Any) -> None:
+            if not isinstance(val, Expr) or val.dtype is not ExprDType.FLOAT:
                 raise InvalidExprError(f"scale_out.{label} must be Expr[float] or None.")
 
-        be_off = float(_validate_finite_number(self.be_offset, "scale_out(be_offset=...)"))
-        object.__setattr__(self, "be_offset", be_off)
-
-        has_dir_runner = self.long_runner_target is not None or self.short_runner_target is not None
-        if self.runner_target is not None and has_dir_runner:
-            raise InvalidExprError(
-                "scale_out() cannot combine runner_target= with long_runner_target= or "
-                "short_runner_target=."
-            )
-        for label, r_rule in (
-            ("runner_target", self.runner_target),
-            ("long_runner_target", self.long_runner_target),
-            ("short_runner_target", self.short_runner_target),
-        ):
-            if r_rule is not None and not isinstance(r_rule, PriceRule):
-                raise InvalidExprError(
-                    f"scale_out.{label} must be PriceRule or None, got {r_rule!r}."
-                )
+        _check_group(
+            "target", self.target, self.long_target, self.short_target, _check_rule, required=True
+        )
+        _check_group(
+            "be_trigger",
+            self.be_trigger,
+            self.long_be_trigger,
+            self.short_be_trigger,
+            _check_float_expr,
+        )
+        object.__setattr__(
+            self,
+            "be_offset",
+            float(_validate_finite_number(self.be_offset, "scale_out(be_offset=...)")),
+        )
+        _check_group(
+            "runner_target",
+            self.runner_target,
+            self.long_runner_target,
+            self.short_runner_target,
+            _check_rule,
+        )
         if self.runner_max_hold is not None and not isinstance(self.runner_max_hold, DurationSpec):
             raise InvalidExprError(
                 "scale_out.runner_max_hold must be DurationSpec or None, "
@@ -988,9 +968,6 @@ def resolve_instrument_map(instruments: InstrumentsInput) -> dict[str, Instrumen
                     f"Ambiguous symbol alias {alias!r} shared by {existing!s} and {inst_id!s}; "
                     "pass an explicit dict mapping aliases to InstrumentIds."
                 )
-            if inst_id in seen_ids:
-                raise CompilationError(f"Duplicate InstrumentId {inst_id!s} in instruments.")
-            seen_ids[inst_id] = alias
             resolved[alias] = inst_id
         return resolved
 
@@ -1207,6 +1184,12 @@ class _SlotBuilder:
     def intern_root(self, expr: Expr[Any]) -> int:
         return self._intern(expr, tf_scope=self._base_tf)
 
+    def intern_opt(self, expr: Expr[Any] | None) -> int | None:
+        return self.intern_root(expr) if expr is not None else None
+
+    def intern_rule(self, rule: PriceRule | None) -> int | None:
+        return self.intern_root(rule.expr) if rule is not None else None
+
     def _intern(self, expr: Expr[Any], tf_scope: str | None) -> int:
         sym_scope = _infer_symbol_scope(expr)
         key = ScopedExprKey.of(expr, symbol_scope=sym_scope, tf_scope=tf_scope)
@@ -1267,70 +1250,25 @@ class _SlotBuilder:
         return sorted_tfs, warmup
 
 
-def _parse_reenter(val: ReenterLiteral | ReenterMode) -> ReenterMode:
-    if isinstance(val, ReenterMode):
+def _parse_opt_duration(dur: str | DurationSpec | None) -> DurationSpec | None:
+    if dur is None or isinstance(dur, DurationSpec):
+        return dur
+    return parse_duration(dur)
+
+
+def _parse_enum[E: Enum](val: str | E, enum_cls: type[E], param: str) -> E:
+    if isinstance(val, enum_cls):
         return val
-    if val == "on_reset":
-        return ReenterMode.ON_RESET
-    if val == "immediate":
-        return ReenterMode.IMMEDIATE
-    raise InvalidExprError(f"reenter must be 'on_reset' or 'immediate', got {val!r}.")
-
-
-def _parse_on_opposite(val: OppositeLiteral | OppositePolicy) -> OppositePolicy:
-    if isinstance(val, OppositePolicy):
-        return val
-    if val == "ignore":
-        return OppositePolicy.IGNORE
-    if val == "reverse":
-        return OppositePolicy.REVERSE
-    raise InvalidExprError(f"on_opposite must be 'ignore' or 'reverse', got {val!r}.")
-
-
-def _parse_drift_mode(val: DriftModeLiteral | DriftMode) -> DriftMode:
-    if isinstance(val, DriftMode):
-        return val
-    match val:
-        case "per_leg":
-            return DriftMode.PER_LEG
-        case "basket_max":
-            return DriftMode.BASKET_MAX
-        case "basket_l1":
-            return DriftMode.BASKET_L1
-        case _:
-            raise InvalidExprError(
-                f"drift_mode must be 'per_leg', 'basket_max', or 'basket_l1', got {val!r}."
-            )
-
-
-def _parse_sl_anchor(val: StopAnchorLiteral | StopAnchor) -> StopAnchor:
-    if isinstance(val, StopAnchor):
-        return val
-    if val == "fill_price":
-        return StopAnchor.FILL_PRICE
-    if val == "limit_price":
-        return StopAnchor.LIMIT_PRICE
-    raise InvalidExprError(f"sl_anchor must be 'fill_price' or 'limit_price', got {val!r}.")
-
-
-def _parse_stop_ref(val: StopRefLiteral | StopRef) -> StopRef:
-    if isinstance(val, StopRef):
-        return val
-    if val == "rebalance_px":
-        return StopRef.REBALANCE_PX
-    if val == "avg_entry":
-        return StopRef.AVG_ENTRY
-    raise InvalidExprError(f"ref must be 'rebalance_px' or 'avg_entry', got {val!r}.")
-
-
-def _parse_stop_cooldown(val: StopCooldownLiteral | StopCooldown) -> StopCooldown:
-    if isinstance(val, StopCooldown):
-        return val
-    if val == "next_rebalance":
-        return StopCooldown.NEXT_REBALANCE
-    if val == "on_sign_flip":
-        return StopCooldown.ON_SIGN_FLIP
-    raise InvalidExprError(f"cooldown must be 'next_rebalance' or 'on_sign_flip', got {val!r}.")
+    try:
+        return enum_cls(val)
+    except ValueError as exc:
+        opts = [repr(m.value) for m in enum_cls]
+        fmt = (
+            f"{opts[0]} or {opts[1]}"
+            if len(opts) == 2
+            else f"{', '.join(opts[:-1])}, or {opts[-1]}"
+        )
+        raise InvalidExprError(f"{param} must be {fmt}, got {val!r}.") from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -1402,6 +1340,24 @@ class Strategy:
             universe_spec=UniverseSpec(where=where_expr, exclude=dedup_exclude),
         )
 
+    @staticmethod
+    def _build_side_rule(
+        side: str,
+        *,
+        enter: Expr[bool] | bool,
+        exit: Expr[bool] | bool,
+        order: OrderSpec,
+        reenter: ReenterLiteral | ReenterMode,
+        on_opposite: OppositeLiteral | OppositePolicy,
+    ) -> SideRule:
+        return SideRule(
+            enter=_coerce_bool_expr(enter, f"{side}(enter=...)"),
+            exit=_coerce_bool_expr(exit, f"{side}(exit=...)"),
+            order=order,
+            reenter=_parse_enum(reenter, ReenterMode, "reenter"),
+            on_opposite=_parse_enum(on_opposite, OppositePolicy, "on_opposite"),
+        )
+
     def long(
         self,
         *,
@@ -1412,14 +1368,17 @@ class Strategy:
         on_opposite: OppositeLiteral | OppositePolicy = "ignore",
     ) -> Strategy:
         """Return a new ``Strategy`` with Mode A long entry/exit rules."""
-        rule = SideRule(
-            enter=_coerce_bool_expr(enter, "long(enter=...)"),
-            exit=_coerce_bool_expr(exit, "long(exit=...)"),
-            order=order,
-            reenter=_parse_reenter(reenter),
-            on_opposite=_parse_on_opposite(on_opposite),
+        return replace(
+            self,
+            long_rule=self._build_side_rule(
+                "long",
+                enter=enter,
+                exit=exit,
+                order=order,
+                reenter=reenter,
+                on_opposite=on_opposite,
+            ),
         )
-        return replace(self, long_rule=rule)
 
     def short(
         self,
@@ -1431,14 +1390,17 @@ class Strategy:
         on_opposite: OppositeLiteral | OppositePolicy = "ignore",
     ) -> Strategy:
         """Return a new ``Strategy`` with Mode A short entry/exit rules."""
-        rule = SideRule(
-            enter=_coerce_bool_expr(enter, "short(enter=...)"),
-            exit=_coerce_bool_expr(exit, "short(exit=...)"),
-            order=order,
-            reenter=_parse_reenter(reenter),
-            on_opposite=_parse_on_opposite(on_opposite),
+        return replace(
+            self,
+            short_rule=self._build_side_rule(
+                "short",
+                enter=enter,
+                exit=exit,
+                order=order,
+                reenter=reenter,
+                on_opposite=on_opposite,
+            ),
         )
-        return replace(self, short_rule=rule)
 
     def size(
         self,
@@ -1467,50 +1429,26 @@ class Strategy:
             )
         )
 
-        active_count = (
-            int(pct_equity is not None)
-            + int(risk_pct is not None)
-            + int(equal_weight)
-            + int(qty is not None)
-        )
-        if active_count != 1:
+        candidates: list[tuple[SizeKind, str | None, Any]] = [
+            (k, label, raw)
+            for k, label, raw, active in (
+                (SizeKind.PCT_EQUITY, "size(pct_equity=...)", pct_equity, pct_equity is not None),
+                (SizeKind.RISK_PCT, "size(risk_pct=...)", risk_pct, risk_pct is not None),
+                (SizeKind.QTY, "size(qty=...)", qty, qty is not None),
+                (SizeKind.EQUAL_WEIGHT, None, None, equal_weight),
+            )
+            if active
+        ]
+        if len(candidates) != 1:
             raise InvalidExprError(
                 "size() requires exactly one of pct_equity=, risk_pct=, equal_weight=True, "
-                f"or qty=; got {active_count}."
+                f"or qty=; got {len(candidates)}."
             )
-
-        if pct_equity is not None:
-            spec = SizeSpec(
-                kind=SizeKind.PCT_EQUITY,
-                expr=_coerce_float_expr(pct_equity, "size(pct_equity=...)"),
-                max_slots=max_slots,
-                max_gross=resolved_gross,
-                rank_by=rank_by,
-            )
-        elif risk_pct is not None:
-            spec = SizeSpec(
-                kind=SizeKind.RISK_PCT,
-                expr=_coerce_float_expr(risk_pct, "size(risk_pct=...)"),
-                max_slots=max_slots,
-                max_gross=resolved_gross,
-                rank_by=rank_by,
-            )
-        elif qty is not None:
-            spec = SizeSpec(
-                kind=SizeKind.QTY,
-                expr=_coerce_float_expr(qty, "size(qty=...)"),
-                max_slots=max_slots,
-                max_gross=resolved_gross,
-                rank_by=rank_by,
-            )
-        else:
-            spec = SizeSpec(
-                kind=SizeKind.EQUAL_WEIGHT,
-                expr=None,
-                max_slots=max_slots,
-                max_gross=resolved_gross,
-                rank_by=rank_by,
-            )
+        kind, label, raw_val = candidates[0]
+        expr = _coerce_float_expr(raw_val, label) if label is not None else None
+        spec = SizeSpec(
+            kind=kind, expr=expr, max_slots=max_slots, max_gross=resolved_gross, rank_by=rank_by
+        )
         return replace(self, size_spec=spec)
 
     @overload
@@ -1558,6 +1496,10 @@ class Strategy:
         if target is None and model is None:
             raise InvalidExprError("weights() requires either target or model=.")
 
+        w_expr: Expr[float] | None = None
+        w_legs: tuple[tuple[str, Expr[float]], ...] | None = None
+        default_mode = DriftMode.PER_LEG
+
         if model is not None:
             if not isinstance(model, PortfolioModel):
                 raise InvalidExprError(
@@ -1565,59 +1507,23 @@ class Strategy:
                     "(on_bar, target_weights, save_state, load_state, reset), "
                     f"got {type(model).__name__!r}."
                 )
-            resolved_mode = (
-                _parse_drift_mode(drift_mode) if drift_mode is not None else DriftMode.PER_LEG
-            )
-            w_spec = WeightsSpec(
-                expr=None,
-                legs=None,
-                model=model,
-                every=every,
-                drift=drift,
-                rel_drift=rel_drift,
-                always_close_zero=always_close_zero,
-                drift_mode=resolved_mode,
-            )
         elif isinstance(target, Mapping):
             if not target:
                 raise InvalidExprError("weights() target dict cannot be empty.")
-            legs_list: list[tuple[str, Expr[float]]] = []
-            for sym, raw_expr in target.items():
-                valid_sym = validate_symbol(sym)
-                legs_list.append(
-                    (valid_sym, _coerce_float_expr(raw_expr, f"weights[{valid_sym!r}]"))
+            w_legs = tuple(
+                (
+                    valid_sym := validate_symbol(sym),
+                    _coerce_float_expr(raw_expr, f"weights[{valid_sym!r}]"),
                 )
-            resolved_mode = (
-                _parse_drift_mode(drift_mode) if drift_mode is not None else DriftMode.BASKET_MAX
+                for sym, raw_expr in target.items()
             )
-            w_spec = WeightsSpec(
-                expr=None,
-                legs=tuple(legs_list),
-                model=None,
-                every=every,
-                drift=drift,
-                rel_drift=rel_drift,
-                always_close_zero=always_close_zero,
-                drift_mode=resolved_mode,
-            )
+            default_mode = DriftMode.BASKET_MAX
         elif isinstance(target, Expr):
             if target.dtype is not ExprDType.FLOAT:
                 raise InvalidExprError(
                     f"weights() target Expr must be Expr[float], got Expr[{target.dtype.value}]."
                 )
-            resolved_mode = (
-                _parse_drift_mode(drift_mode) if drift_mode is not None else DriftMode.PER_LEG
-            )
-            w_spec = WeightsSpec(
-                expr=cast("Expr[float]", target),
-                legs=None,
-                model=None,
-                every=every,
-                drift=drift,
-                rel_drift=rel_drift,
-                always_close_zero=always_close_zero,
-                drift_mode=resolved_mode,
-            )
+            w_expr = cast("Expr[float]", target)
         elif isinstance(target, PortfolioModel):
             raise InvalidExprError(
                 "Pass a PortfolioModel via weights(model=...), not as a positional target."
@@ -1627,6 +1533,22 @@ class Strategy:
                 "weights() target must be an Expr[float] or Mapping[str, Expr[float] | float], "
                 f"got {type(target).__name__!r}."
             )
+
+        resolved_mode = (
+            _parse_enum(drift_mode, DriftMode, "drift_mode")
+            if drift_mode is not None
+            else default_mode
+        )
+        w_spec = WeightsSpec(
+            expr=w_expr,
+            legs=w_legs,
+            model=model,
+            every=every,
+            drift=drift,
+            rel_drift=rel_drift,
+            always_close_zero=always_close_zero,
+            drift_mode=resolved_mode,
+        )
         return replace(self, weights_spec=w_spec)
 
     def stop_loss(
@@ -1641,17 +1563,13 @@ class Strategy:
     ) -> Strategy:
         """Return a new ``Strategy`` with Mode A bracket or Mode B emergency stop-loss."""
         rule = PriceRule.from_kwargs(
-            pct=pct,
-            offset=offset,
-            at=at,
-            allow_at=True,
-            context="stop_loss",
+            pct=pct, offset=offset, at=at, allow_at=True, context="stop_loss"
         )
         spec = StopLossSpec(
             rule=rule,
-            sl_anchor=_parse_sl_anchor(sl_anchor),
-            ref=_parse_stop_ref(ref),
-            cooldown=_parse_stop_cooldown(cooldown),
+            sl_anchor=_parse_enum(sl_anchor, StopAnchor, "sl_anchor"),
+            ref=_parse_enum(ref, StopRef, "ref"),
+            cooldown=_parse_enum(cooldown, StopCooldown, "cooldown"),
         )
         return replace(self, stop_loss_spec=spec)
 
@@ -1693,8 +1611,7 @@ class Strategy:
 
     def max_hold(self, duration: str | DurationSpec) -> Strategy:
         """Return a new ``Strategy`` capping Mode A open position duration."""
-        dur_spec = duration if isinstance(duration, DurationSpec) else parse_duration(duration)
-        return replace(self, max_hold_spec=dur_spec)
+        return replace(self, max_hold_spec=_parse_opt_duration(duration))
 
     def session_flatten(self, time: str, *, tz: str = "America/New_York") -> Strategy:
         """Force clean position flatten at the local session bell (e.g. ``'09:30'`` ET)."""
@@ -1721,13 +1638,15 @@ class Strategy:
     ) -> Strategy:
         """Configure optional 2-leg Mode A partial scale-out + breakeven + runner target."""
 
-        def _coerce_price_rule(
-            raw: PriceRule | Expr[float] | float | int,
-            context: str,
-        ) -> PriceRule:
-            if isinstance(raw, PriceRule):
+        def _opt_rule(
+            raw: PriceRule | Expr[float] | float | int | None, name: str
+        ) -> PriceRule | None:
+            if raw is None or isinstance(raw, PriceRule):
                 return raw
-            return PriceRule(PriceRuleKind.AT, _coerce_float_expr(raw, context))
+            return PriceRule(PriceRuleKind.AT, _coerce_float_expr(raw, f"scale_out({name}=...)"))
+
+        def _opt_expr(raw: Expr[float] | float | int | None, name: str) -> Expr[float] | None:
+            return None if raw is None else _coerce_float_expr(raw, f"scale_out({name}=...)")
 
         has_dir_target = long_target is not None or short_target is not None
         if has_dir_target:
@@ -1737,55 +1656,21 @@ class Strategy:
                     "target=, pct=, offset=, or at=."
                 )
             target_rule: PriceRule | None = None
-            long_target_rule: PriceRule | None = (
-                _coerce_price_rule(long_target, "scale_out(long_target=...)")
-                if long_target is not None
-                else None
-            )
-            short_target_rule: PriceRule | None = (
-                _coerce_price_rule(short_target, "scale_out(short_target=...)")
-                if short_target is not None
-                else None
-            )
         elif target is not None:
             if pct is not None or offset is not None or at is not None:
                 raise InvalidExprError(
                     "scale_out() cannot combine target= with pct=, offset=, or at=."
                 )
-            target_rule = _coerce_price_rule(target, "scale_out(target=...)")
-            long_target_rule = None
-            short_target_rule = None
+            target_rule = _opt_rule(target, "target")
         else:
             target_rule = PriceRule.from_kwargs(
-                pct=pct,
-                offset=offset,
-                at=at,
-                allow_at=True,
-                context="scale_out",
+                pct=pct, offset=offset, at=at, allow_at=True, context="scale_out"
             )
-            long_target_rule = None
-            short_target_rule = None
 
         if be_trigger is not None and (long_be_trigger is not None or short_be_trigger is not None):
             raise InvalidExprError(
                 "scale_out() cannot combine be_trigger= with long_be_trigger= or short_be_trigger=."
             )
-        be_trig_expr = (
-            _coerce_float_expr(be_trigger, "scale_out(be_trigger=...)")
-            if be_trigger is not None
-            else None
-        )
-        long_be_trig_expr = (
-            _coerce_float_expr(long_be_trigger, "scale_out(long_be_trigger=...)")
-            if long_be_trigger is not None
-            else None
-        )
-        short_be_trig_expr = (
-            _coerce_float_expr(short_be_trigger, "scale_out(short_be_trigger=...)")
-            if short_be_trigger is not None
-            else None
-        )
-
         if runner_target is not None and (
             long_runner_target is not None or short_runner_target is not None
         ):
@@ -1793,40 +1678,20 @@ class Strategy:
                 "scale_out() cannot combine runner_target= with long_runner_target= or "
                 "short_runner_target=."
             )
-        runner_rule: PriceRule | None = (
-            _coerce_price_rule(runner_target, "scale_out(runner_target=...)")
-            if runner_target is not None
-            else None
-        )
-        long_runner_rule: PriceRule | None = (
-            _coerce_price_rule(long_runner_target, "scale_out(long_runner_target=...)")
-            if long_runner_target is not None
-            else None
-        )
-        short_runner_rule: PriceRule | None = (
-            _coerce_price_rule(short_runner_target, "scale_out(short_runner_target=...)")
-            if short_runner_target is not None
-            else None
-        )
 
-        runner_mh = (
-            runner_max_hold
-            if isinstance(runner_max_hold, DurationSpec) or runner_max_hold is None
-            else parse_duration(runner_max_hold)
-        )
         spec = ScaleOutSpec(
             fraction=fraction,
             target=target_rule,
-            be_trigger=be_trig_expr,
+            be_trigger=_opt_expr(be_trigger, "be_trigger"),
             be_offset=be_offset,
-            runner_target=runner_rule,
-            runner_max_hold=runner_mh,
-            long_target=long_target_rule,
-            short_target=short_target_rule,
-            long_be_trigger=long_be_trig_expr,
-            short_be_trigger=short_be_trig_expr,
-            long_runner_target=long_runner_rule,
-            short_runner_target=short_runner_rule,
+            runner_target=_opt_rule(runner_target, "runner_target"),
+            runner_max_hold=_parse_opt_duration(runner_max_hold),
+            long_target=_opt_rule(long_target, "long_target"),
+            short_target=_opt_rule(short_target, "short_target"),
+            long_be_trigger=_opt_expr(long_be_trigger, "long_be_trigger"),
+            short_be_trigger=_opt_expr(short_be_trigger, "short_be_trigger"),
+            long_runner_target=_opt_rule(long_runner_target, "long_runner_target"),
+            short_runner_target=_opt_rule(short_runner_target, "short_runner_target"),
         )
         return replace(self, scale_out_spec=spec)
 
@@ -1889,37 +1754,20 @@ class Strategy:
 
         builder = _SlotBuilder(base_tf=timeframe)
 
-        universe_where_slot = (
-            builder.intern_root(self.universe_spec.where)
-            if self.universe_spec.where is not None
-            else None
-        )
+        def _intern_side(side: SideRule | None) -> tuple[int | None, int | None, int | None]:
+            if side is None:
+                return None, None, None
+            return (
+                builder.intern_root(side.enter),
+                builder.intern_root(side.exit),
+                builder.intern_rule(side.order.price),
+            )
 
-        long_enter_slot: int | None = None
-        long_exit_slot: int | None = None
-        long_order_price_slot: int | None = None
-        if self.long_rule is not None:
-            long_enter_slot = builder.intern_root(self.long_rule.enter)
-            long_exit_slot = builder.intern_root(self.long_rule.exit)
-            if self.long_rule.order.price is not None:
-                long_order_price_slot = builder.intern_root(self.long_rule.order.price.expr)
-
-        short_enter_slot: int | None = None
-        short_exit_slot: int | None = None
-        short_order_price_slot: int | None = None
-        if self.short_rule is not None:
-            short_enter_slot = builder.intern_root(self.short_rule.enter)
-            short_exit_slot = builder.intern_root(self.short_rule.exit)
-            if self.short_rule.order.price is not None:
-                short_order_price_slot = builder.intern_root(self.short_rule.order.price.expr)
-
-        size_slot: int | None = None
-        rank_by_slot: int | None = None
-        if self.size_spec is not None:
-            if self.size_spec.expr is not None:
-                size_slot = builder.intern_root(self.size_spec.expr)
-            if self.size_spec.rank_by is not None:
-                rank_by_slot = builder.intern_root(self.size_spec.rank_by)
+        universe_where_slot = builder.intern_opt(self.universe_spec.where)
+        long_enter_slot, long_exit_slot, long_order_price_slot = _intern_side(self.long_rule)
+        short_enter_slot, short_exit_slot, short_order_price_slot = _intern_side(self.short_rule)
+        size_slot = builder.intern_opt(self.size_spec.expr) if self.size_spec else None
+        rank_by_slot = builder.intern_opt(self.size_spec.rank_by) if self.size_spec else None
 
         weights_slot: int | None = None
         leg_weight_slots: dict[str, int] = {}
@@ -1931,52 +1779,25 @@ class Strategy:
                     builder.add_explicit_symbol(sym)
                     leg_weight_slots[sym] = builder.intern_root(leg_expr)
 
-        stop_loss_slot = (
-            builder.intern_root(self.stop_loss_spec.rule.expr)
-            if self.stop_loss_spec is not None
-            else None
+        stop_loss_slot = builder.intern_rule(
+            self.stop_loss_spec.rule if self.stop_loss_spec is not None else None
         )
-        take_profit_slot = (
-            builder.intern_root(self.take_profit_rule.expr)
-            if self.take_profit_rule is not None
-            else None
+        take_profit_slot = builder.intern_rule(self.take_profit_rule)
+        trailing_stop_slot = builder.intern_rule(self.trailing_stop_rule)
+        so = self.scale_out_spec
+        scale_out_target_slot = builder.intern_rule(so.target if so else None)
+        scale_out_long_target_slot = builder.intern_rule(so.long_target if so else None)
+        scale_out_short_target_slot = builder.intern_rule(so.short_target if so else None)
+        scale_out_be_trigger_slot = builder.intern_opt(so.be_trigger if so else None)
+        scale_out_long_be_trigger_slot = builder.intern_opt(so.long_be_trigger if so else None)
+        scale_out_short_be_trigger_slot = builder.intern_opt(so.short_be_trigger if so else None)
+        scale_out_runner_target_slot = builder.intern_rule(so.runner_target if so else None)
+        scale_out_long_runner_target_slot = builder.intern_rule(
+            so.long_runner_target if so else None
         )
-        trailing_stop_slot = (
-            builder.intern_root(self.trailing_stop_rule.expr)
-            if self.trailing_stop_rule is not None
-            else None
+        scale_out_short_runner_target_slot = builder.intern_rule(
+            so.short_runner_target if so else None
         )
-        scale_out_target_slot: int | None = None
-        scale_out_long_target_slot: int | None = None
-        scale_out_short_target_slot: int | None = None
-        scale_out_be_trigger_slot: int | None = None
-        scale_out_long_be_trigger_slot: int | None = None
-        scale_out_short_be_trigger_slot: int | None = None
-        scale_out_runner_target_slot: int | None = None
-        scale_out_long_runner_target_slot: int | None = None
-        scale_out_short_runner_target_slot: int | None = None
-        if self.scale_out_spec is not None:
-            so = self.scale_out_spec
-            if so.target is not None:
-                scale_out_target_slot = builder.intern_root(so.target.expr)
-            if so.long_target is not None:
-                scale_out_long_target_slot = builder.intern_root(so.long_target.expr)
-            if so.short_target is not None:
-                scale_out_short_target_slot = builder.intern_root(so.short_target.expr)
-            if so.be_trigger is not None:
-                scale_out_be_trigger_slot = builder.intern_root(so.be_trigger)
-            if so.long_be_trigger is not None:
-                scale_out_long_be_trigger_slot = builder.intern_root(so.long_be_trigger)
-            if so.short_be_trigger is not None:
-                scale_out_short_be_trigger_slot = builder.intern_root(so.short_be_trigger)
-            if so.runner_target is not None:
-                scale_out_runner_target_slot = builder.intern_root(so.runner_target.expr)
-            if so.long_runner_target is not None:
-                scale_out_long_runner_target_slot = builder.intern_root(so.long_runner_target.expr)
-            if so.short_runner_target is not None:
-                scale_out_short_runner_target_slot = builder.intern_root(
-                    so.short_runner_target.expr
-                )
 
         watch_slots = {
             watch_name: builder.intern_root(watch_expr) for watch_name, watch_expr in self.watched
@@ -1993,12 +1814,11 @@ class Strategy:
             r is not None and r.order.kind is OrderKind.LIMIT and r.order.post_only
             for r in (self.long_rule, self.short_rule)
         )
-        if self.resolution_mode == "tick":
-            min_resolution: ResolutionLiteral = "tick"
-        elif self.resolution_mode == "bar":
-            min_resolution = "bar"
-        else:
-            min_resolution = "tick" if has_post_only_limit else "bar"
+        min_resolution: ResolutionLiteral = (
+            ("tick" if has_post_only_limit else "bar")
+            if self.resolution_mode == "auto"
+            else self.resolution_mode
+        )
 
         # Static adapter capability validation when adapters are attached via .use(...)
         adapter_ref_syms: set[str] = set()
@@ -2041,11 +1861,10 @@ class Strategy:
 
             for sym in ref_symbols:
                 claimed_ref = any(
-                    (not a.capabilities().tradeable) and a.can_provide_symbol(sym)
-                    for a in self.adapters
+                    (not cap.tradeable) and a.can_provide_symbol(sym)
+                    for a, cap in zip(self.adapters, caps, strict=True)
                 )
-                claimed_tradable = sym in adapter_tradable_syms
-                if claimed_ref and not claimed_tradable:
+                if claimed_ref and sym not in adapter_tradable_syms:
                     adapter_ref_syms.add(sym)
         elif required_streams:
             warnings.append(
@@ -2203,18 +2022,18 @@ class Strategy:
         excluded_set: frozenset[str],
     ) -> None:
         assert self.weights_spec is not None
-        if self.size_spec is not None:
-            raise InvalidExprError(
-                ".size(...) is only valid for Mode A (.long/.short), not Mode B (.weights)."
-            )
-        if self.take_profit_rule is not None:
-            raise InvalidExprError(".take_profit(...) is not supported in Mode B (.weights).")
-        if self.trailing_stop_rule is not None:
-            raise InvalidExprError(".trailing_stop(...) is not supported in Mode B (.weights).")
-        if self.max_hold_spec is not None:
-            raise InvalidExprError(".max_hold(...) is not supported in Mode B (.weights).")
-        if self.scale_out_spec is not None:
-            raise InvalidExprError(".scale_out(...) is only supported in Mode A (.long/.short).")
+        for spec_val, msg in (
+            (
+                self.size_spec,
+                ".size(...) is only valid for Mode A (.long/.short), not Mode B (.weights).",
+            ),
+            (self.take_profit_rule, ".take_profit(...) is not supported in Mode B (.weights)."),
+            (self.trailing_stop_rule, ".trailing_stop(...) is not supported in Mode B (.weights)."),
+            (self.max_hold_spec, ".max_hold(...) is not supported in Mode B (.weights)."),
+            (self.scale_out_spec, ".scale_out(...) is only supported in Mode A (.long/.short)."),
+        ):
+            if spec_val is not None:
+                raise InvalidExprError(msg)
         if self.stop_loss_spec is not None:
             if self.stop_loss_spec.sl_anchor is not StopAnchor.FILL_PRICE:
                 raise InvalidExprError(

@@ -31,6 +31,7 @@ from nautilus_trader.model import (
     TradeTick,
 )
 
+from naughty.expr import InvalidExprError, parse_timeframe_ns
 from naughty.streams import (
     AUX_RESAMPLE_AGG,
     STANDARD_AUX_STREAMS,
@@ -44,24 +45,13 @@ from naughty.streams import (
 NY_TZ = ZoneInfo("America/New_York")
 MAX_ALLOWED_RPS = 42.0
 
-_TF_UNIT_SECONDS: dict[str, int] = {
-    "s": 1,
-    "m": 60,
-    "h": 3600,
-    "d": 86_400,
-    "w": 604_800,
-}
-
 
 def timeframe_to_ns(tf: str) -> int:
     """Convert a naughty timeframe string (e.g. ``'1m'``, ``'3m'``, ``'1h'``, ``'1d'``) to ns."""
-    raw = tf.strip().lower()
-    if len(raw) < 2 or raw[-1] not in _TF_UNIT_SECONDS:
-        raise ValueError(f"Unsupported timeframe string: {tf!r}")
-    count = int(raw[:-1])
-    if count <= 0:
-        raise ValueError(f"Timeframe multiplier must be positive, got {tf!r}")
-    return count * _TF_UNIT_SECONDS[raw[-1]] * 1_000_000_000
+    try:
+        return parse_timeframe_ns(tf.strip().lower())
+    except InvalidExprError as exc:
+        raise ValueError(f"Unsupported timeframe string: {tf!r}") from exc
 
 
 def load_env_secret(
@@ -145,9 +135,7 @@ def coerce_date(value: date | datetime | str) -> date:
 
 def parse_ts_ms(val: object) -> int:
     """Parse epoch milliseconds (int/float/numeric str) or ISO-8601 timestamp into UTC ms."""
-    if isinstance(val, (int, np.integer)):
-        return int(val)
-    if isinstance(val, (float, np.floating)):
+    if isinstance(val, (int, float, np.integer, np.floating)):
         return int(val)
     s = str(val).strip()
     if s.isdigit():
@@ -242,31 +230,16 @@ def align_l1_orderbook_causal(
         nans = np.full(n_bounds, np.nan, dtype=np.float64)
         return nans, nans.copy(), nans.copy(), nans.copy(), 0.0
 
-    sorted_ts = np.array(sorted(by_ts.keys()), dtype=np.int64)
-    n_snaps = len(sorted_ts)
-    b_px_s = np.empty(n_snaps, dtype=np.float64)
-    a_px_s = np.empty(n_snaps, dtype=np.float64)
-    b_sz_s = np.empty(n_snaps, dtype=np.float64)
-    a_sz_s = np.empty(n_snaps, dtype=np.float64)
-    for i, tms in enumerate(sorted_ts):
-        bp, ap, bs, ask_s = by_ts[int(tms)]
-        b_px_s[i] = bp
-        a_px_s[i] = ap
-        b_sz_s[i] = bs
-        a_sz_s[i] = ask_s
+    sorted_keys = sorted(by_ts)
+    sorted_ts = np.array(sorted_keys, dtype=np.int64)
+    snaps = np.array([by_ts[tms] for tms in sorted_keys], dtype=np.float64)
 
     idx = np.searchsorted(sorted_ts, bounds, side="right") - 1
     valid = idx >= 0
 
-    bid_px = np.full(n_bounds, np.nan, dtype=np.float64)
-    ask_px = np.full(n_bounds, np.nan, dtype=np.float64)
-    bid_sz = np.full(n_bounds, np.nan, dtype=np.float64)
-    ask_sz = np.full(n_bounds, np.nan, dtype=np.float64)
-
-    bid_px[valid] = b_px_s[idx[valid]]
-    ask_px[valid] = a_px_s[idx[valid]]
-    bid_sz[valid] = b_sz_s[idx[valid]]
-    ask_sz[valid] = a_sz_s[idx[valid]]
+    aligned = np.full((n_bounds, 4), np.nan, dtype=np.float64)
+    aligned[valid] = snaps[idx[valid]]
+    bid_px, ask_px, bid_sz, ask_sz = (aligned[:, j].copy() for j in range(4))
 
     fresh = np.zeros(n_bounds, dtype=bool)
     if valid.any():
@@ -435,11 +408,10 @@ def resample_enriched_bars(df_1m: pl.DataFrame, timeframe: str) -> pl.DataFrame:
     for col in df_1m.columns:
         if col in handled:
             continue
-        agg_mode = AUX_RESAMPLE_AGG.get(col, "last")
-        if agg_mode == "sum":
-            aggs.append(pl.col(col).sum().alias(col))
-        else:
-            aggs.append(pl.col(col).last().alias(col))
+        agg_expr = (
+            pl.col(col).sum() if AUX_RESAMPLE_AGG.get(col, "last") == "sum" else pl.col(col).last()
+        )
+        aggs.append(agg_expr.alias(col))
 
     return work.group_by(bucket_col, maintain_order=True).agg(aggs).drop(bucket_col)
 
@@ -468,24 +440,14 @@ def synthesize_ticks_from_bars(
     c_arr = df["close"].to_numpy().astype(np.float64, copy=False)
     v_arr = df["volume"].to_numpy().astype(np.float64, copy=False)
 
-    has_spread = "spread" in df.columns
-    has_bid_sz = "bid_sz" in df.columns
-    has_ask_sz = "ask_sz" in df.columns
-    spread_arr = (
-        df["spread"].to_numpy().astype(np.float64, copy=False)
-        if has_spread
-        else np.zeros(len(df), dtype=np.float64)
-    )
-    bid_sz_arr = (
-        df["bid_sz"].to_numpy().astype(np.float64, copy=False)
-        if has_bid_sz
-        else np.ones(len(df), dtype=np.float64)
-    )
-    ask_sz_arr = (
-        df["ask_sz"].to_numpy().astype(np.float64, copy=False)
-        if has_ask_sz
-        else np.ones(len(df), dtype=np.float64)
-    )
+    def _opt_col(name: str, fill: float) -> np.ndarray:
+        if name in df.columns:
+            return df[name].to_numpy().astype(np.float64, copy=False)
+        return np.full(len(df), fill, dtype=np.float64)
+
+    spread_arr = _opt_col("spread", 0.0)
+    bid_sz_arr = _opt_col("bid_sz", 1.0)
+    ask_sz_arr = _opt_col("ask_sz", 1.0)
 
     min_tick = 10.0 ** (-price_precision)
     min_qty = 10.0 ** (-size_precision)
@@ -512,19 +474,27 @@ def synthesize_ticks_from_bars(
 
         # Causal intrabar path: open -> (low, high) or (high, low) -> close, all <= ts_close.
         if c_px >= o_px:
-            path = (
-                (ts_close - 3_000_000, o_px, AggressorSide.BUY),
-                (ts_close - 2_000_000, l_px, AggressorSide.SELL),
-                (ts_close - 1_000_000, h_px, AggressorSide.BUY),
-                (ts_close, c_px, AggressorSide.BUY),
+            m1, a1, m2, a2, a_oc = (
+                l_px,
+                AggressorSide.SELL,
+                h_px,
+                AggressorSide.BUY,
+                AggressorSide.BUY,
             )
         else:
-            path = (
-                (ts_close - 3_000_000, o_px, AggressorSide.SELL),
-                (ts_close - 2_000_000, h_px, AggressorSide.BUY),
-                (ts_close - 1_000_000, l_px, AggressorSide.SELL),
-                (ts_close, c_px, AggressorSide.SELL),
+            m1, a1, m2, a2, a_oc = (
+                h_px,
+                AggressorSide.BUY,
+                l_px,
+                AggressorSide.SELL,
+                AggressorSide.SELL,
             )
+        path = (
+            (ts_close - 3_000_000, o_px, a_oc),
+            (ts_close - 2_000_000, m1, a1),
+            (ts_close - 1_000_000, m2, a2),
+            (ts_close, c_px, a_oc),
+        )
 
         for step_idx, (t_ns, px, aggr) in enumerate(path):
             if not (np.isfinite(px) and px > 0.0):

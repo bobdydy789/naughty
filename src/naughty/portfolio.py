@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -34,6 +34,26 @@ def _decode_opt_float(raw: Any, default: float) -> float:
     return default
 
 
+def _encode_finite_float_map(mapping: Mapping[str, float]) -> dict[str, float]:
+    return {k: float(v) for k, v in mapping.items() if math.isfinite(v)}
+
+
+def _decode_finite_float_map(raw: Any, *, drop_zero: bool = False) -> dict[str, float]:
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, float] = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and isinstance(v, int | float) and not isinstance(v, bool):
+            fv = float(v)
+            if math.isfinite(fv) and (not drop_zero or fv != 0.0):
+                out[k] = fv
+    return out
+
+
+def _decode_opt_int(raw: Any) -> int | None:
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) else None
+
+
 def _validate_non_neg_float(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise InvalidExprError(f"{name} must be a non-negative finite float, got {value!r}.")
@@ -41,6 +61,18 @@ def _validate_non_neg_float(value: Any, name: str) -> float:
     if not math.isfinite(fval) or fval < 0.0:
         raise InvalidExprError(f"{name} must be a non-negative finite float, got {value!r}.")
     return fval
+
+
+def _validate_opt_non_neg_float(value: Any, name: str) -> float | None:
+    return None if value is None else _validate_non_neg_float(value, name)
+
+
+def _validate_symbol_collection(raw: Any, label: str) -> frozenset[str]:
+    if isinstance(raw, str | bytes) or not isinstance(raw, Collection):
+        raise InvalidExprError(
+            f"{label} must be a collection of symbol strings, got {type(raw).__name__!r}."
+        )
+    return frozenset(validate_symbol(sym) for sym in raw)
 
 
 def _validate_stream_names(raw: Collection[str], label: str) -> frozenset[str]:
@@ -152,41 +184,35 @@ def model_required_streams(model: PortfolioModel) -> frozenset[str]:
     return _validate_stream_names(raw, "PortfolioModel.required_streams")
 
 
+def _model_non_neg_int(model: PortfolioModel, attr: str) -> int:
+    raw = getattr(model, attr, 0)
+    if raw is None:
+        return 0
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise InvalidExprError(
+            f"PortfolioModel.{attr} must be a non-negative integer, got {raw!r}."
+        )
+    return raw
+
+
 def model_exclude_symbols(model: PortfolioModel) -> frozenset[str]:
     """Validate and extract optional ``exclude_symbols`` metadata from ``model``."""
     raw = getattr(model, "exclude_symbols", frozenset())
-    if raw is None:
-        return frozenset()
-    if isinstance(raw, str | bytes) or not isinstance(raw, Collection):
-        raise InvalidExprError(
-            "PortfolioModel.exclude_symbols must be a collection of symbol strings, "
-            f"got {type(raw).__name__!r}."
-        )
-    return frozenset(validate_symbol(sym) for sym in raw)
+    return (
+        frozenset()
+        if raw is None
+        else _validate_symbol_collection(raw, "PortfolioModel.exclude_symbols")
+    )
 
 
 def model_warmup_bars(model: PortfolioModel) -> int:
     """Validate and extract optional ``warmup_bars`` metadata from ``model``."""
-    raw = getattr(model, "warmup_bars", 0)
-    if raw is None:
-        return 0
-    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
-        raise InvalidExprError(
-            f"PortfolioModel.warmup_bars must be a non-negative integer, got {raw!r}."
-        )
-    return raw
+    return _model_non_neg_int(model, "warmup_bars")
 
 
 def model_history_window(model: PortfolioModel) -> int:
     """Validate and extract optional ``history_window`` metadata from ``model``."""
-    raw = getattr(model, "history_window", 0)
-    if raw is None:
-        return 0
-    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
-        raise InvalidExprError(
-            f"PortfolioModel.history_window must be a non-negative integer, got {raw!r}."
-        )
-    return raw
+    return _model_non_neg_int(model, "history_window")
 
 
 def _serialize_bar_snapshot(snap: BarSnapshot) -> dict[str, Any]:
@@ -291,13 +317,13 @@ class _BucketAccumulator:
             "close": _encode_opt_float(self.close),
             "volume": float(self.volume),
             "has_fresh": self.has_fresh,
-            "sum_aux": {k: float(v) for k, v in self.sum_aux.items() if math.isfinite(v)},
-            "last_aux": {k: float(v) for k, v in self.last_aux.items() if math.isfinite(v)},
+            "sum_aux": _encode_finite_float_map(self.sum_aux),
+            "last_aux": _encode_finite_float_map(self.last_aux),
         }
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> _BucketAccumulator:
-        acc = cls(
+        return cls(
             bucket_id=int(raw.get("bucket_id", -1)),
             open=_decode_opt_float(raw.get("open"), math.nan),
             high=_decode_opt_float(raw.get("high"), -math.inf),
@@ -305,22 +331,9 @@ class _BucketAccumulator:
             close=_decode_opt_float(raw.get("close"), math.nan),
             volume=_decode_opt_float(raw.get("volume"), 0.0),
             has_fresh=bool(raw.get("has_fresh", False)),
+            sum_aux=_decode_finite_float_map(raw.get("sum_aux")),
+            last_aux=_decode_finite_float_map(raw.get("last_aux")),
         )
-        raw_sum = raw.get("sum_aux")
-        if isinstance(raw_sum, Mapping):
-            for k, v in raw_sum.items():
-                if isinstance(k, str) and isinstance(v, int | float) and not isinstance(v, bool):
-                    fv = float(v)
-                    if math.isfinite(fv):
-                        acc.sum_aux[k] = fv
-        raw_last = raw.get("last_aux")
-        if isinstance(raw_last, Mapping):
-            for k, v in raw_last.items():
-                if isinstance(k, str) and isinstance(v, int | float) and not isinstance(v, bool):
-                    fv = float(v)
-                    if math.isfinite(fv):
-                        acc.last_aux[k] = fv
-        return acc
 
 
 class CausalBarRollup:
@@ -453,9 +466,7 @@ class CausalBarRollup:
     def load_state(self, state: Mapping[str, Any]) -> None:
         """Restore partial bucket accumulators from ``save_state()``."""
         self.reset()
-        raw_last = state.get("last_flushed_ts")
-        if raw_last is not None and not isinstance(raw_last, bool) and isinstance(raw_last, int):
-            self._last_flushed_ts = raw_last
+        self._last_flushed_ts = _decode_opt_int(state.get("last_flushed_ts"))
         raw_accs = state.get("accumulators")
         if isinstance(raw_accs, Mapping):
             for sym, raw_acc in raw_accs.items():
@@ -501,7 +512,6 @@ class _SleeveRuntime:
     """Mutable per-sleeve runtime state owned by ``CompositePortfolioModel``."""
 
     spec: SleeveSpec
-    tf_ns: int
     exclude_symbols: frozenset[str]
     history_window: int
     rollup: CausalBarRollup | None
@@ -531,15 +541,13 @@ class _SleeveRuntime:
                     {
                         "ts_event": entry.ts_event,
                         "bar": _serialize_bar_snapshot(entry.bar),
-                        "aux": {k: float(v) for k, v in entry.aux.items() if math.isfinite(v)},
+                        "aux": _encode_finite_float_map(entry.aux),
                     }
                     for entry in entries
                 ]
         return {
             "model": self.spec.model.save_state(),
-            "latest_weights": {
-                sym: float(w) for sym, w in self.latest_weights.items() if math.isfinite(w)
-            },
+            "latest_weights": _encode_finite_float_map(self.latest_weights),
             "rollup": self.rollup.save_state() if self.rollup is not None else None,
             "pending_boundary_ts": self.pending_boundary_ts,
             "needs_rebalance": self.needs_rebalance,
@@ -547,8 +555,7 @@ class _SleeveRuntime:
                 sym: _serialize_bar_snapshot(snap) for sym, snap in self.pending_bars.items()
             },
             "pending_aux": {
-                sym: {k: float(v) for k, v in vals.items() if math.isfinite(v)}
-                for sym, vals in self.pending_aux.items()
+                sym: _encode_finite_float_map(vals) for sym, vals in self.pending_aux.items()
             },
             "bar_history": hist_out,
         }
@@ -558,24 +565,14 @@ class _SleeveRuntime:
         model_state = raw.get("model")
         if isinstance(model_state, Mapping):
             self.spec.model.load_state(model_state)
-        raw_weights = raw.get("latest_weights")
-        if isinstance(raw_weights, Mapping):
-            for sym, val in raw_weights.items():
-                if (
-                    isinstance(sym, str)
-                    and isinstance(val, int | float)
-                    and not isinstance(val, bool)
-                ):
-                    fv = float(val)
-                    if math.isfinite(fv) and fv != 0.0:
-                        self.latest_weights[sym] = fv
+        self.latest_weights.update(
+            _decode_finite_float_map(raw.get("latest_weights"), drop_zero=True)
+        )
         if self.rollup is not None:
             raw_rollup = raw.get("rollup")
             if isinstance(raw_rollup, Mapping):
                 self.rollup.load_state(raw_rollup)
-        raw_pts = raw.get("pending_boundary_ts")
-        if raw_pts is not None and not isinstance(raw_pts, bool) and isinstance(raw_pts, int):
-            self.pending_boundary_ts = raw_pts
+        self.pending_boundary_ts = _decode_opt_int(raw.get("pending_boundary_ts"))
         self.needs_rebalance = bool(raw.get("needs_rebalance", False))
         raw_pbars = raw.get("pending_bars")
         if isinstance(raw_pbars, Mapping):
@@ -585,17 +582,8 @@ class _SleeveRuntime:
         raw_paux = raw.get("pending_aux")
         if isinstance(raw_paux, Mapping):
             for sym, adict in raw_paux.items():
-                if isinstance(sym, str) and isinstance(adict, Mapping):
-                    cleaned: dict[str, float] = {}
-                    for k, v in adict.items():
-                        if (
-                            isinstance(k, str)
-                            and isinstance(v, int | float)
-                            and not isinstance(v, bool)
-                        ):
-                            fv = float(v)
-                            if math.isfinite(fv):
-                                cleaned[k] = fv
+                if isinstance(sym, str):
+                    cleaned = _decode_finite_float_map(adict)
                     if cleaned:
                         self.pending_aux[sym] = cleaned
         if self.history_window > 0 and self.rollup is not None:
@@ -608,29 +596,18 @@ class _SleeveRuntime:
                     for item in entries:
                         if not isinstance(item, Mapping):
                             continue
-                        ts_val = item.get("ts_event")
+                        ts_val = _decode_opt_int(item.get("ts_event"))
                         b_raw = item.get("bar")
-                        if (
-                            isinstance(ts_val, bool)
-                            or not isinstance(ts_val, int)
-                            or not isinstance(b_raw, Mapping)
-                        ):
+                        if ts_val is None or not isinstance(b_raw, Mapping):
                             continue
-                        snap = _deserialize_bar_snapshot(b_raw)
-                        a_raw = item.get("aux")
-                        a_clean: dict[str, float] = {}
-                        if isinstance(a_raw, Mapping):
-                            for k, v in a_raw.items():
-                                if (
-                                    isinstance(k, str)
-                                    and isinstance(v, int | float)
-                                    and not isinstance(v, bool)
-                                ):
-                                    fv = float(v)
-                                    if math.isfinite(fv):
-                                        a_clean[k] = fv
-                        aux_proxy = MappingProxyType(a_clean) if a_clean else _EMPTY_FLOAT_MAP
-                        dq.append(BarHistoryEntry(ts_event=ts_val, bar=snap, aux=aux_proxy))
+                        a_clean = _decode_finite_float_map(item.get("aux"))
+                        dq.append(
+                            BarHistoryEntry(
+                                ts_event=ts_val,
+                                bar=_deserialize_bar_snapshot(b_raw),
+                                aux=MappingProxyType(a_clean) if a_clean else _EMPTY_FLOAT_MAP,
+                            )
+                        )
                     self.bar_history[sym] = dq
 
 
@@ -661,31 +638,20 @@ class CompositePortfolioModel:
         self._base_timeframe: str = base_timeframe
         self._base_tf_ns: int = parse_timeframe_ns(base_timeframe)
 
-        self._max_long_weight_per_symbol: float | None = (
-            _validate_non_neg_float(max_long_weight_per_symbol, "max_long_weight_per_symbol")
-            if max_long_weight_per_symbol is not None
-            else None
+        self._max_long_weight_per_symbol = _validate_opt_non_neg_float(
+            max_long_weight_per_symbol, "max_long_weight_per_symbol"
         )
-        self._max_short_weight_per_symbol: float | None = (
-            _validate_non_neg_float(max_short_weight_per_symbol, "max_short_weight_per_symbol")
-            if max_short_weight_per_symbol is not None
-            else None
+        self._max_short_weight_per_symbol = _validate_opt_non_neg_float(
+            max_short_weight_per_symbol, "max_short_weight_per_symbol"
         )
-        self._max_gross_leverage: float | None = (
-            _validate_non_neg_float(max_gross_leverage, "max_gross_leverage")
-            if max_gross_leverage is not None
-            else None
+        self._max_gross_leverage = _validate_opt_non_neg_float(
+            max_gross_leverage, "max_gross_leverage"
         )
         if cap_mode not in _VALID_CAP_MODES:
             raise InvalidExprError(f"cap_mode must be 'sleeve_gross' or 'net', got {cap_mode!r}.")
         self._cap_mode: CapModeLiteral = cap_mode
 
-        if isinstance(exclude_symbols, str | bytes) or not isinstance(exclude_symbols, Collection):
-            raise InvalidExprError(
-                "exclude_symbols must be a collection of symbol strings, "
-                f"got {type(exclude_symbols).__name__!r}."
-            )
-        explicit_exclude = frozenset(validate_symbol(sym) for sym in exclude_symbols)
+        explicit_exclude = _validate_symbol_collection(exclude_symbols, "exclude_symbols")
 
         seen_names: set[str] = set()
         runtimes: list[_SleeveRuntime] = []
@@ -714,34 +680,27 @@ class CompositePortfolioModel:
                 if spec.timeframe is not None
                 else self._base_tf_ns
             )
-            rollup: CausalBarRollup | None = None
+            valid_multiple = s_tf_ns >= self._base_tf_ns and (s_tf_ns % self._base_tf_ns) == 0
+            if spec.enabled and not valid_multiple:
+                raise InvalidExprError(
+                    f"Enabled sleeve {spec.name!r} timeframe={spec.timeframe!r} must be an "
+                    f"integer multiple >= base_timeframe={base_timeframe!r}."
+                )
+            rollup = (
+                CausalBarRollup(spec.timeframe, base_timeframe=base_timeframe)
+                if valid_multiple and s_tf_ns > self._base_tf_ns and spec.timeframe is not None
+                else None
+            )
             if spec.enabled:
-                if s_tf_ns < self._base_tf_ns or (s_tf_ns % self._base_tf_ns) != 0:
-                    raise InvalidExprError(
-                        f"Enabled sleeve {spec.name!r} timeframe={spec.timeframe!r} must be an "
-                        f"integer multiple >= base_timeframe={base_timeframe!r}."
-                    )
-                if s_tf_ns > self._base_tf_ns:
-                    assert spec.timeframe is not None
-                    rollup = CausalBarRollup(spec.timeframe, base_timeframe=base_timeframe)
-                else:
+                if rollup is None:
                     max_base_history = max(max_base_history, s_hw)
-
                 req_streams.update(s_streams)
                 enabled_excludes.append(s_excl)
-                ratio = max(1, s_tf_ns // self._base_tf_ns)
-                max_warmup = max(max_warmup, s_warmup * ratio)
-            elif s_tf_ns > self._base_tf_ns and (s_tf_ns % self._base_tf_ns) == 0:
-                assert spec.timeframe is not None
-                rollup = CausalBarRollup(spec.timeframe, base_timeframe=base_timeframe)
+                max_warmup = max(max_warmup, s_warmup * max(1, s_tf_ns // self._base_tf_ns))
 
             runtimes.append(
                 _SleeveRuntime(
-                    spec=spec,
-                    tf_ns=s_tf_ns,
-                    exclude_symbols=s_excl,
-                    history_window=s_hw,
-                    rollup=rollup,
+                    spec=spec, exclude_symbols=s_excl, history_window=s_hw, rollup=rollup
                 )
             )
 
@@ -832,19 +791,7 @@ class CompositePortfolioModel:
         else:
             hist_proxy = MappingProxyType({s: ctx.bar_history.get(s, ())[-hw:] for s in syms})
         if not excl:
-            return PortfolioContext(
-                ts_event=ctx.ts_event,
-                symbols=syms,
-                close=ctx.close,
-                volume=ctx.volume,
-                aux=ctx.aux,
-                positions=ctx.positions,
-                actual_weights=ctx.actual_weights,
-                equity=ctx.equity,
-                active_mask=ctx.active_mask,
-                bars=ctx.bars,
-                bar_history=hist_proxy,
-            )
+            return replace(ctx, bar_history=hist_proxy)
         return PortfolioContext(
             ts_event=ctx.ts_event,
             symbols=syms,

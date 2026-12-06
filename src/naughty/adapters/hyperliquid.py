@@ -17,7 +17,8 @@ import json
 import math
 import os
 import time
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Generator, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -66,33 +67,26 @@ HYPERLIQUID_LIVE_STREAMS: frozenset[str] = frozenset(
 )
 
 
+_ASSET_CTX_FIELDS: tuple[tuple[str, str], ...] = (
+    ("openInterest", "oi"),
+    ("premium", "premium"),
+    ("funding", "funding"),
+    ("oraclePx", "oracle_px"),
+    ("markPx", "mark_px"),
+)
+
+
 def build_hl_fee_presets() -> dict[str, Fees]:
     """Build standard Hyperliquid HIP-3 / perp fee presets (including negative maker rebate)."""
+    rates = (
+        ("retail_tt", bps(0.90), bps(0.90)),
+        ("median_tt", bps(0.80), bps(0.80)),
+        ("conserv_tm", -bps(0.01), bps(0.90)),
+        ("vip_tt", bps(0.35), bps(0.35)),
+    )
     return {
-        "retail_tt": Fees(
-            maker=bps(0.90),
-            taker=bps(0.90),
-            include_spread=True,
-            stop_slip_offset=1.0,
-        ),
-        "median_tt": Fees(
-            maker=bps(0.80),
-            taker=bps(0.80),
-            include_spread=True,
-            stop_slip_offset=1.0,
-        ),
-        "conserv_tm": Fees(
-            maker=-bps(0.01),
-            taker=bps(0.90),
-            include_spread=True,
-            stop_slip_offset=1.0,
-        ),
-        "vip_tt": Fees(
-            maker=bps(0.35),
-            taker=bps(0.35),
-            include_spread=True,
-            stop_slip_offset=1.0,
-        ),
+        name: Fees(maker=maker, taker=taker, include_spread=True, stop_slip_offset=1.0)
+        for name, maker, taker in rates
     }
 
 
@@ -103,8 +97,6 @@ def resolve_hl_instrument_id(symbol: str, *, hip3: bool = True) -> str:
         return s
     if s.endswith("-USD-PERP"):
         return f"{s}.HYPERLIQUID"
-    if ":" in s:
-        return f"{s}-USD-PERP.HYPERLIQUID"
     if hip3 and s.upper() == "XYZ100":
         return "xyz:XYZ100-USD-PERP.HYPERLIQUID"
     return f"{s}-USD-PERP.HYPERLIQUID"
@@ -120,27 +112,51 @@ def canonical_hl_coin(symbol: str) -> str:
     return s
 
 
-def parse_asset_ctx_entry(ctx: dict[str, Any]) -> dict[str, float]:
+def parse_asset_ctx_entry(ctx: Mapping[str, Any]) -> dict[str, float]:
     """Extract normalized aux stream values from a Hyperliquid ``assetCtx`` dict."""
-    out: dict[str, float] = {}
-    raw_oi = ctx.get("openInterest")
-    if raw_oi is not None:
-        out["oi"] = float(raw_oi)
-    raw_prem = ctx.get("premium")
-    if raw_prem is not None:
-        out["premium"] = float(raw_prem)
-    raw_fr = ctx.get("funding")
-    if raw_fr is not None:
-        out["funding"] = float(raw_fr)
-    raw_ora = ctx.get("oraclePx")
-    if raw_ora is not None:
-        out["oracle_px"] = float(raw_ora)
-    raw_mrk = ctx.get("markPx")
-    if raw_mrk is not None:
-        out["mark_px"] = float(raw_mrk)
+    out = {dest: float(val) for src, dest in _ASSET_CTX_FIELDS if (val := ctx.get(src)) is not None}
     if "premium" not in out and "mark_px" in out and "oracle_px" in out and out["oracle_px"] > 0.0:
         out["premium"] = (out["mark_px"] - out["oracle_px"]) / out["oracle_px"]
     return out
+
+
+@contextmanager
+def _hl_http_client(
+    client: httpx.Client | None = None,
+    *,
+    timeout: float = 20.0,
+    transport: httpx.BaseTransport | None = None,
+) -> Generator[httpx.Client]:
+    if client is not None:
+        yield client
+        return
+    kwargs: dict[str, Any] = {"http2": False, "timeout": timeout}
+    if transport is not None:
+        kwargs["transport"] = transport
+    with httpx.Client(**kwargs) as owned:
+        yield owned
+
+
+def _iter_meta_and_asset_ctxs(
+    http: httpx.Client,
+    url: str,
+    dex: str | None = None,
+) -> Iterator[tuple[Mapping[str, Any], Mapping[str, Any]]]:
+    payload: dict[str, Any] = {"type": "metaAndAssetCtxs"}
+    if dex:
+        payload["dex"] = dex
+    resp = http.post(url, json=payload)
+    resp.raise_for_status()
+    body = resp.json()
+    if not isinstance(body, list) or len(body) < 2:
+        return
+    meta, ctxs = body[0], body[1]
+    universe = meta.get("universe") if isinstance(meta, Mapping) else []
+    if not isinstance(universe, list) or not isinstance(ctxs, list):
+        return
+    for info, ctx in zip(universe, ctxs, strict=False):
+        if isinstance(info, Mapping) and isinstance(ctx, Mapping):
+            yield info, ctx
 
 
 def _hl_info_url(environment: HLEnvironmentLiteral) -> str:
@@ -190,28 +206,14 @@ def discover_hl_universe(
 
     url = _hl_info_url(environment)
     excluded = {str(s).strip() for s in exclude}
-    payloads: list[dict[str, Any]] = [{"type": "metaAndAssetCtxs"}]
-    if include_hip3:
-        dex_clean = dex.strip()
-        if dex_clean:
-            payloads.append({"type": "metaAndAssetCtxs", "dex": dex_clean})
+    dexes: list[str | None] = [None]
+    if include_hip3 and (dex_clean := dex.strip()):
+        dexes.append(dex_clean)
 
     vlm_by_coin: dict[str, float] = {}
-
-    def _run_with_client(http: httpx.Client) -> None:
-        for payload in payloads:
-            resp = http.post(url, json=payload)
-            resp.raise_for_status()
-            body = resp.json()
-            if not isinstance(body, list) or len(body) < 2:
-                continue
-            meta, ctxs = body[0], body[1]
-            universe = meta.get("universe") if isinstance(meta, Mapping) else []
-            if not isinstance(universe, list) or not isinstance(ctxs, list):
-                continue
-            for info, ctx in zip(universe, ctxs, strict=False):
-                if not isinstance(info, Mapping) or not isinstance(ctx, Mapping):
-                    continue
+    with _hl_http_client(client, timeout=timeout, transport=transport) as http:
+        for dex_name in dexes:
+            for info, ctx in _iter_meta_and_asset_ctxs(http, url, dex=dex_name):
                 if bool(info.get("isDelisted", False)):
                     continue
                 coin = str(info.get("name", "")).strip()
@@ -229,12 +231,6 @@ def discover_hl_universe(
                 prev = vlm_by_coin.get(coin)
                 if prev is None or vlm > prev:
                     vlm_by_coin[coin] = vlm
-
-    if client is not None:
-        _run_with_client(client)
-    else:
-        with httpx.Client(http2=False, timeout=timeout, transport=transport) as owned:
-            _run_with_client(owned)
 
     ranked = sorted(vlm_by_coin.items(), key=lambda item: (-item[1], item[0]))
     coins = [coin for coin, _ in ranked]
@@ -276,9 +272,7 @@ def fetch_hl_listing_timestamps_ms(
 
     if unknown:
         now_ms = int(time.time() * 1000)
-
-        def _fetch_unknown(http: httpx.Client) -> None:
-            nonlocal dirty
+        with _hl_http_client(client, timeout=timeout, transport=transport) as http:
             for coin in unknown:
                 resp = http.post(
                     url,
@@ -302,12 +296,6 @@ def fetch_hl_listing_timestamps_ms(
                 if open_times:
                     cached[coin] = min(open_times)
                     dirty = True
-
-        if client is not None:
-            _fetch_unknown(client)
-        else:
-            with httpx.Client(http2=False, timeout=timeout, transport=transport) as owned:
-                _fetch_unknown(owned)
 
     if path is not None and (dirty or (not path.is_file() and cached)):
         _atomic_write_json_map(path, cached)
@@ -383,11 +371,7 @@ class Hyperliquid(BaseAdapter):
 
     @property
     def info_url(self) -> str:
-        return (
-            HYPERLIQUID_MAINNET_INFO_URL
-            if self.environment == "mainnet"
-            else HYPERLIQUID_TESTNET_INFO_URL
-        )
+        return _hl_info_url(self.environment)
 
     @property
     def nautilus_environment(self) -> HyperliquidEnvironment:
@@ -400,9 +384,7 @@ class Hyperliquid(BaseAdapter):
     @property
     def venue_spec(self) -> VenueSpec:
         preset_key = "HYPERLIQUID_HIP3" if self.hip3 else "HYPERLIQUID_PERP"
-        if preset_key in PRESET_VENUES:
-            return PRESET_VENUES[preset_key]
-        return PRESET_VENUES["HYPERLIQUID_PERP"]
+        return PRESET_VENUES.get(preset_key, PRESET_VENUES["HYPERLIQUID_PERP"])
 
     def capabilities(self) -> AdapterCapabilities:
         return AdapterCapabilities(
@@ -419,11 +401,9 @@ class Hyperliquid(BaseAdapter):
         )
 
     def can_provide_symbol(self, symbol: str) -> bool:
-        if symbol.startswith("^") or "=F" in symbol:
-            return False
-        if self._symbols is not None:
-            return symbol in self._symbols
-        return True
+        return not (symbol.startswith("^") or "=F" in symbol) and (
+            self._symbols is None or symbol in self._symbols
+        )
 
     def resolve_instrument_id(self, symbol: str) -> str:
         return resolve_hl_instrument_id(symbol, hip3=self.hip3)
@@ -503,23 +483,9 @@ class Hyperliquid(BaseAdapter):
                 dexes.add(self.dex if (self.hip3 and self.dex) else None)
 
         out: dict[str, dict[str, float]] = {}
-        with httpx.Client(http2=False, timeout=timeout) as client:
+        with _hl_http_client(timeout=timeout) as http:
             for dex in dexes:
-                payload: dict[str, Any] = {"type": "metaAndAssetCtxs"}
-                if dex:
-                    payload["dex"] = dex
-                resp = client.post(self.info_url, json=payload)
-                resp.raise_for_status()
-                body = resp.json()
-                if not isinstance(body, list) or len(body) < 2:
-                    continue
-                meta, ctxs = body[0], body[1]
-                universe = meta.get("universe") if isinstance(meta, dict) else []
-                if not isinstance(universe, list) or not isinstance(ctxs, list):
-                    continue
-                for info, ctx in zip(universe, ctxs, strict=False):
-                    if not isinstance(info, dict) or not isinstance(ctx, dict):
-                        continue
+                for info, ctx in _iter_meta_and_asset_ctxs(http, self.info_url, dex=dex):
                     name = str(info.get("name", ""))
                     if name in wanted_by_coin:
                         out[wanted_by_coin[name]] = parse_asset_ctx_entry(ctx)
@@ -586,8 +552,8 @@ class Hyperliquid(BaseAdapter):
         payload: dict[str, Any] = {"type": "meta"}
         if self.hip3 and self.dex:
             payload["dex"] = self.dex
-        with httpx.Client(http2=False, timeout=timeout) as client:
-            resp = client.post(self.info_url, json=payload)
+        with _hl_http_client(timeout=timeout) as http:
+            resp = http.post(self.info_url, json=payload)
             resp.raise_for_status()
             body = resp.json()
         universe = body.get("universe") if isinstance(body, dict) else []

@@ -179,6 +179,41 @@ def parse_clock_time_sec(raw: str) -> tuple[str, int]:
     return canon, hour * 3600 + minute * 60 + second
 
 
+def _require_float_expr(expr: Any, label: str) -> Expr[float]:
+    if not isinstance(expr, Expr) or expr.dtype is not ExprDType.FLOAT:
+        raise InvalidExprError(f"{label} requires an Expr[float], got {expr!r}.")
+    return cast("Expr[float]", expr)
+
+
+def _require_int_ge(val: Any, name: str, min_val: int = 1) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
+        raise InvalidExprError(f"{name} must be an integer >= {min_val}, got {val!r}.")
+    return val
+
+
+def _require_bool_flag(val: Any, name: str) -> bool:
+    if not isinstance(val, bool):
+        raise InvalidExprError(f"{name} must be a bool, got {val!r}.")
+    return val
+
+
+def _require_positive_finite_float(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, int | float):
+        raise InvalidExprError(f"{name} must be a positive float, got {val!r}.")
+    fval = float(val)
+    if not math.isfinite(fval) or fval <= 0.0:
+        raise InvalidExprError(f"{name} must be a finite float > 0, got {val!r}.")
+    return fval
+
+
+def _rebind_field_value(val: Any, symbol: str) -> Any:
+    if isinstance(val, Expr):
+        return val.rebind_symbol(symbol)
+    if isinstance(val, tuple):
+        return tuple(_rebind_field_value(item, symbol) for item in val)
+    return val
+
+
 def _field_structural_key(val: Any) -> Any:
     """Build a hashable, type-exact, NaN-safe structural key without calling ``Expr.__eq__``."""
     if isinstance(val, Expr):
@@ -329,23 +364,11 @@ class Expr[T: (float, bool)]:
 
     def referenced_symbols(self) -> frozenset[str]:
         """Return all explicit ``.on('SYM')`` / ``field['SYM']`` symbol aliases in this subtree."""
-        kids = self.children()
-        if not kids:
-            return frozenset()
-        acc: set[str] = set()
-        for child in kids:
-            acc.update(child.referenced_symbols())
-        return frozenset(acc)
+        return frozenset().union(*(child.referenced_symbols() for child in self.children()))
 
     def required_streams(self) -> frozenset[str]:
         """Return all non-OHLCV auxiliary stream names referenced in this subtree."""
-        kids = self.children()
-        if not kids:
-            return frozenset()
-        acc: set[str] = set()
-        for child in kids:
-            acc.update(child.required_streams())
-        return frozenset(acc)
+        return frozenset().union(*(child.required_streams() for child in self.children()))
 
     def has_tf_node(self) -> bool:
         """Return ``True`` if this subtree contains any ``.tf(...)`` timeframe node."""
@@ -356,7 +379,13 @@ class Expr[T: (float, bool)]:
         validate_symbol(symbol)
         if not self.has_unbound_leaves():
             return self
-        raise NotImplementedError(f"{type(self).__name__} must implement rebind_symbol()")
+        return type(self)(
+            **{
+                f.name: _rebind_field_value(getattr(self, f.name), symbol)
+                for f in fields(self)
+                if f.init
+            }
+        )
 
     def on(self, symbol: str) -> Self:
         """Scope unbound leaves in this expression to ``symbol``.
@@ -590,45 +619,59 @@ class Expr[T: (float, bool)]:
 
     # --- Arithmetic dunder methods (Expr[float] only) ---
 
+    def _bin_float(
+        self,
+        op: BinaryOp,
+        sym: str,
+        other: Expr[float] | float | int,
+        *,
+        reflected: bool = False,
+    ) -> BinaryExpr[Any]:
+        self._require_float(sym)
+        rhs = _as_float_expr(other, sym)
+        return BinaryExpr(op, rhs, self) if reflected else BinaryExpr(op, self, rhs)
+
+    def _bin_bool(
+        self,
+        op: BinaryOp,
+        sym: str,
+        other: Expr[bool] | bool,
+        *,
+        reflected: bool = False,
+    ) -> BinaryExpr[bool]:
+        self._require_bool(sym)
+        rhs = _as_bool_expr(other, sym)
+        return BinaryExpr(op, rhs, self) if reflected else BinaryExpr(op, self, rhs)
+
     def __add__(self, other: Expr[float] | float | int) -> Expr[float]:
-        self._require_float("+")
-        return BinaryExpr(BinaryOp.ADD, self, _as_float_expr(other, "+"))
+        return self._bin_float(BinaryOp.ADD, "+", other)
 
     def __radd__(self, other: float | int) -> Expr[float]:
-        self._require_float("+")
-        return BinaryExpr(BinaryOp.ADD, _as_float_expr(other, "+"), self)
+        return self._bin_float(BinaryOp.ADD, "+", other, reflected=True)
 
     def __sub__(self, other: Expr[float] | float | int) -> Expr[float]:
-        self._require_float("-")
-        return BinaryExpr(BinaryOp.SUB, self, _as_float_expr(other, "-"))
+        return self._bin_float(BinaryOp.SUB, "-", other)
 
     def __rsub__(self, other: float | int) -> Expr[float]:
-        self._require_float("-")
-        return BinaryExpr(BinaryOp.SUB, _as_float_expr(other, "-"), self)
+        return self._bin_float(BinaryOp.SUB, "-", other, reflected=True)
 
     def __mul__(self, other: Expr[float] | float | int) -> Expr[float]:
-        self._require_float("*")
-        return BinaryExpr(BinaryOp.MUL, self, _as_float_expr(other, "*"))
+        return self._bin_float(BinaryOp.MUL, "*", other)
 
     def __rmul__(self, other: float | int) -> Expr[float]:
-        self._require_float("*")
-        return BinaryExpr(BinaryOp.MUL, _as_float_expr(other, "*"), self)
+        return self._bin_float(BinaryOp.MUL, "*", other, reflected=True)
 
     def __truediv__(self, other: Expr[float] | float | int) -> Expr[float]:
-        self._require_float("/")
-        return BinaryExpr(BinaryOp.DIV, self, _as_float_expr(other, "/"))
+        return self._bin_float(BinaryOp.DIV, "/", other)
 
     def __rtruediv__(self, other: float | int) -> Expr[float]:
-        self._require_float("/")
-        return BinaryExpr(BinaryOp.DIV, _as_float_expr(other, "/"), self)
+        return self._bin_float(BinaryOp.DIV, "/", other, reflected=True)
 
     def __pow__(self, other: Expr[float] | float | int) -> Expr[float]:
-        self._require_float("**")
-        return BinaryExpr(BinaryOp.POW, self, _as_float_expr(other, "**"))
+        return self._bin_float(BinaryOp.POW, "**", other)
 
     def __rpow__(self, other: float | int) -> Expr[float]:
-        self._require_float("**")
-        return BinaryExpr(BinaryOp.POW, _as_float_expr(other, "**"), self)
+        return self._bin_float(BinaryOp.POW, "**", other, reflected=True)
 
     def __neg__(self) -> Expr[float]:
         self._require_float("unary -")
@@ -644,20 +687,16 @@ class Expr[T: (float, bool)]:
     # --- Ordered comparison dunder methods (Expr[float] -> Expr[bool]) ---
 
     def __lt__(self, other: Expr[float] | float | int) -> Expr[bool]:
-        self._require_float("<")
-        return BinaryExpr(BinaryOp.LT, self, _as_float_expr(other, "<"))
+        return self._bin_float(BinaryOp.LT, "<", other)
 
     def __le__(self, other: Expr[float] | float | int) -> Expr[bool]:
-        self._require_float("<=")
-        return BinaryExpr(BinaryOp.LE, self, _as_float_expr(other, "<="))
+        return self._bin_float(BinaryOp.LE, "<=", other)
 
     def __gt__(self, other: Expr[float] | float | int) -> Expr[bool]:
-        self._require_float(">")
-        return BinaryExpr(BinaryOp.GT, self, _as_float_expr(other, ">"))
+        return self._bin_float(BinaryOp.GT, ">", other)
 
     def __ge__(self, other: Expr[float] | float | int) -> Expr[bool]:
-        self._require_float(">=")
-        return BinaryExpr(BinaryOp.GE, self, _as_float_expr(other, ">="))
+        return self._bin_float(BinaryOp.GE, ">=", other)
 
     # --- Equality comparison dunder methods (matching dtype -> Expr[bool]) ---
 
@@ -701,20 +740,16 @@ class Expr[T: (float, bool)]:
     # --- Logical dunder methods (Expr[bool] only) ---
 
     def __and__(self, other: Expr[bool] | bool) -> Expr[bool]:
-        self._require_bool("&")
-        return BinaryExpr(BinaryOp.AND, self, _as_bool_expr(other, "&"))
+        return self._bin_bool(BinaryOp.AND, "&", other)
 
     def __rand__(self, other: bool) -> Expr[bool]:
-        self._require_bool("&")
-        return BinaryExpr(BinaryOp.AND, _as_bool_expr(other, "&"), self)
+        return self._bin_bool(BinaryOp.AND, "&", other, reflected=True)
 
     def __or__(self, other: Expr[bool] | bool) -> Expr[bool]:
-        self._require_bool("|")
-        return BinaryExpr(BinaryOp.OR, self, _as_bool_expr(other, "|"))
+        return self._bin_bool(BinaryOp.OR, "|", other)
 
     def __ror__(self, other: bool) -> Expr[bool]:
-        self._require_bool("|")
-        return BinaryExpr(BinaryOp.OR, _as_bool_expr(other, "|"), self)
+        return self._bin_bool(BinaryOp.OR, "|", other, reflected=True)
 
     def __invert__(self) -> Expr[bool]:
         self._require_bool("~")
@@ -742,17 +777,13 @@ class LiteralExpr[T: (float, bool)](Expr[T]):
                     f"FLOAT LiteralExpr requires an int or float (not bool), got {self.value!r}."
                 )
             fval = float(self.value)
-            if fval == 0.0 and not math.isnan(fval):
+            if fval == 0.0:
                 fval = 0.0
             object.__setattr__(self, "value", fval)
 
     @property
     def dtype(self) -> ExprDType:
         return self._dtype
-
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        return self
 
 
 @overload
@@ -806,8 +837,28 @@ def _as_bool_expr(val: object, op_name: str) -> Expr[bool]:
     )
 
 
+class _SymbolLeafExpr(Expr[float]):
+    """Shared base for unbound/symbol-scoped float leaf nodes."""
+
+    symbol: str | None
+
+    @property
+    def dtype(self) -> ExprDType:
+        return ExprDType.FLOAT
+
+    def has_unbound_leaves(self) -> bool:
+        return self.symbol is None
+
+    def referenced_symbols(self) -> frozenset[str]:
+        return frozenset() if self.symbol is None else frozenset((self.symbol,))
+
+    def __getitem__(self, symbol: str) -> Self:
+        """Leaf-only shorthand ``leaf['SYM']`` equivalent to ``leaf.on('SYM')``."""
+        return self.on(symbol)
+
+
 @dataclass(frozen=True, slots=True, eq=False)
-class BarField(Expr[float]):
+class BarField(_SymbolLeafExpr):
     """Leaf OHLCV bar field (``open``, ``high``, ``low``, ``close``, ``volume``)."""
 
     field: BarFieldName
@@ -821,27 +872,9 @@ class BarField(Expr[float]):
         if self.symbol is not None:
             validate_symbol(self.symbol)
 
-    @property
-    def dtype(self) -> ExprDType:
-        return ExprDType.FLOAT
-
-    def has_unbound_leaves(self) -> bool:
-        return self.symbol is None
-
-    def referenced_symbols(self) -> frozenset[str]:
-        if self.symbol is None:
-            return frozenset()
-        return frozenset((self.symbol,))
-
     def rebind_symbol(self, symbol: str) -> Self:
         validate_symbol(symbol)
-        if self.symbol is not None:
-            return self
-        return type(self)(self.field, symbol=symbol)
-
-    def __getitem__(self, symbol: str) -> BarField:
-        """Leaf-only shorthand ``field['SYM']`` equivalent to ``field.on('SYM')``."""
-        return self.on(symbol)
+        return self if self.symbol is not None else type(self)(self.field, symbol=symbol)
 
 
 open_: BarField = BarField("open")
@@ -852,7 +885,7 @@ volume: BarField = BarField("volume")
 
 
 @dataclass(frozen=True, slots=True, eq=False)
-class StreamField(Expr[float]):
+class StreamField(_SymbolLeafExpr):
     """Leaf auxiliary float64 stream (e.g. ``oi``, ``premium``, ``l1_depth_usd``, custom)."""
 
     name: str
@@ -867,18 +900,6 @@ class StreamField(Expr[float]):
         if self.symbol is not None:
             validate_symbol(self.symbol)
 
-    @property
-    def dtype(self) -> ExprDType:
-        return ExprDType.FLOAT
-
-    def has_unbound_leaves(self) -> bool:
-        return self.symbol is None
-
-    def referenced_symbols(self) -> frozenset[str]:
-        if self.symbol is None:
-            return frozenset()
-        return frozenset((self.symbol,))
-
     def required_streams(self) -> frozenset[str]:
         if self.name in _VALID_BAR_FIELDS:
             return frozenset()
@@ -886,13 +907,7 @@ class StreamField(Expr[float]):
 
     def rebind_symbol(self, symbol: str) -> Self:
         validate_symbol(symbol)
-        if self.symbol is not None:
-            return self
-        return type(self)(self.name, symbol=symbol)
-
-    def __getitem__(self, symbol: str) -> StreamField:
-        """Leaf-only shorthand ``stream['SYM']`` equivalent to ``stream.on('SYM')``."""
-        return self.on(symbol)
+        return self if self.symbol is not None else type(self)(self.name, symbol=symbol)
 
 
 def stream(name: str, symbol: str | None = None) -> BarField | StreamField:
@@ -960,10 +975,6 @@ class SessionClockExpr(Expr[bool]):
     @property
     def dtype(self) -> ExprDType:
         return ExprDType.BOOL
-
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        return self
 
     def evaluate_ts_ns(self, ts_event_ns: int, tf_ns: int = 0) -> bool:
         """Evaluate this DST-aware session clock causally for bar close ``ts_event_ns``."""
@@ -1087,12 +1098,6 @@ class UnaryExpr[T: (float, bool)](Expr[T]):
     def children(self) -> tuple[Expr[Any], ...]:
         return (self.operand,)
 
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(self.op, self.operand.rebind_symbol(symbol))
-
 
 @dataclass(frozen=True, slots=True, eq=False)
 class BinaryExpr[T: (float, bool)](Expr[T]):
@@ -1136,16 +1141,6 @@ class BinaryExpr[T: (float, bool)](Expr[T]):
     def children(self) -> tuple[Expr[Any], ...]:
         return (self.left, self.right)
 
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(
-            self.op,
-            self.left.rebind_symbol(symbol),
-            self.right.rebind_symbol(symbol),
-        )
-
 
 @dataclass(frozen=True, slots=True, eq=False)
 class ClipExpr(Expr[float]):
@@ -1156,29 +1151,25 @@ class ClipExpr(Expr[float]):
     upper: float | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.operand, Expr) or self.operand.dtype is not ExprDType.FLOAT:
-            raise InvalidExprError("ClipExpr operand must be an Expr[float].")
+        _require_float_expr(self.operand, "ClipExpr operand")
         if self.lower is None and self.upper is None:
             raise InvalidExprError("clip() requires at least one of lower or upper.")
-        norm_lower: float | None = None
-        norm_upper: float | None = None
-        if self.lower is not None:
-            if isinstance(self.lower, bool) or not isinstance(self.lower, int | float):
-                raise InvalidExprError(f"clip() lower must be float or None, got {self.lower!r}.")
-            norm_lower = float(self.lower)
-            if math.isnan(norm_lower):
-                raise InvalidExprError("clip() lower bound cannot be NaN.")
-            if norm_lower == 0.0:
-                norm_lower = 0.0
+
+        def _norm_bound(val: Any, name: str) -> float | None:
+            if val is None:
+                return None
+            if isinstance(val, bool) or not isinstance(val, int | float):
+                raise InvalidExprError(f"clip() {name} must be float or None, got {val!r}.")
+            fval = float(val)
+            if math.isnan(fval):
+                raise InvalidExprError(f"clip() {name} bound cannot be NaN.")
+            return 0.0 if fval == 0.0 else fval
+
+        norm_lower = _norm_bound(self.lower, "lower")
+        norm_upper = _norm_bound(self.upper, "upper")
+        if norm_lower is not None:
             object.__setattr__(self, "lower", norm_lower)
-        if self.upper is not None:
-            if isinstance(self.upper, bool) or not isinstance(self.upper, int | float):
-                raise InvalidExprError(f"clip() upper must be float or None, got {self.upper!r}.")
-            norm_upper = float(self.upper)
-            if math.isnan(norm_upper):
-                raise InvalidExprError("clip() upper bound cannot be NaN.")
-            if norm_upper == 0.0:
-                norm_upper = 0.0
+        if norm_upper is not None:
             object.__setattr__(self, "upper", norm_upper)
         if norm_lower is not None and norm_upper is not None and norm_lower > norm_upper:
             raise InvalidExprError(
@@ -1192,12 +1183,6 @@ class ClipExpr(Expr[float]):
     def children(self) -> tuple[Expr[Any], ...]:
         return (self.operand,)
 
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(self.operand.rebind_symbol(symbol), self.lower, self.upper)
-
 
 @dataclass(frozen=True, slots=True, eq=False)
 class LagExpr[T: (float, bool)](Expr[T]):
@@ -1209,10 +1194,7 @@ class LagExpr[T: (float, bool)](Expr[T]):
     def __post_init__(self) -> None:
         if not isinstance(self.operand, Expr):
             raise InvalidExprError("LagExpr operand must be an Expr.")
-        if isinstance(self.steps, bool) or not isinstance(self.steps, int) or self.steps < 1:
-            raise InvalidExprError(
-                f"lag(steps) requires an integer >= 1 for strict causality, got {self.steps!r}."
-            )
+        _require_int_ge(self.steps, "lag(steps)", 1)
 
     @property
     def dtype(self) -> ExprDType:
@@ -1224,12 +1206,6 @@ class LagExpr[T: (float, bool)](Expr[T]):
     def children(self) -> tuple[Expr[Any], ...]:
         return (self.operand,)
 
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(self.operand.rebind_symbol(symbol), self.steps)
-
 
 @dataclass(frozen=True, slots=True, eq=False)
 class CrossExpr(Expr[bool]):
@@ -1240,10 +1216,8 @@ class CrossExpr(Expr[bool]):
     direction: CrossDirection
 
     def __post_init__(self) -> None:
-        if not isinstance(self.left, Expr) or self.left.dtype is not ExprDType.FLOAT:
-            raise InvalidExprError("CrossExpr left operand must be Expr[float].")
-        if not isinstance(self.right, Expr) or self.right.dtype is not ExprDType.FLOAT:
-            raise InvalidExprError("CrossExpr right operand must be Expr[float].")
+        _require_float_expr(self.left, "CrossExpr left operand")
+        _require_float_expr(self.right, "CrossExpr right operand")
         if self.direction not in ("above", "below"):
             raise InvalidExprError(
                 f"CrossExpr direction must be 'above' or 'below', got {self.direction!r}."
@@ -1258,16 +1232,6 @@ class CrossExpr(Expr[bool]):
 
     def children(self) -> tuple[Expr[Any], ...]:
         return (self.left, self.right)
-
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(
-            self.left.rebind_symbol(symbol),
-            self.right.rebind_symbol(symbol),
-            self.direction,
-        )
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -1295,16 +1259,6 @@ class HoldExpr(Expr[bool]):
     def children(self) -> tuple[Expr[Any], ...]:
         return (self.enter, self.exit)
 
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(
-            self.enter.rebind_symbol(symbol),
-            self.exit.rebind_symbol(symbol),
-            self.on_conflict,
-        )
-
 
 @dataclass(frozen=True, slots=True, eq=False)
 class CooldownExpr(Expr[bool]):
@@ -1316,8 +1270,7 @@ class CooldownExpr(Expr[bool]):
     def __post_init__(self) -> None:
         if not isinstance(self.source, Expr) or self.source.dtype is not ExprDType.BOOL:
             raise InvalidExprError("CooldownExpr source must be Expr[bool].")
-        if isinstance(self.bars, bool) or not isinstance(self.bars, int) or self.bars < 1:
-            raise InvalidExprError(f"cooldown(bars) requires an integer >= 1, got {self.bars!r}.")
+        _require_int_ge(self.bars, "cooldown(bars)", 1)
 
     @property
     def dtype(self) -> ExprDType:
@@ -1325,12 +1278,6 @@ class CooldownExpr(Expr[bool]):
 
     def children(self) -> tuple[Expr[Any], ...]:
         return (self.source,)
-
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(self.source.rebind_symbol(symbol), self.bars)
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -1370,15 +1317,6 @@ class WhenExpr[T: (float, bool)](Expr[T]):
             flat.append(val)
         flat.append(self.otherwise_val)
         return tuple(flat)
-
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        rebound_branches = tuple(
-            (cond.rebind_symbol(symbol), val.rebind_symbol(symbol)) for cond, val in self.branches
-        )
-        return type(self)(rebound_branches, self.otherwise_val.rebind_symbol(symbol))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1484,12 +1422,6 @@ class TimeframeExpr[T: (float, bool)](Expr[T]):
     def children(self) -> tuple[Expr[Any], ...]:
         return (self.operand,)
 
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        if not self.has_unbound_leaves():
-            return self
-        return type(self)(self.operand.rebind_symbol(symbol), self.timeframe)
-
 
 # --- Top-level DSL helper functions ---
 
@@ -1501,24 +1433,23 @@ def bps(x: float | int) -> float:
     return float(x) * 1e-4
 
 
+def _fold_bool_op(op: BinaryOp, name: str, conds: tuple[Expr[bool] | bool, ...]) -> Expr[bool]:
+    if not conds:
+        raise InvalidExprError(f"{name}() requires at least one boolean condition.")
+    acc = _as_bool_expr(conds[0], name)
+    for cond in conds[1:]:
+        acc = BinaryExpr(op, acc, _as_bool_expr(cond, name))
+    return acc
+
+
 def all_of(*conds: Expr[bool] | bool) -> Expr[bool]:
     """Precedence-safe logical conjunction across one or more boolean conditions."""
-    if not conds:
-        raise InvalidExprError("all_of() requires at least one boolean condition.")
-    acc = _as_bool_expr(conds[0], "all_of")
-    for cond in conds[1:]:
-        acc = BinaryExpr(BinaryOp.AND, acc, _as_bool_expr(cond, "all_of"))
-    return acc
+    return _fold_bool_op(BinaryOp.AND, "all_of", conds)
 
 
 def any_of(*conds: Expr[bool] | bool) -> Expr[bool]:
     """Precedence-safe logical disjunction across one or more boolean conditions."""
-    if not conds:
-        raise InvalidExprError("any_of() requires at least one boolean condition.")
-    acc = _as_bool_expr(conds[0], "any_of")
-    for cond in conds[1:]:
-        acc = BinaryExpr(BinaryOp.OR, acc, _as_bool_expr(cond, "any_of"))
-    return acc
+    return _fold_bool_op(BinaryOp.OR, "any_of", conds)
 
 
 def not_(cond: Expr[bool] | bool) -> Expr[bool]:
@@ -1546,19 +1477,17 @@ def hold(
     on_conflict: HoldConflictLiteral | HoldConflict = "exit",
 ) -> HoldExpr:
     """Construct a stateful SR-latch ``HoldExpr`` initialized to ``False``."""
-    enter_expr = _as_bool_expr(enter, "hold")
-    exit_expr = _as_bool_expr(exit, "hold")
-    if isinstance(on_conflict, HoldConflict):
-        conflict_enum = on_conflict
-    elif on_conflict == "exit":
-        conflict_enum = HoldConflict.EXIT
-    elif on_conflict == "enter":
-        conflict_enum = HoldConflict.ENTER
-    else:
+    try:
+        conflict_enum = HoldConflict(on_conflict)
+    except ValueError as exc:
         raise InvalidExprError(
             f"hold() on_conflict must be 'exit', 'enter', or HoldConflict, got {on_conflict!r}."
-        )
-    return HoldExpr(enter=enter_expr, exit=exit_expr, on_conflict=conflict_enum)
+        ) from exc
+    return HoldExpr(
+        enter=_as_bool_expr(enter, "hold"),
+        exit=_as_bool_expr(exit, "hold"),
+        on_conflict=conflict_enum,
+    )
 
 
 def cooldown(source: Expr[bool], bars: int) -> CooldownExpr:
