@@ -15,14 +15,13 @@ from __future__ import annotations
 
 import json
 import math
-import os
-import threading
 import time
-from collections.abc import Collection, Generator, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from decimal import Decimal
+from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 from nautilus_trader.adapters.hyperliquid import (
@@ -36,13 +35,39 @@ from nautilus_trader.adapters.sandbox import SandboxExecutionClientConfig
 from nautilus_trader.execution import FeeModel, MakerTakerFeeModel
 from nautilus_trader.model import AccountType, Money, OmsType
 
-from naughty.adapters.base import BaseAdapter, load_env_secret
+from naughty.adapters._http import (
+    PooledHttpClientMixin,
+    RetryPolicy,
+    atomic_write_json,
+    request_with_retry,
+)
+from naughty.adapters.base import BaseAdapter, is_tradfi_reference_symbol, load_env_secret
 from naughty.expr import bps
 from naughty.runner import PRESET_VENUES, Fees, VenueSpec
 from naughty.streams import AdapterCapabilities, AdapterDataBundle
 
-type HLEnvironmentLiteral = Literal["mainnet", "testnet"]
-type HLFeePresetLiteral = Literal["retail_tt", "median_tt", "conserv_tm", "vip_tt"]
+if TYPE_CHECKING:
+    from naughty.strategy import StrategyPlan
+
+
+class HLEnvironment(StrEnum):
+    """Hyperliquid deployment environment."""
+
+    MAINNET = "mainnet"
+    TESTNET = "testnet"
+
+
+class HLFeePreset(StrEnum):
+    """Standard Hyperliquid HIP-3 / perpetual fee tier presets."""
+
+    RETAIL_TT = "retail_tt"
+    MEDIAN_TT = "median_tt"
+    CONSERV_TM = "conserv_tm"
+    VIP_TT = "vip_tt"
+
+
+type HLEnvironmentLiteral = HLEnvironment | Literal["mainnet", "testnet"]
+type HLFeePresetLiteral = HLFeePreset | Literal["retail_tt", "median_tt", "conserv_tm", "vip_tt"]
 
 HYPERLIQUID_MAINNET_INFO_URL = "https://api.hyperliquid.xyz/info"
 HYPERLIQUID_TESTNET_INFO_URL = "https://api.hyperliquid-testnet.xyz/info"
@@ -76,14 +101,24 @@ _ASSET_CTX_FIELDS: tuple[tuple[str, str], ...] = (
     ("markPx", "mark_px"),
 )
 
+_DEFAULT_HL_RETRY = RetryPolicy(
+    retries=3,
+    status_backoff_factor=0.25,
+    transport_backoff_factor=0.25,
+    exponential=True,
+    jitter=0.1,
+    min_delay=0.05,
+    max_delay=5.0,
+)
+
 
 def build_hl_fee_presets() -> dict[str, Fees]:
     """Build standard Hyperliquid HIP-3 / perp fee presets (including negative maker rebate)."""
     rates = (
-        ("retail_tt", bps(0.90), bps(0.90)),
-        ("median_tt", bps(0.80), bps(0.80)),
-        ("conserv_tm", -bps(0.01), bps(0.90)),
-        ("vip_tt", bps(0.35), bps(0.35)),
+        (HLFeePreset.RETAIL_TT.value, bps(0.90), bps(0.90)),
+        (HLFeePreset.MEDIAN_TT.value, bps(0.80), bps(0.80)),
+        (HLFeePreset.CONSERV_TM.value, -bps(0.01), bps(0.90)),
+        (HLFeePreset.VIP_TT.value, bps(0.35), bps(0.35)),
     )
     return {
         name: Fees(maker=maker, taker=taker, include_spread=True, stop_slip_offset=1.0)
@@ -138,23 +173,43 @@ def _hl_http_client(
         yield owned
 
 
+def _post_hl_info(
+    http: httpx.Client,
+    url: str,
+    payload: Mapping[str, Any],
+    *,
+    timeout: float | None = None,
+    policy: RetryPolicy = _DEFAULT_HL_RETRY,
+    sleeper: Callable[[float], None] | None = None,
+) -> Any:
+    req_kwargs: dict[str, Any] = {"json": payload}
+    if timeout is not None:
+        req_kwargs["timeout"] = timeout
+    resp = request_with_retry(
+        http,
+        "POST",
+        url,
+        policy=policy,
+        sleeper=sleeper,
+        service_label="Hyperliquid",
+        **req_kwargs,
+    )
+    return resp.json()
+
+
 def _iter_meta_and_asset_ctxs(
     http: httpx.Client,
     url: str,
     dex: str | None = None,
     *,
     timeout: float | None = None,
+    policy: RetryPolicy = _DEFAULT_HL_RETRY,
+    sleeper: Callable[[float], None] | None = None,
 ) -> Iterator[tuple[Mapping[str, Any], Mapping[str, Any]]]:
     payload: dict[str, Any] = {"type": "metaAndAssetCtxs"}
-    if dex:
+    if dex is not None and dex:
         payload["dex"] = dex
-    resp = (
-        http.post(url, json=payload, timeout=timeout)
-        if timeout is not None
-        else http.post(url, json=payload)
-    )
-    resp.raise_for_status()
-    body = resp.json()
+    body = _post_hl_info(http, url, payload, timeout=timeout, policy=policy, sleeper=sleeper)
     if not isinstance(body, list) or len(body) < 2:
         return
     meta, ctxs = body[0], body[1]
@@ -166,30 +221,27 @@ def _iter_meta_and_asset_ctxs(
             yield info, ctx
 
 
-def _hl_info_url(environment: HLEnvironmentLiteral) -> str:
-    env_low = environment.strip().lower()
-    if env_low == "mainnet":
-        return HYPERLIQUID_MAINNET_INFO_URL
-    if env_low == "testnet":
-        return HYPERLIQUID_TESTNET_INFO_URL
+def _normalize_hl_environment(environment: HLEnvironmentLiteral) -> HLEnvironment:
+    env_low = str(environment).strip().lower()
+    if env_low == HLEnvironment.MAINNET:
+        return HLEnvironment.MAINNET
+    if env_low == HLEnvironment.TESTNET:
+        return HLEnvironment.TESTNET
     raise ValueError(f"environment must be 'mainnet' or 'testnet', got {environment!r}")
 
 
-def _atomic_write_json_map(path: Path, payload: Mapping[str, int]) -> None:
-    """Atomically write a JSON mapping via temp sibling + ``fsync`` + ``os.replace``."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
-    data = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    with tmp_path.open("w", encoding="utf-8") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp_path, path)
+def _hl_info_url(environment: HLEnvironmentLiteral) -> str:
+    env = _normalize_hl_environment(environment)
+    return (
+        HYPERLIQUID_MAINNET_INFO_URL
+        if env is HLEnvironment.MAINNET
+        else HYPERLIQUID_TESTNET_INFO_URL
+    )
 
 
 def discover_hl_universe(
     *,
-    environment: HLEnvironmentLiteral = "mainnet",
+    environment: HLEnvironmentLiteral = HLEnvironment.MAINNET,
     top_n: int | None = None,
     min_day_ntl_vlm: float = 0.0,
     include_hip3: bool = False,
@@ -198,6 +250,8 @@ def discover_hl_universe(
     transport: httpx.BaseTransport | None = None,
     client: httpx.Client | None = None,
     timeout: float = 20.0,
+    retries: int = 3,
+    sleeper: Callable[[float], None] | None = None,
 ) -> list[str]:
     """Discover active Hyperliquid perpetual symbols ranked by 24h notional volume.
 
@@ -212,6 +266,15 @@ def discover_hl_universe(
         raise ValueError(f"min_day_ntl_vlm must be finite, got {min_day_ntl_vlm!r}")
 
     url = _hl_info_url(environment)
+    policy = RetryPolicy(
+        retries=max(1, int(retries)),
+        status_backoff_factor=_DEFAULT_HL_RETRY.status_backoff_factor,
+        transport_backoff_factor=_DEFAULT_HL_RETRY.transport_backoff_factor,
+        exponential=True,
+        jitter=0.1,
+        min_delay=0.05,
+        max_delay=5.0,
+    )
     excluded = {str(s).strip() for s in exclude}
     dexes: list[str | None] = [None]
     if include_hip3 and (dex_clean := dex.strip()):
@@ -220,7 +283,9 @@ def discover_hl_universe(
     vlm_by_coin: dict[str, float] = {}
     with _hl_http_client(client, timeout=timeout, transport=transport) as http:
         for dex_name in dexes:
-            for info, ctx in _iter_meta_and_asset_ctxs(http, url, dex=dex_name):
+            for info, ctx in _iter_meta_and_asset_ctxs(
+                http, url, dex=dex_name, policy=policy, sleeper=sleeper
+            ):
                 if bool(info.get("isDelisted", False)):
                     continue
                 coin = str(info.get("name", "")).strip()
@@ -249,19 +314,30 @@ def discover_hl_universe(
 def fetch_hl_listing_timestamps_ms(
     coins: Sequence[str],
     *,
-    environment: HLEnvironmentLiteral = "mainnet",
+    environment: HLEnvironmentLiteral = HLEnvironment.MAINNET,
     cache_path: str | Path | None = None,
     transport: httpx.BaseTransport | None = None,
     client: httpx.Client | None = None,
     timeout: float = 20.0,
+    retries: int = 3,
+    sleeper: Callable[[float], None] | None = None,
 ) -> dict[str, int]:
     """Fetch earliest daily candle open timestamp (UTC ms) for Hyperliquid ``coins``.
 
     Uses ``candleSnapshot`` (``interval='1d'``, ``startTime=0``) only for coins not already
     present in ``cache_path``. When ``cache_path`` is provided, updates are persisted
-    atomically via temp sibling + ``os.replace``.
+    atomically via temp sibling + ``Path.replace``.
     """
     url = _hl_info_url(environment)
+    policy = RetryPolicy(
+        retries=max(1, int(retries)),
+        status_backoff_factor=_DEFAULT_HL_RETRY.status_backoff_factor,
+        transport_backoff_factor=_DEFAULT_HL_RETRY.transport_backoff_factor,
+        exponential=True,
+        jitter=0.1,
+        min_delay=0.05,
+        max_delay=5.0,
+    )
     requested = list(dict.fromkeys(canonical_hl_coin(c) for c in coins if str(c).strip()))
     path = Path(cache_path) if cache_path is not None else None
 
@@ -281,9 +357,10 @@ def fetch_hl_listing_timestamps_ms(
         now_ms = int(time.time() * 1000)
         with _hl_http_client(client, timeout=timeout, transport=transport) as http:
             for coin in unknown:
-                resp = http.post(
+                rows = _post_hl_info(
+                    http,
                     url,
-                    json={
+                    {
                         "type": "candleSnapshot",
                         "req": {
                             "coin": coin,
@@ -292,9 +369,9 @@ def fetch_hl_listing_timestamps_ms(
                             "endTime": now_ms,
                         },
                     },
+                    policy=policy,
+                    sleeper=sleeper,
                 )
-                resp.raise_for_status()
-                rows = resp.json()
                 if not isinstance(rows, list) or not rows:
                     continue
                 open_times = [
@@ -305,19 +382,19 @@ def fetch_hl_listing_timestamps_ms(
                     dirty = True
 
     if path is not None and (dirty or (not path.is_file() and cached)):
-        _atomic_write_json_map(path, cached)
+        atomic_write_json(path, cached)
 
     return {c: cached[c] for c in requested if c in cached}
 
 
-class Hyperliquid(BaseAdapter):
+class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
     """Pluggable Hyperliquid venue, execution, and live-stream adapter (Nautilus v2 Rust native).
 
     Args:
         hip3: Enable HIP-3 builder-deployed perpetuals (default ``True``, e.g. ``xyz:XYZ100``).
-        environment: ``"mainnet"`` or ``"testnet"``.
-        fee_preset: Preset name (``"retail_tt"``, ``"median_tt"``, ``"conserv_tm"``, ``"vip_tt"``)
-            or an explicit ``nt.Fees(...)`` instance.
+        environment: ``"mainnet"`` or ``"testnet"`` (or ``HLEnvironment`` enum).
+        fee_preset: Preset name (``"retail_tt"``, ``"median_tt"``, ``"conserv_tm"``, ``"vip_tt"``),
+            ``HLFeePreset`` enum, or an explicit ``nt.Fees(...)`` instance.
         dex: Optional HIP-3 dex prefix for ``metaAndAssetCtxs`` companion polling
             (defaults to ``"xyz"`` when ``hip3=True``, ``""`` when ``hip3=False``).
         symbols: Optional explicit symbol allowlist.
@@ -325,6 +402,10 @@ class Hyperliquid(BaseAdapter):
         account_address: Optional Hyperliquid account address (live execution).
         vault_address: Optional Hyperliquid vault address (live execution).
         poll_asset_ctx_secs: Interval in seconds for companion ``oi``/``premium`` REST refresh.
+        env_file: Optional ``.env`` path for secret resolution.
+        transport: Optional ``httpx.BaseTransport`` for dependency injection / testing.
+        retries: Bounded retry count for REST calls (default ``3``).
+        sleeper: Optional sleep callable for retry backoff (useful in tests).
     """
 
     _name = "hyperliquid"
@@ -333,8 +414,8 @@ class Hyperliquid(BaseAdapter):
         self,
         *,
         hip3: bool = True,
-        environment: HLEnvironmentLiteral = "mainnet",
-        fee_preset: HLFeePresetLiteral | Fees = "retail_tt",
+        environment: HLEnvironmentLiteral = HLEnvironment.MAINNET,
+        fee_preset: HLFeePresetLiteral | Fees = HLFeePreset.RETAIL_TT,
         dex: str | None = None,
         symbols: Sequence[str] | None = None,
         private_key: str | None = None,
@@ -342,18 +423,28 @@ class Hyperliquid(BaseAdapter):
         vault_address: str | None = None,
         poll_asset_ctx_secs: float = 2.0,
         env_file: str | Path | None = None,
+        transport: httpx.BaseTransport | None = None,
+        retries: int = 3,
+        sleeper: Callable[[float], None] | None = None,
     ) -> None:
-        env_low = environment.strip().lower()
-        if env_low not in ("mainnet", "testnet"):
-            raise ValueError(f"environment must be 'mainnet' or 'testnet', got {environment!r}")
         self.hip3 = bool(hip3)
-        self.environment: HLEnvironmentLiteral = "mainnet" if env_low == "mainnet" else "testnet"
+        self.environment: HLEnvironment = _normalize_hl_environment(environment)
         self.dex = dex.strip() if dex is not None else ("xyz" if self.hip3 else "")
         self._private_key = private_key
         self._account_address = account_address
         self._vault_address = vault_address
         self._env_file = Path(env_file) if env_file is not None else None
         self.poll_asset_ctx_secs = max(0.5, float(poll_asset_ctx_secs))
+        self._retry_policy = RetryPolicy(
+            retries=max(1, int(retries)),
+            status_backoff_factor=_DEFAULT_HL_RETRY.status_backoff_factor,
+            transport_backoff_factor=_DEFAULT_HL_RETRY.transport_backoff_factor,
+            exponential=True,
+            jitter=0.1,
+            min_delay=0.05,
+            max_delay=5.0,
+        )
+        self._sleeper = sleeper
 
         presets = build_hl_fee_presets()
         if isinstance(fee_preset, Fees):
@@ -369,32 +460,11 @@ class Hyperliquid(BaseAdapter):
             self.fee_preset_name = key
 
         self._symbols: frozenset[str] | None = frozenset(symbols) if symbols is not None else None
-        self._http_lock = threading.Lock()
-        self._http_client: httpx.Client | None = None
-
-    def _get_http_client(self, timeout: float) -> httpx.Client:
-        with self._http_lock:
-            if self._http_client is None or self._http_client.is_closed:
-                self._http_client = httpx.Client(http2=False, timeout=timeout)
-            return self._http_client
-
-    def close(self) -> None:
-        """Close the persistent HTTP client if one was opened for REST polling."""
-        with self._http_lock:
-            client = self._http_client
-            self._http_client = None
-        if client is not None and not client.is_closed:
-            client.close()
-
-    def __del__(self) -> None:
-        client = getattr(self, "_http_client", None)
-        if client is not None and not client.is_closed:
-            with suppress(Exception):
-                client.close()
+        self._init_http_pool(timeout=20.0, transport=transport)
 
     def __repr__(self) -> str:
         return (
-            f"Hyperliquid(hip3={self.hip3!r}, environment={self.environment!r}, "
+            f"Hyperliquid(hip3={self.hip3!r}, environment={self.environment.value!r}, "
             f"fee_preset={self.fee_preset_name!r}, dex={self.dex!r})"
         )
 
@@ -406,7 +476,7 @@ class Hyperliquid(BaseAdapter):
     def nautilus_environment(self) -> HyperliquidEnvironment:
         return (
             HyperliquidEnvironment.MAINNET
-            if self.environment == "mainnet"
+            if self.environment is HLEnvironment.MAINNET
             else HyperliquidEnvironment.TESTNET
         )
 
@@ -430,7 +500,7 @@ class Hyperliquid(BaseAdapter):
         )
 
     def can_provide_symbol(self, symbol: str) -> bool:
-        return not (symbol.startswith("^") or "=F" in symbol) and (
+        return not is_tradfi_reference_symbol(symbol) and (
             self._symbols is None or symbol in self._symbols
         )
 
@@ -494,11 +564,30 @@ class Hyperliquid(BaseAdapter):
             product_types=product_types,
         )
 
+    @contextmanager
+    def _resolve_http(
+        self,
+        *,
+        timeout: float,
+        client: httpx.Client | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> Generator[httpx.Client]:
+        if client is not None:
+            yield client
+            return
+        if transport is not None:
+            with httpx.Client(http2=False, timeout=timeout, transport=transport) as scoped:
+                yield scoped
+            return
+        yield self._get_http_client(timeout)
+
     def fetch_asset_ctxs(
         self,
         symbols: Sequence[str],
         *,
         timeout: float = 6.0,
+        transport: httpx.BaseTransport | None = None,
+        client: httpx.Client | None = None,
     ) -> dict[str, dict[str, float]]:
         """Poll Hyperliquid ``/info`` ``metaAndAssetCtxs`` for real-time ``oi`` & ``premium``."""
         wanted_by_coin: dict[str, str] = {}
@@ -512,14 +601,19 @@ class Hyperliquid(BaseAdapter):
                 dexes.add(self.dex if (self.hip3 and self.dex) else None)
 
         out: dict[str, dict[str, float]] = {}
-        http = self._get_http_client(timeout)
-        for dex in dexes:
-            for info, ctx in _iter_meta_and_asset_ctxs(
-                http, self.info_url, dex=dex, timeout=timeout
-            ):
-                name = str(info.get("name", ""))
-                if name in wanted_by_coin:
-                    out[wanted_by_coin[name]] = parse_asset_ctx_entry(ctx)
+        with self._resolve_http(timeout=timeout, client=client, transport=transport) as http:
+            for dex in dexes:
+                for info, ctx in _iter_meta_and_asset_ctxs(
+                    http,
+                    self.info_url,
+                    dex=dex,
+                    timeout=timeout,
+                    policy=self._retry_policy,
+                    sleeper=self._sleeper,
+                ):
+                    name = str(info.get("name", ""))
+                    if name in wanted_by_coin:
+                        out[wanted_by_coin[name]] = parse_asset_ctx_entry(ctx)
         return out
 
     def discover_universe(
@@ -536,6 +630,7 @@ class Hyperliquid(BaseAdapter):
         """Discover active Hyperliquid perpetuals sorted by ``(dayNtlVlm desc, coin asc)``."""
         eff_hip3 = self.hip3 if include_hip3 is None else bool(include_hip3)
         eff_dex = self.dex or "xyz"
+        eff_transport = transport if transport is not None else self._http_transport
         discovered = discover_hl_universe(
             environment=self.environment,
             top_n=None if self._symbols is not None else top_n,
@@ -543,9 +638,11 @@ class Hyperliquid(BaseAdapter):
             include_hip3=eff_hip3,
             dex=eff_dex,
             exclude=exclude,
-            transport=transport,
+            transport=eff_transport,
             client=client,
             timeout=timeout,
+            retries=self._retry_policy.retries,
+            sleeper=self._sleeper,
         )
         if self._symbols is not None:
             discovered = [c for c in discovered if c in self._symbols]
@@ -563,13 +660,16 @@ class Hyperliquid(BaseAdapter):
         timeout: float = 20.0,
     ) -> dict[str, int]:
         """Fetch earliest daily candle open timestamp (UTC ms) for ``coins`` with atomic cache."""
+        eff_transport = transport if transport is not None else self._http_transport
         return fetch_hl_listing_timestamps_ms(
             coins,
             environment=self.environment,
             cache_path=cache_path,
-            transport=transport,
+            transport=eff_transport,
             client=client,
             timeout=timeout,
+            retries=self._retry_policy.retries,
+            sleeper=self._sleeper,
         )
 
     def fetch_perp_universe(
@@ -577,22 +677,29 @@ class Hyperliquid(BaseAdapter):
         *,
         exclude: Collection[str] = (),
         timeout: float = 6.0,
+        transport: httpx.BaseTransport | None = None,
+        client: httpx.Client | None = None,
     ) -> list[str]:
         """Discover active Hyperliquid perpetual symbols via ``/info`` ``meta`` endpoint."""
         excluded = {str(s).strip() for s in exclude}
         payload: dict[str, Any] = {"type": "meta"}
         if self.hip3 and self.dex:
             payload["dex"] = self.dex
-        with _hl_http_client(timeout=timeout) as http:
-            resp = http.post(self.info_url, json=payload)
-            resp.raise_for_status()
-            body = resp.json()
-        universe = body.get("universe") if isinstance(body, dict) else []
+        with self._resolve_http(timeout=timeout, client=client, transport=transport) as http:
+            body = _post_hl_info(
+                http,
+                self.info_url,
+                payload,
+                timeout=timeout,
+                policy=self._retry_policy,
+                sleeper=self._sleeper,
+            )
+        universe = body.get("universe") if isinstance(body, Mapping) else []
         if not isinstance(universe, list):
             return []
         active: list[str] = []
         for entry in universe:
-            if not isinstance(entry, dict):
+            if not isinstance(entry, Mapping):
                 continue
             if bool(entry.get("isDelisted", False)):
                 continue
@@ -606,7 +713,7 @@ class Hyperliquid(BaseAdapter):
 
     def load_backtest(
         self,
-        plan: Any,
+        plan: StrategyPlan | object | None,
         *,
         timeframe: str,
         symbols: Sequence[str] | None = None,
@@ -614,6 +721,7 @@ class Hyperliquid(BaseAdapter):
         end: str | None = None,
     ) -> AdapterDataBundle | None:
         """Supply Hyperliquid venue preset, instrument mapping, and default fees for backtests."""
+        del timeframe, start, end
         traded = list(
             symbols
             if symbols is not None
@@ -638,6 +746,10 @@ __all__ = [
     "HYPERLIQUID_LIVE_STREAMS",
     "HYPERLIQUID_MAINNET_INFO_URL",
     "HYPERLIQUID_TESTNET_INFO_URL",
+    "HLEnvironment",
+    "HLEnvironmentLiteral",
+    "HLFeePreset",
+    "HLFeePresetLiteral",
     "Hyperliquid",
     "build_hl_fee_presets",
     "canonical_hl_coin",

@@ -15,15 +15,22 @@ Design invariants:
 
 from __future__ import annotations
 
+import logging
 import urllib.parse
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Final
 
 import httpx
 import polars as pl
 
+from naughty.adapters._http import (
+    PooledHttpClientMixin,
+    RetryPolicy,
+    atomic_write_file,
+    request_with_retry,
+)
 from naughty.adapters.base import (
     NY_TZ,
     BaseAdapter,
@@ -32,10 +39,19 @@ from naughty.adapters.base import (
 )
 from naughty.streams import AdapterCapabilities, AdapterDataBundle
 
-YAHOO_CHART_BASE_URL = "https://query1.finance.yahoo.com/v8/finance/chart"
+if TYPE_CHECKING:
+    from naughty.strategy import StrategyPlan
+
+logger = logging.getLogger("naughty.adapters.tradfi")
+
+YAHOO_CHART_BASE_URL: Final[str] = "https://query1.finance.yahoo.com/v8/finance/chart"
+_YAHOO_DEFAULT_HEADERS: Final[dict[str, str]] = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+    "Accept": "application/json",
+}
 
 # Canonical filename stems for common TradFi parquet conventions (e.g. tradfi_2026/).
-_SYMBOL_STEM_ALIASES: dict[str, tuple[str, ...]] = {
+_SYMBOL_STEM_ALIASES: Final[dict[str, tuple[str, ...]]] = {
     "^VIX": ("vix", "^vix"),
     "VIX": ("vix", "^vix"),
     "^VXN": ("vxn", "^vxn"),
@@ -136,8 +152,8 @@ def _standardize_tradfi_frame(
             date_expr = pl.col("date").dt.date()
         elif date_dtype in (pl.Utf8, pl.String):
             try:
-                parsed_dates = date_col.str.strip_chars().str.slice(0, 10).str.to_date(
-                    "%Y-%m-%d", strict=True
+                parsed_dates = (
+                    date_col.str.strip_chars().str.slice(0, 10).str.to_date("%Y-%m-%d", strict=True)
                 )
                 df = df.with_columns(
                     parsed_dates.cast(pl.Datetime("ns"))
@@ -339,7 +355,7 @@ class ParquetTradFi(_TradFiBaseAdapter):
 
     def load_backtest(
         self,
-        plan: Any,
+        plan: StrategyPlan | object | None,
         *,
         timeframe: str,
         symbols: Sequence[str] | None = None,
@@ -408,8 +424,9 @@ def _parse_yahoo_chart_polars(payload: Mapping[str, Any], *, interval: str) -> p
 
     quote = quotes[0]
     iv = interval.strip().lower()
+    time_col: tuple[str, list[str] | list[int]]
     if iv == "1d":
-        time_col: tuple[str, list[Any]] = (
+        time_col = (
             "date",
             [
                 datetime.fromtimestamp(int(ts), tz=UTC).astimezone(NY_TZ).date().isoformat()
@@ -428,11 +445,12 @@ def _parse_yahoo_chart_polars(payload: Mapping[str, Any], *, interval: str) -> p
     return _standardize_tradfi_frame(raw, tf=iv)
 
 
-class YahooTradFi(_TradFiBaseAdapter):
+class YahooTradFi(PooledHttpClientMixin, _TradFiBaseAdapter):
     """Yahoo Finance data-only reference adapter for TradFi (``^VIX``, ``^VXN``, ``NQ=F``, ``QQQ``).
 
-    Always sets ``tradeable=False``. Supports local Parquet caching (``cache_dir``) and
-    live/paper polling via ``fetch_latest()``.
+    Always sets ``tradeable=False``. Supports pooled HTTP connections with bounded retries,
+    atomic local Parquet caching (``cache_dir``), context-manager cleanup, and live/paper
+    polling via ``fetch_latest()``.
     """
 
     _name = "yahoo_tradfi"
@@ -447,6 +465,8 @@ class YahooTradFi(_TradFiBaseAdapter):
         lookback_days: int = 30,
         timeout: float = 20.0,
         transport: httpx.BaseTransport | None = None,
+        retries: int = 3,
+        sleeper: Callable[[float], None] | None = None,
     ) -> None:
         if not symbols:
             raise ValueError("YahooTradFi requires at least one symbol (e.g. ['^VIX', '^VXN'])")
@@ -456,7 +476,21 @@ class YahooTradFi(_TradFiBaseAdapter):
         self._interval = interval.strip().lower()
         self._lookback_days = max(1, int(lookback_days))
         self._timeout = float(timeout)
-        self._transport = transport
+        self._retry_policy = RetryPolicy(
+            retries=max(1, int(retries)),
+            status_backoff_factor=0.15,
+            transport_backoff_factor=0.15,
+            exponential=True,
+            jitter=0.1,
+            min_delay=0.05,
+            max_delay=5.0,
+        )
+        self._sleeper = sleeper
+        self._init_http_pool(
+            timeout=self._timeout,
+            headers=_YAHOO_DEFAULT_HEADERS,
+            transport=transport,
+        )
 
     def __repr__(self) -> str:
         return (
@@ -495,23 +529,20 @@ class YahooTradFi(_TradFiBaseAdapter):
         quoted = urllib.parse.quote(symbol, safe="")
         url = f"{YAHOO_CHART_BASE_URL}/{quoted}"
         params = {"period1": t1, "period2": t2, "interval": iv, "includePrePost": "false"}
-        headers = {
-            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
-            "Accept": "application/json",
-        }
-        with httpx.Client(
-            http2=False,
-            timeout=self._timeout,
-            headers=headers,
-            transport=self._transport,
-        ) as client:
-            resp = client.get(url, params=params)
-            resp.raise_for_status()
-            df = _parse_yahoo_chart_polars(resp.json(), interval=iv)
+        client = self._get_http_client(self._timeout)
+        resp = request_with_retry(
+            client,
+            "GET",
+            url,
+            policy=self._retry_policy,
+            sleeper=self._sleeper,
+            service_label="YahooTradFi",
+            params=params,
+        )
+        df = _parse_yahoo_chart_polars(resp.json(), interval=iv)
 
         if cache_file is not None and not df.is_empty():
-            cache_file.parent.mkdir(parents=True, exist_ok=True)
-            df.write_parquet(cache_file)
+            atomic_write_file(cache_file, df.write_parquet)
 
         return df
 
@@ -529,19 +560,21 @@ class YahooTradFi(_TradFiBaseAdapter):
                         k: float(last[k])
                         for k in ("open", "high", "low", "close", "volume", "ts_event")
                     }
-            except Exception:
+            except Exception as exc:
+                logger.warning("YahooTradFi.fetch_latest failed for %s: %s", sym, exc)
                 continue
         return out
 
     def load_backtest(
         self,
-        plan: Any,
+        plan: StrategyPlan | object | None,
         *,
         timeframe: str,
         symbols: Sequence[str] | None = None,
         start: str | None = None,
         end: str | None = None,
     ) -> AdapterDataBundle | None:
+        del plan, timeframe
         target_syms = (
             [s for s in symbols if self._symbols is not None and s in self._symbols]
             if symbols is not None

@@ -70,8 +70,8 @@ strat = (
     nt.Strategy("xyz100_fade")
     .use(
         nt.Hyperliquid(hip3=True, fee_preset="retail_tt"),
-        nt.OxArchive(legacy_nq_dir="/home/this_pc/nq-absorption-fade/data"),
-        nt.ParquetTradFi("/home/this_pc/nq-absorption-fade/data/tradfi_2026"),
+        nt.OxArchive(cache_dir="./data"),
+        nt.ParquetTradFi("./data/tradfi"),
     )
     .short(
         enter=nt.all_of(poke_up, doi_6m_ok, premium > 0.0, l1_ok, vix_ok, sess_ok),
@@ -116,8 +116,8 @@ def tradfi_lead_hl(
         nt.Strategy("tradfi_lead_hl")
         .use(
             nt.Hyperliquid(hip3=True, fee_preset="retail_tt"),
-            nt.OxArchive(legacy_nq_dir="/home/this_pc/nq-absorption-fade/data"),
-            nt.ParquetTradFi("/home/this_pc/nq-absorption-fade/data/tradfi_2026"),
+            nt.OxArchive(cache_dir="./data"),
+            nt.ParquetTradFi("./data/tradfi"),
         )
         .long(enter=signal, exit=close["NQ=F"] < ema(close["NQ=F"], ema_n))
         .size(qty=5.0)
