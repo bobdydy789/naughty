@@ -23,14 +23,16 @@
 | Module | Responsibility |
 | :--- | :--- |
 | `streams.py` | Auxiliary stream registry (`stream()`, standard stream leaves, `AUX_RESAMPLE_AGG`), `AuxStreamUpdate`, `AdapterCapabilities`, `AdapterDataBundle`, `AdapterProtocol`. |
-| `expr.py` | Immutable typed AST (`Expr[float]`, `Expr[bool]`), `in_session(...)`, `hold(...)`, `when(...)`, `all_of`/`any_of`/`not_`, `bps()`, scoping (`.on()`, `.tf()`, `.lag()`). |
-| `ta.py` | Functional & fluent TA suite backed by Nautilus Rust indicators (`sma`, `ema`, `ewma`, `rma`, `wma`, `dema`, `hma`, `kama`, `vwma`, `bbands`, `std`, `atr`, `keltner`, `donchian`, `rsi`, `adx`, `median`, `sum_`, `ret`, `zscore`, `rolling_beta`, `@indicator`). |
+| `expr.py` | Immutable typed AST (`Expr[float]`, `Expr[bool]`), `CooldownExpr` / `cooldown()`, `in_session(...)`, `hold(...)`, `when(...)`, `all_of`/`any_of`/`not_`, `bps()`, scoping (`.on()`, `.tf()`, `.lag()`, `.cooldown()`). |
+| `ta.py` | Functional & fluent TA suite backed by Nautilus Rust indicators (`sma`, `ema`, `ewma`, `rma`, `wma`, `dema`, `hma`, `kama`, `vwma`, `bbands`, `std`, `atr`, `keltner`, `donchian`, `rsi`, `adx`, `median`, `sum_`, `ret`, `zscore`, `rolling_beta`), plus `@indicator(window=..., warmup=None, *, min_periods=None)` & checkpointable `StreamingUdf`. |
 | `cs.py` | Universe-masked cross-sectional operators (`.cs.rank`, `.cs.zscore`, `.cs.demean`, `.cs.winsorize`, `.cs.scale`). |
-| `strategy.py` | Frozen `Strategy`, `StrategyTemplate` (`@nt.strategy`, `Range`, `Choice`), Mode A (`.long`/`.short`, `.size`, `.stop_loss`, `.take_profit`, `.trailing_stop`, `.scale_out`, `.max_hold`, `.session_flatten`), Mode B (`.weights`, `.universe`), `.use(*adapters)`, `.resolution(...)`, and static `strat.inspect(...) -> StrategyPlan`. |
-| `compiler.py` | DAG toposort + scoped CSE, flat NumPy `CompiledTape`, `BarrierFSM`, Mode A `LifecycleFSM` (including 2-leg scale-out & dynamic TP), Mode B `RebalancerFSM`, `NaughtyStrategy` (`naughty_set_aux`, `on_save`/`on_load`). |
+| `portfolio.py` | Stateful Mode B `PortfolioModel` protocol (`BarSnapshot`, `BarHistoryEntry`, `PortfolioContext`), `CausalBarRollup`, frozen `SleeveSpec`, and `CompositePortfolioModel`. |
+| `funding.py` | Explicit perpetual funding accounting (`FundingLedgerFSM`, `PerpFundingModule`, hourly `:00` settlement records). |
+| `strategy.py` | Frozen `Strategy` (with typed `.compile(...) -> NaughtyStrategy`), `StrategyTemplate` (`@nt.strategy`, `Range`, `Choice`), Mode A (`.long`/`.short`, `.size`, `.stop_loss`, `.take_profit`, `.trailing_stop`, `.scale_out`, `.max_hold`, `.session_flatten`), Mode B (`.weights`, `.universe`), `.use(*adapters)`, `.resolution(...)`, and static `strat.inspect(...) -> StrategyPlan`. |
+| `compiler.py` | DAG toposort + scoped CSE, flat NumPy `CompiledTape` (including O(1) `_CooldownExec` & expanding `StreamingUdf` serialization), `BarrierFSM`, Mode A `LifecycleFSM` (including 2-leg scale-out & dynamic TP), Mode B `RebalancerFSM`, `NaughtyStrategy` (`naughty_set_aux`, `naughty_hydrate_warmup_frames`, `on_save`/`on_load`). |
 | `runner.py` | `nt.run(...)`, `nt.sweep(...)`, `PRESET_VENUES` (`HYPERLIQUID_HIP3`, `HYPERLIQUID_PERP`, `BINANCE_PERP`, `BINANCE_SPOT`, `BYBIT_PERP`, `EQUITY`), `Fees` (including negative maker rebates, `include_spread`, `stop_slip_offset`), `BacktestResult` (`.summary`, `.diagnose`, `.stats`, `.monthly`, `.trades`, `.equity_curve`, `.watched`, `.tearsheet`). |
-| `adapters/` | `base.py` (causal alignment, dedup, resampling, tick synthesis), `oxarchive.py` (`OxArchive`, `OxArchiveClient`), `hyperliquid.py` (`Hyperliquid`, fee presets, HIP-3 `metaAndAssetCtxs`), `tradfi.py` (`ParquetTradFi`, `YahooTradFi`, `TradFi`). |
-| `live.py` | `nt.paper(...)`, `nt.live(...)`, `LiveResult`, `load_live_state(...)`, Nautilus v2 `LiveNode` + `HyperliquidDataClient` + `SandboxExecutionClient` / `HyperliquidExecutionClient` + atomic JSON state & JSONL logs. |
+| `adapters/` | `base.py` (causal alignment, dedup, resampling, tick synthesis), `oxarchive.py` (`OxArchive`, `OxArchiveClient`, `LiquidationTick`, `OxArchiveLiveLiquidationStream`), `hyperliquid.py` (`Hyperliquid`, fee presets, HIP-3 `metaAndAssetCtxs`, `discover_hl_universe`, `fetch_hl_listing_timestamps_ms`), `tradfi.py` (`ParquetTradFi`, `YahooTradFi`, `TradFi`). |
+| `live.py` | `nt.paper(...)`, `nt.live(...)`, `LiveResult`, `LiveSubscriptionPlan`, `StateDirLock`, `StateDirLockError`, `load_live_state(...)`, `ParityReport`, `verify_parity(...)`, Nautilus v2 `LiveNode` + `HyperliquidDataClient` + `SandboxExecutionClient` / `HyperliquidExecutionClient` + live `OxArchiveLiveLiquidationStream` bridge + atomic JSON state & JSONL logs. |
 
 ---
 
@@ -83,10 +85,17 @@ When adapters are attached via `.use(...)`, if a strategy references an auxiliar
      - `"vip_tt"`: `maker=bps(0.35), taker=bps(0.35), include_spread=True, stop_slip_offset=1.0`
    - Resolves `"xyz:XYZ100"` -> `"xyz:XYZ100-USD-PERP.HYPERLIQUID"` and `"BTC"` -> `"BTC-USD-PERP.HYPERLIQUID"`.
    - Supplies Nautilus v2 `HyperliquidDataClientConfig`, `SandboxExecutionClientConfig`, `HyperliquidExecutionClientConfig`, and HIP-3 `metaAndAssetCtxs` polling.
+   - Universe & listing discovery (also exported in `naughty.adapters` as `discover_hl_universe` & `fetch_hl_listing_timestamps_ms`):
+     - `Hyperliquid.discover_universe(*, top_n=None, min_day_ntl_vlm=0.0, include_hip3=None, exclude=(), transport=None, client=None, timeout=20.0) -> list[str]`: queries `metaAndAssetCtxs` (plus HIP-3 dex if enabled), skips `isDelisted`, filters `dayNtlVlm >= min_day_ntl_vlm`, sorts `(-dayNtlVlm, coin)`, slices `top_n`.
+     - `Hyperliquid.fetch_listing_timestamps_ms(coins, *, cache_path=None, transport=None, client=None, timeout=20.0) -> dict[str, int]`: queries `candleSnapshot` (`1d`, `startTime=0`) for uncached coins to find earliest candle open timestamp (UTC ms) and atomically updates `cache_path` via temp file + `fsync` + `os.replace`.
 2. **`OxArchive(api_key=None, cache_dir=None, legacy_nq_dir=None, *, bars_dir=None, deriv_dir=None, symbols=None, max_rps=42.0)`**
    - Reads local cache (`legacy_nq_dir` automatically unscales legacy `NQ_*.parquet` `bid_sz`/`ask_sz` by `1/1000` and aligns `deriv_*.parquet`) or fetches via rate-limited (`<= 42 req/s`) 0xArchive REST.
    - Capability-driven: only loads derivative columns if `required_streams` uses them; when `min_resolution == "tick"`, also emits Nautilus `QuoteTick` + `TradeTick` streams into `BacktestEngine`.
-   - Exposes `hydrate_warmup(symbol, *, lookback_minutes=90, timeframe="1m")` for immediate live/paper indicator warmup.
+   - Live liquidation streaming (`OXARCHIVE_LIVE_STREAMS = frozenset({"liq_buy_usd", "liq_sell_usd"})`, `supports_live=True`):
+     - Frozen `LiquidationTick(ts_ms: int, coin: str, side: Literal["long", "short"], usd: float)`: `side == "short"` maps to forced buy (`liq_buy_usd`), `side == "long"` maps to forced sell (`liq_sell_usd`), matching `aggregate_liquidations_1m`.
+     - `OxArchiveClient.fetch_liquidations_window(coin, start_ms, end_ms) -> list[LiquidationTick]`.
+     - `OxArchiveLiveLiquidationStream(symbols, *, api_key=None, max_symbols_per_ws=10, ws_url=OXARCHIVE_WS_URL, on_tick=None, on_status=None, ws_connect=None, ...)`: thread-safe WebSocket streamer over `wss://api.0xarchive.io/ws` chunking `<= max_symbols_per_ws` symbols per connection, exponential reconnect backoff, `start()`/`stop()`/`drain()`/`push()`, and redacted API keys in `__repr__` & error callbacks.
+   - Exposes `hydrate_warmup(symbol, *, lookback_minutes=90, timeframe="1m")` and `build_liquidation_stream(symbols, ...)` for live/paper warmup and liquidation streaming.
 3. **`ParquetTradFi(dir_or_map, *, symbols=None, default_tf="1d")` / `YahooTradFi(symbols, *, cache_dir=None, interval="1d")` / `TradFi(...)`**
    - Always `tradeable=False`.
    - Directory auto-discovery maps `^VIX` <-> `vix_1d.parquet`, `^VXN` <-> `vxn_1d.parquet`, `NQ=F` <-> `nqf_1h.parquet` / `nqf_1d.parquet`, `QQQ` <-> `qqq_1h.parquet` / `qqq_1d.parquet`, `^NDX` <-> `ndx_1d.parquet`, `^IRX` <-> `irx_1d.parquet`.
@@ -121,10 +130,33 @@ When adapters are attached via `.use(...)`, if a strategy references an auxiliar
   - `keltner(period=20, mult=2.0, atr_period=14)` (Rust `KeltnerChannel`)
   - `donchian(period=20)` (Rust `DonchianChannel`)
 - **Rolling Reducers & Oscillators:** `median(x, n)` / `.median(n)`, `sum_(x, n)` / `.sum(n)`, `rsi(14)`, `adx(14)`, `ret(n)`, `ret_vol(n)`, `zscore(n)`, `rolling_beta(other, n)`.
+- **Causal Cooldown (`CooldownExpr`):**
+  - `expr.cooldown(bars)` or `nt.cooldown(source, bars)` on any `Expr[bool]` with `bars >= 1` (`int`, not `bool`).
+  - Greedy non-retriggering refractory window in O(1) per bar (`_CooldownExec` in `CompiledTape`): fires `True` at step `t` when `source` is valid `True` and `t - last_fired >= bars` (`last_fired` initialized to `-1_000_000_000`), suppresses `t+1 .. t+bars-1` to `False`, and re-arms at `t+bars`. `intrinsic_warmup() == 0` (so `warmup == source.warmup`). Full `.on()`, `.tf()`, `.lag()`, CSE, `reset()`, and `on_save()`/`on_load()` serialization.
+- **Expanding-Window Custom UDFs (`@nt.indicator`):**
+  - `@nt.indicator(window=W, warmup=None, *, min_periods=None)` wraps any pure NumPy callable into a causal `UdfIndicator` / `UdfExpr` / `StreamingUdf`.
+  - When `min_periods is None`, preserves legacy behavior (`warmup` defaults to `window` and `warmup >= window` is enforced).
+  - When `min_periods` is specified, validates `1 <= resolved_min_periods <= resolved_window`, sets effective warmup to `max(resolved_min_periods, resolved_warmup)` (or `resolved_min_periods` if `warmup is None`), invokes the UDF once `valid_count >= min_periods` with zero-copy read-only causal prefix slices of length `min(valid_count, resolved_window)`, and serializes ring-buffer state via `on_save()`/`on_load()`.
 
 ---
 
-## 6. Backtest Results, Nautilus Rust Stats & Tearsheets
+## 6. Multi-Sleeve Mode B Composition (`src/naughty/portfolio.py`)
+
+- **`CausalBarRollup(target_timeframe, *, base_timeframe=None, sum_streams=(), sum_funding=True)`**
+  - Strictly causal online aggregator accumulating sub-bars in UTC buckets `(bucket_end_ns - target_tf_ns, bucket_end_ns]` and emitting `(closed_bars, closed_aux)` from `.ingest(ts_event, bars, aux)` strictly when `ts_event % target_tf_ns == 0`.
+  - Protects against double-counting volume on `BarSnapshot.is_ffilled` bars, sums `AUX_RESAMPLE_AGG == "sum"` streams (`buy_vol`, `sell_vol`, `liq_buy_usd`, `liq_sell_usd`, plus `funding` when `sum_funding=True` and any custom `sum_streams`), takes latest finite reading for `"last"` streams, and implements JSON-safe `save_state()` / `load_state()` / `reset()`.
+- **`SleeveSpec(name: str, model: PortfolioModel, *, timeframe: str | None = None, weight_scale: float = 1.0, enabled: bool = True)`**
+  - Frozen `slots=True` descriptor validating trimmed non-empty `name`, `PortfolioModel` protocol conformance, valid `timeframe`, and finite `weight_scale >= 0.0`.
+- **`CompositePortfolioModel(sleeves, *, base_timeframe="1m", max_long_weight_per_symbol=None, max_short_weight_per_symbol=None, max_gross_leverage=None, cap_mode="sleeve_gross"|"net", exclude_symbols=())`**
+  - Implements `PortfolioModel` across heterogeneous base-timeframe and integer-multiple coarser-timeframe sleeves.
+  - Exposes static `required_streams` (union over enabled sleeves), `exclude_symbols` (explicit union intersection of enabled sleeves), `warmup_bars` (`max(sleeve_warmup * tf_ratio)`), and `history_window`.
+  - Drives per-sleeve `CausalBarRollup` + internal coarser `bar_history` for coarser sleeves, stepping and refreshing weights only on exact coarser UTC boundaries and holding cached weights between boundaries.
+  - Applies `weight_scale`, per-symbol `max_long_weight_per_symbol` / `max_short_weight_per_symbol` (`"sleeve_gross"` caps same-side sleeve sum BEFORE cross-sleeve netting; `"net"` caps post-netting symbol weight), algebraic cross-sleeve netting, and proportional `max_gross_leverage` scaling.
+  - Exposes exit-only `paused: bool` gate (allows weight reductions toward `0.0`, blocks new entries/increases/flips), read-only `sleeve_weights` mapping, and full JSON-safe `save_state()` / `load_state()` / `reset()`.
+
+---
+
+## 7. Backtest Results, Nautilus Rust Stats & Tearsheets
 
 `BacktestResult` (returned by `nt.run(...)`):
 - `.summary() -> str`: formatted performance overview.
@@ -138,14 +170,19 @@ When adapters are attached via `.use(...)`, if a strategy references an auxiliar
 
 ---
 
-## 7. Paper & Live Runners (`nt.paper` & `nt.live`)
+## 8. Paper, Live & 3-Way Parity (`nt.paper`, `nt.live`, `nt.verify_parity`)
 
-- `nt.paper(strat, *, timeframe="1m", instruments=None, symbol=None, capital=100_000.0, fees=None, state_dir=None, max_seconds=None, hydrate_warmup=False, warmup_minutes=90, trader_id="NAUGHTY-PAPER") -> LiveResult`
-  - Builds a Nautilus v2 `LiveNode` (`Environment.SANDBOX`) with native Rust `HyperliquidDataClient` + `SandboxExecutionClient`.
-  - Streams live quotes (`spread`, `bid_sz`, `ask_sz`, `l1_depth_usd`), timeframe-aligned trade aggressor flow (`buy_vol`, `sell_vol`), mark/index prices (`mark_px`, `oracle_px`, derived `premium`), funding rates (`funding`), and companion-polled HIP-3 `metaAndAssetCtxs` (`oi`, `premium`) directly into `CompiledTape` via `naughty_set_aux(...)`.
+- `nt.paper(strat, *, timeframe="1m", instruments=None, symbol=None, symbols=None, capital=100_000.0, fees=None, fee_model=None, settle_funding=True, ffill_limit=None, state_dir=None, max_seconds=None, hydrate_warmup=False, warmup_minutes=90, warmup_bars=None, trader_id="NAUGHTY-PAPER", timeout_connection_secs=12, stop_event=None, on_bar_step=None) -> LiveResult`
+  - Builds a Nautilus v2 `LiveNode` (`Environment.SANDBOX`) with native Rust `HyperliquidDataClient` + `SandboxExecutionClient` + `FundingLedgerFSM`.
+  - Capability-driven subscriptions via `LiveSubscriptionPlan(quotes, trades, mark_prices, index_prices, funding_rates, poll_asset_ctxs, poll_tradfi, liquidations)`:
+    - Streams live quotes (`spread`, `bid_sz`, `ask_sz`, `l1_depth_usd`), timeframe-aligned trade aggressor flow (`buy_vol`, `sell_vol`), mark/index prices (`mark_px`, `oracle_px`, derived `premium`), funding rates (`funding`), and companion-polled HIP-3 `metaAndAssetCtxs` (`oi`, `premium`) directly into `CompiledTape` via `naughty_set_aux(...)`.
+    - When `plan.required_streams & {"liq_buy_usd", "liq_sell_usd"}` is non-empty and an `OxArchive` adapter is attached, `_LiveAuxBridgeStrategy` runs `OxArchiveLiveLiquidationStream`, accumulates per-bar `liq_buy_usd` / `liq_sell_usd` causally before bar evaluation, resets accumulators to `0.0` after each bar flush, and tears down cleanly in `on_stop()`.
   - When `hydrate_warmup=True` with an attached `OxArchive`, chronologically hydrates closed historical bars + aux streams (and resampled higher timeframes) into `CompiledTape` via `naughty_hydrate_warmup_frame(...)` and skips duplicate `request_bars(...)` on startup.
   - Pre-seeds attached `ParquetTradFi` / `YahooTradFi` reference symbols via `naughty_hydrate_warmup_frame(...)` before startup and periodically refreshes `YahooTradFi.fetch_latest()` via idempotent `naughty_update_reference_bar(...)`.
-  - When `max_seconds` is set, stops cleanly via `node.handle().stop()` on a timer thread.
-  - Writes atomic `state.json` (temp file + `os.replace`) and structured `events.jsonl` inside `state_dir`.
-- `nt.live(strat, *, confirm_live=True, private_key=None, ...) -> LiveResult`
+  - Lifecycle hooks: `stop_event: threading.Event | None` cleanly stops `LiveNode` when set externally (alongside `max_seconds`); `on_bar_step(ts_event, latest_closes)` fires after each flushed bar step.
+  - Guards `state_dir` with exclusive non-blocking `StateDirLock` (`StateDirLockError` on contention), writes atomic `state.json` + `strategy_state.json` (temp file + `fsync` + `os.replace`) and structured `events.jsonl`, readable via `nt.load_live_state(state_dir)`.
+- `nt.live(strat, *, confirm_live=True, private_key=None, stop_event=None, on_bar_step=None, ...) -> LiveResult`
   - Requires explicit `confirm_live=True`; uses native Rust `HyperliquidExecutionClient` on `Environment.LIVE`.
+- `nt.verify_parity(strategy, *, data, timeframe, warmup_bars=None, restart_bar=None, capital=100_000.0, venue=None, fees=None, atol=1e-9) -> ParityReport`
+  - Frozen `ParityReport(passed, mode, compared_bars, max_abs_diff, mismatches, batch_trades, hydrated_trades)`.
+  - Verifies exact 3-way parity over post-warmup bars `[W .. N)` across: (a) full batch `[0 .. N)` (+ `BacktestEngine` trade/lifecycle check), (b) hydrated `[0 .. W)` + incremental `[W .. N)`, and (c) hydrated `[0 .. W)` + `[W .. R)` -> `on_save()` -> fresh `on_load()` -> `[R .. N)` for both Mode A signals/lifecycles/watches and Mode B `PortfolioModel` weights.

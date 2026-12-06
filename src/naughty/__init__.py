@@ -3,10 +3,19 @@
 from __future__ import annotations
 
 from naughty import adapters, cs, portfolio, streams, ta
-from naughty.adapters import Hyperliquid, OxArchive, ParquetTradFi, TradFi, YahooTradFi
+from naughty.adapters import (
+    Hyperliquid,
+    LiquidationTick,
+    OxArchive,
+    OxArchiveLiveLiquidationStream,
+    ParquetTradFi,
+    TradFi,
+    YahooTradFi,
+)
 from naughty.compiler import BarFreshness, NaughtyStrategy, NaughtyStrategyConfig, compile_strategy
 from naughty.expr import (
     CompilationError,
+    CooldownExpr,
     Expr,
     ExprDType,
     InvalidExprError,
@@ -17,6 +26,7 @@ from naughty.expr import (
     any_of,
     bps,
     close,
+    cooldown,
     high,
     hold,
     in_session,
@@ -39,12 +49,24 @@ from naughty.funding import (
     PerpFundingModule,
     RebalanceCutoffEvent,
 )
-from naughty.live import LiveResult, live, paper
+from naughty.live import (
+    LiveResult,
+    ParityReport,
+    StateDirLock,
+    StateDirLockError,
+    live,
+    load_live_state,
+    paper,
+    verify_parity,
+)
 from naughty.portfolio import (
     BarHistoryEntry,
     BarSnapshot,
+    CausalBarRollup,
+    CompositePortfolioModel,
     PortfolioContext,
     PortfolioModel,
+    SleeveSpec,
 )
 from naughty.runner import (
     PRESET_VENUES,
@@ -119,8 +141,11 @@ __all__ = [
     "BarFreshness",
     "BarHistoryEntry",
     "BarSnapshot",
+    "CausalBarRollup",
     "Choice",
     "CompilationError",
+    "CompositePortfolioModel",
+    "CooldownExpr",
     "DriftMode",
     "DurationKind",
     "DurationSpec",
@@ -135,6 +160,7 @@ __all__ = [
     "Hyperliquid",
     "InstrumentFundingSeries",
     "InvalidExprError",
+    "LiquidationTick",
     "LiveResult",
     "NaughtyError",
     "NaughtyStrategy",
@@ -143,7 +169,9 @@ __all__ = [
     "OrderKind",
     "OrderSpec",
     "OxArchive",
+    "OxArchiveLiveLiquidationStream",
     "ParamSpec",
+    "ParityReport",
     "ParquetTradFi",
     "PendingPositionSnapshot",
     "PerpFundingModule",
@@ -158,7 +186,10 @@ __all__ = [
     "SessionFlattenSpec",
     "SizeKind",
     "SizeSpec",
+    "SleeveSpec",
     "SlotSpec",
+    "StateDirLock",
+    "StateDirLockError",
     "StopLossSpec",
     "Strategy",
     "StrategyMode",
@@ -181,6 +212,7 @@ __all__ = [
     "buy_vol",
     "close",
     "compile_strategy",
+    "cooldown",
     "cs",
     "funding",
     "high",
@@ -191,6 +223,7 @@ __all__ = [
     "liq_buy_usd",
     "liq_sell_usd",
     "live",
+    "load_live_state",
     "low",
     "mark_px",
     "not_",
@@ -210,6 +243,7 @@ __all__ = [
     "streams",
     "sweep",
     "ta",
+    "verify_parity",
     "volume",
     "when",
 ]

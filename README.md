@@ -6,11 +6,12 @@
 
 - **One Unified AST, Research to Live:** The exact same `nt.Strategy` runs fast backtests (`nt.run`), parallel sweeps (`nt.sweep`), interactive Plotly tearsheets (`res.tearsheet`), paper trading on live exchange feeds (`nt.paper`), and live execution (`nt.live`).
 - **Pluggable, Capability-Driven Adapters (`.use(...)`):**
-  - `nt.Hyperliquid(hip3=True, ...)` wraps Nautilus v2's native Rust `HyperliquidDataClient`, `HyperliquidExecutionClient`, and `SandboxExecutionClient` (including negative maker rebates and HIP-3 `xyz:XYZ100`).
-  - `nt.OxArchive(...)` inspects `strat.inspect()` to load/fetch ONLY the auxiliary streams (`oi`, `premium`, `buy_vol`, `l1_depth_usd`, `liq_*`) and resolution (`bar` vs `tick`) your strategy actually requires—with strict `snap_ts_ms <= bar_close_ms` causality and `crossed=True` `(trade_id, order_id)` dedup.
+  - `nt.Hyperliquid(hip3=True, ...)` wraps Nautilus v2's native Rust `HyperliquidDataClient`, `HyperliquidExecutionClient`, and `SandboxExecutionClient` (including negative maker rebates, HIP-3 `xyz:XYZ100`, `discover_universe()`, and `fetch_listing_timestamps_ms()`).
+  - `nt.OxArchive(...)` inspects `strat.inspect()` to load/fetch ONLY the auxiliary streams (`oi`, `premium`, `buy_vol`, `l1_depth_usd`, `liq_*`) and resolution (`bar` vs `tick`) your strategy actually requires—with strict `snap_ts_ms <= bar_close_ms` causality, `crossed=True` `(trade_id, order_id)` dedup, and live WebSocket liquidation streaming (`OxArchiveLiveLiquidationStream`) wired directly into `nt.paper()` / `nt.live()`.
   - `nt.ParquetTradFi(...)` / `nt.YahooTradFi(...)` / `nt.TradFi(...)` stream data-only (`tradeable=False`) reference series (`^VIX`, `^VXN`, `NQ=F`, `QQQ`) causally into `CompiledTape` so TradFi signals can trade Hyperliquid without ever routing orders to TradFi symbols.
+- **Multi-Sleeve Composition, Stateful DSL Ops & Parity Verification:** First-class O(1) greedy `Expr.cooldown(bars)`, expanding-window `@nt.indicator(window=..., min_periods=...)`, mixed-timeframe Mode B `nt.CompositePortfolioModel` + `nt.SleeveSpec` + `nt.CausalBarRollup`, and 3-way batch/hydrated/checkpoint `nt.verify_parity(...)`.
 - **Native Nautilus Rust Indicators & Tearsheets:** Wraps Nautilus v2's compiled Rust `nautilus_trader.indicators` (`sma`, `ema`, `rma`, `wma`, `dema`, `hma`, `kama`, `bbands`, `atr`, `keltner`, `donchian`) and `nautilus_trader.analysis` (`PortfolioAnalyzer` + interactive Plotly `create_tearsheet`).
-- **Zero Implicit State Machines:** Immutable frozen AST nodes, explicit algebraic FSMs, atomic JSON state persistence, and 100% clean `ruff` + `ty` static checking.
+- **Zero Implicit State Machines:** Immutable frozen AST nodes, explicit algebraic FSMs, atomic JSON state persistence (`nt.StateDirLock`, `nt.load_live_state`), and 100% clean `ruff` + `ty` static checking.
 
 ---
 
@@ -72,8 +73,14 @@ strat = (
         nt.OxArchive(legacy_nq_dir="/home/this_pc/nq-absorption-fade/data"),
         nt.ParquetTradFi("/home/this_pc/nq-absorption-fade/data/tradfi_2026"),
     )
-    .short(enter=nt.all_of(poke_up, doi_6m_ok, premium > 0.0, l1_ok, vix_ok, sess_ok), exit=close <= mean - 0.25 * sd)
-    .long(enter=nt.all_of(poke_dn, doi_6m_ok, premium < 0.0, l1_ok, vix_ok, sess_ok), exit=close >= mean + 0.25 * sd)
+    .short(
+        enter=nt.all_of(poke_up, doi_6m_ok, premium > 0.0, l1_ok, vix_ok, sess_ok),
+        exit=close <= mean - 0.25 * sd,
+    )
+    .long(
+        enter=nt.all_of(poke_dn, doi_6m_ok, premium < 0.0, l1_ok, vix_ok, sess_ok),
+        exit=close >= mean + 0.25 * sd,
+    )
     .size(qty=20.0)
     .stop_loss(offset=60.0)
     .max_hold("30b")
@@ -93,6 +100,7 @@ from typing import Annotated
 import naughty as nt
 from naughty.streams import oi
 from naughty.ta import close, ema
+
 
 @nt.strategy
 def tradfi_lead_hl(
@@ -116,24 +124,75 @@ def tradfi_lead_hl(
         .stop_loss(pct=0.01)
     )
 
-grid = nt.sweep(tradfi_lead_hl, timeframe="3m", symbol="xyz:XYZ100", start="2026-06-01", end="2026-06-15")
+
+grid = nt.sweep(
+    tradfi_lead_hl, timeframe="3m", symbol="xyz:XYZ100", start="2026-06-01", end="2026-06-15"
+)
 print(grid.to_polars())
 ```
 
-### 3. Paper Trading Against Real Hyperliquid Mainnet (`nt.paper`)
+### 3. Cooldown, Expanding `@indicator(..., min_periods=...)`, Multi-Sleeve Portfolio & 3-Way Parity
 
 ```python
+import numpy as np
+import naughty as nt
+from naughty.streams import liq_buy_usd, liq_sell_usd
+from naughty.ta import close, indicator
+
+
+# 1. O(1) greedy refractory cooldown (warmup == source.warmup) + expanding-window @indicator
+@indicator(window=96, min_periods=16)
+def rolling_liq_z(liq_arr: np.ndarray) -> float:
+    sd = float(np.std(liq_arr))
+    return (float(liq_arr[-1]) - float(np.mean(liq_arr))) / sd if sd > 0.0 else 0.0
+
+
+raw_trigger = rolling_liq_z(liq_sell_usd) > 3.0
+entry = raw_trigger.cooldown(24)  # fires on bar t, suppresses t+1..t+23, re-arms at t+24
+
+# 2. Mixed-timeframe Mode B portfolio composition + causal rollup
+# rollup = nt.CausalBarRollup("1h", base_timeframe="1m")
+# comp = nt.CompositePortfolioModel(
+#     [
+#         nt.SleeveSpec("liq_1m", liq_model, timeframe="1m"),
+#         nt.SleeveSpec("squeeze_1h", squeeze_model, timeframe="1h", weight_scale=0.5),
+#     ],
+#     base_timeframe="1m",
+#     max_short_weight_per_symbol=0.25,
+#     cap_mode="sleeve_gross",
+#     max_gross_leverage=1.5,
+# )
+
+# 3. Hyperliquid universe discovery & earliest-listing timestamps
+hl = nt.Hyperliquid(hip3=False)
+top_coins = hl.discover_universe(top_n=50, min_day_ntl_vlm=1_000_000.0)
+listing_ts = hl.fetch_listing_timestamps_ms(top_coins, cache_path="/tmp/hl_listings.json")
+
+# 4. 3-way batch vs hydrated vs on_save/on_load checkpoint parity verification
+report = nt.verify_parity(strat, data=bars_by_symbol, timeframe="1h", warmup_bars=24)
+assert report.passed, report.mismatches
+```
+
+### 4. Paper Trading Against Real Hyperliquid Mainnet (`nt.paper`)
+
+```python
+import threading
+
+stop = threading.Event()
 live_res = nt.paper(
     strat,
     timeframe="1m",
     symbol="xyz:XYZ100",
     state_dir="/tmp/hl_paper_state",
     max_seconds=8,
+    stop_event=stop,
+    on_bar_step=lambda ts_ns, closes: print(ts_ns, closes),
 )
 print(live_res.summary())
+saved = nt.load_live_state("/tmp/hl_paper_state")
 ```
 
-`nt.paper(...)` connects NautilusTrader v2's native Rust `HyperliquidDataClient` to live Hyperliquid mainnet quotes, trades, mark/index prices, funding, and bars, routes orders into Nautilus's `SandboxExecutionClient`, refreshes HIP-3 `oi`/`premium` via `metaAndAssetCtxs`, and persists atomic `state.json` + structured `events.jsonl` in `state_dir`.
+`nt.paper(...)` connects NautilusTrader v2's native Rust `HyperliquidDataClient` to live Hyperliquid mainnet quotes, trades, mark/index prices, funding, and bars, routes orders into Nautilus's `SandboxExecutionClient`, refreshes HIP-3 `oi`/`premium` via `metaAndAssetCtxs`, streams live `liq_buy_usd`/`liq_sell_usd` over `OxArchiveLiveLiquidationStream` whenever an `OxArchive` adapter is attached and required by the strategy, supports external `stop_event` and `on_bar_step` lifecycle hooks, and persists atomic `state.json` + `strategy_state.json` + structured `events.jsonl` guarded by `nt.StateDirLock` in `state_dir`.
 
 ---
 
@@ -143,5 +202,5 @@ print(live_res.summary())
 - Full Technical Specification: [`.agents/skills/naughty/references/spec.md`](./.agents/skills/naughty/references/spec.md)
 
 ```bash
-uv run ruff check . && uv run ty check && uv run pytest -v
+uv run ruff format --check . && uv run ruff check . && uv run ty check && uv run pytest -v
 ```
