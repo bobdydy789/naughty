@@ -24,6 +24,8 @@ from nautilus_trader.backtest import SimulationModule, SimulationModuleContext
 from nautilus_trader.model import Bar, Currency, InstrumentId, Money
 
 _HOUR_NS: Final[int] = 3_600 * 1_000_000_000
+_MIN_TS_NS: Final[int] = -(1 << 62)
+_MAX_TS_NS: Final[int] = 1 << 62
 
 
 def floor_hour_ns(ts_ns: int) -> int:
@@ -113,8 +115,8 @@ class PerpFundingModule(SimulationModule):
         self._settle_on_carried = bool(settle_on_carried_position)
 
         # Build a compact, timestamp-grouped funding schedule filtering out NaN/zero rates.
-        buckets: dict[int, dict[InstrumentId, tuple[float, float]]] = {}
         needs_bar_fallback = False
+        parsed_entries: list[tuple[InstrumentId, np.ndarray, np.ndarray, np.ndarray, bool]] = []
         for raw_key, raw_series in series_by_instrument.items():
             iid = (
                 raw_key
@@ -132,34 +134,72 @@ class PerpFundingModule(SimulationModule):
                     mark_price=mark_a,
                 )
             nz_mask = np.isfinite(series.funding_rate) & (series.funding_rate != 0.0)
-            if not bool(np.any(nz_mask)):
+            if not bool(nz_mask.any()):
                 continue
-            nz_ts = series.ts_event[nz_mask].tolist()
-            nz_rates = series.funding_rate[nz_mask].tolist()
-            nz_marks = series.mark_price[nz_mask].tolist()
-            for ts_i, rate_f, mark_f in zip(nz_ts, nz_rates, nz_marks, strict=True):
-                mark_ok = math.isfinite(mark_f) and mark_f > 0.0
-                if not mark_ok:
-                    needs_bar_fallback = True
-                slot = buckets.setdefault(int(ts_i), {})
-                prev = slot.get(iid)
-                if prev is None:
-                    slot[iid] = (float(rate_f), float(mark_f) if mark_ok else math.nan)
-                else:
-                    # Sum coincident duplicate rates for the same instrument/timestamp.
-                    merged_mark = float(mark_f) if mark_ok else prev[1]
-                    slot[iid] = (prev[0] + float(rate_f), merged_mark)
+            nz_ts = series.ts_event[nz_mask]
+            nz_rates = series.funding_rate[nz_mask]
+            nz_marks_raw = series.mark_price[nz_mask]
+            marks_ok = np.isfinite(nz_marks_raw) & (nz_marks_raw > 0.0)
+            if not bool(marks_ok.all()):
+                needs_bar_fallback = True
+                nz_marks = np.where(marks_ok, nz_marks_raw, np.nan)
+            else:
+                nz_marks = nz_marks_raw
+            has_dups = nz_ts.size > 1 and bool(np.any(nz_ts[1:] == nz_ts[:-1]))
+            parsed_entries.append((iid, nz_ts, nz_rates, nz_marks, has_dups))
 
-        self._schedule: tuple[tuple[int, dict[InstrumentId, tuple[float, float]]], ...] = tuple(
-            sorted(buckets.items(), key=lambda item: item[0])
-        )
+        if len(parsed_entries) == 1 and not parsed_entries[0][4]:
+            iid, nz_ts, nz_rates, nz_marks, _ = parsed_entries[0]
+            self._schedule: tuple[tuple[int, dict[InstrumentId, tuple[float, float]]], ...] = tuple(
+                (ts_i, {iid: (rate_f, mark_f)})
+                for ts_i, rate_f, mark_f in zip(
+                    nz_ts.tolist(), nz_rates.tolist(), nz_marks.tolist(), strict=True
+                )
+            )
+        else:
+            buckets: dict[int, dict[InstrumentId, tuple[float, float]]] = {}
+            for iid, nz_ts, nz_rates, nz_marks, has_dups in parsed_entries:
+                if not has_dups:
+                    for ts_i, rate_f, mark_f in zip(
+                        nz_ts.tolist(), nz_rates.tolist(), nz_marks.tolist(), strict=True
+                    ):
+                        slot = buckets.get(ts_i)
+                        if slot is None:
+                            buckets[ts_i] = {iid: (rate_f, mark_f)}
+                        else:
+                            slot[iid] = (rate_f, mark_f)
+                else:
+                    isfinite = math.isfinite
+                    for ts_i, rate_f, mark_f in zip(
+                        nz_ts.tolist(), nz_rates.tolist(), nz_marks.tolist(), strict=True
+                    ):
+                        slot = buckets.get(ts_i)
+                        if slot is None:
+                            buckets[ts_i] = {iid: (rate_f, mark_f)}
+                        else:
+                            prev = slot.get(iid)
+                            if prev is None:
+                                slot[iid] = (rate_f, mark_f)
+                            else:
+                                # Sum coincident duplicate rates for the same instrument/timestamp.
+                                merged_mark = mark_f if isfinite(mark_f) else prev[1]
+                                slot[iid] = (prev[0] + rate_f, merged_mark)
+            self._schedule = tuple(sorted(buckets.items(), key=lambda item: item[0]))
+
         self._needs_bar_fallback: bool = needs_bar_fallback
+        self._snap_ts: tuple[int, ...] | None = None
 
         # Mutable simulation state (fully reset by ``reset()``).
         self._schedule_idx: int = 0
+        self._next_funding_ts: int = self._schedule[0][0] if self._schedule else _MAX_TS_NS
+        self._next_snap_ts: int = (
+            (_MIN_TS_NS if self._settle_on_carried else self._next_funding_ts)
+            if self._schedule
+            else _MAX_TS_NS
+        )
         self._carried_qty: dict[InstrumentId, float] = {}
         self._last_bar_close: dict[InstrumentId, float] = {}
-        self._inst_meta: dict[InstrumentId, tuple[float, bool, Currency]] = {}
+        self._inst_meta: dict[InstrumentId, tuple[float, bool, Currency, str]] = {}
         self._pending: list[_PendingVenueAdjustment] = []
         self._total_funding_pnl: float = 0.0
         self._funding_by_instrument: dict[str, float] = {}
@@ -196,8 +236,58 @@ class PerpFundingModule(SimulationModule):
     def last_batch_funding_pnl(self) -> float:
         return self._last_batch_funding_pnl
 
+    def _sync_next_thresholds(self) -> None:
+        idx = self._schedule_idx
+        if idx >= len(self._schedule):
+            self._next_funding_ts = _MAX_TS_NS
+            self._next_snap_ts = _MAX_TS_NS
+            return
+        next_f = self._schedule[idx][0]
+        self._next_funding_ts = next_f
+        if not self._settle_on_carried:
+            self._next_snap_ts = next_f
+        elif self._snap_ts is not None:
+            self._next_snap_ts = self._snap_ts[idx]
+        else:
+            self._next_snap_ts = _MIN_TS_NS
+
+    def set_bar_timestamps(self, sorted_bar_ts_ns: np.ndarray | None) -> None:
+        """Optionally register sorted backtest bar timestamps to skip irrelevant position snapshots.
+
+        When provided (for bar-driven backtests without unscheduled intrabar ticks), precomputes
+        for each funding bucket ``k`` the latest bar timestamp strictly preceding
+        ``funding_ts[k]``. Inside ``process(ts_now)``, timestamps strictly before that snapshot
+        boundary return ``None`` in O(1) without querying ``context.positions``. Passing ``None``
+        disables the optimization and restores per-event position snapshotting.
+        """
+        if sorted_bar_ts_ns is None or not self._schedule:
+            self._snap_ts = None
+            self._sync_next_thresholds()
+            return
+        bar_ts = np.asarray(sorted_bar_ts_ns, dtype=np.int64)
+        if bar_ts.ndim != 1:
+            raise ValueError(
+                f"sorted_bar_ts_ns must be a 1D array, got shape {bar_ts.shape}."
+            )
+        if bar_ts.size == 0:
+            self._snap_ts = None
+            self._sync_next_thresholds()
+            return
+        if bar_ts.size > 1 and not bool(np.all(bar_ts[1:] >= bar_ts[:-1])):
+            bar_ts = np.sort(bar_ts)
+        f_ts = np.fromiter(
+            (item[0] for item in self._schedule),
+            dtype=np.int64,
+            count=len(self._schedule),
+        )
+        pos = np.searchsorted(bar_ts, f_ts, side="left")
+        snap_arr = np.where(pos > 0, bar_ts[np.maximum(pos - 1, 0)], f_ts)
+        self._snap_ts = tuple(snap_arr.tolist())
+        self._sync_next_thresholds()
+
     def reset(self) -> None:
         self._schedule_idx = 0
+        self._sync_next_thresholds()
         self._carried_qty.clear()
         self._last_bar_close.clear()
         self._inst_meta.clear()
@@ -208,6 +298,29 @@ class PerpFundingModule(SimulationModule):
         self._failed_adjustments = 0
         self._last_settled_ts_ns = -1
         self._last_batch_funding_pnl = 0.0
+
+    def clone(self) -> PerpFundingModule:
+        """Create a fresh ``PerpFundingModule`` sharing this instance's immutable schedule."""
+        inst = PerpFundingModule.__new__(PerpFundingModule)
+        SimulationModule.__init__(inst)
+        inst._settlement_ccy = self._settlement_ccy
+        inst._settle_on_carried = self._settle_on_carried
+        inst._schedule = self._schedule
+        inst._needs_bar_fallback = self._needs_bar_fallback
+        inst._snap_ts = self._snap_ts
+        inst._schedule_idx = 0
+        inst._sync_next_thresholds()
+        inst._carried_qty = {}
+        inst._last_bar_close = {}
+        inst._inst_meta = {}
+        inst._pending = []
+        inst._total_funding_pnl = 0.0
+        inst._funding_by_instrument = {}
+        inst._settlement_count = 0
+        inst._failed_adjustments = 0
+        inst._last_settled_ts_ns = -1
+        inst._last_batch_funding_pnl = 0.0
+        return inst
 
     def pre_process(self, _data: Any) -> None:
         if not self._needs_bar_fallback:
@@ -221,7 +334,7 @@ class PerpFundingModule(SimulationModule):
         self,
         iid: InstrumentId,
         context: SimulationModuleContext,
-    ) -> tuple[float, bool, Currency]:
+    ) -> tuple[float, bool, Currency, str]:
         meta = self._inst_meta.get(iid)
         if meta is not None:
             return meta
@@ -239,8 +352,8 @@ class PerpFundingModule(SimulationModule):
                 inst, "quote_currency", None
             )
             ccy = raw_ccy if isinstance(raw_ccy, Currency) else default_ccy
-            self._inst_meta[inst_id] = (mult, is_inv, ccy)
-        return self._inst_meta.get(iid, (1.0, False, default_ccy))
+            self._inst_meta[inst_id] = (mult, is_inv, ccy, str(inst_id))
+        return self._inst_meta.get(iid, (1.0, False, default_ccy, str(iid)))
 
     @staticmethod
     def _snapshot_open_positions(context: SimulationModuleContext) -> dict[InstrumentId, float]:
@@ -252,27 +365,53 @@ class PerpFundingModule(SimulationModule):
                     out[pos.instrument_id] = sq
         return out
 
+    def _refresh_carried_qty(self, context: SimulationModuleContext) -> None:
+        carried = self._carried_qty
+        positions = context.positions
+        if not positions:
+            if carried:
+                carried.clear()
+            return
+        carried.clear()
+        isfinite = math.isfinite
+        for pos in positions:
+            if pos.is_open:
+                sq = float(pos.signed_qty)
+                if isfinite(sq) and sq != 0.0:
+                    carried[pos.instrument_id] = sq
+
     def process(
         self,
         _ts_now: int,
         _context: SimulationModuleContext,
     ) -> list[Money] | None:
+        if _ts_now < self._next_snap_ts:
+            return None
+
+        if _ts_now < self._next_funding_ts:
+            if self._settle_on_carried:
+                self._refresh_carried_qty(_context)
+            return None
+
         ts_now = int(_ts_now)
         schedule = self._schedule
         n_sched = len(schedule)
+        idx = self._schedule_idx
 
-        if self._settle_on_carried:
-            active_qty = self._carried_qty
-        else:
-            active_qty = self._snapshot_open_positions(_context)
+        active_qty = (
+            self._carried_qty
+            if self._settle_on_carried
+            else self._snapshot_open_positions(_context)
+        )
 
-        ccy_totals: dict[Currency, float] = {}
-        ccy_inst_deltas: dict[Currency, dict[str, float]] = {}
-        ccy_counts: dict[Currency, int] = {}
+        ccy_totals: dict[Currency, float] | None = None
+        ccy_inst_deltas: dict[Currency, dict[str, float]] | None = None
+        ccy_counts: dict[Currency, int] | None = None
+        isfinite = math.isfinite
 
-        while self._schedule_idx < n_sched and schedule[self._schedule_idx][0] <= ts_now:
-            _bucket_ts, bucket = schedule[self._schedule_idx]
-            self._schedule_idx += 1
+        while idx < n_sched and schedule[idx][0] <= ts_now:
+            _bucket_ts, bucket = schedule[idx]
+            idx += 1
             if not active_qty:
                 continue
             for iid, sq in active_qty.items():
@@ -280,27 +419,37 @@ class PerpFundingModule(SimulationModule):
                 if entry is None:
                     continue
                 rate, mark_px = entry
-                if not (math.isfinite(mark_px) and mark_px > 0.0):
+                if not (isfinite(mark_px) and mark_px > 0.0):
                     mark_px = self._last_bar_close.get(iid, math.nan)
-                if not (math.isfinite(mark_px) and mark_px > 0.0):
+                if not (isfinite(mark_px) and mark_px > 0.0):
                     continue
-                mult, is_inv, ccy = self._resolve_inst_meta(iid, _context)
+                mult, is_inv, ccy, iid_str = self._resolve_inst_meta(iid, _context)
                 unit_notional = (mult / mark_px) if is_inv else (mark_px * mult)
                 cashflow = -sq * unit_notional * rate
-                if not math.isfinite(cashflow) or cashflow == 0.0:
+                if not isfinite(cashflow) or cashflow == 0.0:
                     continue
+                if ccy_totals is None:
+                    ccy_totals = {}
+                    ccy_inst_deltas = {}
+                    ccy_counts = {}
+                assert ccy_inst_deltas is not None and ccy_counts is not None
                 ccy_totals[ccy] = ccy_totals.get(ccy, 0.0) + cashflow
-                inst_map = ccy_inst_deltas.setdefault(ccy, {})
-                iid_str = str(iid)
-                inst_map[iid_str] = inst_map.get(iid_str, 0.0) + cashflow
+                inst_map = ccy_inst_deltas.get(ccy)
+                if inst_map is None:
+                    ccy_inst_deltas[ccy] = {iid_str: cashflow}
+                else:
+                    inst_map[iid_str] = inst_map.get(iid_str, 0.0) + cashflow
                 ccy_counts[ccy] = ccy_counts.get(ccy, 0) + 1
 
-        if self._settle_on_carried:
-            self._carried_qty = self._snapshot_open_positions(_context)
+        self._schedule_idx = idx
+        self._sync_next_thresholds()
+        if self._settle_on_carried and ts_now >= self._next_snap_ts:
+            self._refresh_carried_qty(_context)
 
         if not ccy_totals:
             return None
 
+        assert ccy_inst_deltas is not None and ccy_counts is not None
         adjustments: list[Money] = []
         pending: list[_PendingVenueAdjustment] = []
         for ccy, raw_amount in ccy_totals.items():
@@ -517,6 +666,14 @@ class FundingLedgerSnapshot:
         )
 
 
+def _has_nonzero_qty(qty_map: Mapping[str, float]) -> bool:
+    for raw_q in qty_map.values():
+        q_f = float(raw_q)
+        if math.isfinite(q_f) and q_f != 0.0:
+            return True
+    return False
+
+
 def _clean_nonzero_qty_pairs(qty_map: Mapping[str, float]) -> tuple[tuple[str, float], ...]:
     items: list[tuple[str, float]] = []
     for sym, raw_q in sorted(qty_map.items()):
@@ -530,12 +687,13 @@ def _upsert_settled_ts(
     settled: tuple[tuple[str, int], ...],
     symbol: str,
     ts_event: int,
-) -> tuple[tuple[str, int], ...]:
+) -> tuple[tuple[tuple[str, int], ...], dict[str, int]]:
     mapping = dict(settled)
     prev = mapping.get(symbol, -1)
     if ts_event > prev:
         mapping[symbol] = ts_event
-    return tuple(sorted(mapping.items()))
+        return tuple(sorted(mapping.items())), mapping
+    return settled, mapping
 
 
 def _prune_settled_snapshots(
@@ -625,9 +783,12 @@ def _handle_funding_settlement(
         raw_q = float(event.current_qty.get(sym, 0.0))
         signed_qty = raw_q if math.isfinite(raw_q) else 0.0
 
-    new_settled = _upsert_settled_ts(state.settled_ts_by_symbol, sym, ts_event)
-    settled_map = dict(new_settled)
-    new_snaps = _prune_settled_snapshots(state.pending_snapshots, settled_map, state.watermark_ns)
+    new_settled, settled_map = _upsert_settled_ts(state.settled_ts_by_symbol, sym, ts_event)
+    new_snaps = (
+        _prune_settled_snapshots(state.pending_snapshots, settled_map, state.watermark_ns)
+        if state.pending_snapshots
+        else ()
+    )
     new_phase = _phase_for(new_snaps)
 
     if signed_qty == 0.0:
@@ -672,7 +833,7 @@ def _handle_advance_clock(
     event: AdvanceClockEvent,
 ) -> tuple[FundingLedgerSnapshot, None]:
     now_ns = int(event.now_ns)
-    has_live_positions = bool(_clean_nonzero_qty_pairs(event.current_qty))
+    has_live_positions = _has_nonzero_qty(event.current_qty)
 
     if not has_live_positions and not state.pending_snapshots:
         new_wm = max(state.watermark_ns, now_ns)
@@ -683,6 +844,8 @@ def _handle_advance_clock(
     if state.pending_snapshots:
         safe_ns = min(safe_ns, state.pending_snapshots[0].cutoff_ns - 1)
     new_wm = max(state.watermark_ns, safe_ns)
+    if not state.pending_snapshots:
+        return replace(state, phase=FundingLedgerPhase.IDLE, watermark_ns=new_wm), None
     settled_map = dict(state.settled_ts_by_symbol)
     new_snaps = _prune_settled_snapshots(state.pending_snapshots, settled_map, new_wm)
     return (

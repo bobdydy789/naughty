@@ -16,9 +16,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import threading
 import time
 from collections.abc import Collection, Generator, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -141,11 +142,17 @@ def _iter_meta_and_asset_ctxs(
     http: httpx.Client,
     url: str,
     dex: str | None = None,
+    *,
+    timeout: float | None = None,
 ) -> Iterator[tuple[Mapping[str, Any], Mapping[str, Any]]]:
     payload: dict[str, Any] = {"type": "metaAndAssetCtxs"}
     if dex:
         payload["dex"] = dex
-    resp = http.post(url, json=payload)
+    resp = (
+        http.post(url, json=payload, timeout=timeout)
+        if timeout is not None
+        else http.post(url, json=payload)
+    )
     resp.raise_for_status()
     body = resp.json()
     if not isinstance(body, list) or len(body) < 2:
@@ -362,6 +369,28 @@ class Hyperliquid(BaseAdapter):
             self.fee_preset_name = key
 
         self._symbols: frozenset[str] | None = frozenset(symbols) if symbols is not None else None
+        self._http_lock = threading.Lock()
+        self._http_client: httpx.Client | None = None
+
+    def _get_http_client(self, timeout: float) -> httpx.Client:
+        with self._http_lock:
+            if self._http_client is None or self._http_client.is_closed:
+                self._http_client = httpx.Client(http2=False, timeout=timeout)
+            return self._http_client
+
+    def close(self) -> None:
+        """Close the persistent HTTP client if one was opened for REST polling."""
+        with self._http_lock:
+            client = self._http_client
+            self._http_client = None
+        if client is not None and not client.is_closed:
+            client.close()
+
+    def __del__(self) -> None:
+        client = getattr(self, "_http_client", None)
+        if client is not None and not client.is_closed:
+            with suppress(Exception):
+                client.close()
 
     def __repr__(self) -> str:
         return (
@@ -483,12 +512,14 @@ class Hyperliquid(BaseAdapter):
                 dexes.add(self.dex if (self.hip3 and self.dex) else None)
 
         out: dict[str, dict[str, float]] = {}
-        with _hl_http_client(timeout=timeout) as http:
-            for dex in dexes:
-                for info, ctx in _iter_meta_and_asset_ctxs(http, self.info_url, dex=dex):
-                    name = str(info.get("name", ""))
-                    if name in wanted_by_coin:
-                        out[wanted_by_coin[name]] = parse_asset_ctx_entry(ctx)
+        http = self._get_http_client(timeout)
+        for dex in dexes:
+            for info, ctx in _iter_meta_and_asset_ctxs(
+                http, self.info_url, dex=dex, timeout=timeout
+            ):
+                name = str(info.get("name", ""))
+                if name in wanted_by_coin:
+                    out[wanted_by_coin[name]] = parse_asset_ctx_entry(ctx)
         return out
 
     def discover_universe(

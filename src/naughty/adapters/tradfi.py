@@ -127,8 +127,41 @@ def _standardize_tradfi_frame(
         df = df.with_columns(_to_utc_ns_expr("timestamp", df["timestamp"].dtype).alias("ts_event"))
     elif "date" in df.columns:
         # Daily US close: stamp at 16:00 America/New_York -> UTC ns (strictly causal).
-        ts_vals = [_date_to_close_ns(str(d), close_hour_et) for d in df["date"].to_list()]
-        df = df.with_columns(pl.Series("ts_event", ts_vals, dtype=pl.Int64))
+        date_col = df.get_column("date")
+        date_dtype = date_col.dtype
+        date_expr: pl.Expr | None = None
+        if date_dtype == pl.Date:
+            date_expr = pl.col("date")
+        elif isinstance(date_dtype, pl.Datetime):
+            date_expr = pl.col("date").dt.date()
+        elif date_dtype in (pl.Utf8, pl.String):
+            try:
+                parsed_dates = date_col.str.strip_chars().str.slice(0, 10).str.to_date(
+                    "%Y-%m-%d", strict=True
+                )
+                df = df.with_columns(
+                    parsed_dates.cast(pl.Datetime("ns"))
+                    .dt.offset_by(f"{close_hour_et}h")
+                    .dt.replace_time_zone("America/New_York")
+                    .dt.convert_time_zone("UTC")
+                    .cast(pl.Int64)
+                    .alias("ts_event")
+                )
+            except pl.exceptions.InvalidOperationError:
+                ts_vals = [_date_to_close_ns(str(d), close_hour_et) for d in date_col.to_list()]
+                df = df.with_columns(pl.Series("ts_event", ts_vals, dtype=pl.Int64))
+        else:
+            ts_vals = [_date_to_close_ns(str(d), close_hour_et) for d in date_col.to_list()]
+            df = df.with_columns(pl.Series("ts_event", ts_vals, dtype=pl.Int64))
+        if date_expr is not None:
+            df = df.with_columns(
+                date_expr.cast(pl.Datetime("ns"))
+                .dt.offset_by(f"{close_hour_et}h")
+                .dt.replace_time_zone("America/New_York")
+                .dt.convert_time_zone("UTC")
+                .cast(pl.Int64)
+                .alias("ts_event")
+            )
     else:
         raise ValueError(
             "TradFi frame missing timestamp column (expected ts_event, ts_ny, timestamp, or date)"

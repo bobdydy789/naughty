@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import inspect
 import math
 from collections import deque
@@ -45,6 +46,22 @@ type BBandsMaLiteral = Literal["sma", "ema"]
 type StreamingOpLiteral = Literal["ret", "ret_vol", "std", "zscore", "min", "max", "median", "sum"]
 
 _UNSET: Any = object()
+_isfinite = math.isfinite
+_sqrt = math.sqrt
+_log = math.log
+_nan = math.nan
+_bisect_left = bisect.bisect_left
+_insort = bisect.insort
+
+
+def _copy_list_ring(buf: list[float], head: int, cap: int, out: np.ndarray) -> np.ndarray:
+    if head == 0:
+        out[:] = buf
+    else:
+        first_len = cap - head
+        out[:first_len] = buf[head:]
+        out[first_len:] = buf[:head]
+    return out
 
 
 # --- Validation helpers ---
@@ -899,11 +916,13 @@ class UdfIndicator:
     window: WindowSpec
     warmup: WindowSpec | None = None
     min_periods: WindowSpec | None = None
+    _signature: inspect.Signature = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not callable(self.fn):
             raise InvalidExprError(f"@indicator target must be callable, got {self.fn!r}.")
         _validate_udf_specs(self.window, self.warmup, self.min_periods)
+        object.__setattr__(self, "_signature", inspect.signature(self.fn))
 
     @property
     def __name__(self) -> str:
@@ -915,7 +934,7 @@ class UdfIndicator:
 
     def __call__(self, *args: Any, **kwargs: Any) -> UdfExpr:
         fn_name = self.__name__
-        sig = inspect.signature(self.fn)
+        sig = self._signature
         try:
             bound = sig.bind(*args, **kwargs)
         except TypeError as exc:
@@ -1559,16 +1578,16 @@ def compute_bbands_width(upper: float, mid: float, lower: float) -> float:
 
 @dataclass(slots=True)
 class RingBuffer:
-    """Pre-allocated contiguous ``float64`` circular buffer with O(1) push and lag access."""
+    """Pre-allocated circular ``float`` buffer with O(1) push and lag access."""
 
     capacity: int
-    _buf: np.ndarray = field(init=False, repr=False, compare=False)
+    _buf: list[float] = field(init=False, repr=False, compare=False)
     _head: int = field(init=False, repr=False, compare=False, default=0)
     _count: int = field(init=False, repr=False, compare=False, default=0)
 
     def __post_init__(self) -> None:
         _require_int_ge(self.capacity, 1, "capacity", "RingBuffer")
-        self._buf = np.full(self.capacity, np.nan, dtype=np.float64)
+        self._buf = [math.nan] * self.capacity
 
     @property
     def count(self) -> int:
@@ -1583,58 +1602,66 @@ class RingBuffer:
     def push(self, value: float) -> float:
         """Push ``value`` in O(1), returning the evicted oldest value if full else ``NaN``."""
         head = self._head
-        evicted = float(self._buf[head]) if self._count == self.capacity else math.nan
-        self._buf[head] = value
-        self._head = (head + 1) % self.capacity
-        if self._count < self.capacity:
+        buf = self._buf
+        cap = self.capacity
+        if self._count == cap:
+            evicted = buf[head]
+            buf[head] = value
+        else:
+            evicted = math.nan
+            buf[head] = value
             self._count += 1
+        nxt = head + 1
+        self._head = 0 if nxt == cap else nxt
         return evicted
 
     def oldest(self) -> float:
         """Return the oldest element in the buffer, or ``NaN`` if empty."""
-        if self._count == 0:
+        cnt = self._count
+        if cnt == 0:
             return math.nan
-        return float(self._buf[0] if self._count < self.capacity else self._buf[self._head])
+        return self._buf[0] if cnt < self.capacity else self._buf[self._head]
 
     def latest(self) -> float:
         """Return the most recently pushed element, or ``NaN`` if empty."""
         if self._count == 0:
             return math.nan
-        return float(self._buf[(self._head - 1) % self.capacity])
+        idx = self._head - 1
+        return self._buf[idx if idx >= 0 else self.capacity - 1]
 
     def lag(self, steps: int) -> float:
         """Return element ``steps`` bars back (``0`` = latest), or ``NaN`` if unavailable."""
         if steps < 0 or steps >= self._count:
             return math.nan
-        return float(self._buf[(self._head - 1 - steps) % self.capacity])
+        return self._buf[(self._head - 1 - steps) % self.capacity]
 
     def to_array(self, out: np.ndarray | None = None) -> np.ndarray:
         """Extract stored values in chronological order ``oldest -> newest``."""
         cnt = self._count
         if cnt == 0:
             return np.empty(0, dtype=np.float64)
-        if cnt < self.capacity:
+        buf = self._buf
+        cap = self.capacity
+        if cnt < cap:
             if out is not None and out.shape == (cnt,):
-                np.copyto(out, self._buf[:cnt])
+                out[:] = buf[:cnt]
                 return out
-            return self._buf[:cnt].copy()
+            return np.array(buf[:cnt], dtype=np.float64)
         head = self._head
         target = (
-            out
-            if (out is not None and out.shape == (self.capacity,))
-            else np.empty(self.capacity, dtype=np.float64)
+            out if (out is not None and out.shape == (cap,)) else np.empty(cap, dtype=np.float64)
         )
         if head == 0:
-            np.copyto(target, self._buf)
+            target[:] = buf
         else:
-            first_len = self.capacity - head
-            target[:first_len] = self._buf[head:]
-            target[first_len:] = self._buf[:head]
+            first_len = cap - head
+            target[:first_len] = buf[head:]
+            target[first_len:] = buf[:head]
         return target
 
     def reset(self) -> None:
         """Clear all stored elements and reset cursor state."""
-        self._buf.fill(np.nan)
+        self._buf = [math.nan] * self.capacity
         self._head = 0
         self._count = 0
 
@@ -1667,6 +1694,9 @@ def _normalize_streaming_op(
     raise InvalidExprError(f"Unsupported StreamingRollingStats op {op!r}.")
 
 
+_MEDIAN_BISECT_MAX_WINDOW = 2048
+
+
 @dataclass(slots=True)
 class StreamingRollingStats:
     """NaN-gated streaming evaluator for ret, ret_vol, std, zscore, min, max, median, sum."""
@@ -1675,9 +1705,19 @@ class StreamingRollingStats:
     window: int
     log: bool = False
     ddof: int = 1
+    update: Callable[[float], float] = field(init=False, repr=False, compare=False)
     _buf: RingBuffer = field(init=False, repr=False, compare=False)
+    _ring: list[float] = field(init=False, repr=False, compare=False)
+    _head: int = field(init=False, repr=False, compare=False, default=0)
+    _count: int = field(init=False, repr=False, compare=False, default=0)
     _scratch: np.ndarray = field(init=False, repr=False, compare=False)
-    _deque: deque[tuple[int, float]] = field(init=False, repr=False, compare=False)
+    _dq_idx: deque[int] = field(init=False, repr=False, compare=False)
+    _dq_val: deque[float] = field(init=False, repr=False, compare=False)
+    _sorted: list[float] = field(init=False, repr=False, compare=False)
+    _resync_interval: int = field(init=False, repr=False, compare=False)
+    _denom: int = field(init=False, repr=False, compare=False)
+    _mid: int = field(init=False, repr=False, compare=False)
+    _odd_win: bool = field(init=False, repr=False, compare=False)
     _mean: float = field(init=False, repr=False, compare=False, default=0.0)
     _m2: float = field(init=False, repr=False, compare=False, default=0.0)
     _prev_price: float = field(init=False, repr=False, compare=False, default=math.nan)
@@ -1715,9 +1755,40 @@ class StreamingRollingStats:
         self.log = _require_bool_flag(log, "log", "StreamingRollingStats")
         self.ddof = checked_ddof
         self._buf = RingBuffer(checked_win)
+        self._ring = self._buf._buf
+        self._head = 0
+        self._count = 0
         self._scratch = np.empty(checked_win, dtype=np.float64)
-        self._deque = deque()
+        self._dq_idx = deque()
+        self._dq_val = deque()
+        self._sorted = []
+        self._resync_interval = max(256, 4 * checked_win)
+        self._denom = checked_win - checked_ddof
+        self._mid = checked_win >> 1
+        self._odd_win = bool(checked_win & 1)
+        self.update = self._bind_update_fn(norm_op)
         self.reset()
+
+    def _bind_update_fn(self, op: StreamingStatOp) -> Callable[[float], float]:
+        match op:
+            case StreamingStatOp.RET:
+                return self._update_ret_log if self.log else self._update_ret_simple
+            case StreamingStatOp.SUM:
+                return self._update_sum
+            case StreamingStatOp.RET_VOL:
+                return self._update_ret_vol_log if self.log else self._update_ret_vol_simple
+            case StreamingStatOp.STD:
+                return self._update_std
+            case StreamingStatOp.ZSCORE:
+                return self._update_zscore
+            case StreamingStatOp.MIN:
+                return self._update_min
+            case StreamingStatOp.MAX:
+                return self._update_max
+            case StreamingStatOp.MEDIAN:
+                if self.window <= _MEDIAN_BISECT_MAX_WINDOW:
+                    return self._update_median_bisect
+                return self._update_median_partition
 
     @classmethod
     def for_ret(cls, n: int = 1, *, log: bool = False) -> StreamingRollingStats:
@@ -1755,25 +1826,35 @@ class StreamingRollingStats:
     def value(self) -> float:
         return self._value
 
-    def _welford_push_and_std(self, x: float) -> tuple[bool, float, float]:
-        """Push finite ``x`` into Welford ring buffer; return ``(ready, mean, sample_std)``."""
+    def _welford_step(self, x: float) -> float:
+        """Push finite ``x`` into Welford ring; return ``sample_std`` if ready else ``NaN``."""
         win = self.window
         self._flat_run = self._flat_run + 1 if x == self._prev_wx else 1
         self._prev_wx = x
 
-        if not self._buf.full:
-            self._buf.push(x)
-            cnt = self._buf.count
+        buf = self._ring
+        head = self._head
+        cnt = self._count
+        if cnt < win:
+            buf[head] = x
+            nxt = head + 1
+            self._head = 0 if nxt == win else nxt
+            cnt += 1
+            self._count = cnt
             delta = x - self._mean
             new_mean = self._mean + delta / cnt
             m2 = self._m2 + delta * (x - new_mean)
             self._mean = new_mean
             self._m2 = m2
-            self._peak_m2 = max(self._peak_m2, m2)
+            if m2 > self._peak_m2:
+                self._peak_m2 = m2
             if cnt < win:
-                return False, new_mean, math.nan
+                return _nan
         else:
-            old_x = self._buf.push(x)
+            old_x = buf[head]
+            buf[head] = x
+            nxt = head + 1
+            self._head = 0 if nxt == win else nxt
             old_mean = self._mean
             dx = x - old_x
             new_mean = old_mean + dx / win
@@ -1786,22 +1867,23 @@ class StreamingRollingStats:
             self._m2 = 0.0
             self._peak_m2 = 0.0
             self._resync_counter = 0
-            return True, x, 0.0
+            return 0.0
 
-        self._peak_m2 = max(self._peak_m2, m2)
-        self._resync_counter += 1
-        scale_guard = 1e-22 * max(1.0, new_mean * new_mean) * win
-        if (
-            self._resync_counter >= max(256, 4 * win)
-            or m2 <= scale_guard
-            or m2 <= 1e-10 * self._peak_m2
-        ):
-            arr = self._buf.to_array(self._scratch)
+        peak = self._peak_m2
+        if m2 > peak:
+            peak = m2
+            self._peak_m2 = m2
+        rc = self._resync_counter + 1
+        self._resync_counter = rc
+        mm = new_mean * new_mean
+        scale_guard = 1e-22 * (mm if mm > 1.0 else 1.0) * win
+        if rc >= self._resync_interval or m2 <= scale_guard or m2 <= 1e-10 * peak:
+            arr = _copy_list_ring(buf, self._head, win, self._scratch)
             if bool(np.all(arr == arr[0])):
                 new_mean = float(arr[0])
                 m2 = 0.0
             else:
-                new_mean = float(np.mean(arr))
+                new_mean = float(arr.mean())
                 diff = arr - new_mean
                 m2 = float(np.dot(diff, diff))
             self._mean = new_mean
@@ -1809,116 +1891,370 @@ class StreamingRollingStats:
             self._peak_m2 = m2
             self._resync_counter = 0
 
-        denom = win - self.ddof
-        var = max(0.0, m2) / denom if denom > 0 else 0.0
-        return True, new_mean, math.sqrt(var)
+        denom = self._denom
+        return _sqrt(m2 / denom) if (denom > 0 and m2 > 0.0) else 0.0
+
+    def _welford_push_and_std(self, x: float) -> tuple[bool, float, float]:
+        """Push finite ``x`` into Welford ring buffer; return ``(ready, mean, sample_std)``."""
+        sd = self._welford_step(x)
+        if sd == sd:
+            return True, self._mean, sd
+        return False, self._mean, _nan
 
     def _compute_return(self, curr: float, prev: float) -> float:
         if self.log:
-            return math.nan if (curr <= 0.0 or prev <= 0.0) else math.log(curr / prev)
-        return math.nan if prev == 0.0 else curr / prev - 1.0
+            return _nan if (curr <= 0.0 or prev <= 0.0) else _log(curr / prev)
+        return _nan if prev == 0.0 else curr / prev - 1.0
 
-    def update(self, x: float) -> float:
-        """Ingest one step value (NaN-gated) and return current indicator output."""
-        if not math.isfinite(x):
-            self._value = math.nan
-            return math.nan
+    def _update_ret_simple(self, x: float) -> float:
+        if not _isfinite(x):
+            self._value = _nan
+            return _nan
+        buf = self._ring
+        head = self._head
+        win = self.window
+        if self._count == win:
+            prev = buf[head]
+            buf[head] = x
+            nxt = head + 1
+            self._head = 0 if nxt == win else nxt
+            if prev == 0.0:
+                self._value = _nan
+                return _nan
+            out = x / prev - 1.0
+            if _isfinite(out):
+                self._initialized = True
+                self._value = out
+                return out
+            self._value = _nan
+            return _nan
+        buf[head] = x
+        nxt = head + 1
+        self._head = 0 if nxt == win else nxt
+        self._count += 1
+        self._value = _nan
+        return _nan
 
-        out = math.nan
-        mark_init = False
+    def _update_ret_log(self, x: float) -> float:
+        if not _isfinite(x):
+            self._value = _nan
+            return _nan
+        buf = self._ring
+        head = self._head
+        win = self.window
+        if self._count == win:
+            prev = buf[head]
+            buf[head] = x
+            nxt = head + 1
+            self._head = 0 if nxt == win else nxt
+            if x <= 0.0 or prev <= 0.0:
+                self._value = _nan
+                return _nan
+            out = _log(x / prev)
+            if _isfinite(out):
+                self._initialized = True
+                self._value = out
+                return out
+            self._value = _nan
+            return _nan
+        buf[head] = x
+        nxt = head + 1
+        self._head = 0 if nxt == win else nxt
+        self._count += 1
+        self._value = _nan
+        return _nan
 
-        match self.op:
-            case StreamingStatOp.RET:
-                was_full = self._buf.full
-                prev = self._buf.oldest() if was_full else math.nan
-                self._buf.push(x)
-                if was_full:
-                    out = self._compute_return(x, prev)
-                    mark_init = math.isfinite(out)
-
-            case StreamingStatOp.SUM:
-                evicted = self._buf.push(x)
-                run_sum = self._mean + x - (evicted if math.isfinite(evicted) else 0.0)
+    def _update_sum(self, x: float) -> float:
+        if not _isfinite(x):
+            self._value = _nan
+            return _nan
+        buf = self._ring
+        head = self._head
+        win = self.window
+        if self._count == win:
+            evicted = buf[head]
+            buf[head] = x
+            nxt = head + 1
+            self._head = 0 if nxt == win else nxt
+            run_sum = self._mean + x - evicted
+            self._mean = run_sum
+            rc = self._resync_counter + 1
+            if rc >= self._resync_interval:
+                run_sum = float(_copy_list_ring(buf, self._head, win, self._scratch).sum())
                 self._mean = run_sum
-                if self._buf.full:
-                    self._resync_counter += 1
-                    if self._resync_counter >= max(256, 4 * self.window):
-                        run_sum = float(np.sum(self._buf.to_array(self._scratch)))
-                        self._mean = run_sum
-                        self._resync_counter = 0
-                    out = run_sum
-                    mark_init = True
-
-            case StreamingStatOp.RET_VOL:
-                prev_px = self._prev_price
-                self._prev_price = x
-                if math.isfinite(prev_px):
-                    r = self._compute_return(x, prev_px)
-                    if math.isfinite(r):
-                        ready, _, s_std = self._welford_push_and_std(r)
-                        if ready:
-                            out = s_std
-                            mark_init = True
-
-            case StreamingStatOp.STD | StreamingStatOp.ZSCORE:
-                ready, mean, s_std = self._welford_push_and_std(x)
-                if ready:
-                    mark_init = True
-                    if self.op is StreamingStatOp.STD:
-                        out = s_std
-                    else:
-                        out = math.nan if s_std == 0.0 else (x - mean) / s_std
-
-            case StreamingStatOp.MIN | StreamingStatOp.MAX:
-                step = self._step_count
-                cutoff = step - self.window
-                dq = self._deque
-                while dq and dq[0][0] <= cutoff:
-                    dq.popleft()
-                if self.op is StreamingStatOp.MIN:
-                    while dq and dq[-1][1] >= x:
-                        dq.pop()
-                else:
-                    while dq and dq[-1][1] <= x:
-                        dq.pop()
-                dq.append((step, x))
-                self._step_count = step + 1
-                if self._step_count >= self.window:
-                    out = dq[0][1]
-                    mark_init = True
-
-            case StreamingStatOp.MEDIAN:
-                self._buf.push(x)
-                if self._buf.full:
-                    arr = self._buf.to_array(self._scratch)
-                    mid = self.window // 2
-                    if self.window % 2 == 1:
-                        arr.partition(mid)
-                        out = float(arr[mid])
-                    else:
-                        arr.partition((mid - 1, mid))
-                        out = 0.5 * (float(arr[mid - 1]) + float(arr[mid]))
-                    mark_init = True
-
-        if mark_init:
+                rc = 0
+            self._resync_counter = rc
             self._initialized = True
+            self._value = run_sum
+            return run_sum
+        buf[head] = x
+        nxt = head + 1
+        self._head = 0 if nxt == win else nxt
+        cnt = self._count + 1
+        self._count = cnt
+        run_sum = self._mean + x
+        self._mean = run_sum
+        if cnt == win:
+            self._resync_counter += 1
+            self._initialized = True
+            self._value = run_sum
+            return run_sum
+        self._value = _nan
+        return _nan
+
+    def _update_ret_vol_simple(self, x: float) -> float:
+        if not _isfinite(x):
+            self._value = _nan
+            return _nan
+        prev_px = self._prev_price
+        self._prev_price = x
+        if prev_px == prev_px and prev_px != 0.0:
+            r = x / prev_px - 1.0
+            if _isfinite(r):
+                s_std = self._welford_step(r)
+                if s_std == s_std:
+                    self._initialized = True
+                    self._value = s_std
+                    return s_std
+        self._value = _nan
+        return _nan
+
+    def _update_ret_vol_log(self, x: float) -> float:
+        if not _isfinite(x):
+            self._value = _nan
+            return _nan
+        prev_px = self._prev_price
+        self._prev_price = x
+        if prev_px == prev_px and x > 0.0 and prev_px > 0.0:
+            r = _log(x / prev_px)
+            if _isfinite(r):
+                s_std = self._welford_step(r)
+                if s_std == s_std:
+                    self._initialized = True
+                    self._value = s_std
+                    return s_std
+        self._value = _nan
+        return _nan
+
+    def _update_std(self, x: float) -> float:
+        if not _isfinite(x):
+            self._value = _nan
+            return _nan
+        win = self.window
+        self._flat_run = self._flat_run + 1 if x == self._prev_wx else 1
+        self._prev_wx = x
+        buf = self._ring
+        head = self._head
+        cnt = self._count
+        if cnt == win:
+            old_x = buf[head]
+            buf[head] = x
+            nxt = head + 1
+            self._head = 0 if nxt == win else nxt
+            old_mean = self._mean
+            dx = x - old_x
+            new_mean = old_mean + dx / win
+            m2 = self._m2 + dx * ((x - new_mean) + (old_x - old_mean))
+            self._mean = new_mean
+            self._m2 = m2
+        else:
+            buf[head] = x
+            nxt = head + 1
+            self._head = 0 if nxt == win else nxt
+            cnt += 1
+            self._count = cnt
+            delta = x - self._mean
+            new_mean = self._mean + delta / cnt
+            m2 = self._m2 + delta * (x - new_mean)
+            self._mean = new_mean
+            self._m2 = m2
+            if m2 > self._peak_m2:
+                self._peak_m2 = m2
+            if cnt < win:
+                self._value = _nan
+                return _nan
+        if self._flat_run >= win:
+            self._mean = x
+            self._m2 = 0.0
+            self._peak_m2 = 0.0
+            self._resync_counter = 0
+            self._initialized = True
+            self._value = 0.0
+            return 0.0
+        peak = self._peak_m2
+        if m2 > peak:
+            peak = m2
+            self._peak_m2 = m2
+        rc = self._resync_counter + 1
+        self._resync_counter = rc
+        mm = new_mean * new_mean
+        if (
+            rc >= self._resync_interval
+            or m2 <= 1e-22 * (mm if mm > 1.0 else 1.0) * win
+            or m2 <= 1e-10 * peak
+        ):
+            arr = _copy_list_ring(buf, self._head, win, self._scratch)
+            if bool(np.all(arr == arr[0])):
+                new_mean = float(arr[0])
+                m2 = 0.0
+            else:
+                new_mean = float(arr.mean())
+                diff = arr - new_mean
+                m2 = float(np.dot(diff, diff))
+            self._mean = new_mean
+            self._m2 = m2
+            self._peak_m2 = m2
+            self._resync_counter = 0
+        denom = self._denom
+        s_std = _sqrt(m2 / denom) if (denom > 0 and m2 > 0.0) else 0.0
+        self._initialized = True
+        self._value = s_std
+        return s_std
+
+    def _update_zscore(self, x: float) -> float:
+        if not _isfinite(x):
+            self._value = _nan
+            return _nan
+        s_std = self._welford_step(x)
+        if s_std == s_std:
+            self._initialized = True
+            out = _nan if s_std == 0.0 else (x - self._mean) / s_std
+            self._value = out
+            return out
+        self._value = _nan
+        return _nan
+
+    def _update_min(self, x: float) -> float:
+        if not _isfinite(x):
+            self._value = _nan
+            return _nan
+        step = self._step_count
+        win = self.window
+        cutoff = step - win
+        dq_i = self._dq_idx
+        dq_v = self._dq_val
+        while dq_i and dq_i[0] <= cutoff:
+            dq_i.popleft()
+            dq_v.popleft()
+        while dq_v and dq_v[-1] >= x:
+            dq_i.pop()
+            dq_v.pop()
+        dq_i.append(step)
+        dq_v.append(x)
+        step += 1
+        self._step_count = step
+        if step >= win:
+            out = dq_v[0]
+            self._initialized = True
+            self._value = out
+            return out
+        self._value = _nan
+        return _nan
+
+    def _update_max(self, x: float) -> float:
+        if not _isfinite(x):
+            self._value = _nan
+            return _nan
+        step = self._step_count
+        win = self.window
+        cutoff = step - win
+        dq_i = self._dq_idx
+        dq_v = self._dq_val
+        while dq_i and dq_i[0] <= cutoff:
+            dq_i.popleft()
+            dq_v.popleft()
+        while dq_v and dq_v[-1] <= x:
+            dq_i.pop()
+            dq_v.pop()
+        dq_i.append(step)
+        dq_v.append(x)
+        step += 1
+        self._step_count = step
+        if step >= win:
+            out = dq_v[0]
+            self._initialized = True
+            self._value = out
+            return out
+        self._value = _nan
+        return _nan
+
+    def _update_median_bisect(self, x: float) -> float:
+        if not _isfinite(x):
+            self._value = _nan
+            return _nan
+        buf = self._ring
+        head = self._head
+        win = self.window
+        s = self._sorted
+        if self._count == win:
+            evicted = buf[head]
+            buf[head] = x
+            nxt = head + 1
+            self._head = 0 if nxt == win else nxt
+            del s[_bisect_left(s, evicted)]
+            _insort(s, x)
+        else:
+            buf[head] = x
+            nxt = head + 1
+            self._head = 0 if nxt == win else nxt
+            cnt = self._count + 1
+            self._count = cnt
+            _insort(s, x)
+            if cnt < win:
+                self._value = _nan
+                return _nan
+        mid = self._mid
+        out = s[mid] if self._odd_win else 0.5 * (s[mid - 1] + s[mid])
+        self._initialized = True
+        self._value = out
+        return out
+
+    def _update_median_partition(self, x: float) -> float:
+        if not _isfinite(x):
+            self._value = _nan
+            return _nan
+        buf = self._ring
+        head = self._head
+        win = self.window
+        buf[head] = x
+        nxt = head + 1
+        self._head = 0 if nxt == win else nxt
+        if self._count < win:
+            self._count += 1
+            if self._count < win:
+                self._value = _nan
+                return _nan
+        arr = _copy_list_ring(buf, self._head, win, self._scratch)
+        mid = self._mid
+        if self._odd_win:
+            arr.partition(mid)
+            out = float(arr[mid])
+        else:
+            arr.partition((mid - 1, mid))
+            out = 0.5 * (float(arr[mid - 1]) + float(arr[mid]))
+        self._initialized = True
         self._value = out
         return out
 
     def reset(self) -> None:
         """Reset all streaming buffers and running accumulators."""
         self._buf.reset()
+        self._ring = self._buf._buf
+        self._head = 0
+        self._count = 0
         self._mean = 0.0
         self._m2 = 0.0
-        self._prev_price = math.nan
-        self._value = math.nan
-        self._prev_wx = math.nan
+        self._prev_price = _nan
+        self._value = _nan
+        self._prev_wx = _nan
         self._peak_m2 = 0.0
         self._step_count = 0
         self._resync_counter = 0
         self._initialized = False
         self._flat_run = 0
-        self._deque.clear()
+        self._dq_idx.clear()
+        self._dq_val.clear()
+        self._sorted.clear()
 
 
 @dataclass(slots=True)
@@ -1926,10 +2262,13 @@ class StreamingRollingBeta:
     """NaN-gated O(1) bivariate Welford streaming evaluator for ``Cov_n(y, x) / Var_n(x)``."""
 
     window: int
-    _buf_y: RingBuffer = field(init=False, repr=False, compare=False)
-    _buf_x: RingBuffer = field(init=False, repr=False, compare=False)
+    _ring_y: list[float] = field(init=False, repr=False, compare=False)
+    _ring_x: list[float] = field(init=False, repr=False, compare=False)
+    _head: int = field(init=False, repr=False, compare=False, default=0)
+    _count: int = field(init=False, repr=False, compare=False, default=0)
     _scratch_y: np.ndarray = field(init=False, repr=False, compare=False)
     _scratch_x: np.ndarray = field(init=False, repr=False, compare=False)
+    _resync_interval: int = field(init=False, repr=False, compare=False)
     _mean_y: float = field(init=False, repr=False, compare=False, default=0.0)
     _mean_x: float = field(init=False, repr=False, compare=False, default=0.0)
     _m2_x: float = field(init=False, repr=False, compare=False, default=0.0)
@@ -1943,10 +2282,11 @@ class StreamingRollingBeta:
 
     def __post_init__(self) -> None:
         _require_int_ge(self.window, 2, "window", "StreamingRollingBeta")
-        self._buf_y = RingBuffer(self.window)
-        self._buf_x = RingBuffer(self.window)
+        self._ring_y = [_nan] * self.window
+        self._ring_x = [_nan] * self.window
         self._scratch_y = np.empty(self.window, dtype=np.float64)
         self._scratch_x = np.empty(self.window, dtype=np.float64)
+        self._resync_interval = max(256, 4 * self.window)
 
     @classmethod
     def from_expr(cls, expr: Expr[Any]) -> StreamingRollingBeta:
@@ -1965,18 +2305,25 @@ class StreamingRollingBeta:
 
     def update(self, y: float, x: float) -> float:
         """Ingest synchronized ``(y, x)`` pair (NaN-gated) and return OLS beta."""
-        if not (math.isfinite(y) and math.isfinite(x)):
-            self._value = math.nan
-            return math.nan
+        if not (_isfinite(y) and _isfinite(x)):
+            self._value = _nan
+            return _nan
 
         win = self.window
         self._flat_run_x = self._flat_run_x + 1 if x == self._prev_x else 1
         self._prev_x = x
 
-        if not self._buf_x.full:
-            self._buf_y.push(y)
-            self._buf_x.push(x)
-            cnt = self._buf_x.count
+        ry = self._ring_y
+        rx = self._ring_x
+        head = self._head
+        cnt = self._count
+        if cnt < win:
+            ry[head] = y
+            rx[head] = x
+            nxt = head + 1
+            self._head = 0 if nxt == win else nxt
+            cnt += 1
+            self._count = cnt
             dx = x - self._mean_x
             new_mean_x = self._mean_x + dx / cnt
             dy = y - self._mean_y
@@ -1987,21 +2334,28 @@ class StreamingRollingBeta:
             self._mean_x = new_mean_x
             self._m2_x = m2_x
             self._cov_xy = cov_xy
-            self._peak_m2_x = max(self._peak_m2_x, m2_x)
+            if m2_x > self._peak_m2_x:
+                self._peak_m2_x = m2_x
             if cnt < win:
-                self._value = math.nan
-                return math.nan
+                self._value = _nan
+                return _nan
         else:
-            old_y = self._buf_y.push(y)
-            old_x = self._buf_x.push(x)
-            u_n = x - self._mean_x
-            u_o = old_x - self._mean_x
-            v_n = y - self._mean_y
-            v_o = old_y - self._mean_y
+            old_y = ry[head]
+            old_x = rx[head]
+            ry[head] = y
+            rx[head] = x
+            nxt = head + 1
+            self._head = 0 if nxt == win else nxt
+            mx = self._mean_x
+            my = self._mean_y
+            u_n = x - mx
+            u_o = old_x - mx
+            v_n = y - my
+            v_o = old_y - my
             du = u_n - u_o
             dv = v_n - v_o
-            new_mean_x = self._mean_x + du / win
-            new_mean_y = self._mean_y + dv / win
+            new_mean_x = mx + du / win
+            new_mean_y = my + dv / win
             m2_x = self._m2_x + (u_n * u_n - u_o * u_o) - (du * du) / win
             cov_xy = self._cov_xy + (u_n * v_n - u_o * v_o) - (du * dv) / win
             self._mean_y = new_mean_y
@@ -2013,29 +2367,30 @@ class StreamingRollingBeta:
             self._mean_x = x
             self._m2_x = 0.0
             self._cov_xy = 0.0
-            self._value = math.nan
+            self._value = _nan
             self._peak_m2_x = 0.0
             self._resync_counter = 0
             self._initialized = True
-            return math.nan
+            return _nan
 
-        self._peak_m2_x = max(self._peak_m2_x, m2_x)
-        self._resync_counter += 1
-        scale_guard = 1e-22 * max(1.0, new_mean_x * new_mean_x) * win
-        if (
-            self._resync_counter >= max(256, 4 * win)
-            or m2_x <= scale_guard
-            or m2_x <= 1e-10 * self._peak_m2_x
-        ):
-            arr_x = self._buf_x.to_array(self._scratch_x)
-            arr_y = self._buf_y.to_array(self._scratch_y)
-            new_mean_y = float(np.mean(arr_y))
+        peak = self._peak_m2_x
+        if m2_x > peak:
+            peak = m2_x
+            self._peak_m2_x = m2_x
+        rc = self._resync_counter + 1
+        self._resync_counter = rc
+        mm_x = new_mean_x * new_mean_x
+        scale_guard = 1e-22 * (mm_x if mm_x > 1.0 else 1.0) * win
+        if rc >= self._resync_interval or m2_x <= scale_guard or m2_x <= 1e-10 * peak:
+            arr_x = _copy_list_ring(rx, self._head, win, self._scratch_x)
+            arr_y = _copy_list_ring(ry, self._head, win, self._scratch_y)
+            new_mean_y = float(arr_y.mean())
             if bool(np.all(arr_x == arr_x[0])):
                 new_mean_x = float(arr_x[0])
                 m2_x = 0.0
                 cov_xy = 0.0
             else:
-                new_mean_x = float(np.mean(arr_x))
+                new_mean_x = float(arr_x.mean())
                 dx_arr = arr_x - new_mean_x
                 dy_arr = arr_y - new_mean_y
                 m2_x = float(np.dot(dx_arr, dx_arr))
@@ -2048,19 +2403,22 @@ class StreamingRollingBeta:
             self._resync_counter = 0
 
         self._initialized = True
-        self._value = math.nan if m2_x <= 0.0 else cov_xy / m2_x
-        return self._value
+        out = _nan if m2_x <= 0.0 else cov_xy / m2_x
+        self._value = out
+        return out
 
     def reset(self) -> None:
         """Reset streaming buffers and bivariate accumulators."""
-        self._buf_y.reset()
-        self._buf_x.reset()
+        self._ring_y = [_nan] * self.window
+        self._ring_x = [_nan] * self.window
+        self._head = 0
+        self._count = 0
         self._mean_y = 0.0
         self._mean_x = 0.0
         self._m2_x = 0.0
         self._cov_xy = 0.0
-        self._value = math.nan
-        self._prev_x = math.nan
+        self._value = _nan
+        self._prev_x = _nan
         self._peak_m2_x = 0.0
         self._resync_counter = 0
         self._initialized = False
@@ -2072,6 +2430,7 @@ class StreamingAdx:
     """NaN-gated O(1) Wilder Average Directional Index evaluator (0..100 scale)."""
 
     period: int = 14
+    _period_m1: int = field(init=False, repr=False, compare=False)
     _prev_h: float = field(init=False, repr=False, compare=False, default=math.nan)
     _prev_l: float = field(init=False, repr=False, compare=False, default=math.nan)
     _prev_c: float = field(init=False, repr=False, compare=False, default=math.nan)
@@ -2087,6 +2446,7 @@ class StreamingAdx:
 
     def __post_init__(self) -> None:
         _require_int_ge(self.period, 1, "period", "StreamingAdx")
+        self._period_m1 = self.period - 1
 
     @classmethod
     def from_expr(cls, expr: Expr[Any]) -> StreamingAdx:
@@ -2113,73 +2473,117 @@ class StreamingAdx:
 
     def update(self, high_px: float, low_px: float, close_px: float) -> float:
         """Ingest one OHLC bar (NaN-gated) and return Wilder ADX (``NaN`` during warmup)."""
-        if not (math.isfinite(high_px) and math.isfinite(low_px) and math.isfinite(close_px)):
-            return math.nan
+        if not (_isfinite(high_px) and _isfinite(low_px) and _isfinite(close_px)):
+            return _nan
+
+        vb = self._valid_bars
+        if vb == 0:
+            self._prev_h = high_px
+            self._prev_l = low_px
+            self._prev_c = close_px
+            self._valid_bars = 1
+            return _nan
 
         p = self.period
-        if self._valid_bars == 0:
-            self._prev_h, self._prev_l, self._prev_c = high_px, low_px, close_px
-            self._valid_bars = 1
-            return math.nan
-
         up_move = high_px - self._prev_h
         down_move = self._prev_l - low_px
         plus_dm = up_move if (up_move > down_move and up_move > 0.0) else 0.0
         minus_dm = down_move if (down_move > up_move and down_move > 0.0) else 0.0
-        tr = max(high_px - low_px, abs(high_px - self._prev_c), abs(low_px - self._prev_c))
-        self._prev_h, self._prev_l, self._prev_c = high_px, low_px, close_px
+        prev_c = self._prev_c
+        tr = high_px - low_px
+        hc = high_px - prev_c
+        if hc < 0.0:
+            hc = -hc
+        if hc > tr:
+            tr = hc
+        lc = low_px - prev_c
+        if lc < 0.0:
+            lc = -lc
+        if lc > tr:
+            tr = lc
+        self._prev_h = high_px
+        self._prev_l = low_px
+        self._prev_c = close_px
 
-        transitions = self._valid_bars
-        self._valid_bars += 1
-
-        if transitions <= p:
-            self._tr_smooth += tr
-            self._pdm_smooth += plus_dm
-            self._mdm_smooth += minus_dm
-            if transitions < p:
-                return math.nan
+        self._valid_bars = vb + 1
+        if vb > p:
+            tr_s = self._tr_smooth
+            tr_s = tr_s - (tr_s / p) + tr
+            pdm_s = self._pdm_smooth
+            pdm_s = pdm_s - (pdm_s / p) + plus_dm
+            mdm_s = self._mdm_smooth
+            mdm_s = mdm_s - (mdm_s / p) + minus_dm
+            self._tr_smooth = tr_s
+            self._pdm_smooth = pdm_s
+            self._mdm_smooth = mdm_s
         else:
-            self._tr_smooth = self._tr_smooth - (self._tr_smooth / p) + tr
-            self._pdm_smooth = self._pdm_smooth - (self._pdm_smooth / p) + plus_dm
-            self._mdm_smooth = self._mdm_smooth - (self._mdm_smooth / p) + minus_dm
+            tr_s = self._tr_smooth + tr
+            pdm_s = self._pdm_smooth + plus_dm
+            mdm_s = self._mdm_smooth + minus_dm
+            self._tr_smooth = tr_s
+            self._pdm_smooth = pdm_s
+            self._mdm_smooth = mdm_s
+            if vb < p:
+                return _nan
 
-        if self._tr_smooth <= 0.0:
-            self._plus_di = self._minus_di = 0.0
+        if tr_s <= 0.0:
+            self._plus_di = 0.0
+            self._minus_di = 0.0
         else:
-            self._plus_di = min(100.0, max(0.0, 100.0 * (self._pdm_smooth / self._tr_smooth)))
-            self._minus_di = min(100.0, max(0.0, 100.0 * (self._mdm_smooth / self._tr_smooth)))
+            pdi = 100.0 * (pdm_s / tr_s)
+            self._plus_di = 0.0 if pdi < 0.0 else (100.0 if pdi > 100.0 else pdi)
+            mdi = 100.0 * (mdm_s / tr_s)
+            self._minus_di = 0.0 if mdi < 0.0 else (100.0 if mdi > 100.0 else mdi)
 
-        dm_sum = self._pdm_smooth + self._mdm_smooth
-        dx = (
-            0.0
-            if dm_sum <= 0.0
-            else min(100.0, max(0.0, 100.0 * abs(self._pdm_smooth - self._mdm_smooth) / dm_sum))
-        )
+        dm_sum = pdm_s + mdm_s
+        if dm_sum <= 0.0:
+            dx = 0.0
+        else:
+            diff_dm = pdm_s - mdm_s
+            if diff_dm < 0.0:
+                diff_dm = -diff_dm
+            dx = 100.0 * diff_dm / dm_sum
+            if dx < 0.0:
+                dx = 0.0
+            elif dx > 100.0:
+                dx = 100.0
 
-        dx_count = transitions - p + 1
+        dx_count = vb - p + 1
+        if dx_count > p:
+            val = ((self._value * self._period_m1) + dx) / p
+            if val < 0.0:
+                val = 0.0
+            elif val > 100.0:
+                val = 100.0
+            self._value = val
+            return val
         if dx_count < p:
             self._dx_sum += dx
-            return math.nan
-        if dx_count == p:
-            self._value = min(100.0, max(0.0, (self._dx_sum + dx) / p))
-            self._initialized = True
-            return self._value
-
-        self._value = min(100.0, max(0.0, ((self._value * (p - 1)) + dx) / p))
-        return self._value
+            return _nan
+        val = (self._dx_sum + dx) / p
+        if val < 0.0:
+            val = 0.0
+        elif val > 100.0:
+            val = 100.0
+        self._value = val
+        self._initialized = True
+        return val
 
     def reset(self) -> None:
         """Reset all Wilder smoothing accumulators."""
-        self._prev_h = self._prev_l = self._prev_c = math.nan
+        self._prev_h = self._prev_l = self._prev_c = _nan
         self._tr_smooth = self._pdm_smooth = self._mdm_smooth = self._dx_sum = 0.0
-        self._value = self._plus_di = self._minus_di = math.nan
+        self._value = self._plus_di = self._minus_di = _nan
         self._valid_bars = 0
         self._initialized = False
 
 
+_UDF_PREALLOC_VIEWS_MAX_W = 2048
+
+
 @dataclass(slots=True)
 class StreamingUdf:
-    """NaN-gated ring-buffer streaming evaluator for ``@indicator`` user-defined functions."""
+    """NaN-gated mirrored-ring-buffer streaming evaluator for ``@indicator`` UDFs."""
 
     fn: Callable[..., float]
     num_inputs: int
@@ -2187,10 +2591,16 @@ class StreamingUdf:
     warmup: int
     params: tuple[tuple[str, Any], ...] = ()
     min_periods: int | None = None
-    _buffers: tuple[RingBuffer, ...] = field(init=False, repr=False, compare=False)
-    _slices: tuple[np.ndarray, ...] = field(init=False, repr=False, compare=False)
-    _views: tuple[np.ndarray, ...] = field(init=False, repr=False, compare=False)
+    _mbufs: tuple[np.ndarray, ...] = field(init=False, repr=False, compare=False)
+    _ro_mbufs: tuple[np.ndarray, ...] = field(init=False, repr=False, compare=False)
+    _full_views: tuple[tuple[np.ndarray, ...], ...] | None = field(
+        init=False, repr=False, compare=False
+    )
+    _full_views_1: tuple[np.ndarray, ...] | None = field(init=False, repr=False, compare=False)
+    _pos: int = field(init=False, repr=False, compare=False, default=0)
+    _count: int = field(init=False, repr=False, compare=False, default=0)
     _kwargs: dict[str, Any] = field(init=False, repr=False, compare=False)
+    _has_kwargs: bool = field(init=False, repr=False, compare=False)
     _valid_count: int = field(init=False, repr=False, compare=False, default=0)
     _value: float = field(init=False, repr=False, compare=False, default=math.nan)
 
@@ -2212,12 +2622,31 @@ class StreamingUdf:
             checked_win, warmup, min_periods, "StreamingUdf"
         )
         params_tup = tuple(params.items()) if isinstance(params, Mapping) else tuple(params)
-        slices = tuple(np.empty(checked_win, dtype=np.float64) for _ in range(checked_inputs))
-        views: list[np.ndarray] = []
-        for s in slices:
-            v = s.view()
-            v.flags.writeable = False
-            views.append(v)
+        mbufs = tuple(
+            np.full(2 * checked_win, np.nan, dtype=np.float64) for _ in range(checked_inputs)
+        )
+        ro_list: list[np.ndarray] = []
+        for mb in mbufs:
+            rv = mb.view()
+            rv.flags.writeable = False
+            ro_list.append(rv)
+        ro_mbufs = tuple(ro_list)
+
+        if checked_win <= _UDF_PREALLOC_VIEWS_MAX_W:
+            if checked_inputs == 1:
+                ro0 = ro_mbufs[0]
+                full_views_1: tuple[np.ndarray, ...] | None = tuple(
+                    ro0[p : p + checked_win] for p in range(checked_win)
+                )
+                full_views: tuple[tuple[np.ndarray, ...], ...] | None = None
+            else:
+                full_views_1 = None
+                full_views = tuple(
+                    tuple(rv[p : p + checked_win] for rv in ro_mbufs) for p in range(checked_win)
+                )
+        else:
+            full_views_1 = None
+            full_views = None
 
         self.fn = fn
         self.num_inputs = checked_inputs
@@ -2225,10 +2654,14 @@ class StreamingUdf:
         self.warmup = checked_warm
         self.params = params_tup
         self.min_periods = checked_mp
-        self._buffers = tuple(RingBuffer(checked_win) for _ in range(checked_inputs))
-        self._slices = slices
-        self._views = tuple(views)
+        self._mbufs = mbufs
+        self._ro_mbufs = ro_mbufs
+        self._full_views = full_views
+        self._full_views_1 = full_views_1
+        self._pos = 0
+        self._count = 0
         self._kwargs = dict(params_tup)
+        self._has_kwargs = bool(self._kwargs)
         self._valid_count = 0
         self._value = math.nan
 
@@ -2260,61 +2693,130 @@ class StreamingUdf:
 
     def update(self, *values: float) -> float:
         """Ingest one synchronized tuple of input values (NaN-gated) and evaluate ``fn``."""
-        if len(values) != self.num_inputs:
+        n_in = self.num_inputs
+        if len(values) != n_in:
             raise InvalidExprError(
-                f"StreamingUdf expected {self.num_inputs} input values, got {len(values)}."
+                f"StreamingUdf expected {n_in} input values, got {len(values)}."
             )
-        if not all(math.isfinite(v) for v in values):
+
+        win = self.window
+        if n_in == 1:
+            v0 = values[0]
+            if not math.isfinite(v0):
+                self._value = math.nan
+                return math.nan
+            pos = self._pos
+            mb0 = self._mbufs[0]
+            mb0[pos] = v0
+            mb0[pos + win] = v0
+            nxt = pos + 1
+            pos = 0 if nxt == win else nxt
+            self._pos = pos
+            cnt = self._count
+            if cnt < win:
+                cnt += 1
+                self._count = cnt
+            vc = self._valid_count + 1
+            self._valid_count = vc
+            if vc < self.warmup:
+                self._value = math.nan
+                return math.nan
+            if cnt < win:
+                view0 = self._ro_mbufs[0][:cnt]
+            elif self._full_views_1 is not None:
+                view0 = self._full_views_1[pos]
+            else:
+                view0 = self._ro_mbufs[0][pos : pos + win]
+            raw = float(self.fn(view0, **self._kwargs) if self._has_kwargs else self.fn(view0))
+            self._value = raw if math.isfinite(raw) else math.nan
+            return self._value
+
+        isfinite = math.isfinite
+        for v in values:
+            if not isfinite(v):
+                self._value = math.nan
+                return math.nan
+
+        pos = self._pos
+        for idx in range(n_in):
+            mb = self._mbufs[idx]
+            val = values[idx]
+            mb[pos] = val
+            mb[pos + win] = val
+        nxt = pos + 1
+        pos = 0 if nxt == win else nxt
+        self._pos = pos
+        cnt = self._count
+        if cnt < win:
+            cnt += 1
+            self._count = cnt
+
+        vc = self._valid_count + 1
+        self._valid_count = vc
+        if vc < self.warmup:
             self._value = math.nan
             return math.nan
 
-        for buf, val in zip(self._buffers, values, strict=True):
-            buf.push(val)
-
-        self._valid_count += 1
-        if self._valid_count < self.warmup:
-            self._value = math.nan
-            return math.nan
-
-        eff_len = self._buffers[0].count
-        if eff_len < self.window:
-            for buf, scratch in zip(self._buffers, self._slices, strict=True):
-                buf.to_array(scratch[:eff_len])
-            views = tuple(v[:eff_len] for v in self._views)
+        if cnt < win:
+            views = tuple(rv[:cnt] for rv in self._ro_mbufs)
+        elif self._full_views is not None:
+            views = self._full_views[pos]
         else:
-            for buf, scratch in zip(self._buffers, self._slices, strict=True):
-                buf.to_array(scratch)
-            views = self._views
+            views = tuple(rv[pos : pos + win] for rv in self._ro_mbufs)
 
-        raw = float(self.fn(*views, **self._kwargs))
+        raw = float(self.fn(*views, **self._kwargs) if self._has_kwargs else self.fn(*views))
         self._value = raw if math.isfinite(raw) else math.nan
         return self._value
 
     def save_state(self) -> dict[str, Any]:
         """Serialize ring buffers, valid counter, and last output into JSON-safe state."""
+        cnt = self._count
+        pos = self._pos
+        win = self.window
+        if cnt == 0:
+            buf_lists: list[list[float]] = [[] for _ in self._ro_mbufs]
+        elif cnt < win:
+            buf_lists = [rv[:cnt].tolist() for rv in self._ro_mbufs]
+        else:
+            buf_lists = [rv[pos : pos + win].tolist() for rv in self._ro_mbufs]
         return {
             "valid_count": self._valid_count,
             "last_value": self._value if math.isfinite(self._value) else None,
-            "buffers": [buf.to_array().tolist() for buf in self._buffers],
+            "buffers": buf_lists,
         }
 
     def load_state(self, state: Mapping[str, Any]) -> None:
         """Restore ring buffers, valid counter, and last output from serialized state."""
         self.reset()
         raw_bufs = state.get("buffers")
-        if isinstance(raw_bufs, list) and len(raw_bufs) == len(self._buffers):
-            for buf, items in zip(self._buffers, raw_bufs, strict=True):
+        win = self.window
+        if isinstance(raw_bufs, list) and len(raw_bufs) == len(self._mbufs):
+            loaded_cnt = 0
+            loaded_pos = 0
+            for idx, (mb, items) in enumerate(zip(self._mbufs, raw_bufs, strict=True)):
                 if isinstance(items, list):
+                    pos = 0
+                    cnt = 0
                     for item in items:
                         if isinstance(item, int | float) and not isinstance(item, bool):
                             fval = float(item)
                             if math.isfinite(fval):
-                                buf.push(fval)
+                                mb[pos] = fval
+                                mb[pos + win] = fval
+                                nxt = pos + 1
+                                pos = 0 if nxt == win else nxt
+                                if cnt < win:
+                                    cnt += 1
+                    if idx == 0:
+                        loaded_cnt = cnt
+                        loaded_pos = pos
+            self._count = loaded_cnt
+            self._pos = loaded_pos
         raw_cnt = state.get("valid_count")
         if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) and raw_cnt >= 0:
             self._valid_count = raw_cnt
         else:
-            self._valid_count = self._buffers[0].count if self._buffers else 0
+            self._valid_count = self._count
         raw_last = state.get("last_value")
         if isinstance(raw_last, int | float) and not isinstance(raw_last, bool):
             fval = float(raw_last)
@@ -2322,8 +2824,10 @@ class StreamingUdf:
 
     def reset(self) -> None:
         """Reset all input ring buffers and warmup counter."""
-        for buf in self._buffers:
-            buf.reset()
+        for mb in self._mbufs:
+            mb.fill(np.nan)
+        self._pos = 0
+        self._count = 0
         self._valid_count = 0
         self._value = math.nan
 
@@ -2334,6 +2838,7 @@ class StreamingEwma:
 
     alpha: float
     min_periods: int = 1
+    _one_minus_alpha: float = field(init=False, repr=False, compare=False)
     _ewm: float = field(init=False, repr=False, compare=False, default=math.nan)
     _value: float = field(init=False, repr=False, compare=False, default=math.nan)
     _count: int = field(init=False, repr=False, compare=False, default=0)
@@ -2344,6 +2849,7 @@ class StreamingEwma:
         if a > 1.0:
             raise InvalidExprError(f"StreamingEwma.alpha must be in (0.0, 1.0], got {a}.")
         self.alpha = a
+        self._one_minus_alpha = 1.0 - a
         _require_int_ge(self.min_periods, 1, "min_periods", "StreamingEwma")
 
     @property
@@ -2356,19 +2862,19 @@ class StreamingEwma:
 
     def update(self, x: float) -> float:
         """Ingest one finite value (NaN-gated) and return exact EWMA."""
-        if not math.isfinite(x):
-            self._value = math.nan
-            return math.nan
-        self._count += 1
-        self._ewm = (
-            x if not math.isfinite(self._ewm) else (self.alpha * x + (1.0 - self.alpha) * self._ewm)
-        )
-        if self._count < self.min_periods:
-            self._value = math.nan
-            return math.nan
+        if not _isfinite(x):
+            self._value = _nan
+            return _nan
+        cnt = self._count + 1
+        self._count = cnt
+        ewm = x if cnt == 1 else (self.alpha * x + self._one_minus_alpha * self._ewm)
+        self._ewm = ewm
+        if cnt < self.min_periods:
+            self._value = _nan
+            return _nan
         self._initialized = True
-        self._value = self._ewm
-        return self._ewm
+        self._value = ewm
+        return ewm
 
     def reset(self) -> None:
         """Reset EWMA accumulator."""
@@ -2412,19 +2918,27 @@ class StreamingBBands:
 
     def update(self, x: float) -> tuple[float, float, float, float]:
         """Ingest one finite value (NaN-gated) and return ``(upper, mid, lower, width)``."""
-        if not math.isfinite(x):
-            return math.nan, math.nan, math.nan, math.nan
-        ema_val = self._ema.update(x) if self._ema is not None else math.nan
-        ready, mean, sd = self._stats._welford_push_and_std(x)
-        if not ready:
-            return math.nan, math.nan, math.nan, math.nan
-        self._stats._initialized = True
-        mid = ema_val if self._ema is not None else mean
+        if not _isfinite(x):
+            return _nan, _nan, _nan, _nan
+        ema = self._ema
+        ema_val = ema.update(x) if ema is not None else _nan
+        stats = self._stats
+        sd = stats._welford_step(x)
+        if sd != sd:
+            return _nan, _nan, _nan, _nan
+        stats._initialized = True
+        mid = ema_val if ema is not None else stats._mean
         if self.period == 1:
             sd = 0.0
-        upper = mid + self.k * sd
-        lower = mid - self.k * sd
-        return upper, mid, lower, compute_bbands_width(upper, mid, lower)
+        ksd = self.k * sd
+        upper = mid + ksd
+        lower = mid - ksd
+        width = (
+            (upper - lower) / mid
+            if (mid != 0.0 and _isfinite(upper) and _isfinite(lower))
+            else _nan
+        )
+        return upper, mid, lower, width
 
     def reset(self) -> None:
         """Reset underlying Welford ring buffer (and EMA if configured)."""

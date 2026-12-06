@@ -10,6 +10,7 @@ Design invariants:
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -44,6 +45,8 @@ from naughty.streams import (
 
 NY_TZ = ZoneInfo("America/New_York")
 MAX_ALLOWED_RPS = 42.0
+_FIXED_RAW_UNIT: int = int(Price(1.0, 0).raw)
+_FIXED_PRECISION: int = round(math.log10(_FIXED_RAW_UNIT))
 
 
 def timeframe_to_ns(tf: str) -> int:
@@ -184,9 +187,13 @@ def align_series_backward(
     if len(ts_arr) != len(val_arr):
         raise ValueError("snap_ts_ms and values must have identical lengths")
 
-    order = np.argsort(ts_arr, kind="mergesort")
-    ts_sorted = ts_arr[order]
-    val_sorted = val_arr[order]
+    if ts_arr.size > 1 and not bool(np.all(ts_arr[1:] >= ts_arr[:-1])):
+        order = np.argsort(ts_arr, kind="mergesort")
+        ts_sorted = ts_arr[order]
+        val_sorted = val_arr[order]
+    else:
+        ts_sorted = ts_arr
+        val_sorted = val_arr
 
     idx = np.searchsorted(ts_sorted, np.asarray(boundaries_ms, dtype=np.int64), side="right") - 1
     valid = idx >= 0
@@ -210,9 +217,10 @@ def align_l1_orderbook_causal(
         return empty, empty.copy(), empty.copy(), empty.copy(), 0.0
 
     by_ts: dict[int, tuple[float, float, float, float]] = {}
+    _parse_ts = parse_ts_ms
     for row in raw_rows:
-        bids = row.get("bids") or []
-        asks = row.get("asks") or []
+        bids = row.get("bids")
+        asks = row.get("asks")
         if not bids or not asks:
             continue
         b_px = float(bids[0]["px"])
@@ -223,7 +231,8 @@ def align_l1_orderbook_causal(
         a_sz = float(asks[0]["sz"])
         if b_sz < 0.0 or a_sz < 0.0:
             continue
-        tms = parse_ts_ms(row["timestamp"])
+        raw_ts = row["timestamp"]
+        tms = raw_ts if type(raw_ts) is int else _parse_ts(raw_ts)
         by_ts[tms] = (b_px, a_px, b_sz, a_sz)
 
     if not by_ts:
@@ -265,11 +274,15 @@ def filter_and_dedup_trades(
     price_list: list[float] = []
     size_list: list[float] = []
     tid_list: list[str] = []
+    _parse_ts = parse_ts_ms
+    prev_ts = -1 << 62
+    is_sorted = True
 
     for row in raw_rows:
         if require_crossed and row.get("crossed") is not True:
             continue
-        tms = parse_ts_ms(row["timestamp"])
+        raw_ts = row["timestamp"]
+        tms = raw_ts if type(raw_ts) is int else _parse_ts(raw_ts)
         if not (start_ms <= tms < end_ms):
             continue
         tid = int(row["trade_id"])
@@ -278,6 +291,9 @@ def filter_and_dedup_trades(
         if dedup_key in seen:
             continue
         seen.add(dedup_key)
+        if tms < prev_ts:
+            is_sorted = False
+        prev_ts = tms
         ts_list.append(tms)
         side_list.append(str(row["side"]))
         price_list.append(float(row["price"]))
@@ -295,7 +311,7 @@ def filter_and_dedup_trades(
             }
         )
 
-    return pl.DataFrame(
+    out_df = pl.DataFrame(
         {
             "ts_ms": ts_list,
             "side": side_list,
@@ -303,7 +319,8 @@ def filter_and_dedup_trades(
             "size": size_list,
             "trade_id": tid_list,
         }
-    ).sort("ts_ms", maintain_order=True)
+    )
+    return out_df if is_sorted else out_df.sort("ts_ms", maintain_order=True)
 
 
 def aggregate_trades_to_1m(
@@ -451,74 +468,167 @@ def synthesize_ticks_from_bars(
 
     min_tick = 10.0 ** (-price_precision)
     min_qty = 10.0 ** (-size_precision)
+    half_min_tick = min_tick * 0.5
+
+    # Vectorize per-bar half-spread, bid/ask sizes, and trade leg sizes in NumPy
+    half_sp_arr = np.where(np.isfinite(spread_arr), spread_arr * 0.5, 0.0)
+    np.maximum(half_sp_arr, half_min_tick, out=half_sp_arr)
+    b_sz_arr = np.where(np.isfinite(bid_sz_arr) & (bid_sz_arr > 0.0), bid_sz_arr, 1.0)
+    np.maximum(b_sz_arr, min_qty, out=b_sz_arr)
+    a_sz_arr = np.where(np.isfinite(ask_sz_arr) & (ask_sz_arr > 0.0), ask_sz_arr, 1.0)
+    np.maximum(a_sz_arr, min_qty, out=a_sz_arr)
+    vol_arr = np.where(np.isfinite(v_arr) & (v_arr > 0.0), v_arr, min_qty)
+    leg_arr = np.maximum(vol_arr * 0.25, min_qty)
+
+    ts_list = ts_arr.tolist()
+    o_list = o_arr.tolist()
+    h_list = h_arr.tolist()
+    l_list = l_arr.tolist()
+    c_list = c_arr.tolist()
+    half_sp_list = half_sp_arr.tolist()
+    b_sz_list = b_sz_arr.tolist()
+    a_sz_list = a_sz_arr.tolist()
+    leg_list = leg_arr.tolist()
+
     out: list[QuoteTick | TradeTick] = []
+    append = out.append
+    isfinite = math.isfinite
+    floor = math.floor
+    aggr_buy = AggressorSide.BUY
+    aggr_sell = AggressorSide.SELL
+    trade_id_cls = TradeId
 
-    for i in range(len(df)):
-        ts_close = int(ts_arr[i])
-        o_px = float(o_arr[i])
-        h_px = float(h_arr[i])
-        l_px = float(l_arr[i])
-        c_px = float(c_arr[i])
-        if not (np.isfinite(c_px) and c_px > 0.0):
+    use_from_raw = (
+        0 <= price_precision <= _FIXED_PRECISION and 0 <= size_precision <= _FIXED_PRECISION
+    )
+    if use_from_raw:
+        p_scale = float(10**price_precision)
+        p_raw_mult = 10 ** (_FIXED_PRECISION - price_precision)
+        s_scale = float(10**size_precision)
+        s_raw_mult = 10 ** (_FIXED_PRECISION - size_precision)
+        qt_from_raw = QuoteTick.from_raw
+        tt_from_raw = TradeTick.from_raw
+
+        for i in range(len(ts_list)):
+            c_px = c_list[i]
+            if not (isfinite(c_px) and c_px > 0.0):
+                continue
+            ts_close = ts_list[i]
+            o_px = o_list[i]
+            h_px = h_list[i]
+            l_px = l_list[i]
+            half_sp = half_sp_list[i]
+            b_raw = int(floor(b_sz_list[i] * s_scale + 0.5)) * s_raw_mult
+            a_raw = int(floor(a_sz_list[i] * s_scale + 0.5)) * s_raw_mult
+            leg_raw = int(floor(leg_list[i] * s_scale + 0.5)) * s_raw_mult
+
+            if c_px >= o_px:
+                m1, a1, m2, a2, a_oc = l_px, aggr_sell, h_px, aggr_buy, aggr_buy
+            else:
+                m1, a1, m2, a2, a_oc = h_px, aggr_buy, l_px, aggr_sell, aggr_sell
+
+            for step_idx, (t_ns, px, aggr) in enumerate(
+                (
+                    (ts_close - 3_000_000, o_px, a_oc),
+                    (ts_close - 2_000_000, m1, a1),
+                    (ts_close - 1_000_000, m2, a2),
+                    (ts_close, c_px, a_oc),
+                )
+            ):
+                if not (isfinite(px) and px > 0.0):
+                    continue
+                bid_val = px - half_sp
+                if bid_val < min_tick:
+                    bid_val = min_tick
+                ask_val = px + half_sp
+                min_ask = bid_val + min_tick
+                if ask_val < min_ask:
+                    ask_val = min_ask
+                bid_raw = int(floor(bid_val * p_scale + 0.5)) * p_raw_mult
+                ask_raw = int(floor(ask_val * p_scale + 0.5)) * p_raw_mult
+                px_raw = int(floor(px * p_scale + 0.5)) * p_raw_mult
+                append(
+                    qt_from_raw(
+                        instrument_id,
+                        bid_raw,
+                        ask_raw,
+                        price_precision,
+                        price_precision,
+                        b_raw,
+                        a_raw,
+                        size_precision,
+                        size_precision,
+                        t_ns,
+                        t_ns,
+                    )
+                )
+                append(
+                    tt_from_raw(
+                        instrument_id,
+                        px_raw,
+                        price_precision,
+                        leg_raw,
+                        size_precision,
+                        aggr,
+                        trade_id_cls(f"syn-{i}-{step_idx}"),
+                        t_ns,
+                        t_ns,
+                    )
+                )
+        return out
+
+    price_cls = Price
+    qty_cls = Quantity
+    qt_cls = QuoteTick
+    tt_cls = TradeTick
+    for i in range(len(ts_list)):
+        c_px = c_list[i]
+        if not (isfinite(c_px) and c_px > 0.0):
             continue
+        ts_close = ts_list[i]
+        o_px = o_list[i]
+        h_px = h_list[i]
+        l_px = l_list[i]
+        half_sp = half_sp_list[i]
+        b_qty = qty_cls(b_sz_list[i], size_precision)
+        a_qty = qty_cls(a_sz_list[i], size_precision)
+        leg_qty = qty_cls(leg_list[i], size_precision)
 
-        half_sp = float(spread_arr[i]) * 0.5 if np.isfinite(spread_arr[i]) else 0.0
-        half_sp = max(half_sp, min_tick * 0.5)
-        b_sz = float(bid_sz_arr[i]) if np.isfinite(bid_sz_arr[i]) and bid_sz_arr[i] > 0.0 else 1.0
-        a_sz = float(ask_sz_arr[i]) if np.isfinite(ask_sz_arr[i]) and ask_sz_arr[i] > 0.0 else 1.0
-        b_qty = Quantity(max(b_sz, min_qty), size_precision)
-        a_qty = Quantity(max(a_sz, min_qty), size_precision)
-
-        vol = float(v_arr[i]) if np.isfinite(v_arr[i]) and v_arr[i] > 0.0 else min_qty
-        leg_qty = Quantity(max(vol * 0.25, min_qty), size_precision)
-
-        # Causal intrabar path: open -> (low, high) or (high, low) -> close, all <= ts_close.
         if c_px >= o_px:
-            m1, a1, m2, a2, a_oc = (
-                l_px,
-                AggressorSide.SELL,
-                h_px,
-                AggressorSide.BUY,
-                AggressorSide.BUY,
-            )
+            m1, a1, m2, a2, a_oc = l_px, aggr_sell, h_px, aggr_buy, aggr_buy
         else:
-            m1, a1, m2, a2, a_oc = (
-                h_px,
-                AggressorSide.BUY,
-                l_px,
-                AggressorSide.SELL,
-                AggressorSide.SELL,
-            )
-        path = (
-            (ts_close - 3_000_000, o_px, a_oc),
-            (ts_close - 2_000_000, m1, a1),
-            (ts_close - 1_000_000, m2, a2),
-            (ts_close, c_px, a_oc),
-        )
+            m1, a1, m2, a2, a_oc = h_px, aggr_buy, l_px, aggr_sell, aggr_sell
 
-        for step_idx, (t_ns, px, aggr) in enumerate(path):
-            if not (np.isfinite(px) and px > 0.0):
+        for step_idx, (t_ns, px, aggr) in enumerate(
+            (
+                (ts_close - 3_000_000, o_px, a_oc),
+                (ts_close - 2_000_000, m1, a1),
+                (ts_close - 1_000_000, m2, a2),
+                (ts_close, c_px, a_oc),
+            )
+        ):
+            if not (isfinite(px) and px > 0.0):
                 continue
             bid_val = max(min_tick, px - half_sp)
             ask_val = max(bid_val + min_tick, px + half_sp)
-            out.append(
-                QuoteTick(
+            append(
+                qt_cls(
                     instrument_id=instrument_id,
-                    bid_price=Price(bid_val, price_precision),
-                    ask_price=Price(ask_val, price_precision),
+                    bid_price=price_cls(bid_val, price_precision),
+                    ask_price=price_cls(ask_val, price_precision),
                     bid_size=b_qty,
                     ask_size=a_qty,
                     ts_event=t_ns,
                     ts_init=t_ns,
                 )
             )
-            out.append(
-                TradeTick(
+            append(
+                tt_cls(
                     instrument_id=instrument_id,
-                    price=Price(px, price_precision),
+                    price=price_cls(px, price_precision),
                     size=leg_qty,
                     aggressor_side=aggr,
-                    trade_id=TradeId(f"syn-{i}-{step_idx}"),
+                    trade_id=trade_id_cls(f"syn-{i}-{step_idx}"),
                     ts_event=t_ns,
                     ts_init=t_ns,
                 )

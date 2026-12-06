@@ -33,7 +33,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Final, Literal, Self
+from typing import Any, Final, Literal, Self, TextIO
 
 import numpy as np
 import polars as pl
@@ -321,6 +321,7 @@ class _JsonlEventLogger:
     def __init__(self, path: Path | None) -> None:
         self._path = path
         self._lock = threading.Lock()
+        self._fh: TextIO | None = None
         if self._path is not None:
             self._path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -333,8 +334,26 @@ class _JsonlEventLogger:
             **fields,
         }
         line = json.dumps(record, sort_keys=True, default=str) + "\n"
-        with self._lock, self._path.open("a", encoding="utf-8") as fh:
+        with self._lock:
+            fh = self._fh
+            if fh is None or fh.closed:
+                fh = self._path.open("a", encoding="utf-8")
+                self._fh = fh
             fh.write(line)
+            fh.flush()
+
+    def close(self) -> None:
+        with self._lock:
+            fh = self._fh
+            self._fh = None
+        if fh is not None and not fh.closed:
+            fh.close()
+
+    def __del__(self) -> None:
+        fh = getattr(self, "_fh", None)
+        if fh is not None and not fh.closed:
+            with contextlib.suppress(Exception):
+                fh.close()
 
 
 _DEFAULT_FULL_SUB_PLAN: Final[LiveSubscriptionPlan] = LiveSubscriptionPlan(
@@ -360,6 +379,8 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
     def __init__(self, config: NautilusStrategyConfig | None = None) -> None:
         super().__init__(config if config is not None else NautilusStrategyConfig())
         self._compiled: Any = None
+        self._set_aux_fn: Callable[..., Any] | None = None
+        self._update_ref_bar_fn: Callable[..., Any] | None = None
         self._symbol_by_inst_id: dict[InstrumentId, str] = {}
         self._hl: Hyperliquid | None = None
         self._ox: OxArchive | None = None
@@ -435,6 +456,10 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
     ) -> None:
         del state_path
         self._compiled = compiled_strategy
+        set_aux = getattr(compiled_strategy, "naughty_set_aux", None)
+        self._set_aux_fn = set_aux if callable(set_aux) else None
+        upd_ref = getattr(compiled_strategy, "naughty_update_reference_bar", None)
+        self._update_ref_bar_fn = upd_ref if callable(upd_ref) else None
         self._symbol_by_inst_id = dict(symbol_by_inst_id)
         self._hl = hl_adapter
         self._ox = ox_adapter
@@ -520,7 +545,12 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
     def _emit_aux(
         self, symbol: str, values: dict[str, float], *, ts_event: int | None = None
     ) -> None:
-        clean = {k: float(v) for k, v in values.items() if math.isfinite(float(v))}
+        clean: dict[str, float] = {}
+        isfinite = math.isfinite
+        for k, v in values.items():
+            fv = float(v)
+            if isfinite(fv):
+                clean[k] = fv
         if not clean:
             return
         bucket = self.last_aux.setdefault(symbol, {})
@@ -533,11 +563,13 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
         ):
             bucket["premium"] = (bucket["mark_px"] - bucket["oracle_px"]) / bucket["oracle_px"]
             clean["premium"] = bucket["premium"]
-        if hasattr(self._compiled, "naughty_set_aux"):
-            self._compiled.naughty_set_aux(symbol, clean, ts_event=ts_event)
+        if self._set_aux_fn is not None:
+            self._set_aux_fn(symbol, clean, ts_event=ts_event)
         self.aux_updates += 1
 
     def _drain_poll_queue(self) -> None:
+        if not self._poll_queue.queue:
+            return
         while True:
             try:
                 item = self._poll_queue.get_nowait()
@@ -549,9 +581,9 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
                     self._logger.log("aux_poll", symbol=item.symbol, values=item.aux_values)
                 case _PollPayloadKind.REF_BAR:
                     updated = False
-                    if hasattr(self._compiled, "naughty_update_reference_bar"):
+                    if self._update_ref_bar_fn is not None:
                         updated = bool(
-                            self._compiled.naughty_update_reference_bar(
+                            self._update_ref_bar_fn(
                                 item.symbol,
                                 open=item.open,
                                 high=item.high,
@@ -760,7 +792,8 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
             self._logger.log("on_bar_step_warning", ts_event=ts_event, error=str(exc))
 
     def _resolve_event_symbol(self, event: Any) -> str | None:
-        self._drain_poll_queue()
+        if self._sub_plan.needs_poller_thread or self._poll_queue.queue:
+            self._drain_poll_queue()
         return self._symbol_by_inst_id.get(event.instrument_id)
 
     def _update_last_price_from_bar(self, sym: str, bar: Any) -> None:
@@ -903,8 +936,8 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
                 b_buy, b_sell = self._htf_flow_buckets.get((sym, bar_tf), {}).get(
                     bar_ts, (0.0, 0.0)
                 )
-                if hasattr(self._compiled, "naughty_set_aux"):
-                    self._compiled.naughty_set_aux(
+                if self._set_aux_fn is not None:
+                    self._set_aux_fn(
                         sym,
                         {"buy_vol": b_buy, "sell_vol": b_sell},
                         timeframe=bar_tf,
@@ -915,8 +948,8 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
                 l_buy, l_sell = self._pop_flow_bucket_up_to(
                     self._htf_liq_buckets.get((sym, bar_tf)), bar_ts
                 )
-                if hasattr(self._compiled, "naughty_set_aux"):
-                    self._compiled.naughty_set_aux(
+                if self._set_aux_fn is not None:
+                    self._set_aux_fn(
                         sym,
                         {"liq_buy_usd": l_buy, "liq_sell_usd": l_sell},
                         timeframe=bar_tf,
@@ -999,6 +1032,7 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
                 self._funding_ledger.settlement_seq if self._funding_ledger is not None else 0
             ),
         )
+        self._logger.close()
 
 
 def _extract_adapters(
@@ -1211,6 +1245,8 @@ def _run_node(
             stack.enter_context(StateDirLock(state_root))
 
         event_logger = _JsonlEventLogger(events_path)
+        stack.callback(event_logger.close)
+        stack.callback(hl_adapter.close)
 
         compiled: NaughtyStrategy = strategy.compile(
             instruments=inst_map,
@@ -1648,19 +1684,24 @@ def _slice_bar_series(
     ts_max_exclusive: int | None = None,
 ) -> BarArraySeries:
     ts = series.ts_event
-    mask = np.ones(len(ts), dtype=np.bool_)
-    if ts_min is not None:
-        mask &= ts >= int(ts_min)
-    if ts_max_exclusive is not None:
-        mask &= ts < int(ts_max_exclusive)
+    n = int(ts.shape[0])
+    lo = int(np.searchsorted(ts, int(ts_min), side="left")) if ts_min is not None else 0
+    hi = (
+        int(np.searchsorted(ts, int(ts_max_exclusive), side="left"))
+        if ts_max_exclusive is not None
+        else n
+    )
+    if hi < lo:
+        hi = lo
+    sl = slice(lo, hi)
     return BarArraySeries(
-        ts_event=np.ascontiguousarray(ts[mask], dtype=np.int64),
-        open=np.ascontiguousarray(series.open[mask], dtype=np.float64),
-        high=np.ascontiguousarray(series.high[mask], dtype=np.float64),
-        low=np.ascontiguousarray(series.low[mask], dtype=np.float64),
-        close=np.ascontiguousarray(series.close[mask], dtype=np.float64),
-        volume=np.ascontiguousarray(series.volume[mask], dtype=np.float64),
-        aux={k: np.ascontiguousarray(arr[mask], dtype=np.float64) for k, arr in series.aux.items()},
+        ts_event=np.ascontiguousarray(ts[sl], dtype=np.int64),
+        open=np.ascontiguousarray(series.open[sl], dtype=np.float64),
+        high=np.ascontiguousarray(series.high[sl], dtype=np.float64),
+        low=np.ascontiguousarray(series.low[sl], dtype=np.float64),
+        close=np.ascontiguousarray(series.close[sl], dtype=np.float64),
+        volume=np.ascontiguousarray(series.volume[sl], dtype=np.float64),
+        aux={k: np.ascontiguousarray(arr[sl], dtype=np.float64) for k, arr in series.aux.items()},
     )
 
 
@@ -1722,21 +1763,21 @@ def _index_dataset_bars_by_ts(
             series = dataset.bars_by_symbol_tf.get(sym, {}).get(tf_name)
             if series is None or len(series) == 0:
                 continue
-            ts_arr = series.ts_event
-            o_arr = series.open
-            h_arr = series.high
-            l_arr = series.low
-            c_arr = series.close
-            v_arr = series.volume
-            for i in range(len(ts_arr)):
-                t_val = int(ts_arr[i])
-                by_ts.setdefault(t_val, {})[(tf_idx, sym_i)] = (
-                    float(o_arr[i]),
-                    float(h_arr[i]),
-                    float(l_arr[i]),
-                    float(c_arr[i]),
-                    float(v_arr[i]),
-                )
+            ts_list = series.ts_event.tolist()
+            o_list = series.open.tolist()
+            h_list = series.high.tolist()
+            l_list = series.low.tolist()
+            c_list = series.close.tolist()
+            v_list = series.volume.tolist()
+            key = (tf_idx, sym_i)
+            for t_val, ov, hv, lv, cv, vv in zip(
+                ts_list, o_list, h_list, l_list, c_list, v_list, strict=True
+            ):
+                bucket = by_ts.get(t_val)
+                if bucket is None:
+                    by_ts[t_val] = {key: (ov, hv, lv, cv, vv)}
+                else:
+                    bucket[key] = (ov, hv, lv, cv, vv)
     return by_ts
 
 
@@ -1861,8 +1902,25 @@ def _attach_lifecycle_recorder(
     *,
     record_from_ts: int,
 ) -> dict[int, dict[str, str]]:
-    """Wrap ``_process_flush_batch`` on ``compiled`` to record Mode A lifecycle states per step."""
+    """Wrap ``_finalize_base_step`` on ``compiled`` to record Mode A lifecycle states per step."""
     recorded: dict[int, dict[str, str]] = {}
+    orig_finalize = getattr(compiled, "_finalize_base_step", None)
+    if callable(orig_finalize):
+
+        def _wrapped_finalize(ts_event: int, *, allow_orders: bool) -> None:
+            orig_finalize(ts_event, allow_orders=allow_orders)
+            ts_int = int(ts_event)
+            if allow_orders and ts_int >= int(record_from_ts):
+                recorded[ts_int] = {
+                    sym: lfsm.ctx.state.value
+                    for sym, lfsm in zip(
+                        compiled._tradable_symbols, compiled._lifecycles, strict=True
+                    )
+                }
+
+        compiled._finalize_base_step = _wrapped_finalize
+        return recorded
+
     orig_process = compiled._process_flush_batch
 
     def _wrapped(batch: FlushBatch, *, allow_orders: bool) -> None:

@@ -843,102 +843,156 @@ def _load_one_session_polars(
     requested_streams: frozenset[str],
 ) -> pl.DataFrame:
     """Load one session's 1m bar parquet (+ optional deriv) into a canonical Polars frame."""
-    bdf = pl.read_parquet(bar_path)
-    n = len(bdf)
+    def _want(stream: str) -> bool:
+        return not requested_streams or stream in requested_streams
+
+    bar_schema = pl.read_parquet_schema(bar_path)
+    bar_col_set = set(bar_schema)
+
+    base_bar_candidates = (
+        "ts_close_ms",
+        "ts_event",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "spread",
+    )
+    needed_bar_cols = [base_c for base_c in base_bar_candidates if base_c in bar_col_set]
+    need_book = (
+        ("bid_sz" in bar_col_set and "ask_sz" in bar_col_set)
+        and (_want("bid_sz") or _want("ask_sz") or _want("l1_depth_usd"))
+    )
+    if need_book:
+        needed_bar_cols.extend(("bid_sz", "ask_sz"))
+    flow_srcs: list[tuple[str, str]] = []
+    for target, fallback in (("buy_vol", "buy"), ("sell_vol", "sell")):
+        if _want(target):
+            for cand in (target, fallback):
+                if cand in bar_col_set:
+                    flow_srcs.append((target, cand))
+                    if cand not in needed_bar_cols:
+                        needed_bar_cols.append(cand)
+                    break
+
+    bdf = pl.read_parquet(bar_path, columns=needed_bar_cols)
+    n = bdf.height
     if n == 0:
         return pl.DataFrame()
 
-    # Timestamps: prefer ts_close_ms on bar file, else deriv close_ms, else NY clock.
-    ts_ns: np.ndarray | None = None
+    deriv_map = (
+        ("oi", ("oi", "open_interest")),
+        ("premium", ("premium",)),
+        ("funding", ("funding", "fr", "funding_rate")),
+        ("oracle_px", ("oracle_px", "oracle", "oracle_price")),
+        ("mark_px", ("mark_px", "mark", "mark_price")),
+        ("liq_buy_usd", ("liq_buy_usd",)),
+        ("liq_sell_usd", ("liq_sell_usd",)),
+    )
+
+    # Timestamps: prefer deriv close_ms when deriv is read, else bar ts_close_ms/ts_event/NY clock.
+    ts_expr: pl.Expr | None = None
+    ts_series: pl.Series | None = None
     ddf_in: pl.DataFrame | None = None
+    deriv_srcs: list[tuple[str, str]] = []
 
     if (
         deriv_path is not None
         and deriv_path.is_file()
-        and (want_deriv or "ts_close_ms" not in bdf.columns)
+        and (want_deriv or "ts_close_ms" not in bar_col_set)
     ):
-        raw_d = pl.read_parquet(deriv_path)
-        if "in_session" in raw_d.columns:
-            ddf_in = raw_d.filter(pl.col("in_session"))
+        deriv_schema = pl.read_parquet_schema(deriv_path)
+        deriv_col_set = set(deriv_schema)
+        needed_deriv_cols: list[str] = []
+        if "in_session" in deriv_col_set:
+            needed_deriv_cols.append("in_session")
+        if "close_ms" in deriv_col_set:
+            needed_deriv_cols.append("close_ms")
+        if want_deriv:
+            for target_name, candidates in deriv_map:
+                if _want(target_name):
+                    for cand in candidates:
+                        if cand in deriv_col_set:
+                            deriv_srcs.append((target_name, cand))
+                            if cand not in needed_deriv_cols:
+                                needed_deriv_cols.append(cand)
+                            break
+        if needed_deriv_cols:
+            raw_d = pl.read_parquet(deriv_path, columns=needed_deriv_cols)
+            if "in_session" in raw_d.columns:
+                ddf_in = raw_d.filter(pl.col("in_session"))
+            else:
+                ddf_in = raw_d.tail(n)
+            if ddf_in.height == n and "close_ms" in ddf_in.columns:
+                ts_series = (ddf_in.get_column("close_ms").cast(pl.Int64) * 1_000_000).alias(
+                    "ts_event"
+                )
+
+    if ts_series is None:
+        if "ts_close_ms" in bar_col_set:
+            ts_expr = (pl.col("ts_close_ms").cast(pl.Int64) * 1_000_000).alias("ts_event")
+        elif "ts_event" in bar_col_set:
+            ts_expr = pl.col("ts_event").cast(pl.Int64).alias("ts_event")
         else:
-            ddf_in = raw_d.tail(n)
-        if len(ddf_in) == n and "close_ms" in ddf_in.columns:
-            ts_ns = ddf_in["close_ms"].to_numpy().astype(np.int64, copy=False) * 1_000_000
+            ts_series = pl.Series(
+                "ts_event",
+                weeknight_session_close_ms(session_date, n_minutes=n) * 1_000_000,
+                dtype=pl.Int64,
+            )
 
-    if ts_ns is None:
-        if "ts_close_ms" in bdf.columns:
-            ts_ns = bdf["ts_close_ms"].to_numpy().astype(np.int64, copy=False) * 1_000_000
-        elif "ts_event" in bdf.columns:
-            ts_ns = bdf["ts_event"].to_numpy().astype(np.int64, copy=False)
-        else:
-            ts_ns = weeknight_session_close_ms(session_date, n_minutes=n) * 1_000_000
+    close_expr = pl.col("close").cast(pl.Float64)
+    open_expr = (
+        pl.col("open").cast(pl.Float64).alias("open")
+        if "open" in bar_col_set
+        else close_expr.shift(1).fill_null(close_expr).alias("open")
+    )
 
-    def _f64(df: pl.DataFrame, col: str) -> np.ndarray:
-        return df[col].to_numpy().astype(np.float64, copy=False)
-
-    def _want(stream: str) -> bool:
-        return not requested_streams or stream in requested_streams
-
-    close_arr = _f64(bdf, "close")
-    if "open" in bdf.columns:
-        open_arr = _f64(bdf, "open")
-    else:
-        open_arr = np.empty(n, dtype=np.float64)
-        open_arr[0] = close_arr[0]
-        if n > 1:
-            open_arr[1:] = close_arr[:-1]
-
-    cols: dict[str, Any] = {
-        "ts_event": ts_ns,
-        "open": open_arr,
-        "high": _f64(bdf, "high"),
-        "low": _f64(bdf, "low"),
-        "close": close_arr,
-        "volume": _f64(bdf, "volume"),
-    }
+    select_exprs: list[pl.Expr] = []
+    if ts_expr is not None:
+        select_exprs.append(ts_expr)
+    select_exprs.extend(
+        (
+            open_expr,
+            pl.col("high").cast(pl.Float64).alias("high"),
+            pl.col("low").cast(pl.Float64).alias("low"),
+            close_expr.alias("close"),
+            pl.col("volume").cast(pl.Float64).alias("volume"),
+        )
+    )
 
     # Include spread whenever available (needed for spread-aware fee models and tick synthesis).
-    if "spread" in bdf.columns:
-        cols["spread"] = _f64(bdf, "spread")
+    if "spread" in bar_col_set:
+        select_exprs.append(pl.col("spread").cast(pl.Float64).alias("spread"))
 
     # Orderflow & L1 book streams (scaled back to native unscaled coins if legacy NQ files).
-    inv_scale = 1.0 / book_scale
-    if "bid_sz" in bdf.columns and "ask_sz" in bdf.columns:
-        bid_sz = _f64(bdf, "bid_sz") * inv_scale
-        ask_sz = _f64(bdf, "ask_sz") * inv_scale
+    if need_book:
+        inv_scale = 1.0 / book_scale
+        bid_expr = pl.col("bid_sz").cast(pl.Float64) * inv_scale
+        ask_expr = pl.col("ask_sz").cast(pl.Float64) * inv_scale
         if _want("bid_sz"):
-            cols["bid_sz"] = bid_sz
+            select_exprs.append(bid_expr.alias("bid_sz"))
         if _want("ask_sz"):
-            cols["ask_sz"] = ask_sz
+            select_exprs.append(ask_expr.alias("ask_sz"))
         if _want("l1_depth_usd"):
-            cols["l1_depth_usd"] = (bid_sz + ask_sz) * close_arr
+            select_exprs.append(((bid_expr + ask_expr) * close_expr).alias("l1_depth_usd"))
 
-    for target, fallback in (("buy_vol", "buy"), ("sell_vol", "sell")):
-        if _want(target):
-            for cand in (target, fallback):
-                if cand in bdf.columns:
-                    cols[target] = _f64(bdf, cand)
-                    break
+    for target, cand in flow_srcs:
+        select_exprs.append(pl.col(cand).cast(pl.Float64).alias(target))
+
+    out = bdf.select(select_exprs)
+    if ts_series is not None:
+        out = out.insert_column(0, ts_series)
 
     # Derivatives streams (loaded ONLY if requested or when deriv file is available and requested).
-    if want_deriv and ddf_in is not None and len(ddf_in) == n:
-        deriv_map = (
-            ("oi", ("oi", "open_interest")),
-            ("premium", ("premium",)),
-            ("funding", ("funding", "fr", "funding_rate")),
-            ("oracle_px", ("oracle_px", "oracle", "oracle_price")),
-            ("mark_px", ("mark_px", "mark", "mark_price")),
-            ("liq_buy_usd", ("liq_buy_usd",)),
-            ("liq_sell_usd", ("liq_sell_usd",)),
-        )
-        for target_name, candidates in deriv_map:
-            if _want(target_name):
-                for cand in candidates:
-                    if cand in ddf_in.columns:
-                        cols[target_name] = _f64(ddf_in, cand)
-                        break
+    if want_deriv and ddf_in is not None and ddf_in.height == n and deriv_srcs:
+        deriv_cols = [
+            ddf_in.get_column(cand).cast(pl.Float64).alias(target_name)
+            for target_name, cand in deriv_srcs
+        ]
+        out = out.with_columns(deriv_cols)
 
-    return pl.DataFrame(cols)
+    return out
 
 
 class OxArchive(BaseAdapter):
@@ -1118,7 +1172,11 @@ class OxArchive(BaseAdapter):
 
         if not frames:
             return None
-        return pl.concat(frames, how="vertical_relaxed").sort("ts_event")
+        combined = pl.concat(frames, how="vertical_relaxed")
+        ts_vals = combined.get_column("ts_event").to_numpy()
+        if ts_vals.size > 1 and not bool(np.all(ts_vals[1:] >= ts_vals[:-1])):
+            return combined.sort("ts_event")
+        return combined
 
     def hydrate_warmup(
         self,

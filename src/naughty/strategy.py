@@ -33,10 +33,10 @@ from naughty.expr import (
     CompilationError,
     Expr,
     ExprDType,
+    ExprKey,
     HoldExpr,
     InvalidExprError,
     LiteralExpr,
-    ScopedExprKey,
     TimeframeExpr,
     UnaryExpr,
     UnaryOp,
@@ -910,17 +910,28 @@ class WeightsSpec:
 # --- 4. Instrument Alias Resolution & Flat-Slot CSE IR ---
 
 
+_INST_ID_CACHE: dict[str, InstrumentId] = {}
+_INST_ID_CACHE_MAX = 16_384
+
+
 def _parse_instrument_id(raw: str | InstrumentId) -> InstrumentId:
     if isinstance(raw, InstrumentId):
         return raw
     if isinstance(raw, str):
+        cached = _INST_ID_CACHE.get(raw)
+        if cached is not None:
+            return cached
         try:
-            return InstrumentId.from_str(raw)
+            parsed = InstrumentId.from_str(raw)
         except ValueError as exc:
             raise CompilationError(
                 f"Invalid Nautilus InstrumentId {raw!r}; expected '<SYMBOL>.<VENUE>' "
                 "(e.g. 'BTCUSDT.BINANCE' or 'BTCUSDT-PERP.BINANCE')."
             ) from exc
+        if len(_INST_ID_CACHE) >= _INST_ID_CACHE_MAX:
+            _INST_ID_CACHE.clear()
+        _INST_ID_CACHE[raw] = parsed
+        return parsed
     raise CompilationError(
         f"Instrument entry must be str or InstrumentId, got {type(raw).__name__!r}."
     )
@@ -1137,7 +1148,7 @@ def _infer_symbol_scope(expr: Expr[Any]) -> str | None:
 
 
 class _SlotBuilder:
-    """Topological DAG walker deduplicating AST nodes by ``ScopedExprKey``."""
+    """Topological DAG walker deduplicating AST nodes by ``(ExprKey, symbol_scope, tf_scope)``."""
 
     __slots__ = (
         "_base_ns",
@@ -1153,7 +1164,7 @@ class _SlotBuilder:
     def __init__(self, base_tf: str | None) -> None:
         self._base_tf = base_tf
         self._base_ns = parse_timeframe_ns(base_tf) if base_tf is not None else None
-        self._key_to_id: dict[ScopedExprKey, int] = {}
+        self._key_to_id: dict[tuple[ExprKey, str | None, str | None], int] = {}
         self._slots: list[SlotSpec] = []
         self._tf_set: set[str] = set()
         if base_tf is not None:
@@ -1191,8 +1202,10 @@ class _SlotBuilder:
         return self.intern_root(rule.expr) if rule is not None else None
 
     def _intern(self, expr: Expr[Any], tf_scope: str | None) -> int:
-        sym_scope = _infer_symbol_scope(expr)
-        key = ScopedExprKey.of(expr, symbol_scope=sym_scope, tf_scope=tf_scope)
+        is_per_sym = expr.has_unbound_leaves() or expr.has_cs_node()
+        ref_syms = expr.referenced_symbols()
+        sym_scope = next(iter(ref_syms)) if (not is_per_sym and len(ref_syms) == 1) else None
+        key = (ExprKey(expr), sym_scope, tf_scope)
         existing = self._key_to_id.get(key)
         if existing is not None:
             return existing
@@ -1210,13 +1223,22 @@ class _SlotBuilder:
             warmup_bars = expr.intrinsic_warmup()
         else:
             child_slots = tuple(self._intern(child, tf_scope=tf_scope) for child in expr.children())
-            child_max = max((self._slots[cid].warmup_bars for cid in child_slots), default=0)
+            slots = self._slots
+            child_max = 0
+            for cid in child_slots:
+                w = slots[cid].warmup_bars
+                if w > child_max:
+                    child_max = w
             warmup_bars = child_max + expr.intrinsic_warmup()
 
-        if expr.is_cs_node():
+        is_cs = expr.is_cs_node()
+        if is_cs:
             self._has_any_cs = True
-        self._referenced_symbols.update(expr.referenced_symbols())
-        self._required_streams.update(expr.required_streams())
+        if ref_syms:
+            self._referenced_symbols.update(ref_syms)
+        req_streams = expr.required_streams()
+        if req_streams:
+            self._required_streams.update(req_streams)
 
         slot_id = len(self._slots)
         slot = SlotSpec(
@@ -1227,8 +1249,8 @@ class _SlotBuilder:
             tf_scope=tf_scope,
             dtype=expr.dtype,
             warmup_bars=warmup_bars,
-            is_per_symbol=expr.has_unbound_leaves() or expr.has_cs_node(),
-            is_cs=expr.is_cs_node(),
+            is_per_symbol=is_per_sym,
+            is_cs=is_cs,
         )
         self._slots.append(slot)
         self._key_to_id[key] = slot_id
@@ -1823,6 +1845,7 @@ class Strategy:
         # Static adapter capability validation when adapters are attached via .use(...)
         adapter_ref_syms: set[str] = set()
         adapter_tradable_syms: list[str] = []
+        seen_tradable: set[str] = set()
         if self.adapters:
             caps = [a.capabilities() for a in self.adapters]
             provided_streams: set[str] = set()
@@ -1837,7 +1860,8 @@ class Strategy:
                     tradable_res.update(cap.resolutions)
                     if cap.symbols is not None:
                         for s in sorted(cap.symbols):
-                            if s not in excluded_set and s not in adapter_tradable_syms:
+                            if s not in excluded_set and s not in seen_tradable:
+                                seen_tradable.add(s)
                                 adapter_tradable_syms.append(s)
 
             missing_streams = sorted(required_streams - provided_streams)
@@ -1864,7 +1888,7 @@ class Strategy:
                     (not cap.tradeable) and a.can_provide_symbol(sym)
                     for a, cap in zip(self.adapters, caps, strict=True)
                 )
-                if claimed_ref and sym not in adapter_tradable_syms:
+                if claimed_ref and sym not in seen_tradable:
                     adapter_ref_syms.add(sym)
         elif required_streams:
             warnings.append(
@@ -2082,10 +2106,24 @@ class Strategy:
         rebalance_timeout_ms: int = 5_000,
         strategy_id: str | None = None,
         reference_only: Sequence[str] = (),
+        _plan: StrategyPlan | None = None,
     ) -> NaughtyStrategy:
         """Compile this ``Strategy`` into a native ``NaughtyStrategy``."""
         from naughty.compiler import compile_strategy
 
+        if _plan is not None:
+            return cast("Any", compile_strategy)(
+                self,
+                instruments=instruments,
+                timeframe=timeframe,
+                missing_bar=missing_bar,
+                ffill_limit=ffill_limit,
+                sync_grace_ms=sync_grace_ms,
+                rebalance_timeout_ms=rebalance_timeout_ms,
+                strategy_id=strategy_id,
+                reference_only=reference_only,
+                _plan=_plan,
+            )
         return compile_strategy(
             self,
             instruments=instruments,

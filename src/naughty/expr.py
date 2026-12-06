@@ -6,11 +6,13 @@ import importlib
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Literal, NoReturn, Self, cast, overload
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import numpy as np
 
 type BarFieldName = Literal["open", "high", "low", "close", "volume"]
 type CrossDirection = Literal["above", "below"]
@@ -86,6 +88,15 @@ _VALID_BAR_FIELDS: frozenset[str] = frozenset({"open", "high", "low", "close", "
 _TIMEFRAME_RE = re.compile(r"^([1-9][0-9]*)([smhdw])$")
 _CLOCK_TIME_RE = re.compile(r"^([0-9]{1,2}):([0-9]{2})(?::([0-9]{2}))?$")
 _ZONE_CACHE: dict[str, ZoneInfo] = {}
+_TF_SPEC_CACHE: dict[str, tuple[int, TimeframeUnit]] = {}
+_TF_NS_CACHE: dict[str, int] = {}
+_CLOCK_TIME_CACHE: dict[str, tuple[str, int]] = {}
+_COMPARE_FIELDS_CACHE: dict[type, tuple[str, ...]] = {}
+_INIT_FIELDS_CACHE: dict[type, tuple[str, ...]] = {}
+_TZ_HOUR_OFFSET_CACHE: dict[str, dict[int, int | None]] = {}
+_TZ_HOUR_CACHE_MAX = 65_536
+_NS_PER_SEC = 1_000_000_000
+_SAFE_NS_UPPER = 4_600_000_000_000_000_000  # ~year 2115 (exact float64 whole-sec ns)
 _UNIT_NS: dict[str, int] = {
     "s": 1_000_000_000,
     "m": 60 * 1_000_000_000,
@@ -127,6 +138,9 @@ def parse_timeframe_spec(tf: str) -> tuple[int, TimeframeUnit]:
     """Parse a timeframe string (e.g. ``'1m'``, ``'4h'``, ``'1d'``) into ``(step, unit)``."""
     if not isinstance(tf, str):
         raise InvalidExprError(f"Timeframe must be a string, got {type(tf).__name__!r}.")
+    cached = _TF_SPEC_CACHE.get(tf)
+    if cached is not None:
+        return cached
     match = _TIMEFRAME_RE.match(tf)
     if match is None:
         raise InvalidExprError(
@@ -135,13 +149,22 @@ def parse_timeframe_spec(tf: str) -> tuple[int, TimeframeUnit]:
         )
     step = int(match.group(1))
     unit = cast("TimeframeUnit", match.group(2))
-    return step, unit
+    res = (step, unit)
+    _TF_SPEC_CACHE[tf] = res
+    return res
 
 
 def parse_timeframe_ns(tf: str) -> int:
     """Parse a timeframe string into its exact duration in nanoseconds."""
+    if not isinstance(tf, str):
+        raise InvalidExprError(f"Timeframe must be a string, got {type(tf).__name__!r}.")
+    cached = _TF_NS_CACHE.get(tf)
+    if cached is not None:
+        return cached
     step, unit = parse_timeframe_spec(tf)
-    return step * _UNIT_NS[unit]
+    ns = step * _UNIT_NS[unit]
+    _TF_NS_CACHE[tf] = ns
+    return ns
 
 
 def resolve_zoneinfo(tz: str) -> ZoneInfo:
@@ -163,6 +186,9 @@ def parse_clock_time_sec(raw: str) -> tuple[str, int]:
     """Parse ``'HH:MM'`` or ``'HH:MM:SS'`` into canonical string and seconds since midnight."""
     if not isinstance(raw, str):
         raise InvalidExprError(f"Clock time must be a string 'HH:MM', got {raw!r}.")
+    cached = _CLOCK_TIME_CACHE.get(raw)
+    if cached is not None:
+        return cached
     match = _CLOCK_TIME_RE.match(raw.strip())
     if match is None:
         raise InvalidExprError(
@@ -176,7 +202,9 @@ def parse_clock_time_sec(raw: str) -> tuple[str, int]:
             f"Clock time {raw!r} out of range (hour 0..23, minute 0..59, second 0..59)."
         )
     canon = f"{hour:02d}:{minute:02d}" if second == 0 else f"{hour:02d}:{minute:02d}:{second:02d}"
-    return canon, hour * 3600 + minute * 60 + second
+    res = (canon, hour * 3600 + minute * 60 + second)
+    _CLOCK_TIME_CACHE[raw] = res
+    return res
 
 
 def _require_float_expr(expr: Any, label: str) -> Expr[float]:
@@ -295,6 +323,22 @@ class ScopedExprKey:
         return cls(node=ExprKey(expr), symbol_scope=symbol_scope, tf_scope=tf_scope)
 
 
+def _get_compare_field_names(cls: type[Expr[Any]]) -> tuple[str, ...]:
+    names = _COMPARE_FIELDS_CACHE.get(cls)
+    if names is None:
+        names = tuple(f.name for f in fields(cls) if f.compare)
+        _COMPARE_FIELDS_CACHE[cls] = names
+    return names
+
+
+def _get_init_field_names(cls: type[Expr[Any]]) -> tuple[str, ...]:
+    names = _INIT_FIELDS_CACHE.get(cls)
+    if names is None:
+        names = tuple(f.name for f in fields(cls) if f.init)
+        _INIT_FIELDS_CACHE[cls] = names
+    return names
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class Expr[T: (float, bool)]:
     """Immutable, statically typed AST base class for ``Expr[float]`` and ``Expr[bool]``.
@@ -305,6 +349,11 @@ class Expr[T: (float, bool)]:
     - Implement ``dtype``, ``children()``, and ``rebind_symbol()`` (if ``children()`` is non-empty),
       plus ``intrinsic_warmup()`` or ``is_cs_node()`` when applicable.
     """
+
+    _cached_hash: int | None = field(default=None, init=False, repr=False, compare=False)
+    _cached_meta: tuple[bool, bool, bool, frozenset[str], frozenset[str]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         if "__eq__" in cls.__dict__ and cls.__dict__["__eq__"] is not Expr.__eq__:
@@ -319,18 +368,32 @@ class Expr[T: (float, bool)]:
         )
 
     def __hash__(self) -> int:
-        field_keys = tuple(_field_structural_key(getattr(self, f.name)) for f in fields(self))
-        return hash((type(self), field_keys))
+        try:
+            cached = self._cached_hash
+        except AttributeError:
+            cached = None
+        if cached is not None:
+            return cached
+        cls = type(self)
+        field_keys = tuple(
+            _field_structural_key(getattr(self, name)) for name in _get_compare_field_names(cls)
+        )
+        h = hash((cls, field_keys))
+        object.__setattr__(self, "_cached_hash", h)
+        return h
 
     def structural_eq(self, other: object) -> bool:
         """Return ``True`` iff ``self`` and ``other`` are structurally identical AST nodes."""
         if self is other:
             return True
-        if type(self) is not type(other):
+        cls = type(self)
+        if cls is not type(other):
+            return False
+        if hash(self) != hash(other):
             return False
         return all(
-            _field_structural_eq(getattr(self, f.name), getattr(other, f.name))
-            for f in fields(self)
+            _field_structural_eq(getattr(self, name), getattr(other, name))
+            for name in _get_compare_field_names(cls)
         )
 
     def cse_key(self) -> ExprKey:
@@ -354,36 +417,82 @@ class Expr[T: (float, bool)]:
         """Return ``True`` if this node itself is a cross-sectional (``.cs``) operator."""
         return False
 
+    def _subtree_meta(self) -> tuple[bool, bool, bool, frozenset[str], frozenset[str]]:
+        """Cached ``(has_unbound, has_cs, has_tf, referenced_symbols, required_streams)``."""
+        try:
+            meta = self._cached_meta
+        except AttributeError:
+            meta = None
+        if meta is not None:
+            return meta
+        kids = self.children()
+        if not kids:
+            meta = (False, self.is_cs_node(), False, frozenset(), frozenset())
+        else:
+            has_unbound = False
+            has_cs = self.is_cs_node()
+            has_tf = False
+            syms: set[str] | None = None
+            streams: set[str] | None = None
+            for child in kids:
+                if not has_unbound and child.has_unbound_leaves():
+                    has_unbound = True
+                if not has_cs and child.has_cs_node():
+                    has_cs = True
+                if not has_tf and child.has_tf_node():
+                    has_tf = True
+                c_syms = child.referenced_symbols()
+                if c_syms:
+                    if syms is None:
+                        syms = set(c_syms)
+                    else:
+                        syms.update(c_syms)
+                c_streams = child.required_streams()
+                if c_streams:
+                    if streams is None:
+                        streams = set(c_streams)
+                    else:
+                        streams.update(c_streams)
+            meta = (
+                has_unbound,
+                has_cs,
+                has_tf,
+                frozenset(syms) if syms is not None else frozenset(),
+                frozenset(streams) if streams is not None else frozenset(),
+            )
+        object.__setattr__(self, "_cached_meta", meta)
+        return meta
+
     def has_cs_node(self) -> bool:
         """Return ``True`` if this subtree contains any cross-sectional (``.cs``) operator."""
-        return self.is_cs_node() or any(child.has_cs_node() for child in self.children())
+        return self._subtree_meta()[1]
 
     def has_unbound_leaves(self) -> bool:
         """Return ``True`` if this subtree contains at least one unbound leaf (e.g. ``close``)."""
-        return any(child.has_unbound_leaves() for child in self.children())
+        return self._subtree_meta()[0]
 
     def referenced_symbols(self) -> frozenset[str]:
         """Return all explicit ``.on('SYM')`` / ``field['SYM']`` symbol aliases in this subtree."""
-        return frozenset().union(*(child.referenced_symbols() for child in self.children()))
+        return self._subtree_meta()[3]
 
     def required_streams(self) -> frozenset[str]:
         """Return all non-OHLCV auxiliary stream names referenced in this subtree."""
-        return frozenset().union(*(child.required_streams() for child in self.children()))
+        return self._subtree_meta()[4]
 
     def has_tf_node(self) -> bool:
         """Return ``True`` if this subtree contains any ``.tf(...)`` timeframe node."""
-        return any(child.has_tf_node() for child in self.children())
+        return self._subtree_meta()[2]
 
     def rebind_symbol(self, symbol: str) -> Self:
         """Bind unbound leaf bar fields in this subtree to ``symbol``, preserving bound nodes."""
         validate_symbol(symbol)
         if not self.has_unbound_leaves():
             return self
-        return type(self)(
+        cls = type(self)
+        return cls(
             **{
-                f.name: _rebind_field_value(getattr(self, f.name), symbol)
-                for f in fields(self)
-                if f.init
+                name: _rebind_field_value(getattr(self, name), symbol)
+                for name in _get_init_field_names(cls)
             }
         )
 
@@ -922,6 +1031,97 @@ def stream(name: str, symbol: str | None = None) -> BarField | StreamField:
     return StreamField(name=name, symbol=symbol)
 
 
+_MISSING_OFFSET: Any = object()
+
+
+def _get_hour_utc_offset(
+    zone: ZoneInfo,
+    tz_cache: dict[int, int | None],
+    hour_bucket: int,
+) -> int | None:
+    """Return whole-second UTC offset for ``hour_bucket``, or ``None`` across DST transitions."""
+    cached = tz_cache.get(hour_bucket, _MISSING_OFFSET)
+    if cached is not _MISSING_OFFSET:
+        return cast("int | None", cached)
+    t_lo = hour_bucket * 3600
+    off_lo = datetime.fromtimestamp(t_lo, tz=UTC).astimezone(zone).utcoffset()
+    off_hi = datetime.fromtimestamp(t_lo + 3599, tz=UTC).astimezone(zone).utcoffset()
+    if off_lo is not None and off_lo == off_hi and off_lo.microseconds == 0:
+        resolved: int | None = int(off_lo.total_seconds())
+    else:
+        resolved = None
+    if len(tz_cache) >= _TZ_HOUR_CACHE_MAX:
+        tz_cache.clear()
+    tz_cache[hour_bucket] = resolved
+    return resolved
+
+
+@dataclass(frozen=True, slots=True)
+class _CompiledSessionClock:
+    zone: ZoneInfo
+    tz_cache: dict[int, int | None]
+    start_sec: int
+    end_sec: int
+    wraps_midnight: bool
+    exclude_secs: tuple[tuple[int, int, bool], ...]
+    sunday_start_sec: int | None
+    skip_half_hour: bool
+    weekday_mask: int  # 7-bit mask (0x7F = all days)
+
+
+_SESSION_CLOCK_CACHE: dict[
+    tuple[str, str, str, tuple[tuple[str, str], ...], str | None, bool, tuple[int, ...] | None],
+    _CompiledSessionClock,
+] = {}
+
+
+def _compile_session_clock(expr: SessionClockExpr) -> _CompiledSessionClock:
+    key = (
+        expr.tz,
+        expr.start,
+        expr.end,
+        expr.exclude,
+        expr.sunday_start,
+        expr.skip_half_hour,
+        expr.weekdays,
+    )
+    compiled = _SESSION_CLOCK_CACHE.get(key)
+    if compiled is not None:
+        return compiled
+    zone = resolve_zoneinfo(expr.tz)
+    tz_cache = _TZ_HOUR_OFFSET_CACHE.setdefault(expr.tz, {})
+    _, start_sec = parse_clock_time_sec(expr.start)
+    _, end_sec = parse_clock_time_sec(expr.end)
+    excl_secs = tuple(
+        (lo_sec, hi_sec, lo_sec > hi_sec)
+        for lo_s, hi_s in expr.exclude
+        for _, lo_sec in (parse_clock_time_sec(lo_s),)
+        for _, hi_sec in (parse_clock_time_sec(hi_s),)
+    )
+    sun_sec = (
+        parse_clock_time_sec(expr.sunday_start)[1] if expr.sunday_start is not None else None
+    )
+    if expr.weekdays is None:
+        wmask = 0x7F
+    else:
+        wmask = 0
+        for d in expr.weekdays:
+            wmask |= 1 << d
+    compiled = _CompiledSessionClock(
+        zone=zone,
+        tz_cache=tz_cache,
+        start_sec=start_sec,
+        end_sec=end_sec,
+        wraps_midnight=start_sec > end_sec,
+        exclude_secs=excl_secs,
+        sunday_start_sec=sun_sec,
+        skip_half_hour=expr.skip_half_hour,
+        weekday_mask=wmask,
+    )
+    _SESSION_CLOCK_CACHE[key] = compiled
+    return compiled
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class SessionClockExpr(Expr[bool]):
     """DST-aware session window predicate evaluated causally from bar ``ts_event``."""
@@ -933,6 +1133,9 @@ class SessionClockExpr(Expr[bool]):
     sunday_start: str | None = None
     skip_half_hour: bool = False
     weekdays: tuple[int, ...] | None = None
+    _compiled: _CompiledSessionClock | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         resolve_zoneinfo(self.tz)
@@ -972,49 +1175,183 @@ class SessionClockExpr(Expr[bool]):
                 raise InvalidExprError("weekdays cannot be empty when specified.")
             object.__setattr__(self, "weekdays", tuple(sorted(norm_days)))
 
+        object.__setattr__(self, "_compiled", _compile_session_clock(self))
+
+    def _get_compiled(self) -> _CompiledSessionClock:
+        comp = self._compiled
+        if comp is None:
+            comp = _compile_session_clock(self)
+            object.__setattr__(self, "_compiled", comp)
+        return comp
+
     @property
     def dtype(self) -> ExprDType:
         return ExprDType.BOOL
 
-    def evaluate_ts_ns(self, ts_event_ns: int, tf_ns: int = 0) -> bool:
-        """Evaluate this DST-aware session clock causally for bar close ``ts_event_ns``."""
-        zone = resolve_zoneinfo(self.tz)
+    def _evaluate_exact_datetime(
+        self,
+        ts_event_ns: int,
+        tf_ns: int,
+        comp: _CompiledSessionClock,
+    ) -> bool:
+        zone = comp.zone
         dt_local = datetime.fromtimestamp(ts_event_ns / 1_000_000_000.0, tz=UTC).astimezone(zone)
-        if self.weekdays is not None and dt_local.weekday() not in self.weekdays:
+        wd = dt_local.weekday()
+        if not ((comp.weekday_mask >> wd) & 1):
             return False
 
         sec_of_day = dt_local.hour * 3600 + dt_local.minute * 60 + dt_local.second
-        _, start_sec = parse_clock_time_sec(self.start)
-        _, end_sec = parse_clock_time_sec(self.end)
-
-        if start_sec <= end_sec:
-            in_win = start_sec <= sec_of_day <= end_sec
-        else:
-            in_win = sec_of_day >= start_sec or sec_of_day <= end_sec
-        if not in_win:
+        if comp.wraps_midnight:
+            if not (sec_of_day >= comp.start_sec or sec_of_day <= comp.end_sec):
+                return False
+        elif not (comp.start_sec <= sec_of_day <= comp.end_sec):
             return False
 
-        if self.sunday_start is not None and dt_local.weekday() == 6:
-            _, sun_sec = parse_clock_time_sec(self.sunday_start)
-            if sec_of_day < sun_sec:
-                return False
+        if comp.sunday_start_sec is not None and wd == 6 and sec_of_day < comp.sunday_start_sec:
+            return False
 
-        for lo_s, hi_s in self.exclude:
-            _, lo_sec = parse_clock_time_sec(lo_s)
-            _, hi_sec = parse_clock_time_sec(hi_s)
-            if lo_sec <= hi_sec:
-                if lo_sec <= sec_of_day < hi_sec:
+        for lo_sec, hi_sec, wraps in comp.exclude_secs:
+            if wraps:
+                if sec_of_day >= lo_sec or sec_of_day < hi_sec:
                     return False
-            elif sec_of_day >= lo_sec or sec_of_day < hi_sec:
+            elif lo_sec <= sec_of_day < hi_sec:
                 return False
 
-        if self.skip_half_hour:
+        if comp.skip_half_hour:
             open_ns = ts_event_ns - tf_ns if tf_ns > 0 else ts_event_ns
             dt_open = datetime.fromtimestamp(open_ns / 1_000_000_000.0, tz=UTC).astimezone(zone)
             if (dt_open.minute % 30) == 0 and dt_open.second == 0:
                 return False
 
         return True
+
+    def evaluate_ts_ns(self, ts_event_ns: int, tf_ns: int = 0) -> bool:
+        """Evaluate this DST-aware session clock causally for bar close ``ts_event_ns``."""
+        comp = self._get_compiled()
+        if 0 <= ts_event_ns <= _SAFE_NS_UPPER and (ts_event_ns % _NS_PER_SEC) < 999_999_000:
+            ts_sec = ts_event_ns // _NS_PER_SEC
+            off = _get_hour_utc_offset(comp.zone, comp.tz_cache, ts_sec // 3600)
+            if off is not None:
+                local_sec = ts_sec + off
+                day_num, sec_of_day = divmod(local_sec, 86400)
+                wd = (day_num + 3) % 7
+                if not ((comp.weekday_mask >> wd) & 1):
+                    return False
+
+                if comp.wraps_midnight:
+                    if not (sec_of_day >= comp.start_sec or sec_of_day <= comp.end_sec):
+                        return False
+                elif not (comp.start_sec <= sec_of_day <= comp.end_sec):
+                    return False
+
+                if (
+                    comp.sunday_start_sec is not None
+                    and wd == 6
+                    and sec_of_day < comp.sunday_start_sec
+                ):
+                    return False
+
+                for lo_sec, hi_sec, wraps in comp.exclude_secs:
+                    if wraps:
+                        if sec_of_day >= lo_sec or sec_of_day < hi_sec:
+                            return False
+                    elif lo_sec <= sec_of_day < hi_sec:
+                        return False
+
+                if comp.skip_half_hour:
+                    open_ns = ts_event_ns - tf_ns if tf_ns > 0 else ts_event_ns
+                    if 0 <= open_ns <= _SAFE_NS_UPPER and (open_ns % _NS_PER_SEC) < 999_999_000:
+                        open_sec = open_ns // _NS_PER_SEC
+                        open_off = _get_hour_utc_offset(comp.zone, comp.tz_cache, open_sec // 3600)
+                        if open_off is not None:
+                            return (open_sec + open_off) % 1800 != 0
+                    return self._evaluate_exact_datetime(ts_event_ns, tf_ns, comp)
+                return True
+
+        return self._evaluate_exact_datetime(ts_event_ns, tf_ns, comp)
+
+    def evaluate_ts_ns_array(self, ts_ns: np.ndarray, bar_tf_ns: int = 0) -> np.ndarray:
+        """Vectorized evaluation over 1D ``int64`` ns timestamps matching ``evaluate_ts_ns``."""
+        arr = (
+            ts_ns
+            if (type(ts_ns) is np.ndarray and ts_ns.dtype == np.int64)
+            else np.asarray(ts_ns, dtype=np.int64)
+        )
+        if arr.ndim != 1:
+            raise ValueError(f"evaluate_ts_ns_array requires a 1D array, got shape {arr.shape}.")
+        n = arr.shape[0]
+        if n == 0:
+            return np.empty(0, dtype=np.bool_)
+
+        comp = self._get_compiled()
+        zone = comp.zone
+        tz_cache = comp.tz_cache
+
+        safe = (arr >= 0) & (arr <= _SAFE_NS_UPPER) & ((arr % _NS_PER_SEC) < 999_999_000)
+        ts_sec = arr // _NS_PER_SEC
+        hours = ts_sec // 3600
+        u_hours, inv = np.unique(hours, return_inverse=True)
+        n_uh = u_hours.shape[0]
+        u_offs = np.empty(n_uh, dtype=np.int64)
+        u_ok = np.ones(n_uh, dtype=np.bool_)
+        for idx, h_val in enumerate(u_hours.tolist()):
+            off = _get_hour_utc_offset(zone, tz_cache, h_val)
+            if off is None:
+                u_ok[idx] = False
+                u_offs[idx] = 0
+            else:
+                u_offs[idx] = off
+
+        fast_ok = safe & u_ok[inv]
+        local_sec = ts_sec + u_offs[inv]
+        day_num = local_sec // 86400
+        sec_of_day = local_sec - day_num * 86400
+        wd = (day_num + 3) % 7
+
+        if comp.wraps_midnight:
+            res = (sec_of_day >= comp.start_sec) | (sec_of_day <= comp.end_sec)
+        else:
+            res = (sec_of_day >= comp.start_sec) & (sec_of_day <= comp.end_sec)
+
+        if comp.weekday_mask != 0x7F:
+            res &= ((comp.weekday_mask >> wd) & 1) != 0
+
+        if comp.sunday_start_sec is not None:
+            res &= ~((wd == 6) & (sec_of_day < comp.sunday_start_sec))
+
+        for lo_sec, hi_sec, wraps in comp.exclude_secs:
+            if wraps:
+                res &= ~((sec_of_day >= lo_sec) | (sec_of_day < hi_sec))
+            else:
+                res &= ~((sec_of_day >= lo_sec) & (sec_of_day < hi_sec))
+
+        if comp.skip_half_hour:
+            open_arr = arr - bar_tf_ns if bar_tf_ns > 0 else arr
+            open_safe = (
+                (open_arr >= 0)
+                & (open_arr <= _SAFE_NS_UPPER)
+                & ((open_arr % _NS_PER_SEC) < 999_999_000)
+            )
+            open_sec = open_arr // _NS_PER_SEC
+            open_hours = open_sec // 3600
+            uo_hours, o_inv = np.unique(open_hours, return_inverse=True)
+            n_uo = uo_hours.shape[0]
+            uo_offs = np.empty(n_uo, dtype=np.int64)
+            uo_ok = np.ones(n_uo, dtype=np.bool_)
+            for idx, h_val in enumerate(uo_hours.tolist()):
+                off = _get_hour_utc_offset(zone, tz_cache, h_val)
+                if off is None:
+                    uo_ok[idx] = False
+                    uo_offs[idx] = 0
+                else:
+                    uo_offs[idx] = off
+            fast_ok &= open_safe & uo_ok[o_inv]
+            res &= ((open_sec + uo_offs[o_inv]) % 1800) != 0
+
+        if not bool(fast_ok.all()):
+            for idx in np.flatnonzero(~fast_ok).tolist():
+                res[idx] = self._evaluate_exact_datetime(int(arr[idx]), bar_tf_ns, comp)
+        return res
 
 
 def in_session(
