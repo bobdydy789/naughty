@@ -273,12 +273,9 @@ def test_warmup_hydration_warms_indicators_and_skips_double_step(
         .size(qty=1.0)
         .watch(bb_mid=bb.middle, bb_upper=bb.upper, l1_med=l1_med, oi_lag2=oi_lag2)
     )
-    compiled = cast(
-        NaughtyStrategy,
-        strat.compile(
-            instruments={"xyz:XYZ100": "xyz:XYZ100-USD-PERP.HYPERLIQUID"},
-            timeframe="3m",
-        ),
+    compiled = strat.compile(
+        instruments={"xyz:XYZ100": "xyz:XYZ100-USD-PERP.HYPERLIQUID"},
+        timeframe="3m",
     )
 
     start = datetime(2026, 6, 1, 0, 0, tzinfo=UTC)
@@ -398,12 +395,9 @@ def test_warmup_hydration_resamples_higher_timeframe_chronologically() -> None:
     strat = (
         nt.Strategy("htf_warmup_test").long(enter=close > mid_3m).size(qty=1.0).watch(mid_3m=mid_3m)
     )
-    compiled = cast(
-        NaughtyStrategy,
-        strat.compile(
-            instruments={"xyz:XYZ100": "xyz:XYZ100-USD-PERP.HYPERLIQUID"},
-            timeframe="1m",
-        ),
+    compiled = strat.compile(
+        instruments={"xyz:XYZ100": "xyz:XYZ100-USD-PERP.HYPERLIQUID"},
+        timeframe="1m",
     )
 
     # 9 closed 1m bars -> 3 closed 3m bars with closes [102, 105, 108] -> 3m SMA(3) = 105.0
@@ -434,18 +428,15 @@ def test_reference_bar_seeding_idempotency_and_bridge_routing() -> None:
         .size(qty=1.0)
         .watch(vix_ratio=vix_ratio, nq_ema_1h=nq_ema_1h, nq_ema_base=nq_ema_base)
     )
-    compiled = cast(
-        NaughtyStrategy,
-        strat.compile(
-            instruments={
-                "xyz:XYZ100": "xyz:XYZ100-USD-PERP.HYPERLIQUID",
-                "^VIX": "VIX.TRADFI",
-                "^VXN": "VXN.TRADFI",
-                "NQ=F": "NQF.TRADFI",
-            },
-            timeframe="3m",
-            reference_only=("^VIX", "^VXN", "NQ=F"),
-        ),
+    compiled = strat.compile(
+        instruments={
+            "xyz:XYZ100": "xyz:XYZ100-USD-PERP.HYPERLIQUID",
+            "^VIX": "VIX.TRADFI",
+            "^VXN": "VXN.TRADFI",
+            "NQ=F": "NQF.TRADFI",
+        },
+        timeframe="3m",
+        reference_only=("^VIX", "^VXN", "NQ=F"),
     )
 
     start_d = datetime(2026, 5, 25, 20, 0, tzinfo=UTC)
@@ -769,12 +760,9 @@ def test_async_oms_scale_out_same_bar_be_keeps_protected_qty(
             runner_target=120.0,
         )
     )
-    compiled = cast(
-        NaughtyStrategy,
-        strat.compile(
-            instruments={"XYZ100": "XYZ100-USD-PERP.HYPERLIQUID"},
-            timeframe="3m",
-        ),
+    compiled = strat.compile(
+        instruments={"XYZ100": "XYZ100-USD-PERP.HYPERLIQUID"},
+        timeframe="3m",
     )
     iid = InstrumentId.from_str("XYZ100-USD-PERP.HYPERLIQUID")
     inst = build_synthetic_instrument(

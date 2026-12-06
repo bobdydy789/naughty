@@ -80,6 +80,7 @@ from naughty.expr import (
     BinaryOp,
     ClipExpr,
     CompilationError,
+    CooldownExpr,
     CrossExpr,
     ExprDType,
     HoldConflict,
@@ -196,6 +197,7 @@ _DIAGNOSTIC_KEYS: Final[tuple[str, ...]] = (
 )
 
 _STATE_BLOB_KEY: Final[str] = "naughty_state_v1"
+_COOLDOWN_NEVER_FIRED: Final[int] = -1_000_000_000
 _EMPTY_FLOAT_MAP: Final[Mapping[str, float]] = MappingProxyType({})
 _EMPTY_HISTORY_MAP: Final[Mapping[str, tuple[BarHistoryEntry, ...]]] = MappingProxyType({})
 _DAY_NS: Final[int] = 86_400_000_000_000
@@ -1038,6 +1040,55 @@ class _HoldExec:
 
 
 @dataclass(slots=True)
+class _CooldownExec:
+    slot_id: int
+    src_slot_id: int
+    bars: int
+    is_vec: bool
+    sym_idx: int | None
+    ref_indices: tuple[int, ...]
+    step_counts: np.ndarray
+    last_fired: np.ndarray
+
+    def step(
+        self,
+        fbuf: np.ndarray,
+        bbuf: np.ndarray,
+        ohlcv_tf: np.ndarray,
+        step_active_tf: np.ndarray,
+    ) -> None:
+        del fbuf, ohlcv_tf
+        lanes = self.last_fired.shape[0]
+        for idx in range(lanes):
+            if not _lane_active(step_active_tf, idx, self.sym_idx, self.ref_indices, self.is_vec):
+                if self.is_vec:
+                    bbuf[self.slot_id, idx] = False
+                else:
+                    bbuf[self.slot_id, :] = False
+                continue
+
+            t = int(self.step_counts[idx])
+            self.step_counts[idx] = t + 1
+            src_val = bool(bbuf[self.src_slot_id, idx])
+            lf = int(self.last_fired[idx])
+            if src_val and (lf < 0 or (t - lf) >= self.bars):
+                self.last_fired[idx] = t
+                emitted = True
+            else:
+                emitted = False
+            if self.is_vec:
+                bbuf[self.slot_id, idx] = emitted
+            else:
+                bbuf[self.slot_id, :] = emitted
+
+    def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
+        del fbuf
+        self.step_counts.fill(0)
+        self.last_fired.fill(_COOLDOWN_NEVER_FIRED)
+        bbuf[self.slot_id, :] = False
+
+
+@dataclass(slots=True)
 class _CsExec:
     slot_id: int
     src_slot_id: int
@@ -1604,6 +1655,8 @@ class CompiledTape:
     htf_indices_desc: tuple[int, ...]
     sub_tapes: tuple[CompiledSubTape, ...]
     hold_execs: dict[int, _HoldExec]
+    cooldown_execs: dict[int, _CooldownExec]
+    udf_execs: dict[int, _UdfExec]
     fbuf: np.ndarray
     bbuf: np.ndarray
     ohlcv: np.ndarray
@@ -1648,6 +1701,76 @@ class CompiledTape:
                     else:
                         self.bbuf[sid, :] = b_val
 
+    def dump_cooldown_state(self) -> dict[str, dict[str, list[Any]]]:
+        out: dict[str, dict[str, list[Any]]] = {}
+        for sid, ex in self.cooldown_execs.items():
+            lanes = ex.last_fired.shape[0]
+            outputs = [bool(self.bbuf[sid, idx]) for idx in range(lanes)]
+            out[str(sid)] = {
+                "step_counts": [int(v) for v in ex.step_counts.tolist()],
+                "last_fired": [int(v) for v in ex.last_fired.tolist()],
+                "outputs": outputs,
+            }
+        return out
+
+    def load_cooldown_state(self, raw: Mapping[str, Any]) -> None:
+        for sid_str, entry in raw.items():
+            sid = int(sid_str)
+            ex = self.cooldown_execs.get(sid)
+            if ex is None or not isinstance(entry, Mapping):
+                continue
+            lanes = ex.last_fired.shape[0]
+            sc_raw = entry.get("step_counts")
+            lf_raw = entry.get("last_fired")
+            out_raw = entry.get("outputs")
+            if isinstance(sc_raw, list) and len(sc_raw) == lanes:
+                for idx, v in enumerate(sc_raw):
+                    ex.step_counts[idx] = int(v)
+            if isinstance(lf_raw, list) and len(lf_raw) == lanes:
+                for idx, v in enumerate(lf_raw):
+                    ex.last_fired[idx] = int(v)
+            if isinstance(out_raw, list) and len(out_raw) == lanes:
+                for idx, v in enumerate(out_raw):
+                    b_val = bool(v)
+                    if ex.is_vec:
+                        self.bbuf[sid, idx] = b_val
+                    else:
+                        self.bbuf[sid, :] = b_val
+            else:
+                for idx in range(lanes):
+                    lf = int(ex.last_fired[idx])
+                    sc = int(ex.step_counts[idx])
+                    b_val = lf >= 0 and lf == sc - 1
+                    if ex.is_vec:
+                        self.bbuf[sid, idx] = b_val
+                    else:
+                        self.bbuf[sid, :] = b_val
+
+    def dump_udf_state(self) -> dict[str, list[dict[str, Any]]]:
+        return {
+            str(sid): [ev.save_state() for ev in ex.evaluators]
+            for sid, ex in self.udf_execs.items()
+        }
+
+    def load_udf_state(self, raw: Mapping[str, Any]) -> None:
+        for sid_str, lane_states in raw.items():
+            sid = int(sid_str)
+            ex = self.udf_execs.get(sid)
+            if (
+                ex is None
+                or not isinstance(lane_states, list)
+                or len(lane_states) != len(ex.evaluators)
+            ):
+                continue
+            for idx, (ev, st) in enumerate(zip(ex.evaluators, lane_states, strict=True)):
+                if isinstance(st, Mapping):
+                    ev.load_state(st)
+                    val = ev.value
+                    if ex.is_vec:
+                        self.fbuf[sid, idx] = val
+                    else:
+                        self.fbuf[sid, :] = val
+
 
 def _build_slot_executor(
     slot: SlotSpec,
@@ -1660,6 +1783,8 @@ def _build_slot_executor(
     width: int,
     multi_buffers: dict[int, np.ndarray],
     hold_execs: dict[int, _HoldExec],
+    cooldown_execs: dict[int, _CooldownExec],
+    udf_execs: dict[int, _UdfExec],
 ) -> _SlotExecutor:
     sid = slot.slot_id
     expr = slot.expr
@@ -1780,6 +1905,20 @@ def _build_slot_executor(
             )
             hold_execs[sid] = h_exec
             return h_exec
+
+        case CooldownExpr(bars=bars):
+            cd_exec = _CooldownExec(
+                slot_id=sid,
+                src_slot_id=slot.child_slots[0],
+                bars=bars,
+                is_vec=is_vec,
+                sym_idx=sym_idx,
+                ref_indices=ref_indices,
+                step_counts=np.zeros(lanes, dtype=np.int64),
+                last_fired=np.full(lanes, _COOLDOWN_NEVER_FIRED, dtype=np.int64),
+            )
+            cooldown_execs[sid] = cd_exec
+            return cd_exec
 
         case CsExpr():
             return _CsExec(
@@ -2047,7 +2186,7 @@ def _build_slot_executor(
             )
 
         case UdfExpr():
-            return _UdfExec(
+            u_exec = _UdfExec(
                 slot_id=sid,
                 input_slot_ids=slot.child_slots,
                 is_vec=is_vec,
@@ -2055,6 +2194,8 @@ def _build_slot_executor(
                 ref_indices=ref_indices,
                 evaluators=tuple(StreamingUdf.from_expr(expr) for _ in range(lanes)),
             )
+            udf_execs[sid] = u_exec
+            return u_exec
 
         case MultiOutputRoot():
             raise CompilationError(f"Unsupported MultiOutputRoot subclass {type(expr).__name__}.")
@@ -2093,6 +2234,8 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
 
     multi_buffers: dict[int, np.ndarray] = {}
     hold_execs: dict[int, _HoldExec] = {}
+    cooldown_execs: dict[int, _CooldownExec] = {}
+    udf_execs: dict[int, _UdfExec] = {}
     execs_by_tf: dict[str, list[_SlotExecutor]] = {tf: [] for tf in plan.timeframes}
     sym_sets_by_tf: dict[str, set[int]] = {tf: set() for tf in plan.timeframes}
     sym_sets_by_tf[plan.base_timeframe].update(range(num_tradable))
@@ -2114,6 +2257,8 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
             width=width,
             multi_buffers=multi_buffers,
             hold_execs=hold_execs,
+            cooldown_execs=cooldown_execs,
+            udf_execs=udf_execs,
         )
         ex.reset(fbuf, bbuf)
         execs_by_tf[tf_key].append(ex)
@@ -2147,6 +2292,8 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
         htf_indices_desc=htf_indices_desc,
         sub_tapes=sub_tapes,
         hold_execs=hold_execs,
+        cooldown_execs=cooldown_execs,
+        udf_execs=udf_execs,
         fbuf=fbuf,
         bbuf=bbuf,
         ohlcv=ohlcv,
@@ -3556,6 +3703,8 @@ class NaughtyStrategy(NautilusStrategy):
 
         events.sort()
         saved_latches = tape.dump_hold_state() if self._loaded_from_state else None
+        saved_cooldowns = tape.dump_cooldown_state() if self._loaded_from_state else None
+        saved_udfs = tape.dump_udf_state() if self._loaded_from_state else None
         max_ts_by_tf: dict[int, int] = {}
         latest_finite_aux: dict[int, float] = {}
         max_ts_overall = -1
@@ -3631,6 +3780,10 @@ class NaughtyStrategy(NautilusStrategy):
 
         if saved_latches is not None:
             tape.load_hold_state(saved_latches)
+        if saved_cooldowns is not None:
+            tape.load_cooldown_state(saved_cooldowns)
+        if saved_udfs is not None:
+            tape.load_udf_state(saved_udfs)
 
         if latest_finite_aux:
             live_slot_map = self._live_aux_by_tf_sym.setdefault((None, sym_idx), {})
@@ -3721,6 +3874,8 @@ class NaughtyStrategy(NautilusStrategy):
 
         events.sort()
         saved_latches = tape.dump_hold_state() if self._loaded_from_state else None
+        saved_cooldowns = tape.dump_cooldown_state() if self._loaded_from_state else None
+        saved_udfs = tape.dump_udf_state() if self._loaded_from_state else None
         max_ts_by_tf_sym: dict[tuple[int, int], int] = {}
         latest_finite_aux_by_sym: dict[int, dict[int, float]] = {}
         max_tradable_ts = -1
@@ -3814,6 +3969,10 @@ class NaughtyStrategy(NautilusStrategy):
 
         if saved_latches is not None:
             tape.load_hold_state(saved_latches)
+        if saved_cooldowns is not None:
+            tape.load_cooldown_state(saved_cooldowns)
+        if saved_udfs is not None:
+            tape.load_udf_state(saved_udfs)
 
         for sym_i, aux_vals in latest_finite_aux_by_sym.items():
             if aux_vals:
@@ -3969,6 +4128,8 @@ class NaughtyStrategy(NautilusStrategy):
         if not bars:
             return
         saved_latches = self._tape.dump_hold_state() if self._loaded_from_state else None
+        saved_cooldowns = self._tape.dump_cooldown_state() if self._loaded_from_state else None
+        saved_udfs = self._tape.dump_udf_state() if self._loaded_from_state else None
         tape = self._tape
         sorted_bars = sorted(bars, key=lambda b: int(b.ts_event))
         pending_model_ts: int | None = None
@@ -4050,6 +4211,10 @@ class NaughtyStrategy(NautilusStrategy):
         _flush_pending_model()
         if saved_latches is not None:
             tape.load_hold_state(saved_latches)
+        if saved_cooldowns is not None:
+            tape.load_cooldown_state(saved_cooldowns)
+        if saved_udfs is not None:
+            tape.load_udf_state(saved_udfs)
 
     def on_historical_bars(self, bars: Sequence[Bar]) -> None:
         self._ingest_historical_warmup_bars(bars)
@@ -4104,6 +4269,8 @@ class NaughtyStrategy(NautilusStrategy):
             "missing_streak": self._tape.missing_streak.tolist(),
             "stale_expired": self._tape.stale_expired.tolist(),
             "hold_latches": self._tape.dump_hold_state(),
+            "cooldown_states": self._tape.dump_cooldown_state(),
+            "udf_states": self._tape.dump_udf_state(),
             "lifecycles": {
                 sym: lfsm.ctx.to_dict()
                 for sym, lfsm in zip(self._tradable_symbols, self._lifecycles, strict=True)
@@ -4163,6 +4330,16 @@ class NaughtyStrategy(NautilusStrategy):
         hold_raw = payload.get("hold_latches")
         if isinstance(hold_raw, dict):
             self._tape.load_hold_state(hold_raw)
+
+        cd_raw = payload.get("cooldown_states")
+        if isinstance(cd_raw, dict):
+            self._tape.load_cooldown_state(cd_raw)
+
+        udf_raw = payload.get("udf_states")
+        if isinstance(udf_raw, dict):
+            self._tape.load_udf_state(udf_raw)
+
+        self._sync_timeframe_bridges()
 
         lc_map = payload.get("lifecycles")
         self._order_to_tradable_idx.clear()
