@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
+
 from naughty import adapters, cs, portfolio, streams, ta
 from naughty.adapters import (
     Hyperliquid,
@@ -127,7 +130,10 @@ from naughty.streams import (
 )
 from naughty.ta import indicator
 
-__version__: str = "0.1.0"
+try:
+    __version__: str = _pkg_version("naughty")
+except PackageNotFoundError:
+    __version__ = "0.1.0"
 
 __all__ = [
     "PRESET_VENUES",

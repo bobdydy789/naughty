@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkable
-
-import polars as pl
 
 from naughty.expr import StreamField, stream
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    import polars as pl
+
+    from naughty.runner import Fees, VenueSpec
     from naughty.strategy import StrategyPlan
 
 type ResolutionLiteral = Literal["bar", "tick"]
@@ -74,8 +76,8 @@ class AdapterCapabilities:
     supports_live: bool = False
     tradeable: bool = True
     symbols: frozenset[str] | None = None
-    venue_spec: Any | None = None
-    default_fees: Any | None = None
+    venue_spec: VenueSpec | None = None
+    default_fees: Fees | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,8 +90,8 @@ class AdapterDataBundle:
     tradeable_symbols: frozenset[str] | None = None
     reference_symbols: frozenset[str] = frozenset()
     ticks: dict[str, list[Any]] = field(default_factory=dict)
-    venue_spec: Any | None = None
-    fees: Any | None = None
+    venue_spec: VenueSpec | None = None
+    fees: Fees | None = None
 
 
 @runtime_checkable
