@@ -3,13 +3,8 @@
 from __future__ import annotations
 
 import math
-from collections import deque
-from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
-
-import numpy as np
-from nautilus_trader.model import Bar, BarType
 
 from naughty.compiler._primitives import _EMPTY_FLOAT_MAP, _bar_snapshot_from_row
 from naughty.compiler.barrier import BarrierFSM, BarrierPhase
@@ -21,10 +16,17 @@ from naughty.compiler.tape import (
 )
 from naughty.expr import parse_timeframe_ns
 from naughty.portfolio import BarHistoryEntry, BarSnapshot, PortfolioModel
-from naughty.strategy import MissingBarPolicy
+from naughty.runner.data import normalize_ohlcv_frame, resample_closed_bars
 
 if TYPE_CHECKING:
+    from collections import deque
+    from collections.abc import Callable, Mapping, Sequence
+
+    import numpy as np
     import polars as pl
+    from nautilus_trader.model import Bar, BarType
+
+    from naughty.strategy import MissingBarPolicy
 
 
 def classify_bar_freshness(
@@ -142,8 +144,6 @@ def hydrate_frames(
 ) -> int:
     if not frames:
         return 0
-
-    from naughty.runner import normalize_ohlcv_frame, resample_closed_bars
 
     base_ns = parse_timeframe_ns(base_timeframe)
     tf_series_list: list[tuple[CompiledSubTape, int, Any, list[tuple[int, np.ndarray]]]] = []

@@ -580,10 +580,7 @@ class PendingPositionSnapshot:
     def from_dict(cls, data: Mapping[str, object]) -> PendingPositionSnapshot:
         raw_qty = data.get("quantities", {})
         pairs = _clean_nonzero_qty_pairs(raw_qty) if isinstance(raw_qty, Mapping) else ()
-        raw_cutoff = data["cutoff_ns"]
-        if isinstance(raw_cutoff, bool) or not isinstance(raw_cutoff, int | float | str):
-            raise ValueError(f"Invalid cutoff_ns in PendingPositionSnapshot: {raw_cutoff!r}.")
-        return cls(cutoff_ns=int(raw_cutoff), quantities=pairs)
+        return cls(cutoff_ns=_coerce_int(data["cutoff_ns"], "cutoff_ns"), quantities=pairs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -723,13 +720,13 @@ class FundingLedgerSnapshot:
 
 def _coerce_int(raw: object, field_name: str) -> int:
     if isinstance(raw, bool) or not isinstance(raw, int | float | str):
-        raise ValueError(f"Expected integer for {field_name}, got {raw!r}.")
+        raise TypeError(f"Expected integer for {field_name}, got {raw!r}.")
     return int(raw)
 
 
 def _coerce_float(raw: object, field_name: str) -> float:
     if isinstance(raw, bool) or not isinstance(raw, int | float | str):
-        raise ValueError(f"Expected float for {field_name}, got {raw!r}.")
+        raise TypeError(f"Expected float for {field_name}, got {raw!r}.")
     return float(raw)
 
 
@@ -1075,7 +1072,7 @@ class FundingLedgerFSM:
     ) -> FundingLedgerFSM:
         parsed = json.loads(raw)
         if not isinstance(parsed, Mapping):
-            raise ValueError(
+            raise TypeError(
                 f"Expected JSON object for FundingLedgerFSM, got {type(parsed).__name__}."
             )
         return cls.from_dict(parsed, max_records=max_records)

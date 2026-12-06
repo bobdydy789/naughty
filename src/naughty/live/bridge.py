@@ -10,23 +10,26 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
-from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from nautilus_trader.model import AggressorSide, InstrumentId
 from nautilus_trader.trading import Strategy as NautilusStrategy
 from nautilus_trader.trading import StrategyConfig as NautilusStrategyConfig
 
 from naughty.adapters.hyperliquid import Hyperliquid, canonical_hl_coin
-from naughty.adapters.oxarchive import (
-    LiquidationTick,
-    OxArchive,
-    OxArchiveLiveLiquidationStream,
-)
 from naughty.adapters.tradfi import ParquetTradFi, YahooTradFi
 from naughty.expr import parse_timeframe_ns
 from naughty.funding import FundingLedgerFSM, floor_hour_ns
 from naughty.live.state import _JsonlEventLogger, save_strategy_state
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from naughty.adapters.oxarchive import (
+        LiquidationTick,
+        OxArchive,
+        OxArchiveLiveLiquidationStream,
+    )
 
 logger = logging.getLogger(__name__)
 

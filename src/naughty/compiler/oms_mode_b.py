@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from math import isfinite as _isfinite
 from math import nan as _NAN
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import numpy as np
-from nautilus_trader.common import TimeEvent
 from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide, StrategyId
 
 from naughty.compiler._primitives import (
@@ -23,12 +21,18 @@ from naughty.compiler._primitives import (
     _quantize_qty_down,
     _unit_notional,
 )
-from naughty.compiler.precompute import PrecomputedTapeState
 from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM, StopCooldownState
-from naughty.compiler.tape import CompiledTape
-from naughty.compiler.valuation import _PortfolioValuation
-from naughty.portfolio import PortfolioContext, PortfolioModel
 from naughty.strategy import DriftMode, PriceRuleKind, StopRef, Strategy, StrategyPlan
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    from nautilus_trader.common import TimeEvent
+
+    from naughty.compiler.precompute import PrecomputedTapeState
+    from naughty.compiler.tape import CompiledTape
+    from naughty.compiler.valuation import _PortfolioValuation
+    from naughty.portfolio import PortfolioContext, PortfolioModel
 
 
 class _ModeBHost(Protocol):

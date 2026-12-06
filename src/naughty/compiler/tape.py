@@ -9,7 +9,7 @@ from enum import StrEnum
 from math import isfinite as _isfinite
 from math import isnan as _isnan
 from math import nan as _NAN
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import numpy as np
 
@@ -45,7 +45,6 @@ from naughty.expr import (
     WhenExpr,
     parse_timeframe_ns,
 )
-from naughty.strategy import SlotSpec, StrategyPlan
 from naughty.ta import (
     AdxExpr,
     AtrExpr,
@@ -69,6 +68,9 @@ from naughty.ta import (
     UdfExpr,
     WmaExpr,
 )
+
+if TYPE_CHECKING:
+    from naughty.strategy import SlotSpec, StrategyPlan
 
 
 class _SlotExecutor(Protocol):
@@ -1055,11 +1057,11 @@ class CompiledTape:
             if isinstance(lf_raw, list) and len(lf_raw) == lanes:
                 for idx, v in enumerate(lf_raw):
                     ex.last_fired[idx] = int(v)
-            has_outputs = isinstance(out_raw, list) and len(out_raw) == lanes
+            out_list = out_raw if isinstance(out_raw, list) and len(out_raw) == lanes else None
             for idx in range(lanes):
                 b_val = (
-                    bool(out_raw[idx])
-                    if has_outputs and isinstance(out_raw, list)
+                    bool(out_list[idx])
+                    if out_list is not None
                     else (
                         int(ex.last_fired[idx]) >= 0
                         and int(ex.last_fired[idx]) == int(ex.step_counts[idx]) - 1

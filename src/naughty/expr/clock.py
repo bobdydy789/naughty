@@ -6,14 +6,16 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import lru_cache
-from typing import Final
-from zoneinfo import ZoneInfo
+from typing import TYPE_CHECKING, Final
 
 import numpy as np
 
 from naughty.expr.ast import Expr, ExprDType
 from naughty.expr.errors import InvalidExprError
 from naughty.expr.validation import parse_clock_time_sec, resolve_zoneinfo
+
+if TYPE_CHECKING:
+    from zoneinfo import ZoneInfo
 
 _NS_PER_SEC: Final[int] = 1_000_000_000
 _SAFE_NS_UPPER: Final[int] = 4_600_000_000_000_000_000  # ~year 2115 (exact float64 whole-sec ns)

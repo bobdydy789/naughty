@@ -216,7 +216,7 @@ def _capture_step_snapshot(
         should_eval = every_ns is None or _is_timeframe_boundary(ts_event, every_ns)
         if should_eval and w_spec is not None:
             if w_spec.is_model and compiled._portfolio_model is not None:
-                ctx = compiled._build_portfolio_context(ts_event, equity=float(capital))
+                ctx = compiled.naughty_build_portfolio_context(ts_event, equity=float(capital))
                 raw_targets = compiled._portfolio_model.target_weights(ctx)
                 for sym in tradable_syms:
                     val = float(raw_targets.get(sym, 0.0))
@@ -288,13 +288,13 @@ def _step_compiled_range(
             continue
         batch = FlushBatch(ts_event=int(ts_ev), bars=coincident)
         for htf_idx in tape.htf_indices_desc:
-            if compiled._is_tf_coincident(htf_idx, batch):
-                compiled._step_timeframe_sub_tape(htf_idx, batch)
-        if not compiled._is_tf_coincident(base_idx, batch):
+            if compiled.naughty_is_tf_coincident(htf_idx, batch):
+                compiled.naughty_step_timeframe(htf_idx, batch)
+        if not compiled.naughty_is_tf_coincident(base_idx, batch):
             continue
-        compiled._step_timeframe_sub_tape(base_idx, batch)
+        compiled.naughty_step_timeframe(base_idx, batch)
         if compiled._portfolio_model is not None:
-            compiled._notify_portfolio_model_bar(int(ts_ev))
+            compiled.naughty_notify_portfolio_bar(int(ts_ev))
         compiled._barrier.ctx.last_flushed_ts_event = int(ts_ev)
         if compiled._barrier.ctx.phase is BarrierPhase.IDLE:
             compiled._barrier.ctx.phase = BarrierPhase.FLUSHED

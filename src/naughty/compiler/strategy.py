@@ -4,14 +4,12 @@ from __future__ import annotations
 
 from array import array
 from collections import deque
-from collections.abc import Mapping, Sequence
 from math import isfinite as _isfinite
 from math import nan as _NAN
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Self
 
 import numpy as np
-from nautilus_trader.common import TimeEvent
 from nautilus_trader.model import (
     Bar,
     BarType,
@@ -86,7 +84,10 @@ from naughty.strategy import (
 from naughty.streams import AuxStreamUpdate
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
     import polars as pl
+    from nautilus_trader.common import TimeEvent
 
 
 class NaughtyStrategyConfig(StrategyConfig):
@@ -634,7 +635,7 @@ class NaughtyStrategy(NautilusStrategy):
         self,
         symbol: str,
         *,
-        open: float,
+        open: float,  # noqa: A002 - public OHLCV keyword argument
         high: float,
         low: float,
         close: float,

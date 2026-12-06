@@ -43,7 +43,7 @@ from naughty.adapters._http import (
 )
 from naughty.adapters.base import BaseAdapter, is_tradfi_reference_symbol, load_env_secret
 from naughty.expr import bps
-from naughty.runner import PRESET_VENUES, Fees, VenueSpec
+from naughty.runner.venues import PRESET_VENUES, Fees, VenueSpec
 from naughty.streams import AdapterCapabilities, AdapterDataBundle
 
 if TYPE_CHECKING:

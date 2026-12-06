@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from nautilus_trader.model import InstrumentId
 
@@ -19,8 +19,10 @@ from naughty.expr import (
     parse_timeframe_ns,
     validate_symbol,
 )
-from naughty.strategy.specs import InstrumentsInput, PriceRule, StrategyMode
-from naughty.streams import ResolutionLiteral
+
+if TYPE_CHECKING:
+    from naughty.strategy.specs import InstrumentsInput, PriceRule, StrategyMode
+    from naughty.streams import ResolutionLiteral
 
 
 @lru_cache(maxsize=4096)

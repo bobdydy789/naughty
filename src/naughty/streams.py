@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
     import polars as pl
 
-    from naughty.runner import Fees, VenueSpec
+    from naughty.runner.venues import Fees, VenueSpec
     from naughty.strategy import StrategyPlan
 
 type ResolutionLiteral = Literal["bar", "tick"]

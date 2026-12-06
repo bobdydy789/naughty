@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from math import isfinite as _isfinite
 from math import nan as _NAN
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
@@ -44,7 +44,6 @@ from naughty.expr import (
     UnaryOp,
     WhenExpr,
 )
-from naughty.strategy import MissingBarPolicy, SlotSpec, StrategyPlan
 from naughty.ta import (
     AdxExpr,
     AtrExpr,
@@ -68,6 +67,9 @@ from naughty.ta import (
     UdfExpr,
     WmaExpr,
 )
+
+if TYPE_CHECKING:
+    from naughty.strategy import MissingBarPolicy, SlotSpec, StrategyPlan
 
 type QuantizedOhlcvTuple = tuple[
     np.ndarray,

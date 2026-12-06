@@ -16,7 +16,6 @@ import os
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
@@ -48,6 +47,8 @@ from naughty.streams import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping, Sequence
+
     from naughty.strategy import StrategyPlan
 
 NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")

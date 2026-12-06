@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from decimal import ROUND_DOWN, Decimal
@@ -11,10 +10,8 @@ from enum import StrEnum
 from math import isfinite as _isfinite
 from math import nan as _NAN
 from types import MappingProxyType
-from typing import Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol
 
-import numpy as np
-from nautilus_trader.common import Clock
 from nautilus_trader.indicators import (
     AdaptiveMovingAverage,
     AverageTrueRange,
@@ -86,6 +83,12 @@ from naughty.ta import (
     WmaExpr,
     compute_bbands_width,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    import numpy as np
+    from nautilus_trader.common import Clock
 
 _BAR_FIELD_COL: Final[dict[str, int]] = {
     "open": 0,

@@ -7,7 +7,7 @@ import math
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from operator import attrgetter
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import numpy as np
 from nautilus_trader.backtest import BacktestEngine
@@ -22,7 +22,6 @@ from nautilus_trader.model import (
     OmsType,
     Venue,
 )
-from nautilus_trader.trading import Strategy as NautilusStrategy
 
 from naughty.expr import InvalidExprError
 from naughty.funding import InstrumentFundingSeries, PerpFundingModule
@@ -40,7 +39,11 @@ from naughty.runner.venues import (
     _SpreadSlipFeeModel,
     build_synthetic_instrument,
 )
-from naughty.strategy import InstrumentsInput, MissingBarPolicy, Strategy, StrategyPlan
+
+if TYPE_CHECKING:
+    from nautilus_trader.trading import Strategy as NautilusStrategy
+
+    from naughty.strategy import InstrumentsInput, MissingBarPolicy, Strategy, StrategyPlan
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +91,9 @@ def _compile_strategy_prepared(
 ) -> NautilusStrategy:
     """Compile ``strat``, skipping redundant ``inspect()`` when ``plan`` is already bound."""
     if plan is not None:
-        from naughty.compiler import compile_strategy
+        from naughty.compiler import (  # noqa: PLC0415 - breaks runner <-> compiler cycle
+            compile_strategy,
+        )
 
         return compile_strategy(
             strat,

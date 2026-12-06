@@ -118,7 +118,7 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
+        tmp_path.replace(path)
     except BaseException:
         if tmp_path is not None:
             with contextlib.suppress(OSError):

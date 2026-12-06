@@ -6,14 +6,10 @@ import atexit
 import logging
 import os
 import threading
-from collections.abc import Callable, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, replace
-from types import SimpleNamespace
-from typing import Any, Final
-
-from nautilus_trader.execution import FeeModel, FillModel
+from typing import TYPE_CHECKING, Any, Final
 
 from naughty.expr import InvalidExprError
 from naughty.runner.data import (
@@ -28,7 +24,6 @@ from naughty.runner.session import (
     _compile_strategy_prepared,
     _ReusableBacktestSession,
 )
-from naughty.runner.venues import Fees, VenueSpec
 from naughty.strategy import (
     InstrumentsInput,
     MissingBarPolicy,
@@ -37,11 +32,30 @@ from naughty.strategy import (
     StrategyTemplate,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+    from types import SimpleNamespace
+
+    from nautilus_trader.execution import FeeModel, FillModel
+
+    from naughty.runner.venues import Fees, VenueSpec
+
 logger = logging.getLogger(__name__)
 
 _PARALLEL_BAR_WORK_THRESHOLD: Final[int] = 25_000
-_SWEEP_POOL_LOCK = threading.Lock()
-_SWEEP_POOL: tuple[int, ProcessPoolExecutor] | None = None
+
+
+class _SweepPoolHolder:
+    """Thread-safe container holding the warm sweep ``ProcessPoolExecutor``."""
+
+    __slots__ = ("entry", "lock")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.entry: tuple[int, ProcessPoolExecutor] | None = None
+
+
+_SWEEP_POOL_HOLDER = _SweepPoolHolder()
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,10 +86,9 @@ class _SweepIndexedItem:
 
 def shutdown_sweep_pool() -> None:
     """Cleanly shut down the cached sweep worker pool on demand or process exit."""
-    global _SWEEP_POOL
-    with _SWEEP_POOL_LOCK:
-        entry = _SWEEP_POOL
-        _SWEEP_POOL = None
+    with _SWEEP_POOL_HOLDER.lock:
+        entry = _SWEEP_POOL_HOLDER.entry
+        _SWEEP_POOL_HOLDER.entry = None
     if entry is not None:
         entry[1].shutdown(wait=True, cancel_futures=True)
 
@@ -94,17 +107,16 @@ def _init_sweep_worker() -> None:
 
 def _get_sweep_pool(min_workers: int) -> ProcessPoolExecutor:
     """Return a warm ``ProcessPoolExecutor`` with at least ``min_workers`` workers."""
-    global _SWEEP_POOL
     old_pool: ProcessPoolExecutor | None = None
-    with _SWEEP_POOL_LOCK:
-        if _SWEEP_POOL is not None:
-            size, pool = _SWEEP_POOL
+    with _SWEEP_POOL_HOLDER.lock:
+        if _SWEEP_POOL_HOLDER.entry is not None:
+            size, pool = _SWEEP_POOL_HOLDER.entry
             if size >= min_workers and not getattr(pool, "_broken", False):
                 return pool
-            _SWEEP_POOL = None
+            _SWEEP_POOL_HOLDER.entry = None
             old_pool = pool
         pool = ProcessPoolExecutor(max_workers=min_workers, initializer=_init_sweep_worker)
-        _SWEEP_POOL = (min_workers, pool)
+        _SWEEP_POOL_HOLDER.entry = (min_workers, pool)
     if old_pool is not None:
         old_pool.shutdown(wait=True, cancel_futures=True)
     return pool

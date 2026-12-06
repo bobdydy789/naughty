@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import threading
 import urllib.parse
-from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import httpx
 import numpy as np
@@ -28,6 +26,10 @@ from naughty.adapters.base import (
     parse_ts_ms,
 )
 from naughty.adapters.oxarchive.ws import OXARCHIVE_API_KEY_ENV_NAMES
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, Sequence
+    from pathlib import Path
 
 OXARCHIVE_BASE_URL: Final[str] = "https://api.0xarchive.io"
 OXARCHIVE_VERSION: Final[str] = "2026-10-01"

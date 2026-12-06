@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from nautilus_trader.adapters.hyperliquid import (
     HYPERLIQUID,
@@ -21,7 +21,6 @@ from nautilus_trader.adapters.hyperliquid import (
 )
 from nautilus_trader.adapters.sandbox import SandboxExecutionClientFactory
 from nautilus_trader.common import Environment
-from nautilus_trader.execution import FeeModel
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import InstrumentId, TraderId
 from nautilus_trader.trading import StrategyConfig as NautilusStrategyConfig
@@ -29,7 +28,6 @@ from nautilus_trader.trading import StrategyConfig as NautilusStrategyConfig
 from naughty.adapters.hyperliquid import Hyperliquid, canonical_hl_coin
 from naughty.adapters.oxarchive import OxArchive
 from naughty.adapters.tradfi import ParquetTradFi, YahooTradFi
-from naughty.compiler import NaughtyStrategy
 from naughty.expr import CompilationError, parse_timeframe_ns
 from naughty.funding import FundingLedgerFSM, floor_hour_ns
 from naughty.live.bridge import (
@@ -44,9 +42,14 @@ from naughty.live.state import (
     save_strategy_state,
 )
 from naughty.portfolio import model_exclude_symbols
-from naughty.runner.venues import Fees
 from naughty.strategy import InstrumentsInput, Strategy, StrategyPlan, resolve_instrument_map
 from naughty.streams import WarmupAdapterProtocol
+
+if TYPE_CHECKING:
+    from nautilus_trader.execution import FeeModel
+
+    from naughty.compiler import NaughtyStrategy
+    from naughty.runner.venues import Fees
 
 logger = logging.getLogger(__name__)
 

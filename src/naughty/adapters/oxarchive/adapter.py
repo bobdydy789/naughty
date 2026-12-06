@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import httpx
 import polars as pl
 from nautilus_trader.model import InstrumentId, QuoteTick, TradeTick
 
@@ -33,6 +31,10 @@ from naughty.adapters.oxarchive.ws import OxArchiveLiveLiquidationStream
 from naughty.streams import AdapterCapabilities, AdapterDataBundle
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    import httpx
+
     from naughty.strategy import StrategyPlan
 
 logger = logging.getLogger("naughty.adapters.oxarchive")

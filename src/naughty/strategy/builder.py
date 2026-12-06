@@ -6,8 +6,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, cast, overload
 
-from nautilus_trader.model import InstrumentId
-
 from naughty.expr import (
     CompilationError,
     Expr,
@@ -66,6 +64,8 @@ from naughty.strategy.specs import (
 from naughty.streams import AdapterProtocol, ResolutionLiteral
 
 if TYPE_CHECKING:
+    from nautilus_trader.model import InstrumentId
+
     from naughty.compiler import NaughtyStrategy
 
 _UNBOUNDED_QTY_GROSS_CAP: Final[float] = 1e9
@@ -173,14 +173,14 @@ class Strategy:
         side: str,
         *,
         enter: Expr[bool] | bool,
-        exit: Expr[bool] | bool,
+        exit_expr: Expr[bool] | bool,
         order: OrderSpec,
         reenter: ReenterLiteral | ReenterMode,
         on_opposite: OppositeLiteral | OppositePolicy,
     ) -> SideRule:
         return SideRule(
             enter=_coerce_bool_expr(enter, f"{side}(enter=...)"),
-            exit=_coerce_bool_expr(exit, f"{side}(exit=...)"),
+            exit=_coerce_bool_expr(exit_expr, f"{side}(exit=...)"),
             order=order,
             reenter=_parse_enum(reenter, ReenterMode, "reenter"),
             on_opposite=_parse_enum(on_opposite, OppositePolicy, "on_opposite"),
@@ -190,7 +190,7 @@ class Strategy:
         self,
         *,
         enter: Expr[bool] | bool,
-        exit: Expr[bool] | bool = False,
+        exit: Expr[bool] | bool = False,  # noqa: A002 - public DSL keyword argument
         order: OrderSpec = _DEFAULT_MARKET_ORDER,
         reenter: ReenterLiteral | ReenterMode = "on_reset",
         on_opposite: OppositeLiteral | OppositePolicy = "ignore",
@@ -201,7 +201,7 @@ class Strategy:
             long_rule=self._build_side_rule(
                 "long",
                 enter=enter,
-                exit=exit,
+                exit_expr=exit,
                 order=order,
                 reenter=reenter,
                 on_opposite=on_opposite,
@@ -212,7 +212,7 @@ class Strategy:
         self,
         *,
         enter: Expr[bool] | bool,
-        exit: Expr[bool] | bool = False,
+        exit: Expr[bool] | bool = False,  # noqa: A002 - public DSL keyword argument
         order: OrderSpec = _DEFAULT_MARKET_ORDER,
         reenter: ReenterLiteral | ReenterMode = "on_reset",
         on_opposite: OppositeLiteral | OppositePolicy = "ignore",
@@ -223,7 +223,7 @@ class Strategy:
             short_rule=self._build_side_rule(
                 "short",
                 enter=enter,
-                exit=exit,
+                exit_expr=exit,
                 order=order,
                 reenter=reenter,
                 on_opposite=on_opposite,
@@ -990,7 +990,9 @@ class Strategy:
         _plan: StrategyPlan | None = None,
     ) -> NaughtyStrategy:
         """Compile this ``Strategy`` into a native ``NaughtyStrategy``."""
-        from naughty.compiler import compile_strategy
+        from naughty.compiler import (  # noqa: PLC0415 - breaks strategy <-> compiler cycle
+            compile_strategy,
+        )
 
         return compile_strategy(
             self,

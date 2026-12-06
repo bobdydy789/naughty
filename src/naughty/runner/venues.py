@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import numpy as np
 from nautilus_trader.execution import FeeModel
@@ -33,6 +32,9 @@ from nautilus_trader.model import (
 )
 
 from naughty.expr import CompilationError, InvalidExprError, parse_timeframe_spec
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 type NautilusInstrument = CryptoPerpetual | CurrencyPair | Equity
 
@@ -306,7 +308,7 @@ def build_synthetic_instrument(
 
 
 def _instrument_unit_notional(inst: NautilusInstrument, price: float) -> float:
-    mult = float(inst.multiplier.as_double()) if inst.multiplier is not None else 1.0
+    mult = float(inst.multiplier.as_double())
     if bool(getattr(inst, "is_inverse", False)):
         return (mult / price) if price > 0.0 else 0.0
     return price * mult

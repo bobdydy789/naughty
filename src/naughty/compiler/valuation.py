@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-from collections import deque
-from collections.abc import Mapping
 from math import isfinite as _isfinite
 from math import nan as _NAN
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
 from nautilus_trader.model import (
     Currency,
     InstrumentId,
@@ -31,9 +28,16 @@ from naughty.compiler._primitives import (
     _unit_notional,
     _VenueEquityMeta,
 )
-from naughty.compiler.precompute import PrecomputedTapeState
-from naughty.compiler.tape import CompiledTape
 from naughty.portfolio import BarHistoryEntry, BarSnapshot, PortfolioContext
+
+if TYPE_CHECKING:
+    from collections import deque
+    from collections.abc import Mapping
+
+    import numpy as np
+
+    from naughty.compiler.precompute import PrecomputedTapeState
+    from naughty.compiler.tape import CompiledTape
 
 
 class _PortfolioValuation:

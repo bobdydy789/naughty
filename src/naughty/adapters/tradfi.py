@@ -22,7 +22,6 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
-import httpx
 import polars as pl
 
 from naughty.adapters._http import (
@@ -40,6 +39,8 @@ from naughty.adapters.base import (
 from naughty.streams import AdapterCapabilities, AdapterDataBundle
 
 if TYPE_CHECKING:
+    import httpx
+
     from naughty.strategy import StrategyPlan
 
 logger = logging.getLogger("naughty.adapters.tradfi")

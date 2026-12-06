@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
 from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide, OrderType, StrategyId
 
 from naughty.compiler._primitives import (
@@ -21,9 +20,13 @@ from naughty.compiler.hydration import sync_timeframe_bridges
 from naughty.compiler.lifecycle import LifecycleContext, LifecycleFSM, LifecycleState
 from naughty.compiler.precompute import PrecomputedTapeState, sync_precomp_final_state_to_tape
 from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM
-from naughty.compiler.tape import CompiledTape
-from naughty.portfolio import PortfolioModel
 from naughty.strategy import StrategyMode
+
+if TYPE_CHECKING:
+    import numpy as np
+
+    from naughty.compiler.tape import CompiledTape
+    from naughty.portfolio import PortfolioModel
 
 
 def _load_2d_array(raw: object, target: np.ndarray, cast_fn: Callable[[Any], Any]) -> None:

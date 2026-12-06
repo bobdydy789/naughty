@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib
 import math
 import sys
-from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields
 from enum import StrEnum
 from functools import lru_cache
@@ -21,6 +20,8 @@ from naughty.expr.validation import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
     from naughty.cs import CrossSection
     from naughty.ta import BBandsOutput, MacdOutput
 
@@ -96,8 +97,7 @@ def register_ta_methods(methods: Mapping[str, Callable[..., Any]]) -> None:
 
 def register_cs_factory(factory: Callable[[Expr[float]], Any] | None) -> None:
     """Register the ``CrossSection`` namespace factory for ``Expr[float].cs``."""
-    global _CS_FACTORY
-    _CS_FACTORY = factory
+    globals()["_CS_FACTORY"] = factory
     pkg: Any = sys.modules.get("naughty.expr")
     if pkg is not None and pkg is not sys.modules.get(__name__):
         pkg._CS_FACTORY = factory
@@ -1159,10 +1159,13 @@ class WhenExpr[T: (float, bool)](Expr[T]):
             cond, val = item
             if not isinstance(cond, Expr) or cond.dtype is not ExprDType.BOOL:
                 raise InvalidExprError(f"WhenExpr branch {idx} condition must be Expr[bool].")
-            if not isinstance(val, Expr) or val.dtype is not expected_dtype:
+            if not isinstance(val, Expr):
                 raise InvalidExprError(
-                    f"WhenExpr branch {idx} value dtype "
-                    f"({val.dtype.value if isinstance(val, Expr) else type(val).__name__}) "
+                    f"WhenExpr branch {idx} value must be an Expr, got {type(val).__name__}."
+                )
+            if val.dtype is not expected_dtype:
+                raise InvalidExprError(
+                    f"WhenExpr branch {idx} value dtype ({val.dtype.value}) "
                     f"does not match otherwise dtype ({expected_dtype.value})."
                 )
 
@@ -1332,7 +1335,7 @@ def when(cond: Expr[bool] | bool, val: Expr[Any] | float | int | bool) -> WhenBu
 
 def hold(
     enter: Expr[bool] | bool,
-    exit: Expr[bool] | bool,
+    exit: Expr[bool] | bool,  # noqa: A002 - public DSL keyword argument
     *,
     on_conflict: HoldConflictLiteral | HoldConflict = "exit",
 ) -> HoldExpr:

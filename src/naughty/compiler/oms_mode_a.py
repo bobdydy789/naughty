@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from math import isfinite as _isfinite
 from math import nan as _NAN
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from nautilus_trader.core import UUID4
 from nautilus_trader.model import (
@@ -47,9 +47,6 @@ from naughty.compiler.lifecycle import (
     LifecycleStepDecision,
     UnfilledTerminationOutcome,
 )
-from naughty.compiler.precompute import PrecomputedTapeState
-from naughty.compiler.tape import CompiledTape
-from naughty.compiler.valuation import _PortfolioValuation
 from naughty.strategy import (
     DurationKind,
     OrderKind,
@@ -62,6 +59,11 @@ from naughty.strategy import (
     Strategy,
     StrategyPlan,
 )
+
+if TYPE_CHECKING:
+    from naughty.compiler.precompute import PrecomputedTapeState
+    from naughty.compiler.tape import CompiledTape
+    from naughty.compiler.valuation import _PortfolioValuation
 
 
 class _StrategyOmsHost(Protocol):
@@ -1271,7 +1273,8 @@ class _ModeAExecutor:
                 resized_limit = True
             if resized_limit:
                 ctx.protected_qty = qty_f
-        elif frozen.sl_anchor is StopAnchor.FILL_PRICE:
+        else:
+            # StopAnchor.FILL_PRICE
             sl_px: Price | None = None
             tp_px: Price | None = None
             if ctx.be_moved:

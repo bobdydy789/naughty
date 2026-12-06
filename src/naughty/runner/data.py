@@ -154,7 +154,7 @@ def _extract_timestamps_ns(df: pl.DataFrame) -> np.ndarray:
 def _require_pandas(feature: str) -> Any:
     """Lazily import ``pandas`` when a pandas-only feature is invoked."""
     try:
-        import pandas as pd
+        import pandas as pd  # noqa: PLC0415 - optional dependency lazy import
     except ImportError as exc:
         raise ImportError(
             f"pandas is required for {feature}. "

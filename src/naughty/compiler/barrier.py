@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-
-from nautilus_trader.common import Clock, TimeEvent
+from typing import TYPE_CHECKING
 
 from naughty.compiler._primitives import _cancel_timer_if_active, _is_timeframe_boundary
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    from nautilus_trader.common import Clock, TimeEvent
 
 
 class BarrierPhase(StrEnum):

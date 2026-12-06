@@ -622,7 +622,7 @@ def _compute_metrics_and_frames(
     turnover = (total_notional / mean_eq) if mean_eq > 0.0 else 0.0
     fee_drag_pct = (total_commissions / initial_capital) if initial_capital > 0.0 else 0.0
 
-    diagnostics: dict[str, int] = {k: 0 for k in _DEFAULT_DIAGNOSTIC_KEYS}
+    diagnostics: dict[str, int] = dict.fromkeys(_DEFAULT_DIAGNOSTIC_KEYS, 0)
     for k, v in raw_diagnostics.items():
         diagnostics[k] = int(v)
 

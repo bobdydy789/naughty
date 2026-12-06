@@ -507,7 +507,7 @@ class CausalBarRollup:
         if isinstance(raw_accs, Mapping):
             self.merge_accumulators(raw_accs)
 
-    def merge_accumulators(self, raw_accs: Mapping[str, Any]) -> None:
+    def merge_accumulators(self, raw_accs: Mapping[Any, Any]) -> None:
         """Merge serialized partial bucket accumulators for symbols not already present."""
         for sym, raw_acc in raw_accs.items():
             if (

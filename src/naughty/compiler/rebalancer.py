@@ -6,8 +6,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-
-from nautilus_trader.model import ClientOrderId
+from typing import TYPE_CHECKING
 
 from naughty.compiler._primitives import (
     _QTY_EPS,
@@ -17,6 +16,9 @@ from naughty.compiler._primitives import (
     _parse_cid,
 )
 from naughty.strategy import StopCooldown
+
+if TYPE_CHECKING:
+    from nautilus_trader.model import ClientOrderId
 
 
 class RebalancePhase(StrEnum):
