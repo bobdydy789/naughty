@@ -1,4 +1,4 @@
-"""Shared adapter base class, causal alignment, secret loading, and tick synthesis helpers.
+"""Shared adapter base class, error hierarchy, causal alignment, secrets, and tick synthesis.
 
 Design invariants:
 - ZERO lookahead in every alignment step:
@@ -10,14 +10,18 @@ Design invariants:
 
 from __future__ import annotations
 
+import importlib.metadata
 import math
 import os
 import threading
 import time
+from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Final, Literal
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -32,7 +36,7 @@ from nautilus_trader.model import (
     TradeTick,
 )
 
-from naughty.expr import InvalidExprError, parse_timeframe_ns
+from naughty.expr import InvalidExprError, NaughtyError, parse_timeframe_ns
 from naughty.streams import (
     AUX_RESAMPLE_AGG,
     STANDARD_AUX_STREAMS,
@@ -43,10 +47,87 @@ from naughty.streams import (
     ResolutionLiteral,
 )
 
-NY_TZ = ZoneInfo("America/New_York")
-MAX_ALLOWED_RPS = 42.0
-_FIXED_RAW_UNIT: int = int(Price(1.0, 0).raw)
-_FIXED_PRECISION: int = round(math.log10(_FIXED_RAW_UNIT))
+if TYPE_CHECKING:
+    from naughty.strategy import StrategyPlan
+
+NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
+MAX_ALLOWED_RPS: Final[float] = 42.0
+_FIXED_RAW_UNIT: Final[int] = int(Price(1.0, 0).raw)
+_FIXED_PRECISION: Final[int] = round(math.log10(_FIXED_RAW_UNIT))
+_FALLBACK_VERSION: Final[str] = "0.1.0"
+
+
+class AdapterError(NaughtyError):
+    """Base exception for all naughty data/venue adapter failures."""
+
+
+class AdapterAuthError(AdapterError, RuntimeError):
+    """Missing or invalid credentials required by an adapter.
+
+    Subclasses both ``AdapterError`` and ``RuntimeError`` for backward compatibility.
+    """
+
+
+class AdapterRequestError(AdapterError, RuntimeError):
+    """HTTP or transport failure raised by a network-backed adapter.
+
+    Subclasses both ``AdapterError`` and ``RuntimeError`` for backward compatibility.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        url: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.url = url
+
+
+class LiquidationSide(StrEnum):
+    """Side of the liquidated position (matching 0xArchive / Hyperliquid conventions)."""
+
+    LONG = "long"
+    SHORT = "short"
+
+
+type LiquidationSideLiteral = LiquidationSide | Literal["long", "short"]
+
+
+@dataclass(frozen=True, slots=True)
+class LiquidationTick:
+    """Normalized liquidation tick.
+
+    Side convention (matching ``aggregate_liquidations_1m``):
+    - ``side == LiquidationSide.SHORT`` (``"short"``): forced buy closing a short
+      -> ``liq_buy_usd``.
+    - ``side == LiquidationSide.LONG`` (``"long"``): forced sell closing a long
+      -> ``liq_sell_usd``.
+    """
+
+    ts_ms: int
+    coin: str
+    side: LiquidationSideLiteral
+    usd: float
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.side, LiquidationSide):
+            object.__setattr__(self, "side", LiquidationSide(self.side))
+
+
+def package_version() -> str:
+    """Return the installed ``naughty`` package version with a safe fallback."""
+    try:
+        return importlib.metadata.version("naughty")
+    except importlib.metadata.PackageNotFoundError:
+        return _FALLBACK_VERSION
+
+
+def is_tradfi_reference_symbol(symbol: str) -> bool:
+    """Return ``True`` for TradFi index/futures reference tickers (e.g. ``^VIX``, ``NQ=F``)."""
+    return symbol.startswith("^") or "=F" in symbol
 
 
 def timeframe_to_ns(tf: str) -> int:
@@ -85,11 +166,13 @@ def load_env_secret(
                 return key_val
 
     joined = ", ".join(env_names)
-    raise RuntimeError(f"Missing {label}. Set one of ({joined}) in the environment or ~/.env.")
+    raise AdapterAuthError(f"Missing {label}. Set one of ({joined}) in the environment or ~/.env.")
 
 
 class TokenBucket:
     """Thread-safe token-bucket rate limiter capped at ``<= max_rps``."""
+
+    __slots__ = ("_last", "_lock", "_tokens", "capacity", "rate")
 
     def __init__(
         self,
@@ -149,6 +232,55 @@ def parse_ts_ms(val: object) -> int:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
     return round(dt.timestamp() * 1000)
+
+
+def parse_liquidation_row(
+    row: Mapping[str, Any],
+    *,
+    default_coin: str | None = None,
+) -> LiquidationTick | None:
+    """Parse one REST or WebSocket liquidation payload into a ``LiquidationTick``."""
+    raw_coin = row.get("symbol") or row.get("coin") or default_coin
+    if raw_coin is None or not str(raw_coin).strip():
+        return None
+    coin = str(raw_coin).strip()
+
+    raw_ts = row.get("timestamp")
+    if raw_ts is None:
+        return None
+    try:
+        ts_ms = parse_ts_ms(raw_ts)
+        if row.get("price") is not None and row.get("size") is not None:
+            usd = float(row["price"]) * float(row["size"])
+        elif row.get("usd") is not None:
+            usd = float(row["usd"])
+        elif row.get("notional_usd") is not None:
+            usd = float(row["notional_usd"])
+        else:
+            return None
+    except KeyError, TypeError, ValueError:
+        return None
+
+    if not (math.isfinite(usd) and usd > 0.0):
+        return None
+
+    direction = str(row.get("direction") or "").lower()
+    pos_side = str(row.get("position_side") or "").lower()
+    side: LiquidationSide
+    if "long" in direction or pos_side == "long":
+        side = LiquidationSide.LONG
+    elif "short" in direction or pos_side == "short":
+        side = LiquidationSide.SHORT
+    else:
+        raw_side = str(row.get("side") or "").strip().lower()
+        if raw_side in ("a", "sell", "long"):
+            side = LiquidationSide.LONG
+        elif raw_side in ("b", "buy", "short"):
+            side = LiquidationSide.SHORT
+        else:
+            return None
+
+    return LiquidationTick(ts_ms=ts_ms, coin=coin, side=side, usd=usd)
 
 
 def weeknight_session_close_ms(session_date: date, n_minutes: int = 1050) -> np.ndarray:
@@ -370,16 +502,14 @@ def aggregate_liquidations_1m(
     liq_buy = np.zeros(n_minutes, dtype=np.float64)
     liq_sell = np.zeros(n_minutes, dtype=np.float64)
     for row in liq_rows:
-        tms = parse_ts_ms(row["timestamp"])
-        if not (start_ms <= tms < end_ms):
+        tick = parse_liquidation_row(row, default_coin="_")
+        if tick is None or not (start_ms <= tick.ts_ms < end_ms):
             continue
-        idx = (tms - start_ms) // 60_000
-        notional = float(row.get("price") or 0.0) * float(row.get("size") or 0.0)
-        side = str(row.get("side") or "")
-        if side == "B":
-            liq_buy[idx] += notional
-        elif side == "A":
-            liq_sell[idx] += notional
+        idx = (tick.ts_ms - start_ms) // 60_000
+        if tick.side == LiquidationSide.SHORT:
+            liq_buy[idx] += tick.usd
+        else:
+            liq_sell[idx] += tick.usd
     return liq_buy, liq_sell
 
 
@@ -431,6 +561,33 @@ def resample_enriched_bars(df_1m: pl.DataFrame, timeframe: str) -> pl.DataFrame:
         aggs.append(agg_expr.alias(col))
 
     return work.group_by(bucket_col, maintain_order=True).agg(aggs).drop(bucket_col)
+
+
+def _iter_bar_tick_steps(
+    ts_close: int,
+    o_px: float,
+    h_px: float,
+    l_px: float,
+    c_px: float,
+) -> tuple[
+    tuple[int, float, AggressorSide],
+    tuple[int, float, AggressorSide],
+    tuple[int, float, AggressorSide],
+    tuple[int, float, AggressorSide],
+]:
+    """Return the 4 deterministic intrabar ``(ts_ns, price, aggressor)`` legs for one OHLC bar."""
+    aggr_buy = AggressorSide.BUY
+    aggr_sell = AggressorSide.SELL
+    if c_px >= o_px:
+        m1, a1, m2, a2, a_oc = l_px, aggr_sell, h_px, aggr_buy, aggr_buy
+    else:
+        m1, a1, m2, a2, a_oc = h_px, aggr_buy, l_px, aggr_sell, aggr_sell
+    return (
+        (ts_close - 3_000_000, o_px, a_oc),
+        (ts_close - 2_000_000, m1, a1),
+        (ts_close - 1_000_000, m2, a2),
+        (ts_close, c_px, a_oc),
+    )
 
 
 def synthesize_ticks_from_bars(
@@ -494,151 +651,152 @@ def synthesize_ticks_from_bars(
     append = out.append
     isfinite = math.isfinite
     floor = math.floor
-    aggr_buy = AggressorSide.BUY
-    aggr_sell = AggressorSide.SELL
     trade_id_cls = TradeId
 
     use_from_raw = (
         0 <= price_precision <= _FIXED_PRECISION and 0 <= size_precision <= _FIXED_PRECISION
     )
-    if use_from_raw:
-        p_scale = float(10**price_precision)
-        p_raw_mult = 10 ** (_FIXED_PRECISION - price_precision)
-        s_scale = float(10**size_precision)
-        s_raw_mult = 10 ** (_FIXED_PRECISION - size_precision)
-        qt_from_raw = QuoteTick.from_raw
-        tt_from_raw = TradeTick.from_raw
-
-        for i in range(len(ts_list)):
-            c_px = c_list[i]
-            if not (isfinite(c_px) and c_px > 0.0):
-                continue
-            ts_close = ts_list[i]
-            o_px = o_list[i]
-            h_px = h_list[i]
-            l_px = l_list[i]
-            half_sp = half_sp_list[i]
-            b_raw = int(floor(b_sz_list[i] * s_scale + 0.5)) * s_raw_mult
-            a_raw = int(floor(a_sz_list[i] * s_scale + 0.5)) * s_raw_mult
-            leg_raw = int(floor(leg_list[i] * s_scale + 0.5)) * s_raw_mult
-
-            if c_px >= o_px:
-                m1, a1, m2, a2, a_oc = l_px, aggr_sell, h_px, aggr_buy, aggr_buy
-            else:
-                m1, a1, m2, a2, a_oc = h_px, aggr_buy, l_px, aggr_sell, aggr_sell
-
-            for step_idx, (t_ns, px, aggr) in enumerate(
-                (
-                    (ts_close - 3_000_000, o_px, a_oc),
-                    (ts_close - 2_000_000, m1, a1),
-                    (ts_close - 1_000_000, m2, a2),
-                    (ts_close, c_px, a_oc),
-                )
-            ):
-                if not (isfinite(px) and px > 0.0):
-                    continue
-                bid_val = px - half_sp
-                if bid_val < min_tick:
-                    bid_val = min_tick
-                ask_val = px + half_sp
-                min_ask = bid_val + min_tick
-                if ask_val < min_ask:
-                    ask_val = min_ask
-                bid_raw = int(floor(bid_val * p_scale + 0.5)) * p_raw_mult
-                ask_raw = int(floor(ask_val * p_scale + 0.5)) * p_raw_mult
-                px_raw = int(floor(px * p_scale + 0.5)) * p_raw_mult
-                append(
-                    qt_from_raw(
-                        instrument_id,
-                        bid_raw,
-                        ask_raw,
-                        price_precision,
-                        price_precision,
-                        b_raw,
-                        a_raw,
-                        size_precision,
-                        size_precision,
-                        t_ns,
-                        t_ns,
-                    )
-                )
-                append(
-                    tt_from_raw(
-                        instrument_id,
-                        px_raw,
-                        price_precision,
-                        leg_raw,
-                        size_precision,
-                        aggr,
-                        trade_id_cls(f"syn-{i}-{step_idx}"),
-                        t_ns,
-                        t_ns,
-                    )
-                )
-        return out
-
+    p_scale = float(10**price_precision)
+    p_raw_mult = 10 ** (_FIXED_PRECISION - price_precision) if use_from_raw else 0
+    s_scale = float(10**size_precision)
+    s_raw_mult = 10 ** (_FIXED_PRECISION - size_precision) if use_from_raw else 0
+    qt_from_raw = QuoteTick.from_raw
+    tt_from_raw = TradeTick.from_raw
     price_cls = Price
     qty_cls = Quantity
     qt_cls = QuoteTick
     tt_cls = TradeTick
+
+    def _emit_step_raw(
+        t_ns: int,
+        px: float,
+        bid_val: float,
+        ask_val: float,
+        aggr: AggressorSide,
+        tid: TradeId,
+        b_raw: int,
+        a_raw: int,
+        leg_raw: int,
+    ) -> None:
+        bid_raw = int(floor(bid_val * p_scale + 0.5)) * p_raw_mult
+        ask_raw = int(floor(ask_val * p_scale + 0.5)) * p_raw_mult
+        px_raw = int(floor(px * p_scale + 0.5)) * p_raw_mult
+        append(
+            qt_from_raw(
+                instrument_id,
+                bid_raw,
+                ask_raw,
+                price_precision,
+                price_precision,
+                b_raw,
+                a_raw,
+                size_precision,
+                size_precision,
+                t_ns,
+                t_ns,
+            )
+        )
+        append(
+            tt_from_raw(
+                instrument_id,
+                px_raw,
+                price_precision,
+                leg_raw,
+                size_precision,
+                aggr,
+                tid,
+                t_ns,
+                t_ns,
+            )
+        )
+
+    def _emit_step_obj(
+        t_ns: int,
+        px: float,
+        bid_val: float,
+        ask_val: float,
+        aggr: AggressorSide,
+        tid: TradeId,
+        b_qty: Quantity,
+        a_qty: Quantity,
+        leg_qty: Quantity,
+    ) -> None:
+        append(
+            qt_cls(
+                instrument_id=instrument_id,
+                bid_price=price_cls(bid_val, price_precision),
+                ask_price=price_cls(ask_val, price_precision),
+                bid_size=b_qty,
+                ask_size=a_qty,
+                ts_event=t_ns,
+                ts_init=t_ns,
+            )
+        )
+        append(
+            tt_cls(
+                instrument_id=instrument_id,
+                price=price_cls(px, price_precision),
+                size=leg_qty,
+                aggressor_side=aggr,
+                trade_id=tid,
+                ts_event=t_ns,
+                ts_init=t_ns,
+            )
+        )
+
     for i in range(len(ts_list)):
         c_px = c_list[i]
         if not (isfinite(c_px) and c_px > 0.0):
             continue
-        ts_close = ts_list[i]
-        o_px = o_list[i]
-        h_px = h_list[i]
-        l_px = l_list[i]
         half_sp = half_sp_list[i]
-        b_qty = qty_cls(b_sz_list[i], size_precision)
-        a_qty = qty_cls(a_sz_list[i], size_precision)
-        leg_qty = qty_cls(leg_list[i], size_precision)
+        steps = _iter_bar_tick_steps(ts_list[i], o_list[i], h_list[i], l_list[i], c_px)
 
-        if c_px >= o_px:
-            m1, a1, m2, a2, a_oc = l_px, aggr_sell, h_px, aggr_buy, aggr_buy
+        if use_from_raw:
+            b_raw = int(floor(b_sz_list[i] * s_scale + 0.5)) * s_raw_mult
+            a_raw = int(floor(a_sz_list[i] * s_scale + 0.5)) * s_raw_mult
+            leg_raw = int(floor(leg_list[i] * s_scale + 0.5)) * s_raw_mult
+            for step_idx, (t_ns, px, aggr) in enumerate(steps):
+                if not (isfinite(px) and px > 0.0):
+                    continue
+                bid_val = max(min_tick, px - half_sp)
+                ask_val = max(bid_val + min_tick, px + half_sp)
+                _emit_step_raw(
+                    t_ns,
+                    px,
+                    bid_val,
+                    ask_val,
+                    aggr,
+                    trade_id_cls(f"syn-{i}-{step_idx}"),
+                    b_raw,
+                    a_raw,
+                    leg_raw,
+                )
         else:
-            m1, a1, m2, a2, a_oc = h_px, aggr_buy, l_px, aggr_sell, aggr_sell
-
-        for step_idx, (t_ns, px, aggr) in enumerate(
-            (
-                (ts_close - 3_000_000, o_px, a_oc),
-                (ts_close - 2_000_000, m1, a1),
-                (ts_close - 1_000_000, m2, a2),
-                (ts_close, c_px, a_oc),
-            )
-        ):
-            if not (isfinite(px) and px > 0.0):
-                continue
-            bid_val = max(min_tick, px - half_sp)
-            ask_val = max(bid_val + min_tick, px + half_sp)
-            append(
-                qt_cls(
-                    instrument_id=instrument_id,
-                    bid_price=price_cls(bid_val, price_precision),
-                    ask_price=price_cls(ask_val, price_precision),
-                    bid_size=b_qty,
-                    ask_size=a_qty,
-                    ts_event=t_ns,
-                    ts_init=t_ns,
+            b_qty = qty_cls(b_sz_list[i], size_precision)
+            a_qty = qty_cls(a_sz_list[i], size_precision)
+            leg_qty = qty_cls(leg_list[i], size_precision)
+            for step_idx, (t_ns, px, aggr) in enumerate(steps):
+                if not (isfinite(px) and px > 0.0):
+                    continue
+                bid_val = max(min_tick, px - half_sp)
+                ask_val = max(bid_val + min_tick, px + half_sp)
+                _emit_step_obj(
+                    t_ns,
+                    px,
+                    bid_val,
+                    ask_val,
+                    aggr,
+                    trade_id_cls(f"syn-{i}-{step_idx}"),
+                    b_qty,
+                    a_qty,
+                    leg_qty,
                 )
-            )
-            append(
-                tt_cls(
-                    instrument_id=instrument_id,
-                    price=price_cls(px, price_precision),
-                    size=leg_qty,
-                    aggressor_side=aggr,
-                    trade_id=trade_id_cls(f"syn-{i}-{step_idx}"),
-                    ts_event=t_ns,
-                    ts_init=t_ns,
-                )
-            )
 
     return out
 
 
-class BaseAdapter:
-    """Base implementation of ``AdapterProtocol`` with explicit capability metadata."""
+class BaseAdapter(ABC):
+    """Abstract base implementation of ``AdapterProtocol`` with explicit capability metadata."""
 
     _name: str = "base"
 
@@ -646,8 +804,9 @@ class BaseAdapter:
     def name(self) -> str:
         return self._name
 
+    @abstractmethod
     def capabilities(self) -> AdapterCapabilities:
-        raise NotImplementedError
+        """Return static capability metadata for strategy planning and validation."""
 
     def can_provide_symbol(self, symbol: str) -> bool:
         caps = self.capabilities()
@@ -657,13 +816,14 @@ class BaseAdapter:
 
     def load_backtest(
         self,
-        plan: Any,
+        plan: StrategyPlan | object | None,
         *,
         timeframe: str,
         symbols: Sequence[str] | None = None,
         start: str | None = None,
         end: str | None = None,
     ) -> AdapterDataBundle | None:
+        del plan, timeframe, symbols, start, end
         return None
 
 
@@ -671,11 +831,16 @@ __all__ = [
     "MAX_ALLOWED_RPS",
     "NY_TZ",
     "STANDARD_AUX_STREAMS",
+    "AdapterAuthError",
     "AdapterCapabilities",
     "AdapterDataBundle",
+    "AdapterError",
     "AdapterProtocol",
+    "AdapterRequestError",
     "AuxStreamUpdate",
     "BaseAdapter",
+    "LiquidationSide",
+    "LiquidationTick",
     "ResolutionLiteral",
     "TokenBucket",
     "aggregate_liquidations_1m",
@@ -684,7 +849,10 @@ __all__ = [
     "align_series_backward",
     "coerce_date",
     "filter_and_dedup_trades",
+    "is_tradfi_reference_symbol",
     "load_env_secret",
+    "package_version",
+    "parse_liquidation_row",
     "parse_ts_ms",
     "resample_enriched_bars",
     "synthesize_ticks_from_bars",
