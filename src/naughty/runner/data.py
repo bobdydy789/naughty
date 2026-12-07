@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import ModuleType
@@ -42,11 +44,16 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 type BarTimestampAlignment = Literal["close", "open"]
+type TimeBound = str | datetime | date
 type SingleDataSource = pl.DataFrame | pd.DataFrame | str | Path
 type DataInput = (
     SingleDataSource
+    | BarArraySeries
     | ParquetDataCatalog
-    | Mapping[str, SingleDataSource | Mapping[str, SingleDataSource]]
+    | Mapping[
+        str,
+        SingleDataSource | BarArraySeries | Mapping[str, SingleDataSource | BarArraySeries],
+    ]
 )
 
 _TIMESTAMP_CANDIDATES: Final[tuple[str, ...]] = (
@@ -58,6 +65,11 @@ _TIMESTAMP_CANDIDATES: Final[tuple[str, ...]] = (
 )
 _REQUIRED_OHLCV: Final[tuple[str, ...]] = ("open", "high", "low", "close", "volume")
 _DAY_NS: Final[int] = 86_400 * 1_000_000_000
+_EPOCH_UTC: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
+_DATE_ONLY_RE: Final[re.Pattern[str]] = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_DATETIME_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:[.,](\d+))?)?(?:[Zz]|[+-]\d{2}:?\d{2})?$"
+)
 # 1970-01-05 00:00:00 UTC (first ISO Monday after Thursday 1970-01-01 epoch)
 _MONDAY_EPOCH_OFFSET_NS: Final[int] = 4 * _DAY_NS
 _EPOCH_SEC_CUTOFF: Final[int] = 100_000_000_000
@@ -83,6 +95,136 @@ class BarArraySeries:
 
     def __len__(self) -> int:
         return int(self.ts_event.shape[0])
+
+
+def _datetime_to_utc_ns(dt: datetime, *, extra_ns: int | None = None) -> int:
+    dt_utc = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    if extra_ns is not None:
+        dt_sec = dt_utc.replace(microsecond=0)
+        delta = dt_sec - _EPOCH_UTC
+        return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + extra_ns
+    delta = dt_utc - _EPOCH_UTC
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
+
+
+def _date_to_bound_ns(d: date, *, bound: Literal["start", "end"]) -> int:
+    day_start_ns = (datetime(d.year, d.month, d.day, tzinfo=UTC) - _EPOCH_UTC).days * _DAY_NS
+    return day_start_ns if bound == "start" else day_start_ns + _DAY_NS - 1
+
+
+def _parse_time_bound_ns(value: TimeBound, *, bound: Literal["start", "end"]) -> int:
+    """Parse ``start`` or ``end`` bound (ISO string, ``datetime``, or ``date``) into UTC ns."""
+    if isinstance(value, datetime):
+        return _datetime_to_utc_ns(value)
+    if isinstance(value, date):
+        return _date_to_bound_ns(value, bound=bound)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise InvalidExprError(f"Invalid {bound} timestamp: empty string.")
+        if _DATE_ONLY_RE.match(raw):
+            try:
+                parsed_date = date.fromisoformat(raw)
+            except ValueError as exc:
+                raise InvalidExprError(f"Invalid {bound} date {value!r}: {exc}.") from exc
+            return _date_to_bound_ns(parsed_date, bound=bound)
+        match = _ISO_DATETIME_RE.match(raw)
+        if match is None:
+            raise InvalidExprError(
+                f"Invalid {bound} timestamp {value!r}; expected ISO-8601 date ('YYYY-MM-DD') "
+                "or timestamp (e.g. '2026-08-05T00:00:00Z')."
+            )
+        frac = match.group(1)
+        if frac is not None and len(frac) > 9:
+            raise InvalidExprError(
+                f"Invalid {bound} timestamp {value!r}: "
+                "fractional seconds exceed nanosecond precision."
+            )
+        iso_text = raw.replace(",", ".")
+        try:
+            parsed_dt = datetime.fromisoformat(iso_text)
+        except ValueError as exc:
+            raise InvalidExprError(f"Invalid {bound} timestamp {value!r}: {exc}.") from exc
+        extra_ns = int(frac.ljust(9, "0")) if frac is not None else 0
+        return _datetime_to_utc_ns(parsed_dt, extra_ns=extra_ns)
+    raise InvalidExprError(
+        f"Invalid {bound} bound type {type(value).__name__!r}; expected str, datetime, or date."
+    )
+
+
+def _parse_window_bounds_ns(
+    start: TimeBound | None,
+    end: TimeBound | None,
+) -> tuple[int | None, int | None]:
+    """Parse and validate optional ``[start, end]`` UTC bounds in nanoseconds."""
+    start_ns = _parse_time_bound_ns(start, bound="start") if start is not None else None
+    end_ns = _parse_time_bound_ns(end, bound="end") if end is not None else None
+    if start_ns is not None and end_ns is not None and start_ns > end_ns:
+        raise InvalidExprError(f"Invalid time window: start ({start!r}) must be <= end ({end!r}).")
+    return start_ns, end_ns
+
+
+def _format_adapter_bound(value: TimeBound | None) -> str | None:
+    """Format a ``TimeBound`` as an ISO-8601 string for ``Adapter.load_backtest``."""
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, datetime):
+        dt_utc = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+        return dt_utc.isoformat()
+    return value.isoformat()
+
+
+def _slice_bar_series(
+    series: BarArraySeries,
+    *,
+    start_ns: int | None,
+    end_ns: int | None,
+) -> BarArraySeries:
+    """Causally slice a sorted ``BarArraySeries`` to inclusive UTC ``[start_ns, end_ns]``."""
+    if (start_ns is None and end_ns is None) or len(series) == 0:
+        return series
+    ts = series.ts_event
+    n = int(ts.shape[0])
+    lo = int(np.searchsorted(ts, start_ns, side="left")) if start_ns is not None else 0
+    hi = int(np.searchsorted(ts, end_ns, side="right")) if end_ns is not None else n
+    if lo == 0 and hi == n:
+        return series
+    if lo >= hi:
+        empty_f = np.empty(0, dtype=np.float64)
+        return BarArraySeries(
+            ts_event=np.empty(0, dtype=np.int64),
+            open=empty_f,
+            high=empty_f.copy(),
+            low=empty_f.copy(),
+            close=empty_f.copy(),
+            volume=empty_f.copy(),
+            aux={k: np.empty(0, dtype=np.float64) for k in series.aux},
+        )
+    return BarArraySeries(
+        ts_event=np.ascontiguousarray(ts[lo:hi], dtype=np.int64),
+        open=np.ascontiguousarray(series.open[lo:hi], dtype=np.float64),
+        high=np.ascontiguousarray(series.high[lo:hi], dtype=np.float64),
+        low=np.ascontiguousarray(series.low[lo:hi], dtype=np.float64),
+        close=np.ascontiguousarray(series.close[lo:hi], dtype=np.float64),
+        volume=np.ascontiguousarray(series.volume[lo:hi], dtype=np.float64),
+        aux={k: np.ascontiguousarray(v[lo:hi], dtype=np.float64) for k, v in series.aux.items()},
+    )
+
+
+def _slice_ticks_window(
+    ticks: Sequence[Any],
+    *,
+    start_ns: int | None,
+    end_ns: int | None,
+) -> list[Any]:
+    """Slice a sequence of tick objects by ``ts_event`` to inclusive ``[start_ns, end_ns]``."""
+    if not ticks or (start_ns is None and end_ns is None):
+        return list(ticks)
+    return [
+        t
+        for t in ticks
+        if (start_ns is None or t.ts_event >= start_ns) and (end_ns is None or t.ts_event <= end_ns)
+    ]
 
 
 class QuantizedOhlcv(NamedTuple):
@@ -912,6 +1054,20 @@ def _load_adapter_bundles(
     )
 
 
+def _ingest_single_bar_source(
+    src: SingleDataSource | BarArraySeries,
+    *,
+    timeframe: str,
+    bar_timestamps: BarTimestampAlignment,
+) -> BarArraySeries:
+    if isinstance(src, BarArraySeries):
+        parse_timeframe_ns(timeframe)
+        if len(src) == 0:
+            raise CompilationError("OHLCV BarArraySeries cannot be empty.")
+        return src
+    return normalize_ohlcv_frame(src, timeframe=timeframe, bar_timestamps=bar_timestamps)
+
+
 def _ingest_user_data(
     data: DataInput,
     *,
@@ -927,6 +1083,16 @@ def _ingest_user_data(
     dict[str, InstrumentId] | None,
     dict[str, int],
 ]:
+    if isinstance(data, BarArraySeries):
+        if len(data) == 0:
+            raise CompilationError("OHLCV BarArraySeries cannot be empty.")
+        default_alias = _default_single_alias(
+            symbol=symbol,
+            instruments=instruments,
+            referenced_symbols=referenced_symbols,
+            venue_spec=venue_spec,
+        )
+        return {default_alias: {timeframe: data}}, None, {}
     if isinstance(data, ParquetDataCatalog):
         return _ingest_catalog(data, timeframe=timeframe, instruments=instruments)
     if isinstance(data, str | Path):
@@ -1003,7 +1169,7 @@ def _ingest_user_data(
             sym_alias = validate_symbol(raw_sym)
             if isinstance(val, Mapping):
                 tf_map_u = {
-                    tf_key: normalize_ohlcv_frame(
+                    tf_key: _ingest_single_bar_source(
                         tf_src,
                         timeframe=tf_key,
                         bar_timestamps=bar_timestamps,
@@ -1018,7 +1184,7 @@ def _ingest_user_data(
                 user_series[sym_alias] = tf_map_u
             else:
                 user_series[sym_alias] = {
-                    timeframe: normalize_ohlcv_frame(
+                    timeframe: _ingest_single_bar_source(
                         val,
                         timeframe=timeframe,
                         bar_timestamps=bar_timestamps,
@@ -1135,8 +1301,12 @@ def _prepare_dataset(
     adapter_instrument_specs: Mapping[str, Any] | None = None,
     reference_symbols: frozenset[str] = frozenset(),
     ticks_by_symbol: Mapping[str, list[Any]] | None = None,
+    start: TimeBound | None = None,
+    end: TimeBound | None = None,
+    _ticks_from_adapters: bool = False,
 ) -> _PreparedDataset:
     parse_timeframe_ns(timeframe)
+    start_ns, end_ns = _parse_window_bounds_ns(start, end)
     explicit_inst_map: dict[str, InstrumentId] | None = None
     precisions: dict[str, int] = {}
     series_by_sym: dict[str, dict[str, BarArraySeries]] = {}
@@ -1163,6 +1333,14 @@ def _prepare_dataset(
             bar_timestamps=bar_timestamps,
             reference_symbols=reference_symbols,
         )
+        if start_ns is not None or end_ns is not None:
+            user_series = {
+                sym_k: {
+                    tf_k: _slice_bar_series(series, start_ns=start_ns, end_ns=end_ns)
+                    for tf_k, series in tf_dict.items()
+                }
+                for sym_k, tf_dict in user_series.items()
+            }
         precisions.update(user_precs)
         for sym_k, tf_dict in user_series.items():
             series_by_sym.setdefault(sym_k, {}).update(tf_dict)
@@ -1180,6 +1358,16 @@ def _prepare_dataset(
         reference_symbols=reference_symbols,
         venue_spec=venue_spec,
     )
+    if data is not None and (start_ns is not None or end_ns is not None):
+        for alias in inst_map:
+            if alias in reference_symbols:
+                continue
+            base_series = series_by_sym[alias].get(timeframe)
+            if base_series is not None and len(base_series) == 0:
+                raise CompilationError(
+                    f"Time window [start={start!r}, end={end!r}] left zero base-timeframe "
+                    f"({timeframe!r}) bars for tradable symbol {alias!r}."
+                )
     completed_series = _complete_timeframes(
         series_by_sym,
         inst_map,
@@ -1188,6 +1376,19 @@ def _prepare_dataset(
         reference_symbols=reference_symbols,
         precisions=precisions,
     )
+    final_ticks: dict[str, list[Any]] = {}
+    if ticks_by_symbol:
+        if (
+            data is not None
+            and not _ticks_from_adapters
+            and (start_ns is not None or end_ns is not None)
+        ):
+            final_ticks = {
+                sym_k: _slice_ticks_window(tick_list, start_ns=start_ns, end_ns=end_ns)
+                for sym_k, tick_list in ticks_by_symbol.items()
+            }
+        else:
+            final_ticks = dict(ticks_by_symbol)
     return _PreparedDataset(
         timeframe=timeframe,
         venue_spec=venue_spec,
@@ -1196,7 +1397,7 @@ def _prepare_dataset(
         bars_by_symbol_tf=completed_series,
         reference_symbols=reference_symbols,
         instrument_specs=dict(adapter_instrument_specs) if adapter_instrument_specs else {},
-        ticks_by_symbol=dict(ticks_by_symbol) if ticks_by_symbol else {},
+        ticks_by_symbol=final_ticks,
     )
 
 
@@ -1212,12 +1413,13 @@ def _prepare_execution_dataset(
     symbol: str | None,
     symbols: Sequence[str] | None,
     instruments: InstrumentsInput | None,
-    start: str | None,
-    end: str | None,
+    start: TimeBound | None,
+    end: TimeBound | None,
     venue: str | VenueSpec | None,
     fees: Fees | None,
     bar_timestamps: BarTimestampAlignment,
 ) -> _PreparedDataset:
+    _parse_window_bounds_ns(start, end)
     adapter_bars: dict[str, dict[str, pl.DataFrame]] | None = None
     adapter_insts: dict[str, str] | None = None
     adapter_specs: dict[str, Any] | None = None
@@ -1242,8 +1444,8 @@ def _prepare_execution_dataset(
             symbol=symbol,
             symbols=symbols,
             instruments=instruments,
-            start=start,
-            end=end,
+            start=_format_adapter_bound(start),
+            end=_format_adapter_bound(end),
         )
         ref_syms = ref_syms | bundle_refs
 
@@ -1270,6 +1472,9 @@ def _prepare_execution_dataset(
         adapter_instrument_specs=adapter_specs,
         reference_symbols=ref_syms,
         ticks_by_symbol=ticks_by_sym,
+        start=start,
+        end=end,
+        _ticks_from_adapters=bool(ticks_by_sym),
     )
 
 
@@ -1279,6 +1484,7 @@ __all__ = [
     "DataInput",
     "QuantizedOhlcv",
     "SingleDataSource",
+    "TimeBound",
     "_PreparedDataset",
     "_align_reference_series_asof",
     "_prepare_dataset",
