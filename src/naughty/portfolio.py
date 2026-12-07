@@ -12,6 +12,7 @@ from types import MappingProxyType
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from naughty.expr import InvalidExprError, parse_timeframe_ns, validate_symbol
+from naughty.expr.validation import require_bool_flag, require_finite_number
 from naughty.streams import AUX_RESAMPLE_AGG
 
 logger = logging.getLogger(__name__)
@@ -59,16 +60,20 @@ def _decode_opt_int(raw: Any) -> int | None:
 
 
 def _validate_non_neg_float(value: Any, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise InvalidExprError(f"{name} must be a non-negative finite float, got {value!r}.")
-    fval = float(value)
-    if not math.isfinite(fval) or fval < 0.0:
+    fval = float(require_finite_number(value, name))
+    if fval < 0.0:
         raise InvalidExprError(f"{name} must be a non-negative finite float, got {value!r}.")
     return fval
 
 
 def _validate_opt_non_neg_float(value: Any, name: str) -> float | None:
     return None if value is None else _validate_non_neg_float(value, name)
+
+
+def _freeze_aux(aux: Mapping[str, Mapping[str, float]]) -> Mapping[str, Mapping[str, float]]:
+    if not aux:
+        return _EMPTY_AUX_MAP
+    return MappingProxyType({sym: MappingProxyType(vals) for sym, vals in aux.items()})
 
 
 def _validate_symbol_collection(raw: Any, label: str) -> frozenset[str]:
@@ -95,13 +100,9 @@ def _validate_stream_names(raw: Collection[str], label: str) -> frozenset[str]:
 def _apply_pause_clamp(prev_w: float, raw_w: float) -> float:
     """Exit-only clamp: allows reductions toward 0.0, blocks new entries, increases, and flips."""
     if prev_w > 0.0:
-        if raw_w <= 0.0:
-            return 0.0
-        return min(prev_w, raw_w)
+        return 0.0 if raw_w <= 0.0 else min(prev_w, raw_w)
     if prev_w < 0.0:
-        if raw_w >= 0.0:
-            return 0.0
-        return max(prev_w, raw_w)
+        return 0.0 if raw_w >= 0.0 else max(prev_w, raw_w)
     return 0.0
 
 
@@ -386,8 +387,7 @@ class CausalBarRollup:
                 )
             self._base_tf_ns = base_ns
 
-        if not isinstance(sum_funding, bool):
-            raise InvalidExprError(f"sum_funding must be a bool, got {sum_funding!r}.")
+        require_bool_flag(sum_funding, "sum_funding")
         self._sum_funding: bool = sum_funding
 
         custom_sum = _validate_stream_names(sum_streams, "CausalBarRollup.sum_streams")
@@ -547,8 +547,7 @@ class SleeveSpec:
             parse_timeframe_ns(self.timeframe)
         scale = _validate_non_neg_float(self.weight_scale, "SleeveSpec.weight_scale")
         object.__setattr__(self, "weight_scale", scale)
-        if not isinstance(self.enabled, bool):
-            raise InvalidExprError(f"SleeveSpec.enabled must be a bool, got {self.enabled!r}.")
+        require_bool_flag(self.enabled, "SleeveSpec.enabled")
 
 
 @dataclass(slots=True)
@@ -589,20 +588,13 @@ class _SleeveRuntime:
                     }
                     for entry in entries
                 ]
-        rollup_state: dict[str, Any] | None = None
-        if self.rollup is not None:
-            r_raw = self.rollup.save_state()
-            if self.exclude_symbols:
-                r_raw = {
-                    "target_timeframe": r_raw["target_timeframe"],
-                    "last_flushed_ts": r_raw["last_flushed_ts"],
-                    "accumulators": {
-                        sym: acc_d
-                        for sym, acc_d in r_raw["accumulators"].items()
-                        if sym not in self.exclude_symbols
-                    },
-                }
-            rollup_state = r_raw
+        rollup_state = self.rollup.save_state() if self.rollup is not None else None
+        if rollup_state is not None and self.exclude_symbols:
+            rollup_state["accumulators"] = {
+                sym: acc_d
+                for sym, acc_d in rollup_state["accumulators"].items()
+                if sym not in self.exclude_symbols
+            }
         return {
             "model": self.spec.model.save_state(),
             "latest_weights": _encode_finite_float_map(self.latest_weights),
@@ -822,18 +814,9 @@ class CompositePortfolioModel:
         rollup_group_map: dict[int, tuple[CausalBarRollup, list[_SleeveRuntime]]] = {}
         for rt in enabled_sleeves:
             if rt.rollup is not None:
-                rid = id(rt.rollup)
-                grp = rollup_group_map.get(rid)
-                if grp is None:
-                    rollup_group_map[rid] = (rt.rollup, [rt])
-                else:
-                    grp[1].append(rt)
+                rollup_group_map.setdefault(id(rt.rollup), (rt.rollup, []))[1].append(rt)
         return tuple(
-            (
-                frozenset.intersection(*(rt.exclude_symbols for rt in rts)),
-                r,
-                tuple(rts),
-            )
+            (frozenset.intersection(*(rt.exclude_symbols for rt in rts)), r, tuple(rts))
             for r, rts in rollup_group_map.values()
         )
 
@@ -867,8 +850,7 @@ class CompositePortfolioModel:
 
     @paused.setter
     def paused(self, value: bool) -> None:
-        if not isinstance(value, bool):
-            raise InvalidExprError(f"paused must be a bool, got {value!r}.")
+        require_bool_flag(value, "paused")
         self._paused = value
 
     @property
@@ -989,36 +971,26 @@ class CompositePortfolioModel:
         raw_targets: Mapping[str, float],
     ) -> None:
         excl = rt.exclude_symbols
-        sanitized: dict[str, float] = {}
-        if excl:
-            for sym, raw_val in raw_targets.items():
-                if sym in excl:
-                    continue
-                val = raw_val if type(raw_val) is float else float(raw_val)
-                if _isfinite(val) and val != 0.0:
-                    sanitized[sym] = val
-        else:
-            for sym, raw_val in raw_targets.items():
-                val = raw_val if type(raw_val) is float else float(raw_val)
-                if _isfinite(val) and val != 0.0:
-                    sanitized[sym] = val
-
-        if not self._paused:
-            if sanitized != rt.latest_weights:
-                rt.latest_weights = sanitized
-                self._weights_version += 1
-            return
-
-        gated: dict[str, float] = {}
-        all_syms = set(rt.latest_weights) | set(sanitized)
-        for sym in all_syms:
-            prev_w = rt.latest_weights.get(sym, 0.0)
-            new_w = sanitized.get(sym, 0.0)
-            clamped = _apply_pause_clamp(prev_w, new_w)
-            if clamped != 0.0:
-                gated[sym] = clamped
-        if gated != rt.latest_weights:
-            rt.latest_weights = gated
+        sanitized = {
+            sym: val
+            for sym, raw_val in raw_targets.items()
+            if (not excl or sym not in excl)
+            and _isfinite(val := (raw_val if type(raw_val) is float else float(raw_val)))
+            and val != 0.0
+        }
+        if self._paused:
+            sanitized = {
+                sym: clamped
+                for sym in rt.latest_weights.keys() | sanitized.keys()
+                if (
+                    clamped := _apply_pause_clamp(
+                        rt.latest_weights.get(sym, 0.0), sanitized.get(sym, 0.0)
+                    )
+                )
+                != 0.0
+            }
+        if sanitized != rt.latest_weights:
+            rt.latest_weights = sanitized
             self._weights_version += 1
 
     def on_bar(
@@ -1030,17 +1002,11 @@ class CompositePortfolioModel:
         """Advance all enabled sleeves causally; roll up coarser sleeves onto UTC boundaries."""
         ts = ts_event if type(ts_event) is int else int(ts_event)
         for rt in self._base_enabled_sleeves:
-            if rt.exclude_symbols:
-                s_bars, s_aux = self._filter_bar_inputs(bars, aux, rt.exclude_symbols)
-                rt.spec.model.on_bar(ts, s_bars, s_aux)
-            else:
-                rt.spec.model.on_bar(ts, bars, aux)
+            s_bars, s_aux = self._filter_bar_inputs(bars, aux, rt.exclude_symbols)
+            rt.spec.model.on_bar(ts, s_bars, s_aux)
 
         for common_excl, rollup, group_sleeves in self._rollup_groups:
-            if common_excl:
-                s_bars, s_aux = self._filter_bar_inputs(bars, aux, common_excl)
-            else:
-                s_bars, s_aux = bars, aux
+            s_bars, s_aux = self._filter_bar_inputs(bars, aux, common_excl)
             rolled = rollup.ingest(ts, s_bars, s_aux)
             if rolled is None:
                 continue
@@ -1059,25 +1025,12 @@ class CompositePortfolioModel:
                         else {}
                     )
                     bars_proxy: Mapping[str, BarSnapshot] = MappingProxyType(rt_bars)
-                    aux_proxy: Mapping[str, Mapping[str, float]] = (
-                        MappingProxyType(
-                            {sym: MappingProxyType(vals) for sym, vals in rt_aux.items()}
-                        )
-                        if rt_aux
-                        else _EMPTY_AUX_MAP
-                    )
+                    aux_proxy = _freeze_aux(rt_aux)
                 else:
-                    rt_bars = closed_bars
-                    rt_aux = closed_aux
+                    rt_bars, rt_aux = closed_bars, closed_aux
                     if shared_bars_proxy is None:
                         shared_bars_proxy = MappingProxyType(closed_bars)
-                        shared_aux_proxy = (
-                            MappingProxyType(
-                                {sym: MappingProxyType(vals) for sym, vals in closed_aux.items()}
-                            )
-                            if closed_aux
-                            else _EMPTY_AUX_MAP
-                        )
+                        shared_aux_proxy = _freeze_aux(closed_aux)
                     bars_proxy = shared_bars_proxy
                     assert shared_aux_proxy is not None
                     aux_proxy = shared_aux_proxy
@@ -1162,28 +1115,21 @@ class CompositePortfolioModel:
         max_short = self._max_short_weight_per_symbol
         is_sleeve_gross = self._cap_mode == "sleeve_gross"
 
-        if long_by_sym and short_by_sym:
-            all_syms: Collection[str] = long_by_sym.keys() | short_by_sym.keys()
-        elif long_by_sym:
-            all_syms = long_by_sym
-        else:
-            all_syms = short_by_sym
-
-        for sym in all_syms:
+        for sym in long_by_sym.keys() | short_by_sym.keys():
             l_w = long_by_sym.get(sym, 0.0)
             s_w = short_by_sym.get(sym, 0.0)
             if is_sleeve_gross:
-                if max_long is not None and l_w > max_long:
-                    l_w = max_long
-                if max_short is not None and -s_w > max_short:
-                    s_w = -max_short
+                if max_long is not None:
+                    l_w = min(l_w, max_long)
+                if max_short is not None:
+                    s_w = max(s_w, -max_short)
                 net_w = l_w + s_w
             else:
                 net_w = l_w + s_w
-                if max_long is not None and net_w > max_long:
-                    net_w = max_long
-                if max_short is not None and net_w < -max_short:
-                    net_w = -max_short
+                if max_long is not None:
+                    net_w = min(net_w, max_long)
+                if max_short is not None:
+                    net_w = max(net_w, -max_short)
             if net_w != 0.0:
                 net_weights[sym] = net_w
 

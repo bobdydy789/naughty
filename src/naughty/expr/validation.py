@@ -14,7 +14,6 @@ type BarFieldName = Literal["open", "high", "low", "close", "volume"]
 type TimeframeUnit = Literal["s", "m", "h", "d", "w"]
 
 OHLCV_BAR_FIELDS: Final[frozenset[str]] = frozenset({"open", "high", "low", "close", "volume"})
-_VALID_BAR_FIELDS: Final[frozenset[str]] = OHLCV_BAR_FIELDS
 
 _TIMEFRAME_RE: Final[re.Pattern[str]] = re.compile(r"^([1-9][0-9]*)([smhdw])$")
 _CLOCK_TIME_RE: Final[re.Pattern[str]] = re.compile(r"^([0-9]{1,2}):([0-9]{2})(?::([0-9]{2}))?$")
@@ -149,11 +148,6 @@ def require_ddof(val: object, op_name: str) -> int:
         raise InvalidExprError(f"{op_name} parameter 'ddof' must be 0 or 1, got {val!r}.")
     return val
 
-
-# Backward-compatible private aliases
-_require_int_ge = require_int_ge
-_require_bool_flag = require_bool_flag
-_require_positive_finite_float = require_positive_finite_float
 
 __all__ = [
     "OHLCV_BAR_FIELDS",

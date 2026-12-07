@@ -27,11 +27,8 @@ import numpy as np
 import polars as pl
 from nautilus_trader.model import (
     FIXED_PRECISION,
-    FIXED_SCALAR,
     AggressorSide,
     InstrumentId,
-    Price,
-    Quantity,
     QuoteTick,
     TradeId,
     TradeTick,
@@ -55,9 +52,7 @@ if TYPE_CHECKING:
 
 NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
 MAX_ALLOWED_RPS: Final[float] = 42.0
-_FIXED_RAW_UNIT: Final[int] = round(FIXED_SCALAR)
-_FIXED_PRECISION: Final[int] = FIXED_PRECISION
-_FALLBACK_VERSION: Final[str] = "0.4.1"
+_FALLBACK_VERSION: Final[str] = "0.4.2"
 
 
 class AdapterError(NaughtyError):
@@ -557,7 +552,7 @@ def resample_enriched_bars(
     for col in sorted_df.columns:
         if col in handled:
             continue
-        agg = "sum" if col == "funding_settlement" else AUX_RESAMPLE_AGG.get(col, "last")
+        agg = AUX_RESAMPLE_AGG.get(col, "last")
         c = pl.col(col)
         aggs.append(
             (c.sum() if agg == "sum" else c.mean() if agg == "mean" else c.last()).alias(col)
@@ -636,13 +631,15 @@ def synthesize_ticks_from_bars(
     trade_id_cls = TradeId
     aggr_buy, aggr_sell = AggressorSide.BUY, AggressorSide.SELL
 
-    use_from_raw = (
-        0 <= price_precision <= _FIXED_PRECISION and 0 <= size_precision <= _FIXED_PRECISION
-    )
+    if not (0 <= price_precision <= FIXED_PRECISION and 0 <= size_precision <= FIXED_PRECISION):
+        raise ValueError(
+            f"price_precision ({price_precision}) and size_precision ({size_precision}) "
+            f"must be in [0, {FIXED_PRECISION}]"
+        )
     p_scale = float(10**price_precision)
-    p_raw_mult = 10 ** (_FIXED_PRECISION - price_precision) if use_from_raw else 0
+    p_raw_mult = 10 ** (FIXED_PRECISION - price_precision)
     s_scale = float(10**size_precision)
-    s_raw_mult = 10 ** (_FIXED_PRECISION - size_precision) if use_from_raw else 0
+    s_raw_mult = 10 ** (FIXED_PRECISION - size_precision)
     qt_from_raw = QuoteTick.from_raw
     tt_from_raw = TradeTick.from_raw
 
@@ -662,76 +659,43 @@ def synthesize_ticks_from_bars(
             (ts_close, c_px, a_oc),
         )
 
-        if use_from_raw:
-            b_raw = int(floor(b_sz_list[i] * s_scale + 0.5)) * s_raw_mult
-            a_raw = int(floor(a_sz_list[i] * s_scale + 0.5)) * s_raw_mult
-            leg_raw = int(floor(leg_list[i] * s_scale + 0.5)) * s_raw_mult
-            for step_idx, (t_ns, px, aggr) in enumerate(steps):
-                if not (isfinite(px) and px > 0.0):
-                    continue
-                bid_val = max(min_tick, px - half_sp)
-                ask_val = max(bid_val + min_tick, px + half_sp)
-                tid = trade_id_cls(f"syn-{i}-{step_idx}")
-                append(
-                    qt_from_raw(
-                        instrument_id,
-                        int(floor(bid_val * p_scale + 0.5)) * p_raw_mult,
-                        int(floor(ask_val * p_scale + 0.5)) * p_raw_mult,
-                        price_precision,
-                        price_precision,
-                        b_raw,
-                        a_raw,
-                        size_precision,
-                        size_precision,
-                        t_ns,
-                        t_ns,
-                    )
+        b_raw = int(floor(b_sz_list[i] * s_scale + 0.5)) * s_raw_mult
+        a_raw = int(floor(a_sz_list[i] * s_scale + 0.5)) * s_raw_mult
+        leg_raw = int(floor(leg_list[i] * s_scale + 0.5)) * s_raw_mult
+        for step_idx, (t_ns, px, aggr) in enumerate(steps):
+            if not (isfinite(px) and px > 0.0):
+                continue
+            bid_val = max(min_tick, px - half_sp)
+            ask_val = max(bid_val + min_tick, px + half_sp)
+            tid = trade_id_cls(f"syn-{i}-{step_idx}")
+            append(
+                qt_from_raw(
+                    instrument_id,
+                    int(floor(bid_val * p_scale + 0.5)) * p_raw_mult,
+                    int(floor(ask_val * p_scale + 0.5)) * p_raw_mult,
+                    price_precision,
+                    price_precision,
+                    b_raw,
+                    a_raw,
+                    size_precision,
+                    size_precision,
+                    t_ns,
+                    t_ns,
                 )
-                append(
-                    tt_from_raw(
-                        instrument_id,
-                        int(floor(px * p_scale + 0.5)) * p_raw_mult,
-                        price_precision,
-                        leg_raw,
-                        size_precision,
-                        aggr,
-                        tid,
-                        t_ns,
-                        t_ns,
-                    )
+            )
+            append(
+                tt_from_raw(
+                    instrument_id,
+                    int(floor(px * p_scale + 0.5)) * p_raw_mult,
+                    price_precision,
+                    leg_raw,
+                    size_precision,
+                    aggr,
+                    tid,
+                    t_ns,
+                    t_ns,
                 )
-        else:
-            b_qty = Quantity(b_sz_list[i], size_precision)
-            a_qty = Quantity(a_sz_list[i], size_precision)
-            leg_qty = Quantity(leg_list[i], size_precision)
-            for step_idx, (t_ns, px, aggr) in enumerate(steps):
-                if not (isfinite(px) and px > 0.0):
-                    continue
-                bid_val = max(min_tick, px - half_sp)
-                ask_val = max(bid_val + min_tick, px + half_sp)
-                tid = trade_id_cls(f"syn-{i}-{step_idx}")
-                append(
-                    QuoteTick(
-                        instrument_id=instrument_id,
-                        bid_price=Price(bid_val, price_precision),
-                        ask_price=Price(ask_val, price_precision),
-                        bid_size=b_qty,
-                        ask_size=a_qty,
-                        ts_event=t_ns,
-                        ts_init=t_ns,
-                    )
-                )
-                append(
-                    TradeTick(
-                        instrument_id=instrument_id,
-                        price=Price(px, price_precision),
-                        size=leg_qty,
-                        aggressor_side=aggr,
-                        trade_id=tid,
-                        ts_event=t_ns,
-                        ts_init=t_ns,
-                    )
-                )
+            )
 
     return out
 

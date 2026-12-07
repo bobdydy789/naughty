@@ -33,31 +33,21 @@ def parse_retry_after(
     *,
     now: float | None = None,
 ) -> float | None:
-    """Parse an HTTP ``Retry-After`` header (numeric seconds or RFC-7231 HTTP-date).
-
-    Returns a non-negative delay in seconds, or ``None`` if the header is absent or malformed.
-    """
-    if header_value is None:
+    """Parse an HTTP ``Retry-After`` header (numeric seconds or RFC-7231 HTTP-date)."""
+    if header_value is None or not (raw := header_value.strip()):
         return None
-    raw = header_value.strip()
-    if not raw:
-        return None
-
     try:
-        numeric = float(raw)
+        if math.isfinite(numeric := float(raw)):
+            return max(0.0, numeric)
     except ValueError:
-        numeric = math.nan
-    if math.isfinite(numeric):
-        return max(0.0, numeric)
-
+        pass
     try:
         dt = email.utils.parsedate_to_datetime(raw)
     except TypeError, ValueError:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
-    current = time.time() if now is None else float(now)
-    return max(0.0, dt.timestamp() - current)
+    return max(0.0, dt.timestamp() - (time.time() if now is None else float(now)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,53 +119,36 @@ def request_with_retry(
             resp = client.request(method, url, **request_kwargs)
             if 200 <= resp.status_code < 300:
                 return resp
-            if resp.status_code in policy.status_codes and attempt < policy.retries - 1:
-                delay = compute_retry_delay(
-                    policy,
-                    attempt,
-                    retry_after=resp.headers.get("Retry-After"),
-                    is_transport=False,
+            if resp.status_code not in policy.status_codes or attempt >= policy.retries - 1:
+                raise AdapterRequestError(
+                    f"{service_label} HTTP {resp.status_code} on {url}: {resp.text[:200]}",
+                    status_code=resp.status_code,
+                    url=url,
                 )
-                logger.warning(
-                    "%s HTTP %d on %s (attempt %d/%d); retrying in %.2fs",
-                    service_label,
-                    resp.status_code,
-                    url,
-                    attempt + 1,
-                    policy.retries,
-                    delay,
-                )
-                sleep_fn(delay)
-                continue
-            raise AdapterRequestError(
-                f"{service_label} HTTP {resp.status_code} on {url}: {resp.text[:200]}",
-                status_code=resp.status_code,
-                url=url,
+            delay = compute_retry_delay(
+                policy, attempt, retry_after=resp.headers.get("Retry-After"), is_transport=False
             )
+            detail = f"HTTP {resp.status_code}"
         except httpx.TransportError as exc:
             last_err = exc
-            if attempt < policy.retries - 1:
-                delay = compute_retry_delay(policy, attempt, is_transport=True)
-                logger.warning(
-                    "%s transport error on %s (attempt %d/%d): %s; retrying in %.2fs",
-                    service_label,
-                    url,
-                    attempt + 1,
-                    policy.retries,
-                    exc,
-                    delay,
-                )
-                sleep_fn(delay)
-                continue
-            raise AdapterRequestError(
-                f"{service_label} transport failure on {url}: {exc}",
-                url=url,
-            ) from exc
+            if attempt >= policy.retries - 1:
+                raise AdapterRequestError(
+                    f"{service_label} transport failure on {url}: {exc}", url=url
+                ) from exc
+            delay = compute_retry_delay(policy, attempt, is_transport=True)
+            detail = f"transport error ({exc})"
+        logger.warning(
+            "%s %s on %s (attempt %d/%d); retrying in %.2fs",
+            service_label,
+            detail,
+            url,
+            attempt + 1,
+            policy.retries,
+            delay,
+        )
+        sleep_fn(delay)
 
-    raise AdapterRequestError(
-        f"{service_label} exhausted retries on {url}",
-        url=url,
-    ) from last_err
+    raise AdapterRequestError(f"{service_label} exhausted retries on {url}", url=url) from last_err
 
 
 class PooledHttpClientMixin:
@@ -204,12 +177,12 @@ class PooledHttpClientMixin:
         eff_timeout = self._http_default_timeout if timeout is None else float(timeout)
         with self._http_lock:
             if self._http_client is None or self._http_client.is_closed:
-                kwargs: dict[str, Any] = {"http2": False, "timeout": eff_timeout}
-                if self._http_headers is not None:
-                    kwargs["headers"] = self._http_headers
-                if self._http_transport is not None:
-                    kwargs["transport"] = self._http_transport
-                self._http_client = httpx.Client(**kwargs)
+                self._http_client = httpx.Client(
+                    http2=False,
+                    timeout=eff_timeout,
+                    headers=self._http_headers,
+                    transport=self._http_transport,
+                )
             return self._http_client
 
     def close(self) -> None:
@@ -230,10 +203,8 @@ class PooledHttpClientMixin:
         self.close()
 
     def __del__(self) -> None:
-        client = getattr(self, "_http_client", None)
-        if client is not None and not client.is_closed:
-            with suppress(Exception):
-                client.close()
+        with suppress(Exception):
+            self.close()
 
 
 def atomic_write_file(path: Path, writer: Callable[[Path], None]) -> None:

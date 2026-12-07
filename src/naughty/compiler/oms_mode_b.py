@@ -193,16 +193,14 @@ class _ModeBExecutor:
             ctx.pending_p1_ids.clear()
             self.execute_phase2_increases(precomp=precomp, is_live=is_live)
 
-    def evaluate(self, ts_event: int, *, precomp: PrecomputedTapeState, is_live: bool) -> None:
-        every_ns = self._every_ns
-        if (
-            self._spec.stop_loss_spec is None
-            and self._spec.session_flatten_spec is None
-            and every_ns is not None
-            and not _is_timeframe_boundary(ts_event, every_ns)
-        ):
-            return
+    def on_order_terminal(
+        self, cid: ClientOrderId, *, precomp: PrecomputedTapeState, is_live: bool
+    ) -> None:
+        if self._rebalancer.on_order_terminal(cid):
+            self.cancel_rebalance_timeout_timer()
+            self.execute_phase2_increases(precomp=precomp, is_live=is_live)
 
+    def evaluate(self, ts_event: int, *, precomp: PrecomputedTapeState, is_live: bool) -> None:
         # 1. Emergency .stop_loss(...) on every base step
         if self._spec.stop_loss_spec is not None:
             self.check_emergency_stops(ts_event, precomp=precomp)
@@ -219,8 +217,7 @@ class _ModeBExecutor:
                 )
                 flattened_any = False
                 for iid in self._tradable_inst_ids:
-                    sqty = float(self._host.portfolio.net_position(iid))
-                    if abs(sqty) <= _QTY_EPS:
+                    if abs(float(self._host.portfolio.net_position(iid))) <= _QTY_EPS:
                         continue
                     self._host.cancel_all_orders(iid)
                     self._host.close_all_positions(iid, reduce_only=True)
@@ -231,7 +228,7 @@ class _ModeBExecutor:
                     return
 
         # 2. Scheduled every= rebalance boundary
-        if every_ns is not None and not _is_timeframe_boundary(ts_event, every_ns):
+        if self._every_ns is not None and not _is_timeframe_boundary(ts_event, self._every_ns):
             return
 
         w_spec = self._spec.weights_spec
@@ -272,8 +269,6 @@ class _ModeBExecutor:
         equity = self._valuation.compute_portfolio_equity(
             portfolio=self._host.portfolio,
             cache=self._host.cache,
-            tape=self._tape,
-            precomp=precomp,
             is_live=is_live,
             cache_ts_event=ts_event,
         )
@@ -284,41 +279,23 @@ class _ModeBExecutor:
         sc.actual_weights.fill(0.0)
         sc.signed_qtys.fill(0.0)
         sc.mark_prices.fill(_NAN)
-        has_open = self._valuation.venue_meta_list is None or bool(self._valuation.open_inst_ids)
+        has_open_track = self._valuation.venue_meta_list is not None
         open_ids = self._valuation.open_inst_ids
-        use_pos_state = self._valuation.can_use_pos_state()
-        open_pos_state = self._valuation.open_pos_state
-        precomp_close = precomp.close_lists if use_precomp else None
         inv_eq = 1.0 / equity
 
         for idx, iid in enumerate(self._tradable_inst_ids):
-            px = (
-                precomp_close[idx][prow]
-                if precomp_close is not None
-                else self._valuation.latest_mark_price(
-                    idx, tape=self._tape, precomp=precomp, cache=self._host.cache
-                )
+            px = self._valuation.latest_mark_price(
+                idx, tape=self._tape, precomp=precomp, cache=self._host.cache
             )
-            if not (_isfinite(px) and px > 0.0):
-                px = self._valuation.latest_mark_price(
-                    idx, tape=self._tape, precomp=precomp, cache=self._host.cache
-                )
             sc.mark_prices[idx] = px
-            if has_open:
-                if use_pos_state:
-                    pst = open_pos_state.get(idx)
-                    if pst is None:
-                        continue
-                    sqty = pst[0]
-                elif self._valuation.venue_meta_list is not None and iid not in open_ids:
-                    continue
-                else:
-                    sqty = float(self._host.portfolio.net_position(iid))
-                sc.signed_qtys[idx] = sqty
-                if abs(sqty) > _QTY_EPS and _isfinite(px) and px > 0.0:
-                    meta = self._valuation.get_inst_meta(idx, self._host.cache)
-                    if meta is not None:
-                        sc.actual_weights[idx] = (sqty * _unit_notional(meta, px)) * inv_eq
+            if has_open_track and iid not in open_ids:
+                continue
+            sqty = float(self._host.portfolio.net_position(iid))
+            sc.signed_qtys[idx] = sqty
+            if abs(sqty) > _QTY_EPS and _isfinite(px) and px > 0.0:
+                meta = self._valuation.get_inst_meta(idx, self._host.cache)
+                if meta is not None:
+                    sc.actual_weights[idx] = (sqty * _unit_notional(meta, px)) * inv_eq
 
         sc.raw_weights.fill(0.0)
         sc.skip_leg.fill(False)
@@ -478,8 +455,7 @@ class _ModeBExecutor:
                 self.execute_phase2_increases(precomp=precomp, is_live=is_live)
             elif self._rebalance_timeout_ns > 0:
                 alert_name = f"naughty_rebal_timeout_{ts_event}"
-                if alert_name in self._host.clock.timer_names():
-                    self._host.clock.cancel_timer(alert_name)
+                _cancel_timer_if_active(self._host.clock, alert_name)
                 self._host.clock.set_time_alert_ns(
                     alert_name,
                     int(self._host.clock.timestamp_ns()) + self._rebalance_timeout_ns,
@@ -506,8 +482,6 @@ class _ModeBExecutor:
         realized_eq = self._valuation.compute_portfolio_equity(
             portfolio=self._host.portfolio,
             cache=self._host.cache,
-            tape=self._tape,
-            precomp=precomp,
             is_live=is_live,
         )
         if realized_eq <= 0.0:
@@ -565,86 +539,58 @@ class _ModeBExecutor:
         sl_spec = self._spec.stop_loss_spec
         if sl_spec is None or sl_spec.rule.kind is PriceRuleKind.AT:
             return
-        if self._valuation.venue_meta_list is not None and not self._valuation.open_inst_ids:
+        has_open_track = self._valuation.venue_meta_list is not None
+        open_ids = self._valuation.open_inst_ids
+        if has_open_track and not open_ids:
             return
 
         use_precomp = precomp.active and precomp.row >= 0
-        prow = precomp.row
-        sl_slot = self._plan.stop_loss_slot
-        sl_rule_kind = sl_spec.rule.kind
-        sl_ref = sl_spec.ref
-        rebal_legs = self._rebalancer.ctx.legs
-        use_pos_state = self._valuation.can_use_pos_state()
-
-        act_lists = precomp.active_lists if use_precomp else None
-        close_lists = precomp.close_lists if use_precomp else None
-        sl_cols = precomp.flists[sl_slot] if (use_precomp and sl_slot is not None) else None
-        base_active = None if use_precomp else self._tape.step_active[self._tape.base_tf_idx]
-
-        if use_pos_state:
-            candidates: list[tuple[int, float, float | None]] = [
-                (idx, net_qty, avg_px)
-                for idx, (net_qty, avg_px) in self._valuation.open_pos_state.items()
-            ]
+        if use_precomp:
+            assert precomp.active_base is not None
+            base_active = precomp.active_base[precomp.row]
         else:
-            has_open_track = self._valuation.venue_meta_list is not None
-            open_ids = self._valuation.open_inst_ids
-            candidates = []
-            for idx, iid in enumerate(self._tradable_inst_ids):
-                if has_open_track and iid not in open_ids:
-                    continue
-                net_qty = float(self._host.portfolio.net_position(iid))
-                if abs(net_qty) > _QTY_EPS:
-                    candidates.append((idx, net_qty, None))
+            base_active = self._tape.step_active[self._tape.base_tf_idx]
 
-        for idx, net_qty, cached_avg_px in candidates:
-            if abs(net_qty) <= _QTY_EPS:
+        sl_slot = self._plan.stop_loss_slot
+        rebal_legs = self._rebalancer.ctx.legs
+
+        for idx, iid in enumerate(self._tradable_inst_ids):
+            if (has_open_track and iid not in open_ids) or not base_active[idx]:
                 continue
-            if act_lists is not None:
-                if not act_lists[idx][prow]:
-                    continue
-            else:
-                assert base_active is not None
-                if not base_active[idx]:
-                    continue
             leg_ctx = rebal_legs[idx]
             if leg_ctx.stop_close_order_id is not None:
                 continue
-
-            close_px = (
-                close_lists[idx][prow]
-                if close_lists is not None
-                else self._valuation.latest_mark_price(
-                    idx, tape=self._tape, precomp=precomp, cache=self._host.cache
-                )
+            net_qty = float(self._host.portfolio.net_position(iid))
+            if abs(net_qty) <= _QTY_EPS:
+                continue
+            close_px = self._valuation.latest_mark_price(
+                idx, tape=self._tape, precomp=precomp, cache=self._host.cache
             )
             if not (_isfinite(close_px) and close_px > 0.0):
-                close_px = self._valuation.latest_mark_price(
-                    idx, tape=self._tape, precomp=precomp, cache=self._host.cache
-                )
-                if not (_isfinite(close_px) and close_px > 0.0):
-                    continue
-
-            iid = self._tradable_inst_ids[idx]
-            if sl_ref is StopRef.REBALANCE_PX:
-                ref_px = leg_ctx.rebalance_px
-                if not (_isfinite(ref_px) and ref_px > 0.0):
-                    ref_px = self._resolve_avg_open_px(iid, cached_avg_px, fallback=_NAN)
-            else:
-                ref_px = self._resolve_avg_open_px(
-                    iid, cached_avg_px, fallback=leg_ctx.rebalance_px
-                )
-
-            sl_val = (
-                sl_cols[idx][prow]
-                if sl_cols is not None
-                else self._read_float(precomp, sl_slot, idx)
-            )
-            side = OrderSide.BUY if net_qty > 0.0 else OrderSide.SELL
-            sl_px = _compute_sl_price(sl_rule_kind, sl_val, side, ref_px)
-            if not _isfinite(sl_px):
                 continue
-            if not ((close_px <= sl_px) if net_qty > 0.0 else (close_px >= sl_px)):
+
+            if (
+                sl_spec.ref is StopRef.REBALANCE_PX
+                and _isfinite(leg_ctx.rebalance_px)
+                and leg_ctx.rebalance_px > 0.0
+            ):
+                ref_px = leg_ctx.rebalance_px
+            else:
+                open_pos = self._host.cache.positions_open(
+                    instrument_id=iid, strategy_id=self._host.strategy_id
+                )
+                fallback = _NAN if sl_spec.ref is StopRef.REBALANCE_PX else leg_ctx.rebalance_px
+                ref_px = float(open_pos[0].avg_px_open) if open_pos else fallback
+
+            sl_px = _compute_sl_price(
+                sl_spec.rule.kind,
+                self._read_float(precomp, sl_slot, idx),
+                OrderSide.BUY if net_qty > 0.0 else OrderSide.SELL,
+                ref_px,
+            )
+            if not _isfinite(sl_px) or not (
+                (close_px <= sl_px) if net_qty > 0.0 else (close_px >= sl_px)
+            ):
                 continue
 
             meta = self._valuation.get_inst_meta(idx, self._host.cache)
@@ -663,13 +609,3 @@ class _ModeBExecutor:
                 close_order_id=stop_ord.client_order_id,
             )
             self._host.submit_order(stop_ord)
-
-    def _resolve_avg_open_px(
-        self, iid: InstrumentId, cached_avg_px: float | None, *, fallback: float
-    ) -> float:
-        if cached_avg_px is not None:
-            return cached_avg_px if _isfinite(cached_avg_px) else fallback
-        open_pos = self._host.cache.positions_open(
-            instrument_id=iid, strategy_id=self._host.strategy_id
-        )
-        return float(open_pos[0].avg_px_open) if open_pos else fallback

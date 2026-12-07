@@ -118,8 +118,6 @@ def build_binance_fee_presets() -> dict[str, Fees]:
 
 
 def _normalize_binance_market(market: BinanceMarketLiteral) -> BinanceMarket:
-    if isinstance(market, BinanceMarket):
-        return market
     try:
         return BinanceMarket(str(market).strip().lower())
     except ValueError:
@@ -280,14 +278,13 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         base_venue = PRESET_VENUES[
             "BINANCE_SPOT" if self.market is BinanceMarket.SPOT else "BINANCE_PERP"
         ]
-        if fees is not None:
-            if not isinstance(fees, Fees):
-                raise TypeError(f"fees must be a Fees instance, got {type(fees).__name__!r}")
-            resolved_fees = fees
-        elif fee_preset is not None:
-            resolved_fees = self.fee_preset(fee_preset)
-        else:
-            resolved_fees = base_venue.fees
+        if fees is not None and not isinstance(fees, Fees):
+            raise TypeError(f"fees must be a Fees instance, got {type(fees).__name__!r}")
+        resolved_fees = (
+            fees
+            if fees is not None
+            else (self.fee_preset(fee_preset) if fee_preset is not None else base_venue.fees)
+        )
 
         self._fees = resolved_fees
         self._venue_spec = replace(base_venue, fees=resolved_fees)

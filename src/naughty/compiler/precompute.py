@@ -12,22 +12,26 @@ import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
 from naughty.compiler._primitives import (
-    _BAR_FIELD_COL,
     _COOLDOWN_NEVER_FIRED,
     _MAX_VEC_WINDOW,
     _MONDAY_EPOCH_OFFSET_NS,
+    _NAUTILUS_SCALAR_EXPRS,
+    _STREAMING_EXPRS,
     _WEEK_NS,
+    _clip_arr,
+    _eval_binary_arr,
+    _eval_unary_arr,
     _extract_multi_output_values,
     _make_multi_output_spec,
     _make_nautilus_scalar_indicator,
     _make_streaming_evaluator,
+    _resolve_field_col,
 )
 from naughty.compiler.tape import CompiledTape, _write_slot
 from naughty.cs import CsExpr, eval_cs_op_2d
 from naughty.expr import (
     BarField,
     BinaryExpr,
-    BinaryOp,
     ClipExpr,
     CompilationError,
     CooldownExpr,
@@ -41,31 +45,18 @@ from naughty.expr import (
     StreamField,
     TimeframeExpr,
     UnaryExpr,
-    UnaryOp,
     WhenExpr,
 )
 from naughty.expr.ast import ValueWhenExpr
 from naughty.expr.session import _NO_SESSION, SessionRangeFieldExpr, SessionRangeNode
 from naughty.ta import (
-    AdxExpr,
-    AtrExpr,
-    DemaExpr,
-    EmaExpr,
-    EwmaExpr,
-    HmaExpr,
-    KamaExpr,
     MultiOutputRoot,
     OutputFieldExpr,
     RetExpr,
     RetVolExpr,
-    RmaExpr,
-    RollingBetaExpr,
     RollingOp,
     RollingStatExpr,
-    RsiExpr,
-    SmaExpr,
     UdfExpr,
-    WmaExpr,
 )
 
 if TYPE_CHECKING:
@@ -117,7 +108,6 @@ class PrecomputedTapeState:
     """Encapsulated Tier-1 precomputed backtest tape arrays, lookups, and barrier schedule."""
 
     active: bool = False
-    base_ts: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int64))
     base_ts_list: list[int] = field(default_factory=list)
     ts_to_row: dict[int, int] = field(default_factory=dict)
     cursor: int = 0
@@ -128,12 +118,10 @@ class PrecomputedTapeState:
     ffilled_base: np.ndarray | None = None
     stale_base: np.ndarray | None = None
     fslots: dict[int, np.ndarray] = field(default_factory=dict)
-    bslots: dict[int, np.ndarray] = field(default_factory=dict)
     flists: dict[int, tuple[list[float], ...]] = field(default_factory=dict)
     blists: dict[int, tuple[list[bool], ...]] = field(default_factory=dict)
     close_lists: tuple[list[float], ...] = ()
     active_lists: tuple[list[bool], ...] = ()
-    stale_lists: tuple[list[bool], ...] = ()
     watch_cols: list[tuple[list[Any], tuple[list[Any], ...]]] = field(default_factory=list)
     model_base_cols: list[ModelBaseCol] = field(default_factory=list)
     model_aux_has_any: list[bool] = field(default_factory=list)
@@ -450,10 +438,7 @@ def _build_tf_ohlcv_frames(
                                 if ffill_limit is not None and streak > ffill_limit:
                                     stale_2d[t, sym_i] = True
                                 else:
-                                    ohlcv_3d[t, sym_i, 0] = p_close
-                                    ohlcv_3d[t, sym_i, 1] = p_close
-                                    ohlcv_3d[t, sym_i, 2] = p_close
-                                    ohlcv_3d[t, sym_i, 3] = p_close
+                                    ohlcv_3d[t, sym_i, :4] = p_close
                                     ohlcv_3d[t, sym_i, 4] = 0.0
                                     active_2d[t, sym_i] = True
                                     ffilled_2d[t, sym_i] = True
@@ -552,52 +537,35 @@ def _eval_nautilus_scalar_batch(
 ) -> np.ndarray:
     n_in = len(in_arrs)
     res_arr = np.full((t_tf, lanes), _NAN, dtype=np.float64)
+    all_ts = range(t_tf)
     for idx in range(lanes):
         ind: Any = _make_nautilus_scalar_indicator(expr)
         upd = ind.update_raw
         out_l = [_NAN] * t_tf
-        act_l = None if all_act else l_act[:, idx].tolist()
+        ts = all_ts if all_act else np.flatnonzero(l_act[:, idx]).tolist()
         if n_in == 1:
             v0_l = in_arrs[0][:, idx].tolist()
-            if act_l is None:
-                for t in range(t_tf):
-                    v0 = v0_l[t]
-                    if _isfinite(v0):
-                        upd(v0)
-                        if ind.initialized:
-                            out_l[t] = float(ind.value)
-            else:
-                for t in range(t_tf):
-                    if act_l[t]:
-                        v0 = v0_l[t]
-                        if _isfinite(v0):
-                            upd(v0)
-                            if ind.initialized:
-                                out_l[t] = float(ind.value)
+            for t in ts:
+                v0 = v0_l[t]
+                if _isfinite(v0):
+                    upd(v0)
+                    if ind.initialized:
+                        out_l[t] = float(ind.value)
         elif n_in == 3:
-            v0_l = in_arrs[0][:, idx].tolist()
-            v1_l = in_arrs[1][:, idx].tolist()
-            v2_l = in_arrs[2][:, idx].tolist()
-            if act_l is None:
-                for t in range(t_tf):
-                    v0, v1, v2 = v0_l[t], v1_l[t], v2_l[t]
-                    if _isfinite(v0) and _isfinite(v1) and _isfinite(v2):
-                        upd(v0, v1, v2)
-                        if ind.initialized:
-                            out_l[t] = float(ind.value)
-            else:
-                for t in range(t_tf):
-                    if act_l[t]:
-                        v0, v1, v2 = v0_l[t], v1_l[t], v2_l[t]
-                        if _isfinite(v0) and _isfinite(v1) and _isfinite(v2):
-                            upd(v0, v1, v2)
-                            if ind.initialized:
-                                out_l[t] = float(ind.value)
+            v0_l, v1_l, v2_l = (
+                in_arrs[0][:, idx].tolist(),
+                in_arrs[1][:, idx].tolist(),
+                in_arrs[2][:, idx].tolist(),
+            )
+            for t in ts:
+                v0, v1, v2 = v0_l[t], v1_l[t], v2_l[t]
+                if _isfinite(v0) and _isfinite(v1) and _isfinite(v2):
+                    upd(v0, v1, v2)
+                    if ind.initialized:
+                        out_l[t] = float(ind.value)
         else:
             v_lists = [a[:, idx].tolist() for a in in_arrs]
-            for t in range(t_tf):
-                if act_l is not None and not act_l[t]:
-                    continue
+            for t in ts:
                 vals = tuple(vl[t] for vl in v_lists)
                 if all(_isfinite(v) for v in vals):
                     upd(*vals)
@@ -618,16 +586,15 @@ def _eval_multi_output_batch(
     mkind, n_f, min_v, factory = _make_multi_output_spec(expr)
     m_arr = np.full((n_f, t_tf, lanes), _NAN, dtype=np.float64)
     n_in = len(in_arrs)
+    all_ts = range(t_tf)
     for idx in range(lanes):
         ind_m: Any = factory()
         upd = ind_m.update_raw
         v_lists = [a[:, idx].tolist() for a in in_arrs]
-        act_l = None if all_act else l_act[:, idx].tolist()
+        ts = all_ts if all_act else np.flatnonzero(l_act[:, idx]).tolist()
         outs = [[_NAN] * t_tf for _ in range(n_f)]
         vc = 0
-        for t in range(t_tf):
-            if act_l is not None and not act_l[t]:
-                continue
+        for t in ts:
             if n_in == 1:
                 v0 = v_lists[0][t]
                 if not _isfinite(v0):
@@ -651,8 +618,7 @@ def _eval_multi_output_batch(
             vc += 1
             if vc < min_v or not ind_m.initialized:
                 continue
-            extracted = _extract_multi_output_values(mkind, ind_m)
-            for f_i, val in enumerate(extracted):
+            for f_i, val in enumerate(_extract_multi_output_values(mkind, ind_m)):
                 outs[f_i][t] = val
         for f_i in range(n_f):
             m_arr[f_i, :, idx] = outs[f_i]
@@ -745,107 +711,36 @@ def _eval_streaming_batch(
     ):
         return res_arr, udf_lane_states
 
+    all_ts = range(t_tf)
     for idx in range(lanes):
         ev: Any = _make_streaming_evaluator(expr)
         ev_upd = ev.update
         out_l = [_NAN] * t_tf
-        act_l = None if all_act else l_act[:, idx].tolist()
+        ts = all_ts if all_act else np.flatnonzero(l_act[:, idx]).tolist()
         if n_in == 1:
             v0_l = in_arrs[0][:, idx].tolist()
-            if act_l is None:
-                for t in range(t_tf):
-                    out_l[t] = ev_upd(v0_l[t])
-            else:
-                for t in range(t_tf):
-                    if act_l[t]:
-                        out_l[t] = ev_upd(v0_l[t])
+            for t in ts:
+                out_l[t] = ev_upd(v0_l[t])
         elif n_in == 2:
-            v0_l = in_arrs[0][:, idx].tolist()
-            v1_l = in_arrs[1][:, idx].tolist()
-            if act_l is None:
-                for t in range(t_tf):
-                    out_l[t] = ev_upd(v0_l[t], v1_l[t])
-            else:
-                for t in range(t_tf):
-                    if act_l[t]:
-                        out_l[t] = ev_upd(v0_l[t], v1_l[t])
+            v0_l, v1_l = in_arrs[0][:, idx].tolist(), in_arrs[1][:, idx].tolist()
+            for t in ts:
+                out_l[t] = ev_upd(v0_l[t], v1_l[t])
         elif n_in == 3:
-            v0_l = in_arrs[0][:, idx].tolist()
-            v1_l = in_arrs[1][:, idx].tolist()
-            v2_l = in_arrs[2][:, idx].tolist()
-            if act_l is None:
-                for t in range(t_tf):
-                    out_l[t] = ev_upd(v0_l[t], v1_l[t], v2_l[t])
-            else:
-                for t in range(t_tf):
-                    if act_l[t]:
-                        out_l[t] = ev_upd(v0_l[t], v1_l[t], v2_l[t])
+            v0_l, v1_l, v2_l = (
+                in_arrs[0][:, idx].tolist(),
+                in_arrs[1][:, idx].tolist(),
+                in_arrs[2][:, idx].tolist(),
+            )
+            for t in ts:
+                out_l[t] = ev_upd(v0_l[t], v1_l[t], v2_l[t])
         else:
             v_lists = [a[:, idx].tolist() for a in in_arrs]
-            for t in range(t_tf):
-                if act_l is not None and not act_l[t]:
-                    continue
+            for t in ts:
                 out_l[t] = ev_upd(*(vl[t] for vl in v_lists))
         res_arr[:, idx] = out_l
         if is_udf:
             udf_lane_states.append(ev.save_state())
     return res_arr, udf_lane_states
-
-
-def _eval_unary_batch(expr: UnaryExpr, src_arr: np.ndarray) -> np.ndarray:
-    match expr.op:
-        case UnaryOp.NEG:
-            return -src_arr
-        case UnaryOp.ABS:
-            return np.abs(src_arr)
-        case UnaryOp.LOG:
-            return np.where(np.isfinite(src_arr) & (src_arr > 0.0), np.log(src_arr), np.nan)
-        case UnaryOp.NOT:
-            return ~src_arr
-        case UnaryOp.AS_FLOAT:
-            return np.where(src_arr, 1.0, 0.0)
-
-
-def _eval_binary_batch(expr: BinaryExpr, la: np.ndarray, ra: np.ndarray) -> np.ndarray:
-    if expr.left.dtype is ExprDType.BOOL:
-        match expr.op:
-            case BinaryOp.EQ:
-                return la == ra
-            case BinaryOp.NE:
-                return la != ra
-            case BinaryOp.AND:
-                return la & ra
-            case BinaryOp.OR:
-                return la | ra
-            case _:
-                raise CompilationError(f"Unsupported bool BinaryOp {expr.op}")
-    match expr.op:
-        case BinaryOp.ADD:
-            return la + ra
-        case BinaryOp.SUB:
-            return la - ra
-        case BinaryOp.MUL:
-            return la * ra
-        case BinaryOp.DIV:
-            raw = np.where(ra != 0.0, la / ra, np.nan)
-            return np.where(np.isfinite(raw), raw, np.nan)
-        case BinaryOp.POW:
-            raw = np.power(la, ra)
-            return np.where(np.isfinite(raw), raw, np.nan)
-        case BinaryOp.LT:
-            return la < ra
-        case BinaryOp.LE:
-            return la <= ra
-        case BinaryOp.GT:
-            return la > ra
-        case BinaryOp.GE:
-            return la >= ra
-        case BinaryOp.EQ:
-            return la == ra
-        case BinaryOp.NE:
-            return np.isfinite(la) & np.isfinite(ra) & (la != ra)
-        case _:
-            raise CompilationError(f"Unsupported float BinaryOp {expr.op}")
 
 
 def _eval_hold_batch(
@@ -863,32 +758,19 @@ def _eval_hold_batch(
     for idx in range(lanes):
         en_l = en_arr[:, idx].tolist()
         ex_l = ex_arr[:, idx].tolist()
+        act_l = None if all_act else l_act[:, idx].tolist()
         out_l = [False] * t_tf
         latch = False
-        if all_act:
-            for t in range(t_tf):
-                en = en_l[t]
-                ex = ex_l[t]
+        for t in range(t_tf):
+            if act_l is None or act_l[t]:
+                en, ex = en_l[t], ex_l[t]
                 if en and ex:
                     latch = conflict_enter
                 elif en:
                     latch = True
                 elif ex:
                     latch = False
-                out_l[t] = latch
-        else:
-            act_l = l_act[:, idx].tolist()
-            for t in range(t_tf):
-                if act_l[t]:
-                    en = en_l[t]
-                    ex = ex_l[t]
-                    if en and ex:
-                        latch = conflict_enter
-                    elif en:
-                        latch = True
-                    elif ex:
-                        latch = False
-                out_l[t] = latch
+            out_l[t] = latch
         res_arr[:, idx] = out_l
         final_latches[idx] = latch
     return res_arr, final_latches
@@ -907,25 +789,17 @@ def _eval_cooldown_batch(
     final_sc = np.zeros(lanes, dtype=np.int64)
     final_lf = np.full(lanes, _COOLDOWN_NEVER_FIRED, dtype=np.int64)
     final_out: list[bool] = [False] * lanes
+    all_ts = range(t_tf)
     for idx in range(lanes):
         src_l = src_arr[:, idx].tolist()
         out_l = [False] * t_tf
         sc = 0
         lf = _COOLDOWN_NEVER_FIRED
-        if all_act:
-            for t in range(t_tf):
-                if src_l[t] and (lf < 0 or (sc - lf) >= cd_bars):
-                    lf = sc
-                    out_l[t] = True
-                sc += 1
-        else:
-            act_l = l_act[:, idx].tolist()
-            for t in range(t_tf):
-                if act_l[t]:
-                    if src_l[t] and (lf < 0 or (sc - lf) >= cd_bars):
-                        lf = sc
-                        out_l[t] = True
-                    sc += 1
+        for t in all_ts if all_act else np.flatnonzero(l_act[:, idx]).tolist():
+            if src_l[t] and (lf < 0 or (sc - lf) >= cd_bars):
+                lf = sc
+                out_l[t] = True
+            sc += 1
         res_arr[:, idx] = out_l
         final_sc[idx] = sc
         final_lf[idx] = lf
@@ -1109,15 +983,7 @@ def _eval_all_slots(
                 )
                 continue
             if isinstance(expr, BarField | StreamField):
-                col_i = (
-                    _BAR_FIELD_COL[expr.field]
-                    if isinstance(expr, BarField)
-                    else (
-                        _BAR_FIELD_COL[expr.name]
-                        if expr.name in _BAR_FIELD_COL
-                        else aux_name_to_col[expr.name]
-                    )
-                )
+                col_i = _resolve_field_col(expr, aux_name_to_col)
                 if expr.symbol is not None:
                     si = sym_to_idx[expr.symbol]
                     slot_vals[sid] = ohlcv_tf[:, si : si + 1, col_i]
@@ -1264,20 +1130,18 @@ def _eval_single_slot(
         return res_arr
 
     if isinstance(expr, UnaryExpr):
-        return _eval_unary_batch(expr, slot_vals[slot.child_slots[0]])
+        return _eval_unary_arr(expr.op, slot_vals[slot.child_slots[0]])
 
     if isinstance(expr, BinaryExpr):
-        return _eval_binary_batch(
-            expr, slot_vals[slot.child_slots[0]], slot_vals[slot.child_slots[1]]
+        return _eval_binary_arr(
+            expr.op,
+            expr.left.dtype is ExprDType.BOOL,
+            slot_vals[slot.child_slots[0]],
+            slot_vals[slot.child_slots[1]],
         )
 
     if isinstance(expr, ClipExpr):
-        res_arr = slot_vals[slot.child_slots[0]].copy()
-        if expr.lower is not None:
-            res_arr = np.where(np.isnan(res_arr), np.nan, np.maximum(res_arr, expr.lower))
-        if expr.upper is not None:
-            res_arr = np.where(np.isnan(res_arr), np.nan, np.minimum(res_arr, expr.upper))
-        return res_arr
+        return _clip_arr(slot_vals[slot.child_slots[0]], expr.lower, expr.upper)
 
     if isinstance(expr, WhenExpr):
         n_b = len(expr.branches)
@@ -1323,25 +1187,21 @@ def _eval_single_slot(
         ra = np.broadcast_to(slot_vals[slot.child_slots[1]], (t_tf, lanes))
         is_above = expr.direction == "above"
         res_arr = np.zeros((t_tf, lanes), dtype=np.bool_)
+
+        def _cross_vec(al: np.ndarray, ar: np.ndarray) -> np.ndarray:
+            pl, pr, cl, cr = al[:-1], ar[:-1], al[1:], ar[1:]
+            ok = np.isfinite(pl) & np.isfinite(pr) & np.isfinite(cl) & np.isfinite(cr)
+            return ok & (((pl <= pr) & (cl > cr)) if is_above else ((pl >= pr) & (cl < cr)))
+
         if t_tf > 1:
             if all_act:
-                pl, pr = la[:-1], ra[:-1]
-                cl, cr = la[1:], ra[1:]
-                ok = np.isfinite(pl) & np.isfinite(pr) & np.isfinite(cl) & np.isfinite(cr)
-                res_arr[1:] = ok & (
-                    ((pl <= pr) & (cl > cr)) if is_above else ((pl >= pr) & (cl < cr))
-                )
+                res_arr[1:] = _cross_vec(la, ra)
             else:
                 for idx in range(lanes):
                     act_rows = np.flatnonzero(l_act[:, idx])
                     if act_rows.size > 1:
-                        al = la[act_rows, idx]
-                        ar = ra[act_rows, idx]
-                        pl, pr = al[:-1], ar[:-1]
-                        cl, cr = al[1:], ar[1:]
-                        ok = np.isfinite(pl) & np.isfinite(pr) & np.isfinite(cl) & np.isfinite(cr)
-                        res_arr[act_rows[1:], idx] = ok & (
-                            ((pl <= pr) & (cl > cr)) if is_above else ((pl >= pr) & (cl < cr))
+                        res_arr[act_rows[1:], idx] = _cross_vec(
+                            la[act_rows, idx], ra[act_rows, idx]
                         )
         return res_arr
 
@@ -1387,10 +1247,7 @@ def _eval_single_slot(
 
     in_arrs = [np.broadcast_to(slot_vals[cs], (t_tf, lanes)) for cs in slot.child_slots]
 
-    if isinstance(
-        expr,
-        (SmaExpr, EmaExpr, RmaExpr, WmaExpr, DemaExpr, HmaExpr, RsiExpr, KamaExpr, AtrExpr),
-    ):
+    if isinstance(expr, _NAUTILUS_SCALAR_EXPRS):
         return _eval_nautilus_scalar_batch(expr, in_arrs, l_act, all_act, t_tf, lanes)
 
     if isinstance(expr, MultiOutputRoot):
@@ -1398,9 +1255,7 @@ def _eval_single_slot(
         multi_slot_vals[sid] = m_arr
         return m_arr[0]
 
-    if isinstance(
-        expr, (EwmaExpr, AdxExpr, RetExpr, RetVolExpr, RollingStatExpr, RollingBetaExpr, UdfExpr)
-    ):
+    if isinstance(expr, _STREAMING_EXPRS):
         res_arr, udf_states = _eval_streaming_batch(expr, in_arrs, l_act, all_act, t_tf, lanes)
         if isinstance(expr, UdfExpr):
             udf_final[sid] = udf_states
@@ -1469,13 +1324,8 @@ def precompute_backtest_tape(
         for sid in needed_f
         if sid in slot_vals
     }
-    bslots = {
-        sid: np.ascontiguousarray(slot_vals[sid], dtype=np.bool_)
-        for sid in needed_b
-        if sid in slot_vals
-    }
 
-    def _to_lane_lists(slots: dict[int, np.ndarray]) -> dict[int, tuple[list[Any], ...]]:
+    def _to_lane_lists(slots: Mapping[int, np.ndarray]) -> dict[int, tuple[list[Any], ...]]:
         return {
             sid: (
                 (arr[:, 0].tolist(),) * num_tradable
@@ -1486,7 +1336,13 @@ def precompute_backtest_tape(
         }
 
     flists: dict[int, tuple[list[float], ...]] = _to_lane_lists(fslots)
-    blists: dict[int, tuple[list[bool], ...]] = _to_lane_lists(bslots)
+    blists: dict[int, tuple[list[bool], ...]] = _to_lane_lists(
+        {
+            sid: np.ascontiguousarray(slot_vals[sid], dtype=np.bool_)
+            for sid in needed_b
+            if sid in slot_vals
+        }
+    )
 
     base_ohlcv_3d = frames.ohlcv_3d[base_tf_idx]
     base_active_2d = frames.active_2d[base_tf_idx]
@@ -1495,7 +1351,6 @@ def precompute_backtest_tape(
 
     close_lists = tuple(base_ohlcv_3d[:, i, 3].tolist() for i in range(num_tradable))
     active_lists = tuple(base_active_2d[:, i].tolist() for i in range(num_tradable))
-    stale_lists = tuple(base_stale_2d[:, i].tolist() for i in range(num_tradable))
 
     precomp_watch_cols: list[tuple[list[Any], tuple[list[Any], ...]]] = (
         [
@@ -1548,7 +1403,6 @@ def precompute_backtest_tape(
     base_ts_list = base_ts_grid.tolist()
     state = PrecomputedTapeState(
         active=True,
-        base_ts=base_ts_grid,
         base_ts_list=base_ts_list,
         ts_to_row={ts: i for i, ts in enumerate(base_ts_list)},
         ohlcv_base=base_ohlcv_3d,
@@ -1557,12 +1411,10 @@ def precompute_backtest_tape(
         ffilled_base=base_ffilled_2d,
         stale_base=base_stale_2d,
         fslots=fslots,
-        bslots=bslots,
         flists=flists,
         blists=blists,
         close_lists=close_lists,
         active_lists=active_lists,
-        stale_lists=stale_lists,
         watch_cols=precomp_watch_cols,
         model_base_cols=model_base_cols,
         model_aux_has_any=model_aux_has_any,

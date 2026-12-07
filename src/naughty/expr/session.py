@@ -19,7 +19,14 @@ from naughty.expr._tz_clock import (
     _fast_local_clock_array,
     _normalize_weekdays,
 )
-from naughty.expr.ast import Expr, ExprDType, TimeframeExpr, high, low, require_float_expr
+from naughty.expr.ast import (
+    Expr,
+    ExprDType,
+    _rebind_projected_fields,
+    high,
+    low,
+    require_float_expr,
+)
 from naughty.expr.errors import InvalidExprError
 from naughty.expr.validation import parse_clock_time_sec, resolve_zoneinfo
 
@@ -212,34 +219,6 @@ class SessionRangeFieldExpr(Expr[float]):
         return (self.root,)
 
 
-def _rebind_session_range_fields(
-    exprs: tuple[Expr[float], ...],
-    symbol: str,
-) -> tuple[Expr[float], ...]:
-    """Rebind session-range struct fields to ``symbol`` while preserving their shared CSE root."""
-    tf_name: str | None = None
-    inner = exprs
-    if all(isinstance(e, TimeframeExpr) for e in exprs):
-        tf_exprs = cast("tuple[TimeframeExpr[float], ...]", exprs)
-        if len({e.timeframe for e in tf_exprs}) == 1:
-            tf_name = tf_exprs[0].timeframe
-            inner = tuple(e.operand for e in tf_exprs)
-    if all(isinstance(e, SessionRangeFieldExpr) for e in inner):
-        sr_exprs = cast("tuple[SessionRangeFieldExpr, ...]", inner)
-        root = sr_exprs[0].root
-        if all(e.root is root for e in sr_exprs[1:]):
-            bound_root = root.on(symbol)
-            rebound: tuple[Expr[float], ...] = tuple(
-                SessionRangeFieldExpr(bound_root, e.field_name) for e in sr_exprs
-            )
-            return (
-                tuple(TimeframeExpr(e, tf_name) for e in rebound)
-                if tf_name is not None
-                else rebound
-            )
-    return tuple(e.on(symbol) for e in exprs)
-
-
 class SessionRangeOutput(NamedTuple):
     """Named multi-output struct ``(high, low, mid, width)`` for causal intraday session ranges."""
 
@@ -250,7 +229,7 @@ class SessionRangeOutput(NamedTuple):
 
     def on(self, symbol: str) -> SessionRangeOutput:
         """Scope all unbound leaves in ``(high, low, mid, width)`` to ``symbol``."""
-        return self._make(_rebind_session_range_fields(self, symbol))
+        return self._make(_rebind_projected_fields(self, SessionRangeFieldExpr, symbol))
 
     def tf(self, timeframe: str) -> SessionRangeOutput:
         """Evaluate all session range outputs on closed ``timeframe`` bars."""
@@ -276,13 +255,9 @@ def session_range(
         tz=tz,
         start=start,
         end=end,
-        weekdays=_normalize_weekdays(weekdays, context="session_range(weekdays=...)"),
-        high_expr=high
-        if high_expr is None
-        else require_float_expr(high_expr, "session_range high_expr"),
-        low_expr=low
-        if low_expr is None
-        else require_float_expr(low_expr, "session_range low_expr"),
+        weekdays=cast("tuple[int, ...] | None", weekdays),
+        high_expr=high if high_expr is None else high_expr,
+        low_expr=low if low_expr is None else low_expr,
     )
     return SessionRangeOutput(*(SessionRangeFieldExpr(root, f) for f in _SESSION_RANGE_FIELDS))
 

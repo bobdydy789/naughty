@@ -271,40 +271,29 @@ def build_synthetic_instrument(
     size_inc = Quantity.from_str("0.000001")
     min_notional = Money(1.0, quote_ccy)
 
+    common_kwargs: dict[str, Any] = {
+        "instrument_id": instrument_id,
+        "raw_symbol": raw_sym,
+        "base_currency": base_ccy,
+        "quote_currency": quote_ccy,
+        "price_precision": prec,
+        "size_precision": 6,
+        "price_increment": price_inc,
+        "size_increment": size_inc,
+        "ts_event": 0,
+        "ts_init": 0,
+        "min_quantity": size_inc,
+        "min_notional": min_notional,
+    }
     if venue_spec.asset_class is AssetClass.CRYPTO_PERP:
         return CryptoPerpetual(
-            instrument_id=instrument_id,
-            raw_symbol=raw_sym,
-            base_currency=base_ccy,
-            quote_currency=quote_ccy,
+            **common_kwargs,
             settlement_currency=quote_ccy,
             is_inverse=False,
-            price_precision=prec,
-            size_precision=6,
-            price_increment=price_inc,
-            size_increment=size_inc,
-            ts_event=0,
-            ts_init=0,
-            min_quantity=size_inc,
-            min_notional=min_notional,
             margin_init=Decimal(str(venue_spec.margin_init)),
             margin_maint=Decimal(str(venue_spec.margin_maint)),
         )
-
-    return CurrencyPair(
-        instrument_id=instrument_id,
-        raw_symbol=raw_sym,
-        base_currency=base_ccy,
-        quote_currency=quote_ccy,
-        price_precision=prec,
-        size_precision=6,
-        price_increment=price_inc,
-        size_increment=size_inc,
-        ts_event=0,
-        ts_init=0,
-        min_quantity=size_inc,
-        min_notional=min_notional,
-    )
+    return CurrencyPair(**common_kwargs)
 
 
 class _SpreadSlipFeeModel(FeeModel):

@@ -14,7 +14,7 @@ from naughty.expr import (
     register_ta_methods,
     volume,
 )
-from naughty.expr.ast import require_float_expr
+from naughty.expr.ast import _as_float_expr, require_float_expr
 from naughty.expr.validation import require_ddof
 from naughty.ta.nodes import (
     AdxExpr,
@@ -46,7 +46,6 @@ from naughty.ta.nodes import (
     StochOutput,
     WmaExpr,
     _bind_if_single_symbol,
-    _coerce_float_expr,
     _project_outputs,
     _require_param_int_ge,
     _require_param_pos_float,
@@ -189,17 +188,15 @@ def ewma(
         )
     if alpha is not None:
         a = _require_param_pos_float(alpha, "alpha", "ewma")
-        if a > 1.0:
-            raise InvalidExprError(f"ewma(alpha=...) must be in (0.0, 1.0], got {a}.")
     elif span is not None:
         s = _require_param_pos_float(span, "span", "ewma")
         if s < 1.0:
             raise InvalidExprError(f"ewma(span=...) must be >= 1.0, got {s}.")
         a = 2.0 / (s + 1.0)
     elif halflife is not None:
-        h = _require_param_pos_float(halflife, "halflife", "ewma")
-        a = 1.0 - math.exp(-math.log(2.0) / h)
-    elif com is not None:
+        a = 1.0 - math.exp(-math.log(2.0) / _require_param_pos_float(halflife, "halflife", "ewma"))
+    else:
+        assert com is not None
         if (
             isinstance(com, bool)
             or not isinstance(com, int | float)
@@ -208,10 +205,7 @@ def ewma(
         ):
             raise InvalidExprError(f"ewma(com=...) must be finite and >= 0.0, got {com!r}.")
         a = 1.0 / (1.0 + float(com))
-    else:
-        raise InvalidExprError("ewma() requires exactly one of alpha=, span=, halflife=, or com=.")
-    mp = _require_param_int_ge(min_periods, 1, "min_periods", "ewma")
-    return EwmaExpr(source=src, alpha=a, min_periods=mp)
+    return EwmaExpr(source=src, alpha=a, min_periods=min_periods)
 
 
 @overload
@@ -269,8 +263,7 @@ def kama(
     slow_period: int = 30,
 ) -> KamaExpr:
     """Kaufman Adaptive Moving Average backed by Rust ``AdaptiveMovingAverage``."""
-    src = require_float_expr(source, "kama")
-    return KamaExpr(source=src, period=period, fast_period=fast_period, slow_period=slow_period)
+    return KamaExpr(source=source, period=period, fast_period=fast_period, slow_period=slow_period)
 
 
 @overload
@@ -395,23 +388,17 @@ def bbands(
 
 def keltner(period: int = 20, mult: float = 2.0, atr_period: int | None = None) -> KeltnerOutput:
     """Keltner Channel ``(middle, upper, lower)`` backed by Rust ``KeltnerChannel``."""
-    p = _require_param_int_ge(period, 1, "period", "keltner")
-    m = _require_param_pos_float(mult, "mult", "keltner")
-    ap = (
-        None
-        if atr_period is None or atr_period == p
-        else _require_param_int_ge(atr_period, 1, "atr_period", "keltner")
-    )
     return _project_outputs(
         KeltnerOutput,
-        KeltnerNode(high=high, low=low, close=close, period=p, mult=m, atr_period=ap),
+        KeltnerNode(
+            high=high, low=low, close=close, period=period, mult=mult, atr_period=atr_period
+        ),
     )
 
 
 def donchian(period: int = 20) -> DonchianOutput:
     """Donchian Channel ``(middle, upper, lower)`` backed by Rust ``DonchianChannel``."""
-    p = _require_param_int_ge(period, 1, "period", "donchian")
-    return _project_outputs(DonchianOutput, DonchianNode(high=high, low=low, period=p))
+    return _project_outputs(DonchianOutput, DonchianNode(high=high, low=low, period=period))
 
 
 @overload
@@ -617,10 +604,7 @@ def rolling_beta(
     window: int,
 ) -> RollingBetaExpr:
     """Rolling OLS slope ``Cov_n(y, x) / Var_n(x)`` over ``window >= 2`` bars."""
-    y_expr = require_float_expr(y, "rolling_beta")
-    x_expr = _coerce_float_expr(x, "rolling_beta")
-    win = _require_param_int_ge(window, 2, "window", "rolling_beta")
-    return RollingBetaExpr(y=y_expr, x=x_expr, window=win)
+    return RollingBetaExpr(y=y, x=_as_float_expr(x, "rolling_beta"), window=window)
 
 
 def compute_bbands_width(upper: float, mid: float, lower: float) -> float:

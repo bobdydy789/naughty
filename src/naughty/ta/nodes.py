@@ -14,10 +14,9 @@ from naughty.expr import (
     ExprDType,
     InvalidExprError,
     TimeframeExpr,
-    as_expr,
     close,
 )
-from naughty.expr.ast import require_float_expr
+from naughty.expr.ast import _rebind_projected_fields, require_float_expr
 from naughty.expr.validation import (
     require_bool_flag,
     require_ddof,
@@ -32,16 +31,6 @@ type StreamingOpLiteral = Literal["ret", "ret_vol", "std", "zscore", "min", "max
 
 
 # --- Shared TA validation & binding helpers ---
-
-
-def _coerce_float_expr(val: object, op_name: str) -> Expr[float]:
-    if isinstance(val, Expr):
-        return require_float_expr(val, op_name)
-    if isinstance(val, bool) or not isinstance(val, int | float):
-        raise InvalidExprError(
-            f"{op_name} requires Expr[float], float, or int (not bool), got {val!r}."
-        )
-    return as_expr(float(val))
 
 
 def _require_param_int_ge(val: object, min_val: int, param_name: str, op_name: str) -> int:
@@ -213,12 +202,24 @@ class RsiExpr(_SinglePeriodTaExpr):
 
 
 @dataclass(frozen=True, slots=True, eq=False)
-class AtrExpr(_FloatTaExpr):
-    """Average True Range AST node bound to ``(high, low, close)`` of enclosing scope."""
-
+class _OhlcTaExpr(_FloatTaExpr):
     high: Expr[float]
     low: Expr[float]
     close: Expr[float]
+
+    @property
+    def symbol(self) -> str | None:
+        """Return shared explicit symbol if OHLC leaves are bound to one symbol, else ``None``."""
+        return _shared_ohlc_symbol(self.high, self.low, self.close)
+
+    def children(self) -> tuple[Expr[Any], ...]:
+        return (self.high, self.low, self.close)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class AtrExpr(_OhlcTaExpr):
+    """Average True Range AST node bound to ``(high, low, close)`` of enclosing scope."""
+
     period: int = 14
     method: AtrMethodLiteral = "wilder"
 
@@ -230,38 +231,19 @@ class AtrExpr(_FloatTaExpr):
                 f"AtrExpr.method must be 'wilder', 'sma', or 'ema', got {self.method!r}."
             )
 
-    @property
-    def symbol(self) -> str | None:
-        """Return shared explicit symbol if OHLC leaves are bound to one symbol, else ``None``."""
-        return _shared_ohlc_symbol(self.high, self.low, self.close)
-
-    def children(self) -> tuple[Expr[Any], ...]:
-        return (self.high, self.low, self.close)
-
     def intrinsic_warmup(self) -> int:
         return self.period
 
 
 @dataclass(frozen=True, slots=True, eq=False)
-class AdxExpr(_FloatTaExpr):
+class AdxExpr(_OhlcTaExpr):
     """Wilder Average Directional Index (0..100 scale) AST node (``warmup = period * 2``)."""
 
-    high: Expr[float]
-    low: Expr[float]
-    close: Expr[float]
     period: int = 14
 
     def __post_init__(self) -> None:
         _validate_ohlc(self.high, self.low, self.close, "AdxExpr")
         _require_param_int_ge(self.period, 1, "period", "AdxExpr")
-
-    @property
-    def symbol(self) -> str | None:
-        """Return shared explicit symbol if OHLC leaves are bound to one symbol, else ``None``."""
-        return _shared_ohlc_symbol(self.high, self.low, self.close)
-
-    def children(self) -> tuple[Expr[Any], ...]:
-        return (self.high, self.low, self.close)
 
     def intrinsic_warmup(self) -> int:
         return self.period * 2
@@ -308,12 +290,24 @@ class BBandsNode(MultiOutputRoot):
 
 
 @dataclass(frozen=True, slots=True, eq=False)
-class KeltnerNode(MultiOutputRoot):
-    """Shared CSE core node for Keltner Channel backed by Rust ``KeltnerChannel``."""
-
+class _OhlcMultiOutputRoot(MultiOutputRoot):
     high: Expr[float]
     low: Expr[float]
     close: Expr[float]
+
+    @property
+    def symbol(self) -> str | None:
+        """Return shared explicit symbol if OHLC leaves are bound to one symbol, else ``None``."""
+        return _shared_ohlc_symbol(self.high, self.low, self.close)
+
+    def children(self) -> tuple[Expr[Any], ...]:
+        return (self.high, self.low, self.close)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class KeltnerNode(_OhlcMultiOutputRoot):
+    """Shared CSE core node for Keltner Channel backed by Rust ``KeltnerChannel``."""
+
     period: int = 20
     mult: float = 2.0
     atr_period: int | None = None
@@ -329,9 +323,6 @@ class KeltnerNode(MultiOutputRoot):
 
     def output_fields(self) -> tuple[str, ...]:
         return ("middle", "upper", "lower")
-
-    def children(self) -> tuple[Expr[Any], ...]:
-        return (self.high, self.low, self.close)
 
     def intrinsic_warmup(self) -> int:
         return self.period if self.atr_period is None else max(self.period, self.atr_period)
@@ -402,12 +393,9 @@ class MacdNode(MultiOutputRoot):
 
 
 @dataclass(frozen=True, slots=True, eq=False)
-class StochNode(MultiOutputRoot):
+class StochNode(_OhlcMultiOutputRoot):
     """Shared CSE core node for Stochastic ``(k, d)`` (``warmup = period_k + period_d - 1``)."""
 
-    high: Expr[float]
-    low: Expr[float]
-    close: Expr[float]
     period_k: int = 14
     period_d: int = 3
 
@@ -416,16 +404,8 @@ class StochNode(MultiOutputRoot):
         _require_param_int_ge(self.period_k, 1, "period_k", "StochNode")
         _require_param_int_ge(self.period_d, 1, "period_d", "StochNode")
 
-    @property
-    def symbol(self) -> str | None:
-        """Return shared explicit symbol if OHLC leaves are bound to one symbol, else ``None``."""
-        return _shared_ohlc_symbol(self.high, self.low, self.close)
-
     def output_fields(self) -> tuple[str, ...]:
         return ("k", "d")
-
-    def children(self) -> tuple[Expr[Any], ...]:
-        return (self.high, self.low, self.close)
 
     def intrinsic_warmup(self) -> int:
         return self.period_k + self.period_d - 1
@@ -454,28 +434,8 @@ class OutputFieldExpr(_FloatTaExpr):
         return (self.root,)
 
 
-def _rebind_multi_output_fields(
-    exprs: tuple[Expr[float], ...],
-    symbol: str,
-) -> tuple[Expr[float], ...]:
-    """Rebind multi-output struct fields to ``symbol`` while preserving shared CSE roots."""
-    tf_name: str | None = None
-    inner = exprs
-    if all(isinstance(expr, TimeframeExpr) for expr in exprs):
-        tf_exprs = cast("tuple[TimeframeExpr[float], ...]", exprs)
-        if len({e.timeframe for e in tf_exprs}) == 1:
-            tf_name = tf_exprs[0].timeframe
-            inner = tuple(e.operand for e in tf_exprs)
-    if all(isinstance(expr, OutputFieldExpr) for expr in inner):
-        of_exprs = cast("tuple[OutputFieldExpr, ...]", inner)
-        root = of_exprs[0].root
-        if all(expr.root is root for expr in of_exprs[1:]):
-            bound_root = root.on(symbol)
-            rebound = tuple(OutputFieldExpr(bound_root, expr.field_name) for expr in of_exprs)
-            if tf_name is not None:
-                return tuple(TimeframeExpr(expr, tf_name) for expr in rebound)
-            return rebound
-    return tuple(expr.on(symbol) for expr in exprs)
+def _rebind_multi_output(exprs: tuple[Expr[float], ...], symbol: str) -> tuple[Expr[float], ...]:
+    return _rebind_projected_fields(exprs, OutputFieldExpr, symbol)
 
 
 def _project_outputs[NT: tuple[Any, ...]](out_cls: type[NT], root: MultiOutputRoot) -> NT:
@@ -520,7 +480,7 @@ class BBandsOutput(NamedTuple):
 
     def on(self, symbol: str) -> BBandsOutput:
         """Scope all unbound leaves in ``(upper, mid, lower, width)`` to ``symbol``."""
-        return self._make(_rebind_multi_output_fields(self, symbol))
+        return self._make(_rebind_multi_output(self, symbol))
 
     def tf(self, timeframe: str) -> BBandsOutput:
         """Evaluate all Bollinger Band outputs on closed ``timeframe`` bars."""
@@ -536,7 +496,7 @@ class MacdOutput(NamedTuple):
 
     def on(self, symbol: str) -> MacdOutput:
         """Scope all unbound leaves in ``(line, signal, hist)`` to ``symbol``."""
-        return self._make(_rebind_multi_output_fields(self, symbol))
+        return self._make(_rebind_multi_output(self, symbol))
 
     def tf(self, timeframe: str) -> MacdOutput:
         """Evaluate all MACD outputs on closed ``timeframe`` bars."""
@@ -551,7 +511,7 @@ class StochOutput(NamedTuple):
 
     def on(self, symbol: str) -> StochOutput:
         """Scope all unbound OHLC leaves in ``(k, d)`` to ``symbol``."""
-        return self._make(_rebind_multi_output_fields(self, symbol))
+        return self._make(_rebind_multi_output(self, symbol))
 
     def tf(self, timeframe: str) -> StochOutput:
         """Evaluate all Stochastic outputs on closed ``timeframe`` bars."""
@@ -572,7 +532,7 @@ class KeltnerOutput(NamedTuple):
 
     def on(self, symbol: str) -> KeltnerOutput:
         """Scope all unbound leaves in ``(middle, upper, lower)`` to ``symbol``."""
-        return self._make(_rebind_multi_output_fields(self, symbol))
+        return self._make(_rebind_multi_output(self, symbol))
 
     def tf(self, timeframe: str) -> KeltnerOutput:
         """Evaluate all Keltner Channel outputs on closed ``timeframe`` bars."""
@@ -593,7 +553,7 @@ class DonchianOutput(NamedTuple):
 
     def on(self, symbol: str) -> DonchianOutput:
         """Scope all unbound leaves in ``(middle, upper, lower)`` to ``symbol``."""
-        return self._make(_rebind_multi_output_fields(self, symbol))
+        return self._make(_rebind_multi_output(self, symbol))
 
     def tf(self, timeframe: str) -> DonchianOutput:
         """Evaluate all Donchian Channel outputs on closed ``timeframe`` bars."""

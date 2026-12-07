@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from naughty.compiler._primitives import _cancel_timer_if_active, _is_timeframe_boundary
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable
 
     from nautilus_trader.common import Clock, TimeEvent
 
@@ -55,7 +55,6 @@ class BarrierFSM:
         "_base_expected",
         "_base_tf_idx",
         "_expected_by_mask",
-        "_expected_counts",
         "_has_htf",
         "_incomplete_ts",
         "_is_live",
@@ -89,7 +88,6 @@ class BarrierFSM:
         self._base_expected: frozenset[tuple[int, int]] = frozenset()
         self._expected_by_mask: dict[int, frozenset[tuple[int, int]]] = {}
         self._incomplete_ts: frozenset[int] | None = None
-        self._expected_counts: Mapping[int, int] | None = None
         self._rebuild_expected_caches()
         self.ctx = BarrierContext()
         self.late_bars = 0
@@ -117,10 +115,6 @@ class BarrierFSM:
         """Hint exact backtest timestamps with missing feeds so complete steps skip Rust timers."""
         self._incomplete_ts = incomplete_ts
 
-    def set_expected_counts(self, counts_by_ts: Mapping[int, int] | None) -> None:
-        """Optional fallback hint for non-precomputed backtests."""
-        self._expected_counts = counts_by_ts
-
     def _compute_expected_feeds(self, ts_event: int) -> frozenset[tuple[int, int]]:
         if not self._has_htf:
             return self._base_expected
@@ -147,16 +141,12 @@ class BarrierFSM:
             self.ctx.alert_name = None
             _cancel_timer_if_active(clock, name)
 
-    def _can_skip_backtest_timer(self, ts_event: int, expected_len: int) -> bool:
-        if self._is_live:
-            return False
-        inc = self._incomplete_ts
-        if inc is not None:
-            return ts_event not in inc
-        counts = self._expected_counts
-        if counts is not None and not self._has_htf:
-            return counts.get(ts_event, 0) == expected_len
-        return False
+    def _can_skip_backtest_timer(self, ts_event: int) -> bool:
+        return (
+            not self._is_live
+            and self._incomplete_ts is not None
+            and ts_event not in self._incomplete_ts
+        )
 
     def _start_collecting(
         self,
@@ -189,14 +179,13 @@ class BarrierFSM:
         if self._is_live and self._sync_grace_ns == 0:
             return self._transition_to_flushed()
 
-        if self._can_skip_backtest_timer(ts_event, len(expected)):
+        if self._can_skip_backtest_timer(ts_event):
             ctx.alert_name = None
             return None
 
         alert_name = f"naughty_flush_{ts_event}"
         alert_ns = now_ns + self._sync_grace_ns if self._is_live else max(ts_event + 1, now_ns + 1)
-        if alert_name in clock.timer_names():
-            clock.cancel_timer(alert_name)
+        _cancel_timer_if_active(clock, alert_name)
         clock.set_time_alert_ns(alert_name, alert_ns, alert_cb)
         ctx.alert_name = alert_name
         return None

@@ -21,7 +21,6 @@ from naughty.strategy import (
     DurationKind,
     DurationSpec,
     OppositePolicy,
-    OrderSpec,
     PriceRuleKind,
     ReenterMode,
     SessionFlattenSpec,
@@ -112,12 +111,19 @@ class FrozenRiskSpec:
         )
 
 
+_CID_FIELDS: tuple[str, ...] = (
+    "entry_order_id",
+    "oco_entry_order_id",
+    "sl_order_id",
+    "tp_order_id",
+    "trail_order_id",
+    "exit_order_id",
+    "scale_out_order_id",
+)
+
+
 def _parse_side(val: object) -> OrderSide | None:
-    if val == "BUY":
-        return OrderSide.BUY
-    if val == "SELL":
-        return OrderSide.SELL
-    return None
+    return OrderSide.BUY if val == "BUY" else (OrderSide.SELL if val == "SELL" else None)
 
 
 def _fmt_side(side: OrderSide | None) -> str | None:
@@ -186,19 +192,7 @@ class LifecycleContext:
 
     def tracked_order_ids(self) -> tuple[ClientOrderId, ...]:
         """Return all non-None order IDs currently tracked by this lifecycle."""
-        return tuple(
-            cid
-            for cid in (
-                self.entry_order_id,
-                self.oco_entry_order_id,
-                self.sl_order_id,
-                self.tp_order_id,
-                self.trail_order_id,
-                self.exit_order_id,
-                self.scale_out_order_id,
-            )
-            if cid is not None
-        )
+        return tuple(cid for name in _CID_FIELDS if (cid := getattr(self, name)) is not None)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -337,33 +331,24 @@ class LifecycleFSM:
             return self._long_rule
         return self._short_rule if side is OrderSide.SELL else None
 
-    def _is_order_expired(
-        self,
-        ts_event: int,
-        order_spec: OrderSpec,
-        deadline_ns: int | None,
-    ) -> bool:
-        exp = order_spec.expire
-        if exp is None:
-            return False
-        match exp.kind:
-            case DurationKind.BARS:
-                assert exp.bars is not None
-                return self.ctx.entry_bars_elapsed >= exp.bars
-            case DurationKind.WALL:
-                return deadline_ns is not None and ts_event >= deadline_ns
-
     def _check_entry_expiry(
         self,
         ts_event: int,
         legs: tuple[tuple[SideRule | None, int | None], ...],
     ) -> bool:
-        active = [(r.order, dl) for r, dl in legs if r is not None]
+        active = [
+            (r.order.expire, dl) for r, dl in legs if r is not None and r.order.expire is not None
+        ]
         if ts_event > self.ctx.entry_submitted_ts and any(
-            o.expire is not None and o.expire.kind is DurationKind.BARS for o, _ in active
+            exp.kind is DurationKind.BARS for exp, _ in active
         ):
             self.ctx.entry_bars_elapsed += 1
-        return any(self._is_order_expired(ts_event, o, dl) for o, dl in active)
+        return any(
+            (exp.bars is not None and self.ctx.entry_bars_elapsed >= exp.bars)
+            if exp.kind is DurationKind.BARS
+            else (dl is not None and ts_event >= dl)
+            for exp, dl in active
+        )
 
     def _max_hold_reached(self, ts_event: int) -> bool:
         if ts_event > self.ctx.opened_ts_event:
@@ -641,6 +626,12 @@ class LifecycleFSM:
                 self.ctx.flatten_deadline_ns = _next_flatten_ts_ns(ts_event, self._session_flatten)
             self.ctx.state = LifecycleState.OPEN_PROTECTED
 
+    def _clear_protection_cid(self, cid: ClientOrderId) -> None:
+        for attr in ("sl_order_id", "tp_order_id", "trail_order_id"):
+            if getattr(self.ctx, attr) == cid:
+                setattr(self.ctx, attr, None)
+                return
+
     def on_order_terminated_unfilled(
         self,
         cid: ClientOrderId,
@@ -660,10 +651,9 @@ class LifecycleFSM:
                     if self.ctx.oco_entry_order_id is not None:
                         self.promote_oco_entry()
                         return UnfilledTerminationOutcome.CANCEL_OCO_SIBLING
-                    has_children = (
-                        self.ctx.sl_order_id is not None
-                        or self.ctx.tp_order_id is not None
-                        or self.ctx.trail_order_id is not None
+                    has_children = any(
+                        getattr(self.ctx, attr) is not None
+                        for attr in ("sl_order_id", "tp_order_id", "trail_order_id")
                     )
                     self.ctx.clear_position_fields()
                     self.ctx.state = LifecycleState.FLAT_READY
@@ -679,12 +669,7 @@ class LifecycleFSM:
                         self.ctx.state = LifecycleState.FLAT_READY
                         return UnfilledTerminationOutcome.NONE
                     return UnfilledTerminationOutcome.CANCEL_OCO_SIBLING
-                if self.ctx.sl_order_id == cid:
-                    self.ctx.sl_order_id = None
-                elif self.ctx.tp_order_id == cid:
-                    self.ctx.tp_order_id = None
-                elif self.ctx.trail_order_id == cid:
-                    self.ctx.trail_order_id = None
+                self._clear_protection_cid(cid)
                 return UnfilledTerminationOutcome.NONE
 
             case LifecycleState.OPEN_PROTECTED:
@@ -697,12 +682,7 @@ class LifecycleFSM:
                     self.ctx.scale_out_done = False
                     self.ctx.scale_out_ts_event = 0
                     return UnfilledTerminationOutcome.RECOVER_SCALE_OUT
-                if self.ctx.sl_order_id == cid:
-                    self.ctx.sl_order_id = None
-                elif self.ctx.tp_order_id == cid:
-                    self.ctx.tp_order_id = None
-                elif self.ctx.trail_order_id == cid:
-                    self.ctx.trail_order_id = None
+                self._clear_protection_cid(cid)
                 return UnfilledTerminationOutcome.NONE
 
             case LifecycleState.EXITING | LifecycleState.REVERSING:

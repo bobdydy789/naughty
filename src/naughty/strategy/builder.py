@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any, Final, cast, overload
 from naughty.expr import (
     CompilationError,
     Expr,
-    ExprDType,
     HoldExpr,
     InvalidExprError,
     as_expr,
@@ -159,7 +158,7 @@ class Strategy:
 
     def named(self, name: str) -> Strategy:
         """Return a new ``Strategy`` with updated ``name``."""
-        return replace(self, name=_validate_strategy_name(name))
+        return replace(self, name=name)
 
     def use(self, *adapters: AdapterProtocol | Any) -> Strategy:
         """Attach data/execution adapters (e.g. ``Hyperliquid``, ``OxArchive``, ``TradFi``)."""
@@ -178,8 +177,6 @@ class Strategy:
 
     def resolution(self, mode: ResolutionModeLiteral) -> Strategy:
         """Explicitly set execution/data resolution (``'auto'``, ``'bar'``, or ``'tick'``)."""
-        if mode not in ("auto", "bar", "tick"):
-            raise InvalidExprError(f"resolution() must be 'auto', 'bar', or 'tick', got {mode!r}.")
         return replace(self, resolution_mode=mode)
 
     def universe(
@@ -368,15 +365,8 @@ class Strategy:
         default_mode = DriftMode.PER_LEG
 
         if model is not None:
-            if not isinstance(model, PortfolioModel):
-                raise InvalidExprError(
-                    "weights(model=...) requires an instance implementing PortfolioModel "
-                    "(on_bar, target_weights, save_state, load_state, reset), "
-                    f"got {type(model).__name__!r}."
-                )
+            pass
         elif isinstance(target, Mapping):
-            if not target:
-                raise InvalidExprError("weights() target dict cannot be empty.")
             w_legs = tuple(
                 (
                     valid_sym := validate_symbol(sym),
@@ -386,10 +376,6 @@ class Strategy:
             )
             default_mode = DriftMode.BASKET_MAX
         elif isinstance(target, Expr):
-            if target.dtype is not ExprDType.FLOAT:
-                raise InvalidExprError(
-                    f"weights() target Expr must be Expr[float], got Expr[{target.dtype.value}]."
-                )
             w_expr = cast("Expr[float]", target)
         elif isinstance(target, PortfolioModel):
             raise InvalidExprError(

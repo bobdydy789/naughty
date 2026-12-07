@@ -116,8 +116,7 @@ class AuxStreamUpdate:
 
     @classmethod
     def from_json(cls, data: bytes | str | Mapping[str, Any]) -> AuxStreamUpdate:
-        parsed = json.loads(data) if isinstance(data, (bytes, str)) else data
-        return cls.from_dict(parsed)
+        return cls.from_dict(json.loads(data) if isinstance(data, (bytes, str)) else data)
 
     @classmethod
     def arrow_schema_py(cls) -> Any:

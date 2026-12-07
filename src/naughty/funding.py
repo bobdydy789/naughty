@@ -636,7 +636,7 @@ class PendingPositionSnapshot:
     def from_dict(cls, data: Mapping[str, object]) -> PendingPositionSnapshot:
         raw_qty = data.get("quantities", {})
         pairs = _clean_nonzero_qty_pairs(raw_qty) if isinstance(raw_qty, Mapping) else ()
-        return cls(cutoff_ns=_coerce_int(data["cutoff_ns"], "cutoff_ns"), quantities=pairs)
+        return cls(cutoff_ns=_coerce_num(data["cutoff_ns"], int, "cutoff_ns"), quantities=pairs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -667,13 +667,13 @@ class FundingSettlementRecord:
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> FundingSettlementRecord:
         return cls(
-            seq=_coerce_int(data["seq"], "seq"),
-            ts_event=_coerce_int(data["ts_event"], "ts_event"),
+            seq=_coerce_num(data["seq"], int, "seq"),
+            ts_event=_coerce_num(data["ts_event"], int, "ts_event"),
             symbol=str(data["symbol"]),
-            rate=_coerce_float(data["rate"], "rate"),
-            signed_qty=_coerce_float(data["signed_qty"], "signed_qty"),
-            mark_price=_coerce_float(data["mark_price"], "mark_price"),
-            cashflow=_coerce_float(data["cashflow"], "cashflow"),
+            rate=_coerce_num(data["rate"], float, "rate"),
+            signed_qty=_coerce_num(data["signed_qty"], float, "signed_qty"),
+            mark_price=_coerce_num(data["mark_price"], float, "mark_price"),
+            cashflow=_coerce_num(data["cashflow"], float, "cashflow"),
             attributed_via_snapshot=bool(data["attributed_via_snapshot"]),
         )
 
@@ -756,15 +756,15 @@ class FundingLedgerSnapshot:
         settled_pairs: list[tuple[str, int]] = []
         if isinstance(raw_settled, Mapping):
             settled_pairs = sorted(
-                (str(sym), _coerce_int(ts, "settled_ts")) for sym, ts in raw_settled.items()
+                (str(sym), _coerce_num(ts, int, "settled_ts")) for sym, ts in raw_settled.items()
             )
-        cum_f = _coerce_float(data.get("cumulative_funding", 0.0), "cumulative_funding")
+        cum_f = _coerce_num(data.get("cumulative_funding", 0.0), float, "cumulative_funding")
         if not math.isfinite(cum_f):
             raise ValueError(f"Non-finite cumulative_funding in ledger state: {cum_f!r}.")
         return cls(
             phase=_phase_for(snaps),
-            watermark_ns=_coerce_int(data.get("watermark_ns", -1), "watermark_ns"),
-            settlement_seq=_coerce_int(data.get("settlement_seq", 0), "settlement_seq"),
+            watermark_ns=_coerce_num(data.get("watermark_ns", -1), int, "watermark_ns"),
+            settlement_seq=_coerce_num(data.get("settlement_seq", 0), int, "settlement_seq"),
             cumulative_funding=cum_f,
             pending_snapshots=snaps,
             settled_ts_by_symbol=tuple(settled_pairs),
@@ -776,14 +776,6 @@ def _coerce_num[T: (int, float)](raw: object, typ: type[T], field_name: str) -> 
         label = "integer" if typ is int else "float"
         raise TypeError(f"Expected {label} for {field_name}, got {raw!r}.")
     return typ(raw)
-
-
-def _coerce_int(raw: object, field_name: str) -> int:
-    return _coerce_num(raw, int, field_name)
-
-
-def _coerce_float(raw: object, field_name: str) -> float:
-    return _coerce_num(raw, float, field_name)
 
 
 def _has_nonzero_qty(qty_map: Mapping[str, float]) -> bool:

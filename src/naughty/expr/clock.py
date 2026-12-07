@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from functools import lru_cache
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import numpy as np
 
@@ -57,28 +57,22 @@ def _parse_single_exclude_date(
         )
     if isinstance(item, date):
         return (item.year, item.month, item.day)
-    if isinstance(item, str):
-        raw = item.strip()
-        if _ISO_DATE_RE.match(raw) is None:
-            raise InvalidExprError(
-                f"Invalid {context} entry {item!r}; expected 'YYYY-MM-DD' or datetime.date."
-            )
-        try:
-            parsed = date.fromisoformat(raw)
-        except ValueError as exc:
-            raise InvalidExprError(f"Invalid {context} date {item!r}: {exc}.") from exc
-        return (parsed.year, parsed.month, parsed.day)
-    if allow_tuple and isinstance(item, tuple) and len(item) == 3:
-        y_raw, m_raw, d_raw = item
-        if not (_is_strict_int(y_raw) and _is_strict_int(m_raw) and _is_strict_int(d_raw)):
-            raise InvalidExprError(
-                f"Invalid {context} tuple {item!r}; expected (year, month, day) integers."
-            )
-        try:
+    try:
+        if isinstance(item, str):
+            raw = item.strip()
+            if _ISO_DATE_RE.match(raw) is not None:
+                parsed = date.fromisoformat(raw)
+                return (parsed.year, parsed.month, parsed.day)
+        elif allow_tuple and isinstance(item, tuple) and len(item) == 3:
+            y_raw, m_raw, d_raw = item
+            if not (_is_strict_int(y_raw) and _is_strict_int(m_raw) and _is_strict_int(d_raw)):
+                raise InvalidExprError(
+                    f"Invalid {context} tuple {item!r}; expected (year, month, day) integers."
+                )
             parsed = date(y_raw, m_raw, d_raw)
-        except ValueError as exc:
-            raise InvalidExprError(f"Invalid {context} date {item!r}: {exc}.") from exc
-        return (parsed.year, parsed.month, parsed.day)
+            return (parsed.year, parsed.month, parsed.day)
+    except ValueError as exc:
+        raise InvalidExprError(f"Invalid {context} date {item!r}: {exc}.") from exc
     raise InvalidExprError(
         f"Invalid {context} entry {item!r}; expected 'YYYY-MM-DD' or datetime.date."
     )
@@ -447,12 +441,10 @@ def in_session(
         exclude_dates=_normalize_exclude_dates(
             exclude_dates, allow_tuple=False, context="in_session(exclude_dates=...)"
         ),
-        exclude_month_days=_normalize_exclude_month_days(
-            exclude_month_days, context="in_session(exclude_month_days=...)"
-        ),
+        exclude_month_days=cast("Any", exclude_month_days),
         sunday_start=sunday_start,
         skip_half_hour=skip_half_hour,
-        weekdays=_normalize_weekdays(weekdays, context="in_session(weekdays=...)"),
+        weekdays=cast("Any", weekdays),
     )
 
 

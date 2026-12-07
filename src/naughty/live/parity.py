@@ -112,15 +112,12 @@ def _slice_bar_series(
     ts_max_exclusive: int | None = None,
 ) -> BarArraySeries:
     ts = series.ts_event
-    n = int(ts.shape[0])
     lo = int(np.searchsorted(ts, int(ts_min), side="left")) if ts_min is not None else 0
     hi = (
-        int(np.searchsorted(ts, int(ts_max_exclusive), side="left"))
+        max(lo, int(np.searchsorted(ts, int(ts_max_exclusive), side="left")))
         if ts_max_exclusive is not None
-        else n
+        else int(ts.shape[0])
     )
-    if hi < lo:
-        hi = lo
     sl = slice(lo, hi)
     return BarArraySeries(
         ts_event=np.ascontiguousarray(ts[sl], dtype=np.int64),
@@ -133,46 +130,21 @@ def _slice_bar_series(
     )
 
 
-def _bar_series_to_polars(
-    series: BarArraySeries,
-    *,
-    ts_min: int | None = None,
-    ts_max_exclusive: int | None = None,
-) -> pl.DataFrame:
-    s = _slice_bar_series(series, ts_min=ts_min, ts_max_exclusive=ts_max_exclusive)
-    return pl.DataFrame(
-        {
-            "ts_event": s.ts_event,
-            "open": s.open,
-            "high": s.high,
-            "low": s.low,
-            "close": s.close,
-            "volume": s.volume,
-            **s.aux,
-        }
-    )
-
-
 def _slice_prepared_dataset(
     dataset: _PreparedDataset,
     *,
     ts_min: int | None = None,
     ts_max_exclusive: int | None = None,
 ) -> _PreparedDataset:
-    sliced_bars: dict[str, dict[str, BarArraySeries]] = {}
-    for sym, tf_map in dataset.bars_by_symbol_tf.items():
-        sliced_bars[sym] = {
-            tf: _slice_bar_series(series, ts_min=ts_min, ts_max_exclusive=ts_max_exclusive)
-            for tf, series in tf_map.items()
-        }
-    return _PreparedDataset(
-        timeframe=dataset.timeframe,
-        venue_spec=dataset.venue_spec,
-        instrument_id_strs=dict(dataset.instrument_id_strs),
-        price_precisions=dict(dataset.price_precisions),
-        bars_by_symbol_tf=sliced_bars,
-        reference_symbols=dataset.reference_symbols,
-        instrument_specs=dict(dataset.instrument_specs),
+    return replace(
+        dataset,
+        bars_by_symbol_tf={
+            sym: {
+                tf: _slice_bar_series(series, ts_min=ts_min, ts_max_exclusive=ts_max_exclusive)
+                for tf, series in tf_map.items()
+            }
+            for sym, tf_map in dataset.bars_by_symbol_tf.items()
+        },
         ticks_by_symbol={},
     )
 
@@ -184,22 +156,19 @@ def _index_dataset_bars_by_ts(
     tape = compiled._tape
     by_ts: dict[int, dict[tuple[int, int], tuple[float, float, float, float, float]]] = {}
     for sub in tape.sub_tapes:
-        tf_idx = sub.tf_idx
-        tf_name = sub.timeframe
         for sym_i in sub.sym_indices:
-            sym = tape.all_symbols[sym_i]
-            series = dataset.bars_by_symbol_tf.get(sym, {}).get(tf_name)
+            series = dataset.bars_by_symbol_tf.get(tape.all_symbols[sym_i], {}).get(sub.timeframe)
             if series is None or len(series) == 0:
                 continue
-            ts_list = series.ts_event.tolist()
-            o_list = series.open.tolist()
-            h_list = series.high.tolist()
-            l_list = series.low.tolist()
-            c_list = series.close.tolist()
-            v_list = series.volume.tolist()
-            key = (tf_idx, sym_i)
+            key = (sub.tf_idx, sym_i)
             for t_val, ov, hv, lv, cv, vv in zip(
-                ts_list, o_list, h_list, l_list, c_list, v_list, strict=True
+                series.ts_event.tolist(),
+                series.open.tolist(),
+                series.high.tolist(),
+                series.low.tolist(),
+                series.close.tolist(),
+                series.volume.tolist(),
+                strict=True,
             ):
                 by_ts.setdefault(t_val, {})[key] = (ov, hv, lv, cv, vv)
     return by_ts
@@ -211,48 +180,54 @@ def _capture_step_snapshot(
     *,
     capital: float,
 ) -> _StepSnapshot:
-    tape = compiled._tape
-    plan = compiled._plan
-    fbuf = tape.fbuf
-    bbuf = tape.bbuf
+    tape, plan = compiled._tape, compiled._plan
+    fbuf, bbuf = tape.fbuf, tape.bbuf
     tradable_syms: tuple[str, ...] = compiled._tradable_symbols
 
-    watched: dict[str, dict[str, float | bool]] = {}
-    if compiled._watch_items:
-        for sym_i, sym in enumerate(tradable_syms):
-            watched[sym] = {
+    watched = (
+        {
+            sym: {
                 w_name: bool(bbuf[sid, sym_i]) if is_bool else float(fbuf[sid, sym_i])
                 for w_name, sid, is_bool in compiled._watch_items
             }
-
+            for sym_i, sym in enumerate(tradable_syms)
+        }
+        if compiled._watch_items
+        else {}
+    )
     weights: dict[str, float] = {}
     signals: dict[str, dict[str, float | bool]] = {}
 
     if plan.mode is StrategyMode.MODE_B:
         w_spec = compiled._spec.weights_spec
         every_ns = compiled._every_ns
-        should_eval = every_ns is None or _is_timeframe_boundary(ts_event, every_ns)
-        if should_eval and w_spec is not None:
+        if w_spec is not None and (every_ns is None or _is_timeframe_boundary(ts_event, every_ns)):
             if w_spec.is_model and compiled._portfolio_model is not None:
                 ctx = compiled.naughty_build_portfolio_context(ts_event, equity=float(capital))
                 raw_targets = compiled._portfolio_model.target_weights(ctx)
-                for sym in tradable_syms:
-                    val = float(raw_targets.get(sym, 0.0))
-                    weights[sym] = val if math.isfinite(val) else 0.0
+                weights = {
+                    sym: val if math.isfinite(val := float(raw_targets.get(sym, 0.0))) else 0.0
+                    for sym in tradable_syms
+                }
             elif w_spec.is_dict:
-                for idx, sym in enumerate(tradable_syms):
-                    weights[sym] = float(fbuf[plan.leg_weight_slots[sym], idx])
+                weights = {
+                    sym: float(fbuf[plan.leg_weight_slots[sym], idx])
+                    for idx, sym in enumerate(tradable_syms)
+                }
             elif plan.weights_slot is not None:
-                for idx, sym in enumerate(tradable_syms):
-                    weights[sym] = float(fbuf[plan.weights_slot, idx])
+                weights = {
+                    sym: float(fbuf[plan.weights_slot, idx])
+                    for idx, sym in enumerate(tradable_syms)
+                }
     else:
         bool_slots, float_slots = plan._active_mode_a_slots()
-        for idx, sym in enumerate(tradable_syms):
-            s_rec: dict[str, float | bool] = {
-                name: bool(bbuf[sid, idx]) for name, sid in bool_slots
+        signals = {
+            sym: {
+                **{name: bool(bbuf[sid, idx]) for name, sid in bool_slots},
+                **{name: float(fbuf[sid, idx]) for name, sid in float_slots},
             }
-            s_rec.update({name: float(fbuf[sid, idx]) for name, sid in float_slots})
-            signals[sym] = s_rec
+            for idx, sym in enumerate(tradable_syms)
+        }
 
     return _StepSnapshot(
         ts_event=ts_event,
@@ -389,6 +364,14 @@ def _compare_step_traces(
             f"{label}: step count mismatch (ref={len(ref_trace)} vs {label}={len(other_trace)})"
         )
 
+    def _check_val(ts: int, tag: str, rv: float | bool, ov: float | bool) -> None:
+        nonlocal max_diff
+        ok, diff = _compare_numeric_or_bool(rv, ov, atol=atol)
+        if math.isfinite(diff):
+            max_diff = max(max_diff, diff)
+        if not ok:
+            mismatches.append(f"{label} ts={ts} {tag} ref={rv} != {ov}")
+
     def _check_map(
         ts: int,
         kind: str,
@@ -396,35 +379,26 @@ def _compare_step_traces(
         oth_map: Mapping[str, float | bool],
         prefix: str = "",
     ) -> None:
-        nonlocal max_diff
         for key in sorted(set(ref_map) | set(oth_map)):
             tag = f"{kind}[{prefix}{key}]"
             if key not in ref_map or key not in oth_map:
                 mismatches.append(f"{label} ts={ts} {tag} missing")
-                continue
-            ok, diff = _compare_numeric_or_bool(ref_map[key], oth_map[key], atol=atol)
-            if math.isfinite(diff):
-                max_diff = max(max_diff, diff)
-            if not ok:
-                mismatches.append(f"{label} ts={ts} {tag} ref={ref_map[key]} != {oth_map[key]}")
+            else:
+                _check_val(ts, tag, ref_map[key], oth_map[key])
 
     def _check_opt_float_list(
         ts: int, tag: str, r_vals: Sequence[float | None], o_vals: Sequence[float | None]
     ) -> None:
-        nonlocal max_diff
         if len(r_vals) != len(o_vals):
             mismatches.append(f"{label} ts={ts} {tag} len {len(r_vals)} != {len(o_vals)}")
             return
         for lane_i, (rv, ov) in enumerate(zip(r_vals, o_vals, strict=True)):
-            ok, diff = _compare_numeric_or_bool(
+            _check_val(
+                ts,
+                f"{tag}[{lane_i}]",
                 math.nan if rv is None else float(rv),
                 math.nan if ov is None else float(ov),
-                atol=atol,
             )
-            if math.isfinite(diff):
-                max_diff = max(max_diff, diff)
-            if not ok:
-                mismatches.append(f"{label} ts={ts} {tag}[{lane_i}] ref={rv} != {ov}")
 
     for ref_s, oth_s in zip(ref_trace, other_trace, strict=False):
         if ref_s.ts_event != oth_s.ts_event:
@@ -433,15 +407,13 @@ def _compare_step_traces(
             )
             continue
         ts = ref_s.ts_event
-        for sym in sorted(set(ref_s.watched) | set(oth_s.watched)):
-            _check_map(
-                ts, "watch", ref_s.watched.get(sym, {}), oth_s.watched.get(sym, {}), f"{sym}."
-            )
+        for kind, r_nested, o_nested in (
+            ("watch", ref_s.watched, oth_s.watched),
+            ("signal", ref_s.signals, oth_s.signals),
+        ):
+            for sym in sorted(set(r_nested) | set(o_nested)):
+                _check_map(ts, kind, r_nested.get(sym, {}), o_nested.get(sym, {}), f"{sym}.")
         _check_map(ts, "weight", ref_s.weights, oth_s.weights)
-        for sym in sorted(set(ref_s.signals) | set(oth_s.signals)):
-            _check_map(
-                ts, "signal", ref_s.signals.get(sym, {}), oth_s.signals.get(sym, {}), f"{sym}."
-            )
         if ref_s.hold_latches != oth_s.hold_latches:
             mismatches.append(
                 f"{label} ts={ts} hold_latches ref={ref_s.hold_latches} != {oth_s.hold_latches}"
@@ -466,8 +438,7 @@ def _compare_step_traces(
             )
         else:
             for sid_k in sorted(ref_s.session_range_states):
-                r_sr = ref_s.session_range_states[sid_k]
-                o_sr = oth_s.session_range_states[sid_k]
+                r_sr, o_sr = ref_s.session_range_states[sid_k], oth_s.session_range_states[sid_k]
                 if r_sr.get("last_session_ids") != o_sr.get("last_session_ids"):
                     mismatches.append(
                         f"{label} ts={ts} session_range[{sid_k}].last_session_ids "
@@ -644,14 +615,25 @@ def verify_parity(
     eval_ts = ts_list[w_idx:]
 
     def _frames_window(ts_min: int | None, ts_excl: int) -> dict[str, pl.DataFrame]:
-        return {
-            sym: _bar_series_to_polars(
+        out: dict[str, pl.DataFrame] = {}
+        for sym in full_dataset.instrument_id_strs:
+            s = _slice_bar_series(
                 full_dataset.bars_by_symbol_tf[sym][timeframe],
                 ts_min=ts_min,
                 ts_max_exclusive=ts_excl,
             )
-            for sym in full_dataset.instrument_id_strs
-        }
+            out[sym] = pl.DataFrame(
+                {
+                    "ts_event": s.ts_event,
+                    "open": s.open,
+                    "high": s.high,
+                    "low": s.low,
+                    "close": s.close,
+                    "volume": s.volume,
+                    **s.aux,
+                }
+            )
+        return out
 
     frames_0_w = _frames_window(None, ts_w)
     c2_start_ts: int | None = None

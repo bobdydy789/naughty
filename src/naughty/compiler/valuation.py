@@ -14,7 +14,6 @@ from nautilus_trader.model import (
     PositionClosed,
     PositionOpened,
     PriceType,
-    StrategyId,
     Venue,
 )
 
@@ -50,12 +49,8 @@ class _PortfolioValuation:
         "flat_bar_streak",
         "flat_cash_total",
         "flat_cash_valid",
-        "has_ticks",
         "inst_meta_by_idx",
         "open_inst_ids",
-        "open_pos_state",
-        "open_pos_state_dirty",
-        "open_pos_state_valid",
         "step_equity_ts",
         "step_equity_val",
         "venue_meta_list",
@@ -76,10 +71,6 @@ class _PortfolioValuation:
         self.inst_meta_by_idx: list[_InstMeta | None] = [None] * len(tradable_symbols)
         self.venue_meta_list: list[_VenueEquityMeta] | None = None
         self.open_inst_ids: set[InstrumentId] = set()
-        self.open_pos_state: dict[int, tuple[float, float]] = {}
-        self.open_pos_state_valid: bool = True
-        self.open_pos_state_dirty: bool = False
-        self.has_ticks: bool = False
         self.flat_bar_streak: int = 0
         self.flat_cash_valid: bool = False
         self.flat_cash_total: float = 0.0
@@ -87,92 +78,48 @@ class _PortfolioValuation:
         self.step_equity_val: float = _NAN
 
     def reset(self) -> None:
-        for i in range(len(self.inst_meta_by_idx)):
-            self.inst_meta_by_idx[i] = None
+        self.inst_meta_by_idx[:] = [None] * len(self.inst_meta_by_idx)
         self.venue_meta_list = None
         self.open_inst_ids.clear()
-        self.open_pos_state.clear()
-        self.open_pos_state_valid = True
-        self.open_pos_state_dirty = False
-        self.flat_bar_streak = 0
-        self.flat_cash_valid = False
+        self.invalidate_equity()
         self.flat_cash_total = 0.0
-        self.step_equity_ts = -1
         self.step_equity_val = _NAN
 
     def invalidate_step_equity(self) -> None:
         self.step_equity_ts = -1
 
-    def invalidate_flat_cash(self) -> None:
-        self.flat_bar_streak = 0
-        self.flat_cash_valid = False
-
-    def mark_order_filled(self) -> None:
+    def invalidate_equity(self) -> None:
         self.step_equity_ts = -1
         self.flat_bar_streak = 0
         self.flat_cash_valid = False
-        self.open_pos_state_dirty = True
 
-    def can_use_pos_state(self) -> bool:
-        return (
-            self.venue_meta_list is not None
-            and self.open_pos_state_valid
-            and not self.open_pos_state_dirty
-            and len(self.open_pos_state) == len(self.open_inst_ids)
-        )
-
-    def init_runtime_caches(
-        self,
-        *,
-        cache: Any,
-        portfolio: Any,
-        strategy_id: StrategyId,
-        is_live: bool,
-    ) -> None:
+    def init_runtime_caches(self, *, cache: Any, portfolio: Any) -> None:
         """Populate cached immutable instrument & venue equity metadata."""
-        try:
-            for idx, iid in enumerate(self._tradable_inst_ids):
-                inst = cache.instrument(iid)
-                self.inst_meta_by_idx[idx] = _build_inst_meta(inst) if inst is not None else None
-            venue_metas: list[_VenueEquityMeta] = []
-            for venue in self._venues:
-                account = portfolio.account(venue)
-                if account is None:
-                    continue
-                quote_ccy = self.quote_currency_for_venue(venue, account, cache)
-                is_cash = bool(account.is_cash_account())
-                venue_metas.append(
-                    _VenueEquityMeta(
-                        venue=venue,
-                        quote_ccy=quote_ccy,
-                        quote_prec=int(quote_ccy.precision),
-                        is_cash_account=is_cash,
-                        fast_linear_unreal=False,
-                    )
+        for idx, iid in enumerate(self._tradable_inst_ids):
+            inst = cache.instrument(iid)
+            self.inst_meta_by_idx[idx] = _build_inst_meta(inst) if inst is not None else None
+        venue_metas: list[_VenueEquityMeta] = []
+        for venue in self._venues:
+            account = portfolio.account(venue)
+            if account is None:
+                continue
+            quote_ccy = self.quote_currency_for_venue(venue, account, cache)
+            venue_metas.append(
+                _VenueEquityMeta(
+                    venue=venue,
+                    quote_ccy=quote_ccy,
+                    quote_prec=int(quote_ccy.precision),
+                    is_cash_account=bool(account.is_cash_account()),
+                    fast_linear_unreal=False,
                 )
-            self.venue_meta_list = venue_metas if len(venue_metas) == len(self._venues) else None
-            self.open_inst_ids.clear()
-            self.open_pos_state.clear()
-            self.open_pos_state_valid = True
-            self.open_pos_state_dirty = False
-            self.flat_bar_streak = 0
-            self.flat_cash_valid = False
-            for idx, iid in enumerate(self._tradable_inst_ids):
-                net_q = float(portfolio.net_position(iid))
-                if abs(net_q) > _QTY_EPS:
-                    self.open_inst_ids.add(iid)
-                    open_pos = cache.positions_open(instrument_id=iid, strategy_id=strategy_id)
-                    if len(open_pos) == 1:
-                        self.open_pos_state[idx] = (
-                            float(open_pos[0].signed_qty),
-                            float(open_pos[0].avg_px_open),
-                        )
-                    else:
-                        self.open_pos_state_valid = False
-        except RuntimeError:
-            # Strategy invoked outside a registered Trader (e.g. direct on_start unit tests)
-            self.venue_meta_list = None
-            return
+            )
+        self.venue_meta_list = venue_metas if len(venue_metas) == len(self._venues) else None
+        self.open_inst_ids = {
+            iid
+            for iid in self._tradable_inst_ids
+            if abs(float(portfolio.net_position(iid))) > _QTY_EPS
+        }
+        self.invalidate_equity()
 
     def get_inst_meta(self, idx: int, cache: Any) -> _InstMeta | None:
         meta = self.inst_meta_by_idx[idx]
@@ -210,8 +157,7 @@ class _PortfolioValuation:
             prev = float(tape.prev_close[base_idx, sym_idx])
             if _isfinite(prev) and prev > 0.0:
                 return prev
-        iid = self._tradable_inst_ids[sym_idx]
-        cached = cache.price(iid, PriceType.LAST)
+        cached = cache.price(self._tradable_inst_ids[sym_idx], PriceType.LAST)
         return float(cached.as_double()) if cached is not None else _NAN
 
     def quote_currency_for_venue(self, venue: Venue, account: Any, cache: Any) -> Currency:
@@ -228,15 +174,22 @@ class _PortfolioValuation:
         return currencies[0] if currencies else Currency.from_str("USDT")
 
     @staticmethod
-    def _venue_mark_value(portfolio: Any, venue: Venue, quote_ccy: Currency) -> float:
-        mark_map = portfolio.mark_values(venue)
-        mark_money = mark_map.get(quote_ccy) if mark_map else None
-        return float(mark_money.as_double()) if mark_money is not None else 0.0
-
-    @staticmethod
-    def _venue_margin_equity(
-        portfolio: Any, venue: Venue, quote_ccy: Currency, account: Any
+    def _venue_equity(
+        portfolio: Any,
+        venue: Venue,
+        quote_ccy: Currency,
+        account: Any,
+        *,
+        is_cash: bool,
     ) -> float:
+        if is_cash:
+            # Multi-currency CASH accounts return raw per-currency balances from
+            # portfolio.equity(); use quote cash + Rust mark_values(venue)[quote_ccy].
+            bal = account.balance_total(quote_ccy)
+            cash = float(bal.as_double()) if bal is not None else 0.0
+            mark_map = portfolio.mark_values(venue)
+            mark_money = mark_map.get(quote_ccy) if mark_map else None
+            return cash + (float(mark_money.as_double()) if mark_money is not None else 0.0)
         eq_map = portfolio.equity(venue)
         eq_money = eq_map.get(quote_ccy) if eq_map else None
         if eq_money is not None:
@@ -252,48 +205,33 @@ class _PortfolioValuation:
         *,
         portfolio: Any,
         cache: Any,
-        tape: CompiledTape,
-        precomp: PrecomputedTapeState,
         is_live: bool,
         cache_ts_event: int = -1,
         exact_unrealized: bool = True,
     ) -> float:
-        del tape, precomp
         vmetas = self.venue_meta_list
         if vmetas is not None:
             has_open = bool(self.open_inst_ids)
             if not has_open and not exact_unrealized and self.flat_cash_valid and not is_live:
                 total_eq = self.flat_cash_total
-                if cache_ts_event >= 0:
-                    self.step_equity_ts = cache_ts_event
-                    self.step_equity_val = total_eq
-                return total_eq
-
-            total_eq = 0.0
-            for vm in vmetas:
-                account = portfolio.account(vm.venue)
-                if account is None:
-                    continue
-                if not has_open:
-                    bal = account.balance_total(vm.quote_ccy)
-                    total_eq += float(bal.as_double()) if bal is not None else 0.0
-                    continue
-                if vm.is_cash_account:
-                    # Multi-currency CASH accounts return raw per-currency balances from
-                    # portfolio.equity(); use quote cash + Rust mark_values(venue)[quote_ccy].
-                    bal = account.balance_total(vm.quote_ccy)
-                    cash = float(bal.as_double()) if bal is not None else 0.0
-                    total_eq += cash + self._venue_mark_value(portfolio, vm.venue, vm.quote_ccy)
-                else:
-                    total_eq += self._venue_margin_equity(
-                        portfolio, vm.venue, vm.quote_ccy, account
-                    )
-
-            if not has_open and not exact_unrealized and not is_live:
-                self.flat_bar_streak += 1
-                self.flat_cash_total = total_eq
-                if self.flat_bar_streak >= 2:
-                    self.flat_cash_valid = True
+            else:
+                total_eq = 0.0
+                for vm in vmetas:
+                    account = portfolio.account(vm.venue)
+                    if account is None:
+                        continue
+                    if not has_open:
+                        bal = account.balance_total(vm.quote_ccy)
+                        total_eq += float(bal.as_double()) if bal is not None else 0.0
+                    else:
+                        total_eq += self._venue_equity(
+                            portfolio, vm.venue, vm.quote_ccy, account, is_cash=vm.is_cash_account
+                        )
+                if not has_open and not exact_unrealized and not is_live:
+                    self.flat_bar_streak += 1
+                    self.flat_cash_total = total_eq
+                    if self.flat_bar_streak >= 2:
+                        self.flat_cash_valid = True
         else:
             total_eq = 0.0
             for venue in self._venues:
@@ -301,27 +239,20 @@ class _PortfolioValuation:
                 if account is None:
                     continue
                 quote_ccy = self.quote_currency_for_venue(venue, account, cache)
-                if bool(account.is_cash_account()):
-                    bal = account.balance_total(quote_ccy)
-                    cash = float(bal.as_double()) if bal is not None else 0.0
-                    total_eq += cash + self._venue_mark_value(portfolio, venue, quote_ccy)
-                else:
-                    total_eq += self._venue_margin_equity(portfolio, venue, quote_ccy, account)
+                total_eq += self._venue_equity(
+                    portfolio,
+                    venue,
+                    quote_ccy,
+                    account,
+                    is_cash=bool(account.is_cash_account()),
+                )
 
         if cache_ts_event >= 0:
             self.step_equity_ts = cache_ts_event
             self.step_equity_val = total_eq
         return total_eq
 
-    def current_gross_notional(
-        self,
-        *,
-        portfolio: Any,
-        cache: Any,
-        tape: CompiledTape,
-        precomp: PrecomputedTapeState,
-    ) -> float:
-        del cache, tape, precomp
+    def current_gross_notional(self, *, portfolio: Any) -> float:
         if self.venue_meta_list is not None and not self.open_inst_ids:
             return 0.0
         gross = 0.0
@@ -366,7 +297,7 @@ class _PortfolioValuation:
         reuse_snaps = last_model_bar_ts == ts_event
         cached_bars = last_model_bars if reuse_snaps else None
         cached_aux = last_model_aux if reuse_snaps else None
-        has_aux = bool(tape.aux_name_to_col)
+        aux_cols = tape.aux_name_to_col
 
         close_map: dict[str, float] = {}
         vol_map: dict[str, float] = {}
@@ -381,29 +312,27 @@ class _PortfolioValuation:
             active_map[sym] = is_act
             pos_map[sym] = float(signed_qtys[idx]) if signed_qtys is not None else 0.0
             act_w_map[sym] = float(actual_weights[idx]) if actual_weights is not None else 0.0
-            if is_act:
-                snap = cached_bars.get(sym) if cached_bars is not None else None
-                if snap is None:
-                    snap = _bar_snapshot_from_row(
-                        ohlcv_base, idx, is_ffilled=bool(base_ffilled[idx])
-                    )
-                close_map[sym] = snap.close
-                vol_map[sym] = snap.volume
-                bars_map[sym] = snap
-                if cached_aux is not None:
-                    aux_map[sym] = cached_aux.get(sym, _EMPTY_FLOAT_MAP)
-                elif has_aux:
-                    sym_aux: dict[str, float] = {}
-                    for sname, col_i in tape.aux_name_to_col.items():
-                        val = float(ohlcv_base[idx, col_i])
-                        if _isfinite(val):
-                            sym_aux[sname] = val
-                    aux_map[sym] = MappingProxyType(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP
-                else:
-                    aux_map[sym] = _EMPTY_FLOAT_MAP
-            else:
+            if not is_act:
                 close_map[sym] = _NAN
                 vol_map[sym] = 0.0
+                aux_map[sym] = _EMPTY_FLOAT_MAP
+                continue
+            snap = cached_bars.get(sym) if cached_bars is not None else None
+            if snap is None:
+                snap = _bar_snapshot_from_row(ohlcv_base, idx, is_ffilled=bool(base_ffilled[idx]))
+            close_map[sym] = snap.close
+            vol_map[sym] = snap.volume
+            bars_map[sym] = snap
+            if cached_aux is not None:
+                aux_map[sym] = cached_aux.get(sym, _EMPTY_FLOAT_MAP)
+            elif aux_cols:
+                sym_aux = {
+                    sname: val
+                    for sname, col_i in aux_cols.items()
+                    if _isfinite(val := float(ohlcv_base[idx, col_i]))
+                }
+                aux_map[sym] = MappingProxyType(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP
+            else:
                 aux_map[sym] = _EMPTY_FLOAT_MAP
 
         hist_proxy: Mapping[str, tuple[BarHistoryEntry, ...]] = (
@@ -428,40 +357,19 @@ class _PortfolioValuation:
     def on_position_opened(
         self, event: PositionOpened, inst_id_to_idx: dict[InstrumentId, int]
     ) -> int | None:
-        self.step_equity_ts = -1
-        self.flat_bar_streak = 0
-        self.flat_cash_valid = False
-        self.open_pos_state_dirty = False
+        self.invalidate_equity()
         self.open_inst_ids.add(event.instrument_id)
-        idx = inst_id_to_idx.get(event.instrument_id)
-        if idx is not None:
-            avg_px = float(event.avg_px_open)
-            if idx in self.open_pos_state:
-                self.open_pos_state_valid = False
-            else:
-                self.open_pos_state[idx] = (float(event.signed_qty), avg_px)
-        return idx
+        return inst_id_to_idx.get(event.instrument_id)
 
     def on_position_changed(
         self, event: PositionChanged, inst_id_to_idx: dict[InstrumentId, int]
     ) -> int | None:
-        self.step_equity_ts = -1
-        self.flat_bar_streak = 0
-        self.flat_cash_valid = False
-        self.open_pos_state_dirty = False
-        sqty = float(event.signed_qty)
-        idx = inst_id_to_idx.get(event.instrument_id)
-        if abs(sqty) > _QTY_EPS:
+        self.invalidate_equity()
+        if abs(float(event.signed_qty)) > _QTY_EPS:
             self.open_inst_ids.add(event.instrument_id)
-            if idx is not None:
-                self.open_pos_state[idx] = (sqty, float(event.avg_px_open))
         else:
             self.open_inst_ids.discard(event.instrument_id)
-            if idx is not None:
-                self.open_pos_state.pop(idx, None)
-            if not self.open_inst_ids:
-                self.open_pos_state_valid = True
-        return idx
+        return inst_id_to_idx.get(event.instrument_id)
 
     def on_position_closed(
         self,
@@ -470,16 +378,8 @@ class _PortfolioValuation:
         portfolio: Any,
         inst_id_to_idx: dict[InstrumentId, int],
     ) -> tuple[int | None, bool]:
-        self.step_equity_ts = -1
-        self.flat_bar_streak = 0
-        self.flat_cash_valid = False
-        self.open_pos_state_dirty = False
+        self.invalidate_equity()
         is_flat = abs(float(portfolio.net_position(event.instrument_id))) <= _QTY_EPS
-        idx = inst_id_to_idx.get(event.instrument_id)
         if is_flat:
             self.open_inst_ids.discard(event.instrument_id)
-            if idx is not None:
-                self.open_pos_state.pop(idx, None)
-            if not self.open_inst_ids:
-                self.open_pos_state_valid = True
-        return idx, is_flat
+        return inst_id_to_idx.get(event.instrument_id), is_flat

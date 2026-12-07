@@ -24,6 +24,7 @@ from nautilus_trader.common import DataActorConfig, Environment
 from nautilus_trader.live import LiveDataEngineConfig, LiveExecutionEngineConfig, LiveNode
 from nautilus_trader.model import InstrumentId, TraderId
 
+from naughty.adapters.base import is_tradfi_reference_symbol
 from naughty.adapters.hyperliquid import Hyperliquid, canonical_hl_coin
 from naughty.adapters.oxarchive import OxArchive
 from naughty.adapters.tradfi import ParquetTradFi, YahooTradFi
@@ -105,30 +106,23 @@ def _extract_adapters(
     tuple[Any, ...],
 ]:
     raw_adapters = tuple(getattr(strategy, "adapters", None) or getattr(strategy, "_adapters", ()))
-    hl: Hyperliquid | None = None
-    ox: OxArchive | None = None
-    tradfi: list[YahooTradFi | ParquetTradFi] = []
-    warmup: list[WarmupAdapterProtocol] = []
-    for ad in raw_adapters:
-        if isinstance(ad, Hyperliquid) and hl is None:
-            hl = ad
-        elif isinstance(ad, OxArchive) and ox is None:
-            ox = ad
-        elif isinstance(ad, (YahooTradFi, ParquetTradFi)):
-            tradfi.append(ad)
-        if isinstance(ad, WarmupAdapterProtocol):
-            warmup.append(ad)
-    return hl, ox, tuple(tradfi), tuple(warmup), raw_adapters
+    hl = next((a for a in raw_adapters if isinstance(a, Hyperliquid)), None)
+    ox = next((a for a in raw_adapters if isinstance(a, OxArchive)), None)
+    tradfi = tuple(a for a in raw_adapters if isinstance(a, (YahooTradFi, ParquetTradFi)))
+    warmup = tuple(a for a in raw_adapters if isinstance(a, WarmupAdapterProtocol))
+    return hl, ox, tradfi, warmup, raw_adapters
 
 
 def _strategy_excluded_symbols(strategy: Strategy) -> frozenset[str]:
     """Collect symbols excluded by ``universe_spec`` and any attached ``PortfolioModel``."""
     excluded: set[str] = set()
-    uni = getattr(strategy, "universe_spec", None)
-    if uni is not None and getattr(uni, "exclude", None):
+    if (uni := getattr(strategy, "universe_spec", None)) is not None and getattr(
+        uni, "exclude", None
+    ):
         excluded.update(str(s) for s in uni.exclude)
-    w_spec = getattr(strategy, "weights_spec", None)
-    if w_spec is not None and getattr(w_spec, "model", None) is not None:
+    if (w_spec := getattr(strategy, "weights_spec", None)) is not None and getattr(
+        w_spec, "model", None
+    ) is not None:
         excluded.update(model_exclude_symbols(w_spec.model))
     return frozenset(excluded)
 
@@ -148,29 +142,19 @@ def _build_live_instrument_map(
     else:
         plan_probe = strategy.inspect(timeframe=timeframe)
         exclude_set = _strategy_excluded_symbols(strategy)
-        syms: list[str] = []
-        if symbol is not None:
-            syms.append(symbol)
-        if symbols is not None:
-            for s in symbols:
-                if s not in syms:
-                    syms.append(s)
+        syms = list(dict.fromkeys([*([] if symbol is None else [symbol]), *(symbols or ())]))
         if not syms:
-            traded = list(
+            traded = (
                 getattr(plan_probe, "traded_symbols", ())
                 or getattr(plan_probe, "tradable_symbols", ())
                 or ()
             )
-            refs = list(getattr(plan_probe, "reference_symbols", ()))
-            syms.extend(traded)
-            for r in refs:
-                if r not in syms:
-                    syms.append(r)
+            syms = list(dict.fromkeys([*traded, *getattr(plan_probe, "reference_symbols", ())]))
         if not syms:
             for ad in raw_adapters:
                 cap = ad.capabilities()
                 if cap.tradeable and cap.symbols:
-                    syms.extend(sorted(cap.symbols))
+                    syms = sorted(cap.symbols)
                     break
         if (
             not syms
@@ -195,13 +179,14 @@ def _build_live_instrument_map(
         if not syms:
             syms = ["xyz:XYZ100" if hl_adapter.hip3 else "BTC"]
 
-        resolved = {}
-        for s in syms:
-            if s.startswith("^") or "=F" in s:
-                clean = s.replace("^", "").replace("=F", "F").upper()
-                resolved[s] = f"{clean}.TRADFI"
-            else:
-                resolved[s] = hl_adapter.resolve_instrument_id(s)
+        resolved = {
+            s: (
+                f"{s.replace('^', '').replace('=F', 'F').upper()}.TRADFI"
+                if is_tradfi_reference_symbol(s)
+                else hl_adapter.resolve_instrument_id(s)
+            )
+            for s in syms
+        }
 
     traded_syms = tuple(s for s, iid in resolved.items() if iid.endswith(".HYPERLIQUID"))
     ref_syms = tuple(s for s, iid in resolved.items() if not iid.endswith(".HYPERLIQUID"))
@@ -218,15 +203,15 @@ def _seed_from_warmup_frame(
         return
     last_row = wdf.row(-1, named=True)
     raw_close = last_row.get("close")
-    if raw_close is not None and math.isfinite(float(raw_close)) and float(raw_close) > 0.0:
-        seeded_prices[sym] = float(raw_close)
+    if raw_close is not None and math.isfinite(c_val := float(raw_close)) and c_val > 0.0:
+        seeded_prices[sym] = c_val
     aux_vals = {
-        k: float(v)
+        k: fv
         for k, v in last_row.items()
         if k not in ("ts_event", "timestamp", "open", "high", "low", "close", "volume")
         and v is not None
         and not isinstance(v, (bool, str))
-        and math.isfinite(float(v))
+        and math.isfinite(fv := float(v))
     }
     if aux_vals:
         seeded_aux[sym] = aux_vals
@@ -253,14 +238,17 @@ def _hydrate_live_warmup(
     tf_ns = parse_timeframe_ns(timeframe)
 
     if hydrate_warmup and warmup_adapters:
-        plan_warmup = int(plan.warmup_by_tf.get(timeframe, 0))
         min_bars = max(1, math.ceil((warmup_minutes * 60 * 1_000_000_000) / tf_ns))
-        lookback_bars = int(warmup_bars) if warmup_bars is not None else max(plan_warmup, min_bars)
+        lookback = (
+            int(warmup_bars)
+            if warmup_bars is not None
+            else max(int(plan.warmup_by_tf.get(timeframe, 0)), min_bars)
+        )
         for w_ad in warmup_adapters:
             frames = w_ad.hydrate_warmup_bulk(
                 traded_syms,
                 timeframe=timeframe,
-                lookback_bars=lookback_bars,
+                lookback_bars=lookback,
                 required_streams=plan.required_streams,
             )
             if not frames:
@@ -271,18 +259,15 @@ def _hydrate_live_warmup(
             for sym, wdf in frames.items():
                 _seed_from_warmup_frame(sym, wdf, seeded_aux, seeded_prices)
     elif hydrate_warmup and ox_adapter is not None:
-        eff_warmup_minutes = (
+        eff_mins = (
             math.ceil((int(warmup_bars) * tf_ns) / (60 * 1_000_000_000))
             if warmup_bars is not None
             else warmup_minutes
         )
+        req_streams = plan.required_streams or frozenset({"oi", "premium", "l1_depth_usd"})
         for sym in traded_syms:
             wdf = ox_adapter.hydrate_warmup(
-                sym,
-                lookback_minutes=eff_warmup_minutes,
-                timeframe=timeframe,
-                required_streams=plan.required_streams
-                or frozenset({"oi", "premium", "l1_depth_usd"}),
+                sym, lookback_minutes=eff_mins, timeframe=timeframe, required_streams=req_streams
             )
             if not wdf.is_empty():
                 warmup_bars_loaded += int(
@@ -290,8 +275,7 @@ def _hydrate_live_warmup(
                 )
                 _seed_from_warmup_frame(sym, wdf, seeded_aux, seeded_prices)
     elif hydrate_warmup:
-        # Pure Hyperliquid strategies without an external warmup adapter rely on native
-        # Nautilus ``Strategy.request_bars(...)`` triggered in ``NaughtyStrategy.on_start()``.
+        # Pure HL strategies without an external warmup adapter use native Strategy.request_bars.
         event_logger.log(
             "warmup_native_request_bars",
             timeframe=timeframe,
@@ -319,107 +303,14 @@ def _hydrate_live_warmup(
                     if r_df.is_empty():
                         continue
                     n_loaded = int(
-                        compiled.naughty_hydrate_warmup_frame(
-                            r_sym,
-                            r_df,
-                            base_timeframe=r_tf,
-                        )
+                        compiled.naughty_hydrate_warmup_frame(r_sym, r_df, base_timeframe=r_tf)
                     )
                     if n_loaded > 0:
                         warmup_bars_loaded += n_loaded
-                        last_c = float(r_df["close"][-1])
-                        if math.isfinite(last_c):
+                        if math.isfinite(last_c := float(r_df["close"][-1])):
                             seeded_prices[r_sym] = last_c
 
     return warmup_bars_loaded, seeded_aux, seeded_prices
-
-
-def _build_nautilus_live_node(
-    *,
-    mode: LiveModeLiteral,
-    trader_id: str,
-    hl_adapter: Hyperliquid,
-    capital: float,
-    fees: Fees | None,
-    fee_model: FeeModel | None,
-    private_key: str | None,
-    account_address: str | None,
-    vault_address: str | None,
-    timeout_connection_secs: int,
-    stale_stream_recovery: bool | None = None,
-    max_retries: int | None = None,
-    reconciliation: bool | None = None,
-    reconciliation_lookback_mins: int | None = None,
-    cache_database_config: Any | None = None,
-    data_engine_config: LiveDataEngineConfig | None = None,
-    exec_engine_config: LiveExecutionEngineConfig | None = None,
-) -> LiveNode:
-    env = Environment.SANDBOX if mode == "paper" else Environment.LIVE
-    live_node_cls = getattr(sys.modules.get("naughty.live"), "LiveNode", LiveNode)
-    builder = live_node_cls.builder(trader_id, TraderId(trader_id), env)
-    builder.add_data_client(
-        HYPERLIQUID,
-        HyperliquidDataClientFactory(),
-        hl_adapter.build_data_client_config(
-            stale_stream_recovery_enabled=stale_stream_recovery,
-        ),
-    )
-    if mode == "paper":
-        builder.add_simulated_exec_client(
-            HYPERLIQUID,
-            SandboxExecutionClientFactory(),
-            hl_adapter.build_sandbox_exec_config(
-                capital=capital,
-                fees=fees,
-                fee_model=fee_model,
-            ),
-        )
-    else:
-        builder.add_exec_client(
-            HYPERLIQUID,
-            HyperliquidExecutionClientFactory(),
-            hl_adapter.build_live_exec_config(
-                private_key=private_key,
-                account_address=account_address,
-                vault_address=vault_address,
-                max_retries=max_retries,
-            ),
-        )
-    if reconciliation is not None:
-        builder.with_reconciliation(bool(reconciliation))
-    if reconciliation_lookback_mins is not None:
-        builder.with_reconciliation_lookback_mins(int(reconciliation_lookback_mins))
-    if cache_database_config is not None:
-        builder.with_cache_database_factory(cache_database_config)
-        builder.with_load_state(True)
-        builder.with_save_state(True)
-    if data_engine_config is not None:
-        builder.with_data_engine_config(data_engine_config)
-    if exec_engine_config is not None:
-        builder.with_exec_engine_config(exec_engine_config)
-    builder.with_timeout_connection_secs(int(timeout_connection_secs))
-    builder.with_timeout_disconnection_secs(2)
-    builder.with_delay_post_stop_secs(1)
-    return builder.build()
-
-
-def _infer_default_hl_adapter(
-    *,
-    symbol: str | None,
-    symbols: Sequence[str] | None,
-    instruments: InstrumentsInput | None,
-) -> Hyperliquid:
-    probe_syms: list[str] = []
-    if symbol:
-        probe_syms.append(symbol)
-    if symbols:
-        probe_syms.extend(symbols)
-    if isinstance(instruments, Mapping):
-        probe_syms.extend(instruments.keys())
-    elif isinstance(instruments, (list, tuple, set)):
-        probe_syms.extend(str(x) for x in instruments)
-    infer_hip3 = any(":" in s or "XYZ100" in s.upper() for s in probe_syms) or not probe_syms
-    return Hyperliquid(hip3=infer_hip3)
 
 
 def _run_node(
@@ -464,8 +355,19 @@ def _run_node(
         strategy
     )
     if hl_adapter is None:
-        hl_adapter = _infer_default_hl_adapter(
-            symbol=symbol, symbols=symbols, instruments=instruments
+        probe_syms = [
+            *([symbol] if symbol else ()),
+            *(symbols or ()),
+            *(
+                instruments.keys()
+                if isinstance(instruments, Mapping)
+                else (str(x) for x in instruments)
+                if isinstance(instruments, (list, tuple, set))
+                else ()
+            ),
+        ]
+        hl_adapter = Hyperliquid(
+            hip3=not probe_syms or any(":" in s or "XYZ100" in s.upper() for s in probe_syms)
         )
 
     inst_map, traded_syms, ref_syms = _build_live_instrument_map(
@@ -548,25 +450,54 @@ def _run_node(
             event_logger=event_logger,
         )
 
-        node = _build_nautilus_live_node(
-            mode=mode,
-            trader_id=trader_id,
-            hl_adapter=hl_adapter,
-            capital=capital,
-            fees=fees,
-            fee_model=fee_model,
-            private_key=private_key,
-            account_address=account_address,
-            vault_address=vault_address,
-            timeout_connection_secs=timeout_connection_secs,
-            stale_stream_recovery=stale_stream_recovery,
-            max_retries=max_retries,
-            reconciliation=reconciliation,
-            reconciliation_lookback_mins=reconciliation_lookback_mins,
-            cache_database_config=cache_database_config,
-            data_engine_config=data_engine_config,
-            exec_engine_config=exec_engine_config,
+        live_node_cls = getattr(sys.modules.get("naughty.live"), "LiveNode", LiveNode)
+        builder = live_node_cls.builder(
+            trader_id,
+            TraderId(trader_id),
+            Environment.SANDBOX if mode == "paper" else Environment.LIVE,
         )
+        builder.add_data_client(
+            HYPERLIQUID,
+            HyperliquidDataClientFactory(),
+            hl_adapter.build_data_client_config(
+                stale_stream_recovery_enabled=stale_stream_recovery,
+            ),
+        )
+        if mode == "paper":
+            builder.add_simulated_exec_client(
+                HYPERLIQUID,
+                SandboxExecutionClientFactory(),
+                hl_adapter.build_sandbox_exec_config(
+                    capital=capital, fees=fees, fee_model=fee_model
+                ),
+            )
+        else:
+            builder.add_exec_client(
+                HYPERLIQUID,
+                HyperliquidExecutionClientFactory(),
+                hl_adapter.build_live_exec_config(
+                    private_key=private_key,
+                    account_address=account_address,
+                    vault_address=vault_address,
+                    max_retries=max_retries,
+                ),
+            )
+        if reconciliation is not None:
+            builder.with_reconciliation(bool(reconciliation))
+        if reconciliation_lookback_mins is not None:
+            builder.with_reconciliation_lookback_mins(int(reconciliation_lookback_mins))
+        if cache_database_config is not None:
+            builder.with_cache_database_factory(cache_database_config)
+            builder.with_load_state(True)
+            builder.with_save_state(True)
+        if data_engine_config is not None:
+            builder.with_data_engine_config(data_engine_config)
+        if exec_engine_config is not None:
+            builder.with_exec_engine_config(exec_engine_config)
+        builder.with_timeout_connection_secs(int(timeout_connection_secs))
+        builder.with_timeout_disconnection_secs(2)
+        builder.with_delay_post_stop_secs(1)
+        node = builder.build()
 
         handle = node.handle()
 
@@ -574,15 +505,13 @@ def _run_node(
             with contextlib.suppress(Exception):
                 handle.stop()
 
-        symbol_by_inst_id = {InstrumentId.from_str(inst_map[sym]): sym for sym in traded_syms}
         bridge = _LiveAuxBridgeActor(DataActorConfig())
         bridge.configure(
             compiled_strategy=compiled,
-            symbol_by_inst_id=symbol_by_inst_id,
+            symbol_by_inst_id={InstrumentId.from_str(inst_map[sym]): sym for sym in traded_syms},
             hl_adapter=hl_adapter,
             tradfi_adapters=tradfi_adapters,
             event_logger=event_logger,
-            state_path=state_path,
             mode=mode,
             strategy_name=strategy.name,
             trader_id=trader_id,
@@ -597,10 +526,8 @@ def _run_node(
             max_seconds=max_seconds,
             stop_callback=_safe_stop,
         )
-        for sym, vals in seeded_aux.items():
-            bridge.last_aux[sym] = dict(vals)
-        for sym_k, px_v in seeded_prices.items():
-            bridge.last_prices[sym_k] = px_v
+        bridge.last_aux.update({sym: dict(vals) for sym, vals in seeded_aux.items()})
+        bridge.last_prices.update(seeded_prices)
 
         node.add_actor(bridge)
         node.add_strategy(compiled)
@@ -638,8 +565,6 @@ def _run_node(
                     event_logger.log("checkpoint_warning", reason="shutdown", error=str(exc))
             node.dispose()
 
-        elapsed = time.monotonic() - t0
-
         result = LiveResult(
             mode=mode,
             strategy_name=strategy.name,
@@ -648,7 +573,7 @@ def _run_node(
             environment=hl_adapter.environment,
             traded_symbols=traded_syms,
             reference_symbols=ref_syms,
-            elapsed_seconds=elapsed,
+            elapsed_seconds=time.monotonic() - t0,
             quotes_received=bridge.quotes_received,
             trades_received=bridge.trades_received,
             bars_received=bridge.bars_received,
@@ -661,20 +586,22 @@ def _run_node(
             last_aux={k: dict(v) for k, v in bridge.last_aux.items()},
             state_path=state_path,
             events_path=events_path,
-            funding_pnl=(funding_ledger.cumulative_funding if funding_ledger is not None else 0.0),
-            funding_settlements=(
-                funding_ledger.settlement_seq if funding_ledger is not None else 0
-            ),
+            funding_pnl=funding_ledger.cumulative_funding if funding_ledger is not None else 0.0,
+            funding_settlements=funding_ledger.settlement_seq if funding_ledger is not None else 0,
             strategy_state_path=strategy_state_path,
         )
 
         if state_path is not None:
-            state_payload = {
-                "saved_at_utc": datetime.now(tz=UTC).isoformat(),
-                **{k: (str(v) if isinstance(v, Path) else v) for k, v in asdict(result).items()},
-                "coin_ids": [canonical_hl_coin(s) for s in traded_syms],
-            }
-            _atomic_write_json(state_path, state_payload)
+            _atomic_write_json(
+                state_path,
+                {
+                    "saved_at_utc": datetime.now(tz=UTC).isoformat(),
+                    **{
+                        k: (str(v) if isinstance(v, Path) else v) for k, v in asdict(result).items()
+                    },
+                    "coin_ids": [canonical_hl_coin(s) for s in traded_syms],
+                },
+            )
 
         return result
 

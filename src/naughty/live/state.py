@@ -114,12 +114,12 @@ def save_strategy_state(
     funding_ledger: FundingLedgerFSM | None = None,
 ) -> None:
     """Atomically persist ``compiled_strategy.on_save()`` and ``FundingLedgerFSM`` state."""
-    raw_state: dict[str, bytes] = {}
-    if hasattr(compiled_strategy, "on_save"):
-        saved = compiled_strategy.on_save()
-        if isinstance(saved, Mapping):
-            raw_state = {str(k): bytes(v) for k, v in saved.items()}
-    encoded_state = {k: base64.b64encode(v).decode("ascii") for k, v in raw_state.items()}
+    saved = compiled_strategy.on_save() if hasattr(compiled_strategy, "on_save") else None
+    encoded_state = (
+        {str(k): base64.b64encode(bytes(v)).decode("ascii") for k, v in saved.items()}
+        if isinstance(saved, Mapping)
+        else {}
+    )
     payload: dict[str, Any] = {
         "version": 1,
         "saved_at_utc": datetime.now(tz=UTC).isoformat(),
@@ -134,24 +134,18 @@ def load_strategy_state(
     path: Path,
 ) -> tuple[dict[str, bytes] | None, FundingLedgerFSM | None]:
     """Load ``(strategy_state_bytes, FundingLedgerFSM)`` from ``strategy_state.json`` if present."""
-    if not path.is_file():
+    if not path.is_file() or not isinstance(
+        payload := json.loads(path.read_text(encoding="utf-8")), Mapping
+    ):
         return None, None
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(payload, Mapping):
-        return None, None
-
     raw_b64 = payload.get("strategy_state_b64")
-    strategy_state: dict[str, bytes] | None = None
-    if isinstance(raw_b64, Mapping):
-        strategy_state = {
-            str(k): base64.b64decode(str(v).encode("ascii")) for k, v in raw_b64.items()
-        }
-
+    strategy_state = (
+        {str(k): base64.b64decode(str(v).encode("ascii")) for k, v in raw_b64.items()}
+        if isinstance(raw_b64, Mapping)
+        else None
+    )
     raw_ledger = payload.get("funding_ledger")
-    ledger: FundingLedgerFSM | None = None
-    if isinstance(raw_ledger, Mapping):
-        ledger = FundingLedgerFSM.from_dict(raw_ledger)
-
+    ledger = FundingLedgerFSM.from_dict(raw_ledger) if isinstance(raw_ledger, Mapping) else None
     return strategy_state, ledger
 
 

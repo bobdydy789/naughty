@@ -44,6 +44,7 @@ from naughty.compiler._primitives import (
 )
 from naughty.compiler.barrier import BarrierFSM, BarrierPhase, FlushBatch
 from naughty.compiler.hydration import (
+    _write_ohlcv_row,
     classify_bar_freshness,
     extract_sym_aux,
     hydrate_frames,
@@ -368,14 +369,6 @@ class NaughtyStrategy(NautilusStrategy):
         return self._portfolio_model
 
     @property
-    def _has_ticks(self) -> bool:
-        return self._valuation.has_ticks
-
-    @_has_ticks.setter
-    def _has_ticks(self, value: bool) -> None:
-        self._valuation.has_ticks = bool(value)
-
-    @property
     def _mode_b_next_flatten_ns(self) -> int | None:
         return self._mode_b.next_flatten_ns
 
@@ -385,23 +378,11 @@ class NaughtyStrategy(NautilusStrategy):
 
     def naughty_watched_records(self) -> list[dict[str, Any]]:
         """Return aligned ``.watch(...)`` records collected across base-timeframe flushes."""
-        if not self._watched_cols:
+        if not self._watched_cols or not self._watched_cols["ts_event"]:
             return []
-        ts_col = self._watched_cols["ts_event"]
-        if not ts_col:
-            return []
-        sym_col = self._watched_cols["symbol"]
-        w_names = [name for name, _, _ in self._watch_items]
-        w_cols = [self._watched_cols[name] for name in w_names]
-        n = len(ts_col)
-        return [
-            {
-                "ts_event": ts_col[i],
-                "symbol": sym_col[i],
-                **{w_names[j]: w_cols[j][i] for j in range(len(w_names))},
-            }
-            for i in range(n)
-        ]
+        keys = tuple(self._watched_cols)
+        cols = [self._watched_cols[k] for k in keys]
+        return [dict(zip(keys, row, strict=True)) for row in zip(*cols, strict=True)]
 
     def naughty_watched_columns(self) -> dict[str, list[Any]]:
         """Return columnar ``.watch(...)`` telemetry lists (empty dict if no watched records)."""
@@ -427,10 +408,6 @@ class NaughtyStrategy(NautilusStrategy):
             np.frombuffer(self._equity_ts, dtype=np.int64).copy(),
             np.frombuffer(self._equity_vals, dtype=np.float64).copy(),
         )
-
-    def naughty_set_expected_bar_counts(self, counts_by_ts: Mapping[int, int] | None) -> None:
-        """Hint expected bar counts per timestamp for backtest ``BarrierFSM`` timer elision."""
-        self._barrier.set_expected_counts(counts_by_ts)
 
     def _collect_needed_output_slots(self) -> tuple[set[int], set[int]]:
         """Return ``(float_slots, bool_slots)`` read directly during Mode A/B/watch execution."""
@@ -483,8 +460,8 @@ class NaughtyStrategy(NautilusStrategy):
         return True
 
     def naughty_set_has_ticks(self, has_ticks: bool) -> None:
-        """Disable bar-close linear unrealized PnL shortcut when intrabar ticks exist."""
-        self._valuation.has_ticks = bool(has_ticks)
+        """Retained for runner protocol compatibility (Rust portfolio valuation is always exact)."""
+        del has_ticks
 
     def naughty_set_subscribed_bar_types(self, bar_types: Sequence[BarType]) -> None:
         """Restrict live bar subscriptions and ``BarrierFSM`` expected feeds to ``bar_types``."""
@@ -555,20 +532,15 @@ class NaughtyStrategy(NautilusStrategy):
             if col_i is not None:
                 slot_map[col_i] = float(raw_v)
 
-    def naughty_hydrate_warmup_frame(
-        self,
-        symbol: str,
-        df: pl.DataFrame,
-        *,
-        base_timeframe: str,
+    def _hydrate(
+        self, frames: Mapping[str, pl.DataFrame], *, base_timeframe: str, cross_sectional: bool
     ) -> int:
-        """Chronologically step historical OHLCV + aux warmup bars through ``CompiledTape``."""
         return hydrate_frames(
             tape=self._tape,
             barrier=self._barrier,
-            frames={symbol: df},
+            frames=frames,
             base_timeframe=base_timeframe,
-            cross_sectional=False,
+            cross_sectional=cross_sectional,
             missing_bar=self._missing_bar,
             ffill_limit=self._ffill_limit,
             loaded_from_state=self._loaded_from_state,
@@ -581,30 +553,17 @@ class NaughtyStrategy(NautilusStrategy):
             notify_model_cb=self.naughty_notify_portfolio_bar,
         )
 
+    def naughty_hydrate_warmup_frame(
+        self, symbol: str, df: pl.DataFrame, *, base_timeframe: str
+    ) -> int:
+        """Chronologically step historical OHLCV + aux warmup bars through ``CompiledTape``."""
+        return self._hydrate({symbol: df}, base_timeframe=base_timeframe, cross_sectional=False)
+
     def naughty_hydrate_warmup_frames(
-        self,
-        frames: Mapping[str, pl.DataFrame],
-        *,
-        base_timeframe: str,
+        self, frames: Mapping[str, pl.DataFrame], *, base_timeframe: str
     ) -> int:
         """Chronologically hydrate multi-symbol OHLCV + aux warmup bars in cross-sectional order."""
-        return hydrate_frames(
-            tape=self._tape,
-            barrier=self._barrier,
-            frames=frames,
-            base_timeframe=base_timeframe,
-            cross_sectional=True,
-            missing_bar=self._missing_bar,
-            ffill_limit=self._ffill_limit,
-            loaded_from_state=self._loaded_from_state,
-            loaded_last_flushed_ts=self._loaded_last_flushed_ts,
-            live_aux_by_tf_sym=self._live_aux_by_tf_sym,
-            last_ref_bar_ts=self._last_ref_bar_ts,
-            feed_to_bar_type=self._feed_to_bar_type,
-            pre_hydrated_bar_types=self._pre_hydrated_bar_types,
-            has_portfolio_model=self._portfolio_model is not None,
-            notify_model_cb=self.naughty_notify_portfolio_bar,
-        )
+        return self._hydrate(frames, base_timeframe=base_timeframe, cross_sectional=True)
 
     def naughty_update_reference_bar(
         self,
@@ -672,15 +631,7 @@ class NaughtyStrategy(NautilusStrategy):
             bar_vals = bars.get((tf_idx, sym_i))
             if bar_vals is not None:
                 streak_tf[sym_i] = 0
-                o_v, h_v, l_v, c_v, vol_v = bar_vals
-                ohlcv_tf[sym_i, 0] = o_v
-                ohlcv_tf[sym_i, 1] = h_v
-                ohlcv_tf[sym_i, 2] = l_v
-                ohlcv_tf[sym_i, 3] = c_v
-                ohlcv_tf[sym_i, 4] = vol_v
-                if _isfinite(c_v):
-                    prev_c_tf[sym_i] = c_v
-                    init_tf[sym_i] = True
+                _write_ohlcv_row(tape, tf_idx, sym_i, *bar_vals)
                 active_tf[sym_i] = True
             elif init_tf[sym_i]:
                 next_streak = int(streak_tf[sym_i]) + 1
@@ -690,8 +641,7 @@ class NaughtyStrategy(NautilusStrategy):
                 if ffill_lim is not None and next_streak > ffill_lim:
                     stale_tf[sym_i] = True
                     continue
-                c_prev = float(prev_c_tf[sym_i])
-                ohlcv_tf[sym_i, :4] = c_prev
+                ohlcv_tf[sym_i, :4] = float(prev_c_tf[sym_i])
                 ohlcv_tf[sym_i, 4] = 0.0
                 active_tf[sym_i] = True
                 ffilled_tf[sym_i] = True
@@ -720,11 +670,18 @@ class NaughtyStrategy(NautilusStrategy):
         bars_snap: dict[str, BarSnapshot] = {}
         aux_snap: dict[str, Mapping[str, float]] = {}
 
+        def _record(sym: str, snap: BarSnapshot, aux_proxy: Mapping[str, float]) -> None:
+            bars_snap[sym] = snap
+            aux_snap[sym] = aux_proxy
+            if has_hist:
+                bar_history[sym].append(BarHistoryEntry(ts_event=ts_event, bar=snap, aux=aux_proxy))
+
         precomp = self._precomp
         if precomp.active and precomp.row >= 0 and precomp.model_base_cols:
             row = precomp.row
-            aux_has_any = precomp.model_aux_has_any
-            row_has_aux = bool(aux_has_any[row]) if aux_has_any else False
+            row_has_aux = (
+                bool(precomp.model_aux_has_any[row]) if precomp.model_aux_has_any else False
+            )
             for col in precomp.model_base_cols:
                 if not col.active_col[row]:
                     continue
@@ -736,58 +693,44 @@ class NaughtyStrategy(NautilusStrategy):
                     volume=col.vol_col[row],
                     is_ffilled=col.ffilled_col[row],
                 )
-                if row_has_aux:
-                    sym_aux: dict[str, float] = {}
-                    for sname, col_l in col.aux_pairs:
-                        val = col_l[row]
-                        if _isfinite(val):
-                            sym_aux[sname] = val
-                    aux_proxy = MappingProxyType(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP
-                else:
-                    aux_proxy = _EMPTY_FLOAT_MAP
-                bars_snap[col.symbol] = snap
-                aux_snap[col.symbol] = aux_proxy
-                if has_hist:
-                    bar_history[col.symbol].append(
-                        BarHistoryEntry(ts_event=ts_event, bar=snap, aux=aux_proxy)
-                    )
-            self._last_model_bar_ts = ts_event
-            self._last_model_bars = bars_snap
-            self._last_model_aux = aux_snap
-            model.on_bar(ts_event, MappingProxyType(bars_snap), MappingProxyType(aux_snap))
-            return
-
-        tape = self._tape
-        base_idx = tape.base_tf_idx
-        if precomp.active and precomp.row >= 0:
-            assert precomp.ohlcv_base is not None
-            assert precomp.active_base is not None
-            assert precomp.ffilled_base is not None
-            row = precomp.row
-            ohlcv_base = precomp.ohlcv_base[row]
-            active_base = precomp.active_base[row]
-            ffilled_base = precomp.ffilled_base[row]
+                sym_aux = (
+                    {sn: val for sn, cl in col.aux_pairs if _isfinite(val := cl[row])}
+                    if row_has_aux
+                    else {}
+                )
+                _record(
+                    col.symbol, snap, MappingProxyType(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP
+                )
         else:
-            ohlcv_base = tape.ohlcv[base_idx]
-            active_base = tape.step_active[base_idx]
-            ffilled_base = tape.bar_is_ffilled[base_idx]
-
-        has_aux = bool(tape.aux_name_to_col)
-        all_syms = tape.all_symbols
-        for sym_i in tape.sub_tapes[base_idx].sym_indices:
-            if not active_base[sym_i]:
-                continue
-            sym = all_syms[sym_i]
-            snap = _bar_snapshot_from_row(ohlcv_base, sym_i, is_ffilled=bool(ffilled_base[sym_i]))
-            if has_aux:
-                sym_aux = extract_sym_aux(tape, ohlcv_base, sym_i)
-                aux_proxy = MappingProxyType(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP
+            tape = self._tape
+            base_idx = tape.base_tf_idx
+            if precomp.active and precomp.row >= 0:
+                assert precomp.ohlcv_base is not None
+                assert precomp.active_base is not None
+                assert precomp.ffilled_base is not None
+                row = precomp.row
+                ohlcv_base = precomp.ohlcv_base[row]
+                active_base = precomp.active_base[row]
+                ffilled_base = precomp.ffilled_base[row]
             else:
-                aux_proxy = _EMPTY_FLOAT_MAP
-            bars_snap[sym] = snap
-            aux_snap[sym] = aux_proxy
-            if has_hist:
-                bar_history[sym].append(BarHistoryEntry(ts_event=ts_event, bar=snap, aux=aux_proxy))
+                ohlcv_base = tape.ohlcv[base_idx]
+                active_base = tape.step_active[base_idx]
+                ffilled_base = tape.bar_is_ffilled[base_idx]
+
+            has_aux = bool(tape.aux_name_to_col)
+            for sym_i in tape.sub_tapes[base_idx].sym_indices:
+                if not active_base[sym_i]:
+                    continue
+                snap = _bar_snapshot_from_row(
+                    ohlcv_base, sym_i, is_ffilled=bool(ffilled_base[sym_i])
+                )
+                sym_aux = extract_sym_aux(tape, ohlcv_base, sym_i) if has_aux else {}
+                _record(
+                    tape.all_symbols[sym_i],
+                    snap,
+                    MappingProxyType(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP,
+                )
+
         self._last_model_bar_ts = ts_event
         self._last_model_bars = bars_snap
         self._last_model_aux = aux_snap
@@ -869,8 +812,6 @@ class NaughtyStrategy(NautilusStrategy):
             else val.compute_portfolio_equity(
                 portfolio=self.portfolio,
                 cache=self.cache,
-                tape=self._tape,
-                precomp=precomp,
                 is_live=self._barrier.is_live,
                 cache_ts_event=ts_event,
                 exact_unrealized=False,
@@ -982,12 +923,7 @@ class NaughtyStrategy(NautilusStrategy):
         if is_live:
             self._precomp.disable()
         try:
-            self._valuation.init_runtime_caches(
-                cache=self.cache,
-                portfolio=self.portfolio,
-                strategy_id=self.strategy_id,
-                is_live=is_live,
-            )
+            self._valuation.init_runtime_caches(cache=self.cache, portfolio=self.portfolio)
         except RuntimeError:
             # Strategy invoked outside a registered Trader (e.g. direct on_start unit tests)
             self._valuation.venue_meta_list = None
@@ -1020,12 +956,7 @@ class NaughtyStrategy(NautilusStrategy):
     def on_stop(self) -> None:
         precomp = self._precomp
         if precomp.fast_barrier_ready and precomp.cur_count > 0:
-            cur_ts = precomp.cur_ts
-            precomp.cur_count = 0
-            precomp.cur_ts = -1
-            self._barrier.ctx.last_flushed_ts_event = cur_ts
-            self._barrier.ctx.phase = BarrierPhase.FLUSHED
-            self._process_precomputed_step(cur_ts, allow_orders=False)
+            self._flush_precomp_ts(precomp.cur_ts, allow_orders=False)
         pending = self._barrier.flush_pending(self.clock)
         if pending is not None:
             if precomp.active:
@@ -1098,7 +1029,7 @@ class NaughtyStrategy(NautilusStrategy):
         self._loaded_last_flushed_ts = last_ts
         self._mode_b.next_flatten_ns = mb_flat_ns
         self._precomp.disable()
-        self._valuation.invalidate_flat_cash()
+        self._valuation.invalidate_equity()
         self._loaded_from_state = True
 
     # --- Bar Ingestion & Barrier Dispatch ---
@@ -1107,6 +1038,14 @@ class NaughtyStrategy(NautilusStrategy):
         if self._precomp.advance_row(ts_event) is None:
             return
         self.naughty_finalize_base_step(ts_event, allow_orders=allow_orders)
+
+    def _flush_precomp_ts(self, ts_event: int, *, allow_orders: bool) -> None:
+        self._precomp.cur_count = 0
+        self._precomp.cur_ts = -1
+        bctx = self._barrier.ctx
+        bctx.last_flushed_ts_event = ts_event
+        bctx.phase = BarrierPhase.FLUSHED
+        self._process_precomputed_step(ts_event, allow_orders=allow_orders)
 
     def on_bar(self, bar: Bar) -> None:
         precomp = self._precomp
@@ -1121,11 +1060,7 @@ class NaughtyStrategy(NautilusStrategy):
                     if cnt < precomp.cur_expected:
                         precomp.cur_count = cnt
                         return
-                    precomp.cur_count = 0
-                    precomp.cur_ts = -1
-                    bctx.last_flushed_ts_event = ts_event
-                    bctx.phase = BarrierPhase.FLUSHED
-                    self._process_precomputed_step(ts_event, allow_orders=True)
+                    self._flush_precomp_ts(ts_event, allow_orders=True)
                     return
 
                 # Flush any partially collected earlier timestamp before advancing or falling back
@@ -1133,12 +1068,7 @@ class NaughtyStrategy(NautilusStrategy):
                     if ts_event < precomp.cur_ts:
                         self._barrier.late_bars += 1
                         return
-                    prev_ts = precomp.cur_ts
-                    precomp.cur_count = 0
-                    precomp.cur_ts = -1
-                    bctx.last_flushed_ts_event = prev_ts
-                    bctx.phase = BarrierPhase.FLUSHED
-                    self._process_precomputed_step(prev_ts, allow_orders=True)
+                    self._flush_precomp_ts(precomp.cur_ts, allow_orders=True)
 
                 if ts_event <= bctx.last_flushed_ts_event:
                     self._barrier.late_bars += 1
@@ -1149,9 +1079,7 @@ class NaughtyStrategy(NautilusStrategy):
                     exp = precomp.expected_counts[fc]
                     precomp.flush_cursor = fc + 1
                     if exp == 1:
-                        bctx.last_flushed_ts_event = ts_event
-                        bctx.phase = BarrierPhase.FLUSHED
-                        self._process_precomputed_step(ts_event, allow_orders=True)
+                        self._flush_precomp_ts(ts_event, allow_orders=True)
                         return
                     precomp.cur_ts = ts_event
                     precomp.cur_expected = exp
@@ -1228,11 +1156,7 @@ class NaughtyStrategy(NautilusStrategy):
         tape = self._tape
         ohlcv_tf = tape.ohlcv[0]
         active_tf = tape.step_active[0]
-        ohlcv_tf[0, 0] = o_v
-        ohlcv_tf[0, 1] = h_v
-        ohlcv_tf[0, 2] = l_v
-        ohlcv_tf[0, 3] = c_v
-        ohlcv_tf[0, 4] = vol_v
+        _write_ohlcv_row(tape, 0, 0, o_v, h_v, l_v, c_v, vol_v, clear_missing=True)
         if ohlcv_tf.shape[1] > 5:
             ohlcv_tf[0, 5:] = _NAN
             populate_aux_for_step(
@@ -1244,12 +1168,6 @@ class NaughtyStrategy(NautilusStrategy):
                 ts_event=ts_event,
                 ohlcv_tf=ohlcv_tf,
             )
-        if _isfinite(c_v):
-            tape.prev_close[0, 0] = c_v
-            tape.has_init_bar[0, 0] = True
-        tape.missing_streak[0, 0] = 0
-        tape.bar_is_ffilled[0, 0] = False
-        tape.stale_expired[0, 0] = False
         active_tf[0] = True
         tape.ts_box[0] = ts_event
         tape.sub_tapes[0].step(tape.fbuf, tape.bbuf, ohlcv_tf, active_tf)
@@ -1292,23 +1210,21 @@ class NaughtyStrategy(NautilusStrategy):
         for sym_i, sym in enumerate(self._tradable_symbols):
             ts_col.append(ts_event)
             sym_col.append(sym)
-            if is_live_pub:
-                rec: dict[str, Any] = {"ts_event": ts_event, "symbol": sym}
-                for w_name, sid, is_bool in watch_items:
-                    val = bool(bbuf[sid, sym_i]) if is_bool else float(fbuf[sid, sym_i])
-                    cols[w_name].append(val)
+            rec: dict[str, Any] | None = (
+                {"ts_event": ts_event, "symbol": sym} if is_live_pub else None
+            )
+            for w_name, sid, is_bool in watch_items:
+                val = bool(bbuf[sid, sym_i]) if is_bool else float(fbuf[sid, sym_i])
+                cols[w_name].append(val)
+                if rec is not None:
                     rec[w_name] = val
+            if rec is not None:
                 self.publish_message(f"naughty.watch.{self._plan.strategy_name}", rec)
-            else:
-                for w_name, sid, is_bool in watch_items:
-                    cols[w_name].append(
-                        bool(bbuf[sid, sym_i]) if is_bool else float(fbuf[sid, sym_i])
-                    )
 
     # --- Nautilus Order & Position Event Callbacks ---
 
     def on_order_filled(self, event: OrderFilled) -> None:
-        self._valuation.mark_order_filled()
+        self._valuation.invalidate_equity()
         match self._plan.mode:
             case StrategyMode.MODE_A:
                 self._mode_a.on_order_filled(
@@ -1316,12 +1232,9 @@ class NaughtyStrategy(NautilusStrategy):
                 )
             case StrategyMode.MODE_B:
                 cid = event.client_order_id
-                if self._mode_a.is_order_fully_filled(cid) and self._rebalancer.on_order_terminal(
-                    cid
-                ):
-                    self._mode_b.cancel_rebalance_timeout_timer()
-                    self._mode_b.execute_phase2_increases(
-                        precomp=self._precomp, is_live=self._barrier.is_live
+                if self._mode_a.is_order_fully_filled(cid):
+                    self._mode_b.on_order_terminal(
+                        cid, precomp=self._precomp, is_live=self._barrier.is_live
                     )
 
     def _handle_terminal_nonfill_order(self, cid: ClientOrderId, inst_id: InstrumentId) -> None:
@@ -1331,11 +1244,9 @@ class NaughtyStrategy(NautilusStrategy):
                     cid, inst_id, precomp=self._precomp, is_live=self._barrier.is_live
                 )
             case StrategyMode.MODE_B:
-                if self._rebalancer.on_order_terminal(cid):
-                    self._mode_b.cancel_rebalance_timeout_timer()
-                    self._mode_b.execute_phase2_increases(
-                        precomp=self._precomp, is_live=self._barrier.is_live
-                    )
+                self._mode_b.on_order_terminal(
+                    cid, precomp=self._precomp, is_live=self._barrier.is_live
+                )
 
     def on_order_accepted(self, event: OrderAccepted) -> None:
         if self._plan.mode is StrategyMode.MODE_A:

@@ -117,9 +117,6 @@ def require_bool_expr(expr: object, label: str) -> Expr[bool]:
     return cast("Expr[bool]", expr)
 
 
-_require_float_expr = require_float_expr
-
-
 def _try_import_optional(module_name: str) -> None:
     try:
         importlib.import_module(module_name)
@@ -141,6 +138,35 @@ def _rebind_field_value(val: Any, symbol: str) -> Any:
     if isinstance(val, tuple):
         return tuple(_rebind_field_value(item, symbol) for item in val)
     return val
+
+
+def _rebind_projected_fields(
+    exprs: tuple[Expr[float], ...],
+    field_cls: type[Any],
+    symbol: str,
+) -> tuple[Expr[float], ...]:
+    """Rebind projected multi-output struct fields to ``symbol`` while keeping shared CSE root."""
+    tf_name: str | None = None
+    inner = exprs
+    if all(isinstance(e, TimeframeExpr) for e in exprs):
+        tf_exprs = cast("tuple[TimeframeExpr[float], ...]", exprs)
+        if len({e.timeframe for e in tf_exprs}) == 1:
+            tf_name = tf_exprs[0].timeframe
+            inner = tuple(e.operand for e in tf_exprs)
+    if all(isinstance(e, field_cls) for e in inner):
+        proj = cast("tuple[Any, ...]", inner)
+        root = proj[0].root
+        if all(e.root is root for e in proj[1:]):
+            bound_root = root.on(symbol)
+            rebound: tuple[Expr[float], ...] = tuple(
+                field_cls(bound_root, e.field_name) for e in proj
+            )
+            return (
+                tuple(TimeframeExpr(e, tf_name) for e in rebound)
+                if tf_name is not None
+                else rebound
+            )
+    return tuple(e.on(symbol) for e in exprs)
 
 
 def _field_structural_key(val: Any) -> Any:

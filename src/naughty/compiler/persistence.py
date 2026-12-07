@@ -172,10 +172,7 @@ def reconcile_open_state(
             if (ctx.phase is RebalancePhase.PHASE1_REDUCING and not ctx.pending_p1_ids) or (
                 ctx.phase is RebalancePhase.PHASE2_INCREASING and not ctx.pending_p2_ids
             ):
-                ctx.pending_p2_targets.clear()
-                ctx.timeout_alert_name = None
-                ctx.dispatching_batch = False
-                ctx.phase = RebalancePhase.IDLE
+                rebalancer.reset_to_idle()
         changed_stops = False
         for leg in ctx.legs:
             if leg.stop_close_order_id is not None and not cache.is_order_open(

@@ -10,7 +10,6 @@ import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
-from decimal import Decimal
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, TypeIs
@@ -79,7 +78,7 @@ _TIMESTAMP_CANDIDATES: Final[tuple[str, ...]] = (
 _REQUIRED_OHLCV: Final[tuple[str, ...]] = ("open", "high", "low", "close", "volume")
 _DATA_FILE_SUFFIXES: Final[frozenset[str]] = frozenset({".parquet", ".pq", ".csv"})
 _DAY_NS: Final[int] = 86_400 * 1_000_000_000
-_EPOCH_UTC: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
+_EPOCH_DATE: Final[date] = date(1970, 1, 1)
 _DATE_ONLY_RE: Final[re.Pattern[str]] = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ISO_DATETIME_RE: Final[re.Pattern[str]] = re.compile(
     r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:[.,](\d+))?)?(?:[Zz]|[+-]\d{2}:?\d{2})?$"
@@ -110,16 +109,38 @@ class BarArraySeries:
         return int(self.ts_event.shape[0])
 
 
+def _make_bar_series(
+    ts: np.ndarray,
+    ohlcv: Mapping[str, np.ndarray],
+    aux: Mapping[str, np.ndarray] | None = None,
+    *,
+    index: slice | np.ndarray | None = None,
+) -> BarArraySeries:
+    def _f64(arr: np.ndarray) -> np.ndarray:
+        return np.ascontiguousarray(arr if index is None else arr[index], dtype=np.float64)
+
+    return BarArraySeries(
+        ts_event=np.ascontiguousarray(ts, dtype=np.int64),
+        open=_f64(ohlcv["open"]),
+        high=_f64(ohlcv["high"]),
+        low=_f64(ohlcv["low"]),
+        close=_f64(ohlcv["close"]),
+        volume=_f64(ohlcv["volume"]),
+        aux={k: _f64(v) for k, v in aux.items()} if aux else {},
+    )
+
+
 def _empty_bar_series(aux_keys: Iterable[str] = ()) -> BarArraySeries:
     """Construct an empty ``BarArraySeries`` preserving ``aux`` column keys."""
+    empty_f = np.empty(0, dtype=np.float64)
     return BarArraySeries(
         ts_event=np.empty(0, dtype=np.int64),
-        open=np.empty(0, dtype=np.float64),
-        high=np.empty(0, dtype=np.float64),
-        low=np.empty(0, dtype=np.float64),
-        close=np.empty(0, dtype=np.float64),
-        volume=np.empty(0, dtype=np.float64),
-        aux={k: np.empty(0, dtype=np.float64) for k in aux_keys},
+        open=empty_f,
+        high=empty_f,
+        low=empty_f,
+        close=empty_f,
+        volume=empty_f,
+        aux=dict.fromkeys(aux_keys, empty_f),
     )
 
 
@@ -134,21 +155,17 @@ def _datetime_to_utc_ns(dt_utc: datetime, *, frac: str | None = None) -> int:
         if frac is not None
         else dt_utc.microsecond * 1_000 + int(getattr(dt_utc, "nanosecond", 0))
     )
-    dt_sec = datetime(
-        dt_utc.year,
-        dt_utc.month,
-        dt_utc.day,
-        dt_utc.hour,
-        dt_utc.minute,
-        dt_utc.second,
-        tzinfo=UTC,
+    secs = (
+        (dt_utc.date() - _EPOCH_DATE).days * 86_400
+        + dt_utc.hour * 3_600
+        + dt_utc.minute * 60
+        + dt_utc.second
     )
-    delta = dt_sec - _EPOCH_UTC
-    return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + sub_ns
+    return secs * 1_000_000_000 + sub_ns
 
 
 def _date_to_bound_ns(d: date, *, bound: Literal["start", "end"]) -> int:
-    day_start_ns = (datetime(d.year, d.month, d.day, tzinfo=UTC) - _EPOCH_UTC).days * _DAY_NS
+    day_start_ns = (d - _EPOCH_DATE).days * _DAY_NS
     return day_start_ns if bound == "start" else day_start_ns + _DAY_NS - 1
 
 
@@ -252,14 +269,11 @@ def _slice_bar_series(
         return series
     if lo >= hi:
         return _empty_bar_series(series.aux)
-    return BarArraySeries(
-        ts_event=np.ascontiguousarray(ts[lo:hi], dtype=np.int64),
-        open=np.ascontiguousarray(series.open[lo:hi], dtype=np.float64),
-        high=np.ascontiguousarray(series.high[lo:hi], dtype=np.float64),
-        low=np.ascontiguousarray(series.low[lo:hi], dtype=np.float64),
-        close=np.ascontiguousarray(series.close[lo:hi], dtype=np.float64),
-        volume=np.ascontiguousarray(series.volume[lo:hi], dtype=np.float64),
-        aux={k: np.ascontiguousarray(v[lo:hi], dtype=np.float64) for k, v in series.aux.items()},
+    return _make_bar_series(
+        ts[lo:hi],
+        {c: getattr(series, c) for c in _REQUIRED_OHLCV},
+        series.aux,
+        index=slice(lo, hi),
     )
 
 
@@ -531,19 +545,7 @@ def _validate_or_normalize_bar_series(series: BarArraySeries) -> BarArraySeries:
     }
 
     ts, order = _sort_unique_ts(ts)
-
-    def _ordered_f64(arr: np.ndarray) -> np.ndarray:
-        return np.ascontiguousarray(arr if order is None else arr[order], dtype=np.float64)
-
-    return BarArraySeries(
-        ts_event=np.ascontiguousarray(ts, dtype=np.int64),
-        open=_ordered_f64(ohlcv_arrs["open"]),
-        high=_ordered_f64(ohlcv_arrs["high"]),
-        low=_ordered_f64(ohlcv_arrs["low"]),
-        close=_ordered_f64(ohlcv_arrs["close"]),
-        volume=_ordered_f64(ohlcv_arrs["volume"]),
-        aux={k: _ordered_f64(v) for k, v in raw_aux.items()},
-    )
+    return _make_bar_series(ts, ohlcv_arrs, raw_aux, index=order)
 
 
 def _normalize_ohlcv_frame_window(
@@ -601,16 +603,7 @@ def _normalize_ohlcv_frame_window(
     ohlcv = {col: _extract_ordered_col(lower_map[col]) for col in _REQUIRED_OHLCV}
     _validate_ohlcv_arrays(ohlcv)
     aux_cols = {raw_col: _extract_ordered_col(raw_col, fill_nan=True) for raw_col in aux_col_names}
-
-    return BarArraySeries(
-        ts_event=np.ascontiguousarray(ts, dtype=np.int64),
-        open=ohlcv["open"],
-        high=ohlcv["high"],
-        low=ohlcv["low"],
-        close=ohlcv["close"],
-        volume=ohlcv["volume"],
-        aux=aux_cols,
-    )
+    return _make_bar_series(ts, ohlcv, aux_cols)
 
 
 def normalize_ohlcv_frame(
@@ -640,15 +633,11 @@ def _align_reference_series_asof(
     valid = idx >= 0
     if not bool(np.any(valid)):
         return _empty_bar_series(src.aux)
-    chosen = idx[valid]
-    return BarArraySeries(
-        ts_event=np.ascontiguousarray(target_ts[valid], dtype=np.int64),
-        open=np.ascontiguousarray(src.open[chosen], dtype=np.float64),
-        high=np.ascontiguousarray(src.high[chosen], dtype=np.float64),
-        low=np.ascontiguousarray(src.low[chosen], dtype=np.float64),
-        close=np.ascontiguousarray(src.close[chosen], dtype=np.float64),
-        volume=np.ascontiguousarray(src.volume[chosen], dtype=np.float64),
-        aux={k: np.ascontiguousarray(v[chosen], dtype=np.float64) for k, v in src.aux.items()},
+    return _make_bar_series(
+        target_ts[valid],
+        {c: getattr(src, c) for c in _REQUIRED_OHLCV},
+        src.aux,
+        index=idx[valid],
     )
 
 
@@ -807,13 +796,6 @@ def infer_price_precision(prices: np.ndarray) -> int:
     return _infer_arrays_price_precision(prices)
 
 
-def _infer_ohlc_price_precision(series: BarArraySeries) -> int:
-    """Infer tick precision across OHLC without allocating a 4N concatenated array."""
-    if len(series) == 0:
-        return 4
-    return _infer_arrays_price_precision(series.open, series.high, series.low, series.close)
-
-
 def _quantize_fixed_f64(arr: np.ndarray, precision: int) -> np.ndarray:
     """Vectorized 0-ULP replica of Nautilus ``Price(x, prec).as_double()`` / ``Quantity``."""
     scale = float(10**precision)
@@ -845,14 +827,12 @@ def _build_bars_from_series(
 
     p_prec = int(instrument.price_precision)
     s_prec = int(instrument.size_precision)
-    if 0 <= p_prec <= _FIXED_PRECISION and 0 <= s_prec <= _FIXED_PRECISION:
-        use_direct_ctor = instrument.price_increment.raw == 10 ** (
-            _FIXED_PRECISION - p_prec
-        ) and instrument.size_increment.raw == 10 ** (_FIXED_PRECISION - s_prec)
-    else:
-        use_direct_ctor = Decimal(str(instrument.price_increment)) == (
-            Decimal(10) ** (-p_prec)
-        ) and Decimal(str(instrument.size_increment)) == (Decimal(10) ** (-s_prec))
+    use_direct_ctor = (
+        0 <= p_prec <= _FIXED_PRECISION
+        and 0 <= s_prec <= _FIXED_PRECISION
+        and instrument.price_increment.raw == 10 ** (_FIXED_PRECISION - p_prec)
+        and instrument.size_increment.raw == 10 ** (_FIXED_PRECISION - s_prec)
+    )
 
     _Bar = Bar
     if use_direct_ctor:
@@ -994,45 +974,31 @@ def _split_frame_or_single(
     end_ns: int | None = None,
     keep_syms: frozenset[str] | None = None,
 ) -> tuple[dict[str, dict[str, BarArraySeries]], set[str]]:
-    lower_map = {c.lower(): c for c in df.columns}
-    sym_col = lower_map.get("symbol")
-    if sym_col is None:
-        avail = {default_alias}
-        if keep_syms is not None and default_alias not in keep_syms:
-            return {}, avail
-        return (
-            {
-                default_alias: {
-                    timeframe: _normalize_ohlcv_frame_window(
-                        df,
-                        timeframe=timeframe,
-                        bar_timestamps=bar_timestamps,
-                        start_ns=start_ns,
-                        end_ns=end_ns,
-                    )
-                }
-            },
-            avail,
-        )
-
-    partitions = df.partition_by(sym_col, as_dict=True, maintain_order=True)
-    out: dict[str, dict[str, BarArraySeries]] = {}
-    avail_syms: set[str] = set()
-    for key_tuple, sub_df in partitions.items():
-        raw_sym = str(key_tuple[0])
-        valid_sym = validate_symbol(raw_sym)
-        avail_syms.add(valid_sym)
-        if keep_syms is not None and valid_sym not in keep_syms:
-            continue
-        out[valid_sym] = {
+    sym_col = {c.lower(): c for c in df.columns}.get("symbol")
+    items = (
+        [(default_alias, df)]
+        if sym_col is None
+        else [
+            (validate_symbol(str(key_tuple[0])), sub_df.drop(sym_col))
+            for key_tuple, sub_df in df.partition_by(
+                sym_col, as_dict=True, maintain_order=True
+            ).items()
+        ]
+    )
+    avail_syms = {sym for sym, _ in items}
+    out = {
+        sym: {
             timeframe: _normalize_ohlcv_frame_window(
-                sub_df.drop(sym_col),
+                sub_df,
                 timeframe=timeframe,
                 bar_timestamps=bar_timestamps,
                 start_ns=start_ns,
                 end_ns=end_ns,
             )
         }
+        for sym, sub_df in items
+        if keep_syms is None or sym in keep_syms
+    }
     return out, avail_syms
 
 
@@ -1057,28 +1023,20 @@ def _bars_to_series(
     offset_ns = (
         parse_timeframe_ns(timeframe) if (bar_timestamps == "open" and timeframe is not None) else 0
     )
-    keyed = sorted(
-        ((max(int(b.ts_event) + offset_ns, int(b.ts_init)), idx, b) for idx, b in enumerate(bars)),
-        key=lambda item: item[0],
+    n = len(bars)
+    ts_raw = np.fromiter(
+        (max(int(b.ts_event) + offset_ns, int(b.ts_init)) for b in bars),
+        dtype=np.int64,
+        count=n,
     )
-    ts_arr = np.asarray([item[0] for item in keyed], dtype=np.int64)
-    if ts_arr.size > 1 and bool(np.any(np.diff(ts_arr) <= 0)):
-        raise CompilationError("Duplicate timestamps detected in single-symbol OHLCV series.")
+    ts, order = _sort_unique_ts(ts_raw)
+    ordered = bars if order is None else [bars[i] for i in order.tolist()]
     ohlcv = {
-        col: np.ascontiguousarray(
-            [getattr(item[2], col).as_double() for item in keyed], dtype=np.float64
-        )
+        col: np.fromiter((getattr(b, col).as_double() for b in ordered), dtype=np.float64, count=n)
         for col in _REQUIRED_OHLCV
     }
     _validate_ohlcv_arrays(ohlcv)
-    return BarArraySeries(
-        ts_event=np.ascontiguousarray(ts_arr, dtype=np.int64),
-        open=ohlcv["open"],
-        high=ohlcv["high"],
-        low=ohlcv["low"],
-        close=ohlcv["close"],
-        volume=ohlcv["volume"],
-    )
+    return _make_bar_series(ts, ohlcv)
 
 
 def _bar_type_to_tf_str(bar_type: BarType) -> str | None:
@@ -1113,6 +1071,29 @@ def _resolve_iids_by_alias(
     return inst_map, avail_syms
 
 
+def _validate_grouped_base_tf(
+    series_map: dict[str, dict[str, BarArraySeries]],
+    *,
+    timeframe: str,
+    reference_symbols: frozenset[str],
+    source_label: str,
+    allow_empty_window: bool,
+) -> dict[str, dict[str, BarArraySeries]]:
+    for alias, tf_dict in series_map.items():
+        if alias not in reference_symbols and timeframe not in tf_dict:
+            if allow_empty_window:
+                tf_dict[timeframe] = _empty_bar_series()
+            else:
+                raise CompilationError(
+                    f"{source_label} has no base timeframe ({timeframe!r}) bars for {alias!r}."
+                )
+        elif not tf_dict and not allow_empty_window:
+            raise CompilationError(
+                f"{source_label} has no base timeframe ({timeframe!r}) bars for {alias!r}."
+            )
+    return series_map
+
+
 def _group_and_slice_bars(
     bars: Iterable[Bar],
     inst_map: Mapping[str, InstrumentId],
@@ -1123,6 +1104,7 @@ def _group_and_slice_bars(
     end_ns: int | None,
     reference_symbols: frozenset[str],
     source_label: str,
+    allow_empty_window: bool = False,
 ) -> tuple[dict[str, dict[str, list[Bar]]], dict[str, dict[str, BarArraySeries]]]:
     id_to_alias = {iid: alias for alias, iid in inst_map.items()}
     grouped: dict[str, dict[str, list[Bar]]] = {alias: {} for alias in inst_map}
@@ -1131,15 +1113,8 @@ def _group_and_slice_bars(
         if alias is not None and (tf := _bar_type_to_tf_str(bar.bar_type)) is not None:
             grouped[alias].setdefault(tf, []).append(bar)
 
-    series_map: dict[str, dict[str, BarArraySeries]] = {}
-    for alias, tf_dict in grouped.items():
-        if not tf_dict or (
-            alias not in reference_symbols and (timeframe not in tf_dict or not tf_dict[timeframe])
-        ):
-            raise CompilationError(
-                f"{source_label} has no base timeframe ({timeframe!r}) bars for {alias!r}."
-            )
-        series_map[alias] = {
+    series_map: dict[str, dict[str, BarArraySeries]] = {
+        alias: {
             tf: _slice_bar_series(
                 _bars_to_series(blist, timeframe=tf, bar_timestamps=bar_timestamps),
                 start_ns=start_ns,
@@ -1148,75 +1123,16 @@ def _group_and_slice_bars(
             for tf, blist in tf_dict.items()
             if blist
         }
+        for alias, tf_dict in grouped.items()
+    }
+    _validate_grouped_base_tf(
+        series_map,
+        timeframe=timeframe,
+        reference_symbols=reference_symbols,
+        source_label=source_label,
+        allow_empty_window=allow_empty_window,
+    )
     return grouped, series_map
-
-
-def _catalog_arrow_to_series(
-    df: pl.DataFrame,
-    inst_map: Mapping[str, InstrumentId],
-    *,
-    timeframe: str,
-    bar_timestamps: BarTimestampAlignment,
-    start_ns: int | None,
-    end_ns: int | None,
-    reference_symbols: frozenset[str],
-) -> dict[str, dict[str, BarArraySeries]]:
-    id_to_alias = {iid: alias for alias, iid in inst_map.items()}
-    series_map: dict[str, dict[str, BarArraySeries]] = {alias: {} for alias in inst_map}
-    if df.height > 0:
-        for key_tuple, sub_df in df.partition_by(
-            "bar_type", as_dict=True, maintain_order=True
-        ).items():
-            bt = BarType.from_str(str(key_tuple[0]))
-            alias = id_to_alias.get(bt.instrument_id)
-            if alias is None or (tf := _bar_type_to_tf_str(bt)) is None:
-                continue
-            offset_ns = parse_timeframe_ns(tf) if bar_timestamps == "open" else 0
-            ts_ev = (
-                sub_df.get_column("ts_event").dt.epoch("ns").to_numpy().astype(np.int64, copy=False)
-            )
-            ts_in = (
-                sub_df.get_column("ts_init").dt.epoch("ns").to_numpy().astype(np.int64, copy=False)
-            )
-            ts_raw = np.maximum(ts_ev + offset_ns if offset_ns else ts_ev, ts_in)
-            ts, order = _sort_unique_ts(ts_raw)
-            ohlcv: dict[str, np.ndarray] = {}
-            for col in _REQUIRED_OHLCV:
-                col_arr = (
-                    sub_df.get_column(col)
-                    .cast(pl.Float64)
-                    .to_numpy()
-                    .astype(np.float64, copy=False)
-                )
-                ohlcv[col] = np.ascontiguousarray(
-                    col_arr if order is None else col_arr[order],
-                    dtype=np.float64,
-                )
-            _validate_ohlcv_arrays(ohlcv)
-            series = BarArraySeries(
-                ts_event=np.ascontiguousarray(ts, dtype=np.int64),
-                open=ohlcv["open"],
-                high=ohlcv["high"],
-                low=ohlcv["low"],
-                close=ohlcv["close"],
-                volume=ohlcv["volume"],
-            )
-            series_map[alias][tf] = _slice_bar_series(series, start_ns=start_ns, end_ns=end_ns)
-
-    has_window = start_ns is not None or end_ns is not None
-    for alias, tf_dict in series_map.items():
-        if alias not in reference_symbols and timeframe not in tf_dict:
-            if has_window:
-                tf_dict[timeframe] = _empty_bar_series()
-            else:
-                raise CompilationError(
-                    f"ParquetDataCatalog has no base timeframe ({timeframe!r}) bars for {alias!r}."
-                )
-        elif not tf_dict and not has_window:
-            raise CompilationError(
-                f"ParquetDataCatalog has no base timeframe ({timeframe!r}) bars for {alias!r}."
-            )
-    return series_map
 
 
 def _ingest_catalog(
@@ -1250,9 +1166,10 @@ def _ingest_catalog(
     if start_ns is not None and bar_timestamps == "open":
         pad_ns = max(parse_timeframe_ns(timeframe), 7 * _DAY_NS)
         query_start_ns = max(0, start_ns - pad_ns)
+    has_window = start_ns is not None or end_ns is not None
 
     arrow_fn = getattr(catalog, "query_data_arrow_bytes", None)
-    series_map: dict[str, dict[str, BarArraySeries]] | None = None
+    arrow_df: pl.DataFrame | None = None
     if callable(arrow_fn):
         try:
             raw_ipc = arrow_fn(
@@ -1262,19 +1179,34 @@ def _ingest_catalog(
                 end=end_ns,
             )
             arrow_df = pl.read_ipc_stream(io.BytesIO(raw_ipc)) if raw_ipc else pl.DataFrame()
-            series_map = _catalog_arrow_to_series(
-                arrow_df,
-                inst_map,
-                timeframe=timeframe,
-                bar_timestamps=bar_timestamps,
-                start_ns=start_ns,
-                end_ns=end_ns,
-                reference_symbols=reference_symbols,
-            )
         except AttributeError, NotImplementedError, TypeError:
-            series_map = None
+            arrow_df = None
 
-    if series_map is None:
+    if arrow_df is not None:
+        id_to_alias = {iid: alias for alias, iid in inst_map.items()}
+        series_map: dict[str, dict[str, BarArraySeries]] = {alias: {} for alias in inst_map}
+        if arrow_df.height > 0:
+            for key_tuple, sub_df in arrow_df.partition_by(
+                "bar_type", as_dict=True, maintain_order=True
+            ).items():
+                bt = BarType.from_str(str(key_tuple[0]))
+                alias = id_to_alias.get(bt.instrument_id)
+                if alias is not None and (tf := _bar_type_to_tf_str(bt)) is not None:
+                    series_map[alias][tf] = _normalize_ohlcv_frame_window(
+                        sub_df,
+                        timeframe=tf,
+                        bar_timestamps=bar_timestamps,
+                        start_ns=start_ns,
+                        end_ns=end_ns,
+                    )
+        _validate_grouped_base_tf(
+            series_map,
+            timeframe=timeframe,
+            reference_symbols=reference_symbols,
+            source_label="ParquetDataCatalog",
+            allow_empty_window=has_window,
+        )
+    else:
         _, series_map = _group_and_slice_bars(
             catalog.query_bars(identifiers=identifiers, start=query_start_ns, end=end_ns),
             inst_map,
@@ -1284,6 +1216,7 @@ def _ingest_catalog(
             end_ns=end_ns,
             reference_symbols=reference_symbols,
             source_label="ParquetDataCatalog",
+            allow_empty_window=has_window,
         )
     precisions = {
         alias: int(cat_inst.price_precision)
@@ -1398,6 +1331,21 @@ def _merge_polars_bar_frames(base_df: pl.DataFrame, extra_df: pl.DataFrame) -> p
     return b_keyed.join(e_keyed, on="__naughty_ts_ns__", how="left").drop("__naughty_ts_ns__")
 
 
+def _collect_explicit_symbols(
+    symbol: str | None,
+    symbols: Sequence[str] | None,
+    instruments: InstrumentsInput | None = None,
+) -> list[str]:
+    parts: list[str] = []
+    if symbol is not None:
+        parts.append(validate_symbol(symbol))
+    if symbols is not None:
+        parts.extend(validate_symbol(s) for s in symbols)
+    if instruments is not None:
+        parts.extend(resolve_instrument_map(instruments))
+    return list(dict.fromkeys(parts))
+
+
 def _load_adapter_bundles(
     adapters: Sequence[Any],
     *,
@@ -1418,14 +1366,7 @@ def _load_adapter_bundles(
     Fees | None,
 ]:
     """Query attached ``.use(*adapters)`` and merge their ``AdapterDataBundle`` outputs."""
-    explicit_parts: list[str] = []
-    if symbol is not None:
-        explicit_parts.append(validate_symbol(symbol))
-    if symbols is not None:
-        explicit_parts.extend(validate_symbol(s) for s in symbols)
-    if instruments is not None:
-        explicit_parts.extend(resolve_instrument_map(instruments))
-    explicit_traded = list(dict.fromkeys(explicit_parts))
+    explicit_traded = _collect_explicit_symbols(symbol, symbols, instruments)
     requested_all = list(dict.fromkeys([*explicit_traded, *sorted(plan.referenced_symbols)]))
     req_syms: tuple[str, ...] | None = tuple(requested_all) if requested_all else None
 
@@ -1598,17 +1539,7 @@ def _ingest_user_data(
             referenced_symbols=referenced_symbols,
             venue_spec=venue_spec,
         )
-        ingested = _ingest_single_bar_source(
-            data,
-            timeframe=timeframe,
-            bar_timestamps=bar_timestamps,
-            start_ns=start_ns,
-            end_ns=end_ns,
-        )
-        avail = {default_alias}
-        if keep_syms is not None and default_alias not in keep_syms:
-            return {}, None, {}, {}, avail
-        return {default_alias: {timeframe: ingested}}, None, {}, {}, avail
+        data = {default_alias: data}
     if isinstance(data, str | Path):
         path = Path(data)
         if not path.exists():
@@ -1617,25 +1548,11 @@ def _ingest_user_data(
             data_files = sorted(
                 p for p in path.iterdir() if p.is_file() and p.suffix.lower() in _DATA_FILE_SUFFIXES
             )
-            if (path / "data").is_dir() or not data_files:
-                data = ParquetDataCatalog(str(path))
-            else:
-                paired = [(validate_symbol(p.stem), p) for p in data_files]
-                avail_dir = {sym for sym, _ in paired}
-                dir_series = {
-                    sym: {
-                        timeframe: _normalize_ohlcv_frame_window(
-                            p,
-                            timeframe=timeframe,
-                            bar_timestamps=bar_timestamps,
-                            start_ns=start_ns,
-                            end_ns=end_ns,
-                        )
-                    }
-                    for sym, p in paired
-                    if keep_syms is None or sym in keep_syms
-                }
-                return dir_series, None, {}, {}, avail_dir
+            data = (
+                ParquetDataCatalog(str(path))
+                if (path / "data").is_dir() or not data_files
+                else {p.stem: p for p in data_files}
+            )
     if isinstance(data, ParquetDataCatalog):
         cat_series, cat_insts, cat_precs, avail = _ingest_catalog(
             data,
@@ -1801,8 +1718,8 @@ def _complete_timeframes(
                 )
         completed_series[alias] = sym_tfs
         if alias not in precisions:
-            precisions[alias] = (
-                _infer_ohlc_price_precision(base_series) if len(base_series) > 0 else 4
+            precisions[alias] = _infer_arrays_price_precision(
+                base_series.open, base_series.high, base_series.low, base_series.close
             )
     return completed_series
 
@@ -1841,11 +1758,7 @@ def _prepare_dataset(
     start_ns, end_ns = (
         _parsed_bounds_ns if _parsed_bounds_ns is not None else _parse_window_bounds_ns(start, end)
     )
-    requested_traded_list: list[str] = []
-    if symbol is not None:
-        requested_traded_list.append(validate_symbol(symbol))
-    if symbols is not None:
-        requested_traded_list.extend(validate_symbol(s) for s in symbols)
+    requested_traded_list = _collect_explicit_symbols(symbol, symbols)
     requested_traded = frozenset(requested_traded_list)
 
     explicit_inst_map: dict[str, InstrumentId] | None = None
@@ -1913,13 +1826,12 @@ def _prepare_dataset(
         )
         user_syms = set(user_series)
         for sym_k, tf_dict in user_series.items():
-            precisions.pop(sym_k, None)
             series_by_sym[sym_k] = dict(tf_dict)
-        precisions.update(user_precs)
+        precisions = dict(user_precs)
 
     if keep_syms is not None:
         all_available = set(series_by_sym) | avail_user_syms
-        missing_req = [s for s in dict.fromkeys(requested_traded_list) if s not in series_by_sym]
+        missing_req = [s for s in requested_traded_list if s not in series_by_sym]
         if missing_req:
             raise CompilationError(
                 f"Missing market data for requested symbol(s) {missing_req}; "
@@ -1966,23 +1878,20 @@ def _prepare_dataset(
     )
     has_window = start_ns is not None or end_ns is not None
     final_ticks: dict[str, list[Any]] = {}
-    for tick_src, slice_cond in (
-        (
-            ticks_by_symbol,
-            lambda sym_v: data is not None and (not _ticks_from_adapters or sym_v in user_syms),
-        ),
-        (data_ticks, lambda _sym_v: True),
-    ):
-        if not tick_src:
-            continue
-        for sym_k, tick_list in tick_src.items():
+    for tick_src, slice_all in ((ticks_by_symbol, False), (data_ticks, True)):
+        for sym_k, tick_list in (tick_src or {}).items():
             sym_valid = validate_symbol(sym_k)
-            if sym_valid in inst_map:
-                final_ticks[sym_valid] = (
-                    _slice_ticks_window(tick_list, start_ns=start_ns, end_ns=end_ns)
-                    if has_window and slice_cond(sym_valid)
-                    else list(tick_list)
-                )
+            if sym_valid not in inst_map:
+                continue
+            should_slice = has_window and (
+                slice_all
+                or (data is not None and (not _ticks_from_adapters or sym_valid in user_syms))
+            )
+            final_ticks[sym_valid] = (
+                _slice_ticks_window(tick_list, start_ns=start_ns, end_ns=end_ns)
+                if should_slice
+                else list(tick_list)
+            )
     return _PreparedDataset(
         timeframe=timeframe,
         venue_spec=venue_spec,

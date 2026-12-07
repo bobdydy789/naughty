@@ -69,6 +69,12 @@ class LegStopContext:
         )
 
 
+def _parse_cid_set(raw: object) -> set[ClientOrderId]:
+    if not isinstance(raw, list):
+        return set()
+    return {cid for item in raw if (cid := _parse_cid(item)) is not None}
+
+
 @dataclass(slots=True)
 class RebalancerContext:
     """Explicit mutable state context for Mode B ``RebalancerFSM``."""
@@ -97,30 +103,18 @@ class RebalancerContext:
         }
 
     def load_from_dict(self, raw: Mapping[str, object]) -> None:
-        phase_str = raw.get("phase")
-        if isinstance(phase_str, str):
+        if isinstance(phase_str := raw.get("phase"), str):
             self.phase = RebalancePhase(phase_str)
         cycle_raw = raw.get("cycle_ts_event")
         if isinstance(cycle_raw, int) and not isinstance(cycle_raw, bool):
             self.cycle_ts_event = cycle_raw
-        self.pending_p1_ids.clear()
-        p1_raw = raw.get("pending_p1_ids")
-        if isinstance(p1_raw, list):
-            for item in p1_raw:
-                cid = _parse_cid(item)
-                if cid is not None:
-                    self.pending_p1_ids.add(cid)
-        self.pending_p2_ids.clear()
-        p2_raw = raw.get("pending_p2_ids")
-        if isinstance(p2_raw, list):
-            for item in p2_raw:
-                cid = _parse_cid(item)
-                if cid is not None:
-                    self.pending_p2_ids.add(cid)
-        self.pending_p2_targets.clear()
+        self.pending_p1_ids = _parse_cid_set(raw.get("pending_p1_ids"))
+        self.pending_p2_ids = _parse_cid_set(raw.get("pending_p2_ids"))
         p2_tgts_raw = raw.get("pending_p2_targets")
-        if isinstance(p2_tgts_raw, list):
-            for pair in p2_tgts_raw:
+        self.pending_p2_targets = (
+            [
+                (pair[0], float(pair[1]))
+                for pair in p2_tgts_raw
                 if (
                     isinstance(pair, list)
                     and len(pair) == 2
@@ -128,8 +122,11 @@ class RebalancerContext:
                     and not isinstance(pair[0], bool)
                     and isinstance(pair[1], int | float)
                     and not isinstance(pair[1], bool)
-                ):
-                    self.pending_p2_targets.append((pair[0], float(pair[1])))
+                )
+            ]
+            if isinstance(p2_tgts_raw, list)
+            else []
+        )
         legs_raw = raw.get("legs")
         if isinstance(legs_raw, list) and len(legs_raw) == len(self.legs):
             for idx, item in enumerate(legs_raw):
@@ -184,26 +181,17 @@ class RebalancerFSM:
     ) -> float:
         """Apply ``StopCooldownState`` transition rules to ``raw_weight`` on a rebalance step."""
         leg = self.ctx.legs[leg_idx]
-        match leg.state:
-            case StopCooldownState.ACTIVE:
-                return raw_weight
-
-            case StopCooldownState.COOLDOWN_NEXT_REBALANCE:
-                if ts_event > leg.cooldown_ts_event:
-                    leg.state = StopCooldownState.ACTIVE
-                    leg.cooldown_from_sign = 0
-                    return raw_weight
+        if leg.state is StopCooldownState.ACTIVE:
+            return raw_weight
+        if ts_event <= leg.cooldown_ts_event:
+            return 0.0
+        if leg.state is StopCooldownState.COOLDOWN_SIGN_FLIP:
+            raw_sign = 1 if raw_weight > _QTY_EPS else (-1 if raw_weight < -_QTY_EPS else 0)
+            if raw_sign != 0 and raw_sign != -leg.cooldown_from_sign:
                 return 0.0
-
-            case StopCooldownState.COOLDOWN_SIGN_FLIP:
-                raw_sign = 1 if raw_weight > _QTY_EPS else (-1 if raw_weight < -_QTY_EPS else 0)
-                if ts_event > leg.cooldown_ts_event and (
-                    raw_sign == 0 or raw_sign == -leg.cooldown_from_sign
-                ):
-                    leg.state = StopCooldownState.ACTIVE
-                    leg.cooldown_from_sign = 0
-                    return raw_weight
-                return 0.0
+        leg.state = StopCooldownState.ACTIVE
+        leg.cooldown_from_sign = 0
+        return raw_weight
 
     def start_phase1(
         self,

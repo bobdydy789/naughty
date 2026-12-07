@@ -47,9 +47,7 @@ from naughty.live.node import (
     live,
     paper,
 )
-from naughty.live.node import (
-    _build_live_instrument_map as _build_live_instrument_map,
-)
+from naughty.live.node import _build_live_instrument_map as _build_live_instrument_map
 from naughty.live.parity import ParityReport, verify_parity
 from naughty.live.state import (
     StateDirLock,

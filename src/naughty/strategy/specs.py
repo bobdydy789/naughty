@@ -7,7 +7,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Final, Literal, cast
+from typing import Any, Final, Literal
 
 from nautilus_trader.model import InstrumentId
 
@@ -72,18 +72,13 @@ def _validate_strategy_name(name: str) -> str:
 
 def _coerce_float_expr(val: object, context: str) -> Expr[float]:
     if isinstance(val, Expr):
-        if val.dtype is not ExprDType.FLOAT:
-            raise InvalidExprError(f"{context} requires Expr[float], got Expr[{val.dtype.value}].")
-        return cast("Expr[float]", val)
-    num = require_finite_number(val, context)
-    return LiteralExpr(float(num), ExprDType.FLOAT)
+        return require_float_expr(val, context)
+    return LiteralExpr(float(require_finite_number(val, context)), ExprDType.FLOAT)
 
 
 def _coerce_bool_expr(val: object, context: str) -> Expr[bool]:
     if isinstance(val, Expr):
-        if val.dtype is not ExprDType.BOOL:
-            raise InvalidExprError(f"{context} requires Expr[bool], got Expr[{val.dtype.value}].")
-        return cast("Expr[bool]", val)
+        return require_bool_expr(val, context)
     if isinstance(val, bool):
         return LiteralExpr(val, ExprDType.BOOL)
     raise InvalidExprError(f"{context} requires Expr[bool] or bool, got {val!r}.")

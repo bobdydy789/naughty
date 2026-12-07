@@ -149,16 +149,12 @@ class BacktestResult:
         if self._watched_df is not None:
             return self._watched_df
         raw = self._watched_raw
-        if isinstance(raw, dict):
-            df = (
-                pl.DataFrame(raw).sort(["ts_event", "symbol"])
-                if raw and raw.get("ts_event")
-                else pl.DataFrame(schema={"ts_event": pl.Int64, "symbol": pl.String})
-            )
-        elif raw:
-            df = pl.DataFrame(raw).sort(["ts_event", "symbol"])
-        else:
-            df = pl.DataFrame(schema={"ts_event": pl.Int64, "symbol": pl.String})
+        has_rows = bool(raw.get("ts_event")) if isinstance(raw, dict) else bool(raw)
+        df = (
+            pl.DataFrame(raw).sort(["ts_event", "symbol"])
+            if has_rows
+            else pl.DataFrame(schema={"ts_event": pl.Int64, "symbol": pl.String})
+        )
         object.__setattr__(self, "_watched_df", df)
         return df
 
@@ -500,18 +496,7 @@ def _compute_return_metrics(
 def _extract_trades_columns(
     positions: Sequence[Any],
 ) -> tuple[dict[str, list[Any]], list[float]]:
-    col_pos_id: list[str] = []
-    col_inst_id: list[str] = []
-    col_side: list[str] = []
-    col_qty: list[float] = []
-    col_avg_open: list[float] = []
-    col_avg_close: list[float | None] = []
-    col_realized: list[float] = []
-    col_comm: list[float] = []
-    col_ts_open: list[int] = []
-    col_ts_close: list[int | None] = []
-    col_dur: list[int] = []
-    col_closed: list[bool] = []
+    trades_raw: dict[str, list[Any]] = {k: [] for k in _TRADES_SCHEMA}
     closed_pnls: list[float] = []
 
     for pos in _dedup_positions(positions):
@@ -522,35 +507,23 @@ def _extract_trades_columns(
         is_closed = bool(pos.is_closed)
         if is_closed:
             closed_pnls.append(pnl_val)
-        col_pos_id.append(str(pos.id))
-        col_inst_id.append(str(pos.instrument_id))
-        col_side.append(str(pos.entry.name))
-        col_qty.append(float(pos.peak_qty.as_double()))
-        col_avg_open.append(float(pos.avg_px_open))
         avg_c = pos.avg_px_close
-        col_avg_close.append(float(avg_c) if avg_c is not None else None)
-        col_realized.append(pnl_val)
-        col_comm.append(comm_val)
-        col_ts_open.append(int(pos.ts_opened))
         ts_c = pos.ts_closed
-        col_ts_close.append(int(ts_c) if ts_c is not None else None)
-        col_dur.append(int(pos.duration_ns))
-        col_closed.append(is_closed)
-
-    trades_raw: dict[str, list[Any]] = {
-        "position_id": col_pos_id,
-        "instrument_id": col_inst_id,
-        "side": col_side,
-        "qty": col_qty,
-        "avg_px_open": col_avg_open,
-        "avg_px_close": col_avg_close,
-        "realized_pnl": col_realized,
-        "commission": col_comm,
-        "ts_opened": col_ts_open,
-        "ts_closed": col_ts_close,
-        "duration_ns": col_dur,
-        "is_closed": col_closed,
-    }
+        for key, val in (
+            ("position_id", str(pos.id)),
+            ("instrument_id", str(pos.instrument_id)),
+            ("side", str(pos.entry.name)),
+            ("qty", float(pos.peak_qty.as_double())),
+            ("avg_px_open", float(pos.avg_px_open)),
+            ("avg_px_close", float(avg_c) if avg_c is not None else None),
+            ("realized_pnl", pnl_val),
+            ("commission", comm_val),
+            ("ts_opened", int(pos.ts_opened)),
+            ("ts_closed", int(ts_c) if ts_c is not None else None),
+            ("duration_ns", int(pos.duration_ns)),
+            ("is_closed", is_closed),
+        ):
+            trades_raw[key].append(val)
     return trades_raw, closed_pnls
 
 
@@ -706,6 +679,8 @@ def _reconstruct_fallback_equity(
     final_equity: float,
     positions: Sequence[Any],
 ) -> list[tuple[int, float]]:
+    if merged_ts.size == 0:
+        return []
     deltas_by_ts: dict[int, float] = {}
     for pos in _dedup_positions(positions):
         if pos.is_closed and pos.ts_closed is not None and pos.realized_pnl is not None:
@@ -714,20 +689,15 @@ def _reconstruct_fallback_equity(
                 pos.realized_pnl.as_double()
             )
 
-    points: list[tuple[int, float]] = []
-    running = initial_capital
-    sorted_closes = sorted(deltas_by_ts.items())
-    idx = 0
-    n_closes = len(sorted_closes)
-    for ts_raw in merged_ts.tolist():
-        ts_i = int(ts_raw)
-        while idx < n_closes and sorted_closes[idx][0] <= ts_i:
-            running += sorted_closes[idx][1]
-            idx += 1
-        points.append((ts_i, running))
-    if points:
-        points[-1] = (points[-1][0], final_equity)
-    return points
+    if deltas_by_ts:
+        close_ts_seq, close_pnl_seq = zip(*sorted(deltas_by_ts.items()), strict=True)
+        cum_pnl = np.cumsum(np.asarray(close_pnl_seq, dtype=np.float64))
+        idx = np.searchsorted(np.asarray(close_ts_seq, dtype=np.int64), merged_ts, side="right") - 1
+        eq = initial_capital + np.where(idx >= 0, cum_pnl[np.maximum(idx, 0)], 0.0)
+    else:
+        eq = np.full(merged_ts.shape[0], initial_capital, dtype=np.float64)
+    eq[-1] = final_equity
+    return list(zip(merged_ts.tolist(), eq.tolist(), strict=True))
 
 
 __all__ = [

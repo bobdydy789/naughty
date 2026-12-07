@@ -140,11 +140,6 @@ class StrategyTemplate[**P]:
     ) -> list[tuple[dict[str, Any], Strategy]]:
         """Expand cartesian parameter grid and evaluate ``where`` in the parent process."""
         call_fn = cast("Callable[..., Strategy]", self.build)
-        if not self.params:
-            if where is not None and not bool(where(SimpleNamespace())):
-                return []
-            return [({}, call_fn())]
-
         names = [p.name for p in self.params]
         domains = [p.values() for p in self.params]
         expanded: list[tuple[dict[str, Any], Strategy]] = []
@@ -161,10 +156,6 @@ def _callable_name(fn: object) -> str:
     return raw if isinstance(raw, str) and raw else type(fn).__name__
 
 
-def _looks_like_sweep_annotation(raw: str) -> bool:
-    return "Annotated" in raw or "Range(" in raw or "Choice(" in raw
-
-
 def _resolve_param_hint(
     param_name: str,
     raw_annotation: Any,
@@ -179,7 +170,7 @@ def _resolve_param_hint(
     try:
         return eval(raw_annotation, fallback_ns, fallback_ns)
     except (NameError, SyntaxError, TypeError, AttributeError) as exc:
-        if _looks_like_sweep_annotation(raw_annotation):
+        if any(tok in raw_annotation for tok in ("Annotated", "Range(", "Choice(")):
             raise InvalidExprError(
                 f"Failed to resolve sweep annotation {raw_annotation!r} for parameter "
                 f"{param_name!r} in @strategy {fn_name!r}: {exc}"

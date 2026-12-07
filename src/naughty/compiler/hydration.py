@@ -63,12 +63,11 @@ def sync_timeframe_bridges(tape: CompiledTape) -> None:
 def extract_sym_aux(tape: CompiledTape, ohlcv_tf: np.ndarray, sym_i: int) -> dict[str, float]:
     if not tape.aux_name_to_col:
         return {}
-    out: dict[str, float] = {}
-    for sname, col_i in tape.aux_name_to_col.items():
-        val = float(ohlcv_tf[sym_i, col_i])
-        if math.isfinite(val):
-            out[sname] = val
-    return out
+    return {
+        sname: val
+        for sname, col_i in tape.aux_name_to_col.items()
+        if math.isfinite(val := float(ohlcv_tf[sym_i, col_i]))
+    }
 
 
 def populate_aux_for_step(
@@ -111,6 +110,8 @@ def _write_ohlcv_row(
     l_v: float,
     c_v: float,
     vol_v: float,
+    *,
+    clear_missing: bool = False,
 ) -> None:
     ohlcv_tf = tape.ohlcv[tf_idx]
     ohlcv_tf[sym_i, 0] = o_v
@@ -121,6 +122,10 @@ def _write_ohlcv_row(
     if math.isfinite(c_v):
         tape.prev_close[tf_idx, sym_i] = c_v
         tape.has_init_bar[tf_idx, sym_i] = True
+    if clear_missing:
+        tape.missing_streak[tf_idx, sym_i] = 0
+        tape.bar_is_ffilled[tf_idx, sym_i] = False
+        tape.stale_expired[tf_idx, sym_i] = False
 
 
 def hydrate_frames(
@@ -198,7 +203,9 @@ def hydrate_frames(
     latest_finite_aux_by_sym: dict[int, dict[int, float]] = {}
     max_tradable_ts = -1
 
-    def _write_fresh_row(tf_idx: int, sym_i: int, l_idx: int, row_i: int, ts_ev: int) -> None:
+    def _write_fresh_row(
+        tf_idx: int, sym_i: int, l_idx: int, row_i: int, ts_ev: int, *, clear_missing: bool = False
+    ) -> None:
         nonlocal max_tradable_ts
         _, _, series_tf, mapped_aux = tf_series_list[l_idx]
         ohlcv_tf = tape.ohlcv[tf_idx]
@@ -211,6 +218,7 @@ def hydrate_frames(
             float(series_tf.low[row_i]),
             float(series_tf.close[row_i]),
             float(series_tf.volume[row_i]),
+            clear_missing=clear_missing,
         )
         sym_aux_latest = latest_finite_aux_by_sym.setdefault(sym_i, {})
         for col_i, arr in mapped_aux:
@@ -224,7 +232,11 @@ def hydrate_frames(
         if sym_i < tape.num_tradable and ts_ev > max_tradable_ts:
             max_tradable_ts = ts_ev
 
-    def _maybe_notify_model(tf_idx: int, ts_ev: int) -> None:
+    def _step_and_notify(tf_idx: int, ts_ev: int) -> None:
+        tape.ts_box[0] = ts_ev
+        tape.sub_tapes[tf_idx].step(
+            tape.fbuf, tape.bbuf, tape.ohlcv[tf_idx], tape.step_active[tf_idx]
+        )
         if (
             has_portfolio_model
             and tf_idx == tape.base_tf_idx
@@ -234,19 +246,12 @@ def hydrate_frames(
 
     if not cross_sectional:
         for ts_ev, _neg_tf_ns, tf_idx, sym_i, l_idx, row_i in events:
-            sub = tape.sub_tapes[tf_idx]
-            ohlcv_tf = tape.ohlcv[tf_idx]
+            tape.ohlcv[tf_idx][sym_i, :] = math.nan
+            _write_fresh_row(tf_idx, sym_i, l_idx, row_i, ts_ev, clear_missing=True)
             active_tf = tape.step_active[tf_idx]
-            ohlcv_tf[sym_i, :] = math.nan
-            _write_fresh_row(tf_idx, sym_i, l_idx, row_i, ts_ev)
-            tape.missing_streak[tf_idx, sym_i] = 0
-            tape.bar_is_ffilled[tf_idx, sym_i] = False
-            tape.stale_expired[tf_idx, sym_i] = False
             active_tf.fill(False)
             active_tf[sym_i] = True
-            tape.ts_box[0] = ts_ev
-            sub.step(tape.fbuf, tape.bbuf, ohlcv_tf, active_tf)
-            _maybe_notify_model(tf_idx, ts_ev)
+            _step_and_notify(tf_idx, ts_ev)
     else:
         n_events = len(events)
         pos = 0
@@ -271,7 +276,6 @@ def hydrate_frames(
             active_tf.fill(False)
             ffilled_tf.fill(False)
             stale_tf.fill(False)
-            tape.ts_box[0] = ts_ev
 
             for sym_i in sub.sym_indices:
                 item = present_by_sym.get(sym_i)
@@ -289,8 +293,7 @@ def hydrate_frames(
                         _write_fresh_row(tf_idx, sym_i, item[0], item[1], ts_ev)
                         active_tf[sym_i] = True
                     case BarFreshness.FFILLED:
-                        c_prev = float(prev_c_tf[sym_i])
-                        ohlcv_tf[sym_i, :4] = c_prev
+                        ohlcv_tf[sym_i, :4] = float(prev_c_tf[sym_i])
                         ohlcv_tf[sym_i, 4] = 0.0
                         active_tf[sym_i] = True
                         ffilled_tf[sym_i] = True
@@ -299,8 +302,7 @@ def hydrate_frames(
                     case BarFreshness.UNINITIALIZED | BarFreshness.SKIPPED:
                         pass
 
-            sub.step(tape.fbuf, tape.bbuf, ohlcv_tf, active_tf)
-            _maybe_notify_model(tf_idx, ts_ev)
+            _step_and_notify(tf_idx, ts_ev)
 
     if saved_state is not None:
         tape.load_stateful_slots(saved_state)
@@ -474,10 +476,8 @@ def ingest_historical_warmup_bars(
             float(bar.low.as_double()),
             float(bar.close.as_double()),
             float(bar.volume.as_double()),
+            clear_missing=True,
         )
-        tape.missing_streak[tf_idx, sym_idx] = 0
-        tape.bar_is_ffilled[tf_idx, sym_idx] = False
-        tape.stale_expired[tf_idx, sym_idx] = False
         active_tf.fill(False)
         active_tf[sym_idx] = True
         tape.ts_box[0] = bar_ts

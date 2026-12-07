@@ -3,30 +3,37 @@
 from __future__ import annotations
 
 import math
+import operator
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from math import isfinite as _isfinite
 from math import isnan as _isnan
 from math import nan as _NAN
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol
 
 import numpy as np
 
 from naughty.compiler._primitives import (
-    _BAR_FIELD_COL,
     _COOLDOWN_NEVER_FIRED,
+    _NAUTILUS_SCALAR_EXPRS,
+    _STREAMING_EXPRS,
+    _clip_arr,
     _decode_opt_float,
     _encode_opt_float,
+    _eval_binary_arr,
+    _eval_unary_arr,
     _extract_multi_output_values,
     _make_multi_output_spec,
     _make_nautilus_scalar_indicator,
     _make_streaming_evaluator,
     _MultiKind,
+    _resolve_field_col,
     _safe_scalar_pow,
 )
 from naughty.cs import CsExpr, CsOp, eval_cs_op
 from naughty.expr import (
+    ARITHMETIC_BINARY_OPS,
     BarField,
     BinaryExpr,
     BinaryOp,
@@ -50,25 +57,10 @@ from naughty.expr import (
 from naughty.expr.ast import ValueWhenExpr
 from naughty.expr.session import _NO_SESSION, SessionRangeFieldExpr, SessionRangeNode
 from naughty.ta import (
-    AdxExpr,
-    AtrExpr,
-    DemaExpr,
-    EmaExpr,
-    EwmaExpr,
-    HmaExpr,
-    KamaExpr,
     MultiOutputRoot,
     OutputFieldExpr,
-    RetExpr,
-    RetVolExpr,
     RingBuffer,
-    RmaExpr,
-    RollingBetaExpr,
-    RollingStatExpr,
-    RsiExpr,
-    SmaExpr,
     UdfExpr,
-    WmaExpr,
 )
 
 if TYPE_CHECKING:
@@ -217,6 +209,38 @@ class _TimeframeBridgeExec:
             fbuf[self.slot_id, :] = _NAN
 
 
+def _safe_scalar_div(a: float, b: float) -> float:
+    if not (_isfinite(a) and _isfinite(b)) or b == 0.0:
+        return _NAN
+    res = a / b
+    return res if _isfinite(res) else _NAN
+
+
+def _safe_scalar_ne(a: float, b: float) -> bool:
+    return _isfinite(a) and _isfinite(b) and (a != b)
+
+
+_SCALAR_BOOL_BINOPS: Final[dict[BinaryOp, Callable[[bool, bool], bool]]] = {
+    BinaryOp.EQ: operator.is_,
+    BinaryOp.NE: operator.is_not,
+    BinaryOp.AND: operator.and_,
+    BinaryOp.OR: operator.or_,
+}
+_SCALAR_FLOAT_BINOPS: Final[dict[BinaryOp, Callable[[float, float], float | bool]]] = {
+    BinaryOp.ADD: operator.add,
+    BinaryOp.SUB: operator.sub,
+    BinaryOp.MUL: operator.mul,
+    BinaryOp.DIV: _safe_scalar_div,
+    BinaryOp.POW: _safe_scalar_pow,
+    BinaryOp.LT: operator.lt,
+    BinaryOp.LE: operator.le,
+    BinaryOp.GT: operator.gt,
+    BinaryOp.GE: operator.ge,
+    BinaryOp.EQ: operator.eq,
+    BinaryOp.NE: _safe_scalar_ne,
+}
+
+
 @dataclass(slots=True)
 class _UnaryExec:
     slot_id: int
@@ -235,35 +259,26 @@ class _UnaryExec:
         del ohlcv_tf, step_active_tf
         sid = self.slot_id
         src = self.src_slot_id
-        if self.is_vec and self.width > 1:
-            w = self.width
-            match self.op:
-                case UnaryOp.NEG:
-                    fbuf[sid, :w] = -fbuf[src, :w]
-                case UnaryOp.ABS:
-                    fbuf[sid, :w] = np.abs(fbuf[src, :w])
-                case UnaryOp.LOG:
-                    arr = fbuf[src, :w]
-                    fbuf[sid, :w] = np.where(arr > 0.0, np.log(arr), np.nan)
-                case UnaryOp.NOT:
-                    bbuf[sid, :w] = ~bbuf[src, :w]
-                case UnaryOp.AS_FLOAT:
-                    fbuf[sid, :w] = np.where(bbuf[src, :w], 1.0, 0.0)
-            return
-
+        op = self.op
         w = self.width
-        match self.op:
+        src_buf = bbuf if op in (UnaryOp.NOT, UnaryOp.AS_FLOAT) else fbuf
+        dst_buf = bbuf if op is UnaryOp.NOT else fbuf
+        if self.is_vec and w > 1:
+            dst_buf[sid, :w] = _eval_unary_arr(op, src_buf[src, :w])
+            return
+        match op:
             case UnaryOp.NEG:
-                _write_scalar(fbuf, sid, -float(fbuf[src, 0]), w)
+                val: float | bool = -float(fbuf[src, 0])
             case UnaryOp.ABS:
-                _write_scalar(fbuf, sid, abs(float(fbuf[src, 0])), w)
+                val = abs(float(fbuf[src, 0]))
             case UnaryOp.LOG:
                 x = float(fbuf[src, 0])
-                _write_scalar(fbuf, sid, math.log(x) if (_isfinite(x) and x > 0.0) else _NAN, w)
+                val = math.log(x) if (_isfinite(x) and x > 0.0) else _NAN
             case UnaryOp.NOT:
-                _write_scalar(bbuf, sid, not bool(bbuf[src, 0]), w)
+                val = not bool(bbuf[src, 0])
             case UnaryOp.AS_FLOAT:
-                _write_scalar(fbuf, sid, 1.0 if bool(bbuf[src, 0]) else 0.0, w)
+                val = 1.0 if bool(bbuf[src, 0]) else 0.0
+        _write_scalar(dst_buf, sid, val, w)
 
     def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
         if self.op is UnaryOp.NOT:
@@ -293,99 +308,22 @@ class _BinaryExec:
         sid = self.slot_id
         ls = self.left_slot_id
         rs = self.right_slot_id
-        if self.is_vec and self.width > 1:
-            w = self.width
-            if self.left_dtype is ExprDType.BOOL:
-                lb, rb = bbuf[ls, :w], bbuf[rs, :w]
-                match self.op:
-                    case BinaryOp.EQ:
-                        bbuf[sid, :w] = lb == rb
-                    case BinaryOp.NE:
-                        bbuf[sid, :w] = lb != rb
-                    case BinaryOp.AND:
-                        bbuf[sid, :w] = lb & rb
-                    case BinaryOp.OR:
-                        bbuf[sid, :w] = lb | rb
-                return
-            la, ra = fbuf[ls, :w], fbuf[rs, :w]
-            match self.op:
-                case BinaryOp.ADD:
-                    fbuf[sid, :w] = la + ra
-                case BinaryOp.SUB:
-                    fbuf[sid, :w] = la - ra
-                case BinaryOp.MUL:
-                    fbuf[sid, :w] = la * ra
-                case BinaryOp.DIV:
-                    raw = np.where(ra != 0.0, la / ra, np.nan)
-                    fbuf[sid, :w] = np.where(np.isfinite(raw), raw, np.nan)
-                case BinaryOp.POW:
-                    raw = np.power(la, ra)
-                    fbuf[sid, :w] = np.where(np.isfinite(raw), raw, np.nan)
-                case BinaryOp.LT:
-                    bbuf[sid, :w] = la < ra
-                case BinaryOp.LE:
-                    bbuf[sid, :w] = la <= ra
-                case BinaryOp.GT:
-                    bbuf[sid, :w] = la > ra
-                case BinaryOp.GE:
-                    bbuf[sid, :w] = la >= ra
-                case BinaryOp.EQ:
-                    bbuf[sid, :w] = la == ra
-                case BinaryOp.NE:
-                    bbuf[sid, :w] = np.isfinite(la) & np.isfinite(ra) & (la != ra)
-            return
-
+        op = self.op
         w = self.width
-        if self.left_dtype is ExprDType.BOOL:
-            lb_s, rb_s = bool(bbuf[ls, 0]), bool(bbuf[rs, 0])
-            match self.op:
-                case BinaryOp.EQ:
-                    _write_scalar(bbuf, sid, lb_s is rb_s, w)
-                case BinaryOp.NE:
-                    _write_scalar(bbuf, sid, lb_s is not rb_s, w)
-                case BinaryOp.AND:
-                    _write_scalar(bbuf, sid, lb_s and rb_s, w)
-                case BinaryOp.OR:
-                    _write_scalar(bbuf, sid, lb_s or rb_s, w)
+        is_bool_in = self.left_dtype is ExprDType.BOOL
+        dst_buf = fbuf if op in ARITHMETIC_BINARY_OPS else bbuf
+        if self.is_vec and w > 1:
+            src_buf = bbuf if is_bool_in else fbuf
+            dst_buf[sid, :w] = _eval_binary_arr(op, is_bool_in, src_buf[ls, :w], src_buf[rs, :w])
             return
-
-        a, b = float(fbuf[ls, 0]), float(fbuf[rs, 0])
-        match self.op:
-            case BinaryOp.ADD:
-                _write_scalar(fbuf, sid, a + b, w)
-            case BinaryOp.SUB:
-                _write_scalar(fbuf, sid, a - b, w)
-            case BinaryOp.MUL:
-                _write_scalar(fbuf, sid, a * b, w)
-            case BinaryOp.DIV:
-                if not (_isfinite(a) and _isfinite(b)) or b == 0.0:
-                    _write_scalar(fbuf, sid, _NAN, w)
-                else:
-                    res = a / b
-                    _write_scalar(fbuf, sid, res if _isfinite(res) else _NAN, w)
-            case BinaryOp.POW:
-                _write_scalar(fbuf, sid, _safe_scalar_pow(a, b), w)
-            case BinaryOp.LT:
-                _write_scalar(bbuf, sid, a < b, w)
-            case BinaryOp.LE:
-                _write_scalar(bbuf, sid, a <= b, w)
-            case BinaryOp.GT:
-                _write_scalar(bbuf, sid, a > b, w)
-            case BinaryOp.GE:
-                _write_scalar(bbuf, sid, a >= b, w)
-            case BinaryOp.EQ:
-                _write_scalar(bbuf, sid, a == b, w)
-            case BinaryOp.NE:
-                _write_scalar(bbuf, sid, _isfinite(a) and _isfinite(b) and (a != b), w)
+        if is_bool_in:
+            out: float | bool = _SCALAR_BOOL_BINOPS[op](bool(bbuf[ls, 0]), bool(bbuf[rs, 0]))
+        else:
+            out = _SCALAR_FLOAT_BINOPS[op](float(fbuf[ls, 0]), float(fbuf[rs, 0]))
+        _write_scalar(dst_buf, sid, out, w)
 
     def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
-        if self.op in (
-            BinaryOp.ADD,
-            BinaryOp.SUB,
-            BinaryOp.MUL,
-            BinaryOp.DIV,
-            BinaryOp.POW,
-        ):
+        if self.op in ARITHMETIC_BINARY_OPS:
             fbuf[self.slot_id, :] = _NAN
         else:
             bbuf[self.slot_id, :] = False
@@ -409,13 +347,9 @@ class _ClipExec:
     ) -> None:
         del bbuf, ohlcv_tf, step_active_tf
         if self.is_vec and self.width > 1:
-            arr = fbuf[self.src_slot_id, : self.width]
-            out = arr.copy()
-            if self.lower is not None:
-                out = np.where(np.isnan(out), np.nan, np.maximum(out, self.lower))
-            if self.upper is not None:
-                out = np.where(np.isnan(out), np.nan, np.minimum(out, self.upper))
-            fbuf[self.slot_id, : self.width] = out
+            fbuf[self.slot_id, : self.width] = _clip_arr(
+                fbuf[self.src_slot_id, : self.width], self.lower, self.upper
+            )
             return
 
         val = float(fbuf[self.src_slot_id, 0])
@@ -451,18 +385,13 @@ class _WhenExec:
         step_active_tf: np.ndarray,
     ) -> None:
         del ohlcv_tf, step_active_tf
+        buf = bbuf if self.is_bool else fbuf
         if self.is_vec and self.width > 1:
             w = self.width
-            if self.is_bool:
-                res_b = bbuf[self.otherwise_slot_id, :w].copy()
-                for cond_sid, val_sid in reversed(self.branch_pairs):
-                    res_b = np.where(bbuf[cond_sid, :w], bbuf[val_sid, :w], res_b)
-                bbuf[self.slot_id, :w] = res_b
-            else:
-                res_f = fbuf[self.otherwise_slot_id, :w].copy()
-                for cond_sid, val_sid in reversed(self.branch_pairs):
-                    res_f = np.where(bbuf[cond_sid, :w], fbuf[val_sid, :w], res_f)
-                fbuf[self.slot_id, :w] = res_f
+            res = buf[self.otherwise_slot_id, :w].copy()
+            for cond_sid, val_sid in reversed(self.branch_pairs):
+                res = np.where(bbuf[cond_sid, :w], buf[val_sid, :w], res)
+            buf[self.slot_id, :w] = res
             return
 
         chosen_sid = self.otherwise_slot_id
@@ -470,10 +399,10 @@ class _WhenExec:
             if bool(bbuf[cond_sid, 0]):
                 chosen_sid = val_sid
                 break
-        if self.is_bool:
-            _write_scalar(bbuf, self.slot_id, bool(bbuf[chosen_sid, 0]), self.width)
-        else:
-            _write_scalar(fbuf, self.slot_id, float(fbuf[chosen_sid, 0]), self.width)
+        val: float | bool = (
+            bool(bbuf[chosen_sid, 0]) if self.is_bool else float(fbuf[chosen_sid, 0])
+        )
+        _write_scalar(buf, self.slot_id, val, self.width)
 
     def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
         if self.is_bool:
@@ -500,25 +429,22 @@ class _LagExec:
         step_active_tf: np.ndarray,
     ) -> None:
         del ohlcv_tf
+        is_bool = self.is_bool
+        dst = bbuf if is_bool else fbuf
         for idx, buf in enumerate(self.buffers):
             if not _lane_active(step_active_tf, idx, self.sym_idx, self.ref_indices, self.is_vec):
-                if self.is_bool:
-                    _write_slot(bbuf, self.slot_id, idx, False, self.is_vec)
-                else:
-                    _write_slot(fbuf, self.slot_id, idx, _NAN, self.is_vec)
+                _write_slot(dst, self.slot_id, idx, False if is_bool else _NAN, self.is_vec)
                 continue
-
-            if self.is_bool:
-                curr_b = 1.0 if bool(bbuf[self.src_slot_id, idx]) else 0.0
-                prev_b = buf.oldest() if buf.full else _NAN
-                buf.push(curr_b)
-                out_b = bool(prev_b == 1.0) if _isfinite(prev_b) else False
-                _write_slot(bbuf, self.slot_id, idx, out_b, self.is_vec)
-            else:
-                curr_f = float(fbuf[self.src_slot_id, idx])
-                prev_f = buf.oldest() if buf.full else _NAN
-                buf.push(curr_f)
-                _write_slot(fbuf, self.slot_id, idx, prev_f, self.is_vec)
+            curr = (
+                (1.0 if bool(bbuf[self.src_slot_id, idx]) else 0.0)
+                if is_bool
+                else float(fbuf[self.src_slot_id, idx])
+            )
+            prev = buf.push(curr)
+            out: float | bool = (
+                (bool(prev == 1.0) if _isfinite(prev) else False) if is_bool else prev
+            )
+            _write_slot(dst, self.slot_id, idx, out, self.is_vec)
 
     def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
         for buf in self.buffers:
@@ -841,50 +767,37 @@ class _NautilusScalarExec:
         sym_idx = self.sym_idx
         ref_indices = self.ref_indices
         simple_active = sym_idx is None and not ref_indices
-        if n_in == 1:
-            s0 = in_slots[0]
-            for idx, ind in enumerate(self.indicators):
-                out = _NAN
-                active = (
-                    (bool(step_active_tf[idx]) if is_vec else True)
-                    if simple_active
-                    else _lane_active(step_active_tf, idx, sym_idx, ref_indices, is_vec)
-                )
-                if active:
-                    val = float(fbuf[s0, idx])
-                    if _isfinite(val):
-                        ind.update_raw(val)
+        for idx, ind in enumerate(self.indicators):
+            out = _NAN
+            active = (
+                (bool(step_active_tf[idx]) if is_vec else True)
+                if simple_active
+                else _lane_active(step_active_tf, idx, sym_idx, ref_indices, is_vec)
+            )
+            if active:
+                if n_in == 1:
+                    v0 = float(fbuf[in_slots[0], idx])
+                    if _isfinite(v0):
+                        ind.update_raw(v0)
                         if ind.initialized:
                             out = float(ind.value)
-                _write_slot(fbuf, sid, idx, out, is_vec)
-        elif n_in == 3:
-            s0, s1, s2 = in_slots
-            for idx, ind in enumerate(self.indicators):
-                out = _NAN
-                active = (
-                    (bool(step_active_tf[idx]) if is_vec else True)
-                    if simple_active
-                    else _lane_active(step_active_tf, idx, sym_idx, ref_indices, is_vec)
-                )
-                if active:
-                    v0 = float(fbuf[s0, idx])
-                    v1 = float(fbuf[s1, idx])
-                    v2 = float(fbuf[s2, idx])
+                elif n_in == 3:
+                    v0, v1, v2 = (
+                        float(fbuf[in_slots[0], idx]),
+                        float(fbuf[in_slots[1], idx]),
+                        float(fbuf[in_slots[2], idx]),
+                    )
                     if _isfinite(v0) and _isfinite(v1) and _isfinite(v2):
                         ind.update_raw(v0, v1, v2)
                         if ind.initialized:
                             out = float(ind.value)
-                _write_slot(fbuf, sid, idx, out, is_vec)
-        else:
-            for idx, ind in enumerate(self.indicators):
-                out = _NAN
-                if _lane_active(step_active_tf, idx, sym_idx, ref_indices, is_vec):
+                else:
                     vals = tuple(float(fbuf[s, idx]) for s in in_slots)
                     if all(_isfinite(v) for v in vals):
                         ind.update_raw(*vals)
                         if ind.initialized:
                             out = float(ind.value)
-                _write_slot(fbuf, sid, idx, out, is_vec)
+            _write_slot(fbuf, sid, idx, out, is_vec)
 
     def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
         del bbuf
@@ -1253,57 +1166,37 @@ def _build_slot_executor(
     sym_idx = sym_to_idx[slot.symbol_scope] if slot.symbol_scope is not None else None
     ref_indices = tuple(sorted(sym_to_idx[s] for s in expr.referenced_symbols()))
 
-    def _make_nautilus(factory: Callable[[], Any]) -> _NautilusScalarExec:
+    if isinstance(expr, _NAUTILUS_SCALAR_EXPRS):
         return _NautilusScalarExec(
             slot_id=sid,
             input_slot_ids=slot.child_slots,
             is_vec=is_vec,
             sym_idx=sym_idx,
             ref_indices=ref_indices,
-            indicators=tuple(factory() for _ in range(lanes)),
+            indicators=tuple(_make_nautilus_scalar_indicator(expr) for _ in range(lanes)),
         )
-
-    def _make_streaming(factory: Callable[[], Any]) -> _StreamingExec:
-        return _StreamingExec(
+    if isinstance(expr, _STREAMING_EXPRS):
+        s_exec = _StreamingExec(
             slot_id=sid,
             input_slot_ids=slot.child_slots,
             is_vec=is_vec,
             sym_idx=sym_idx,
             ref_indices=ref_indices,
-            evaluators=tuple(factory() for _ in range(lanes)),
+            evaluators=tuple(_make_streaming_evaluator(expr) for _ in range(lanes)),
         )
+        if isinstance(expr, UdfExpr):
+            udf_execs[sid] = s_exec
+        return s_exec
 
     match expr:
-        case (
-            SmaExpr()
-            | EmaExpr()
-            | RmaExpr()
-            | WmaExpr()
-            | DemaExpr()
-            | HmaExpr()
-            | RsiExpr()
-            | KamaExpr()
-            | AtrExpr()
-        ):
-            return _make_nautilus(lambda: _make_nautilus_scalar_indicator(expr))
-
         case LiteralExpr(value=val, _dtype=dt):
             is_b = dt is ExprDType.BOOL
             return _LiteralExec(slot_id=sid, value=bool(val) if is_b else float(val), is_bool=is_b)
 
         case BarField() | StreamField():
-            col = (
-                _BAR_FIELD_COL[expr.field]
-                if isinstance(expr, BarField)
-                else (
-                    _BAR_FIELD_COL[expr.name]
-                    if expr.name in _BAR_FIELD_COL
-                    else aux_name_to_col[expr.name]
-                )
-            )
             return _BarFieldExec(
                 slot_id=sid,
-                col_idx=col,
+                col_idx=_resolve_field_col(expr, aux_name_to_col),
                 num_tradable=num_tradable,
                 sym_idx=sym_to_idx[expr.symbol] if expr.symbol is not None else None,
             )
@@ -1491,21 +1384,6 @@ def _build_slot_executor(
                 valid_counts=np.zeros(lanes, dtype=np.int64),
                 multi_buf=mbuf,
             )
-
-        case (
-            EwmaExpr()
-            | AdxExpr()
-            | RetExpr()
-            | RetVolExpr()
-            | RollingStatExpr()
-            | RollingBetaExpr()
-        ):
-            return _make_streaming(lambda: _make_streaming_evaluator(expr))
-
-        case UdfExpr():
-            u_exec = _make_streaming(lambda: _make_streaming_evaluator(expr))
-            udf_execs[sid] = u_exec
-            return u_exec
 
         case _:
             raise CompilationError(f"Unsupported AST node in compiler: {type(expr).__name__}.")

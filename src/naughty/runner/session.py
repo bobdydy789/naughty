@@ -46,8 +46,6 @@ from naughty.runner.venues import (
 if TYPE_CHECKING:
     from nautilus_trader.trading import Strategy as NautilusStrategy
 
-    from naughty.strategy import InstrumentsInput, MissingBarPolicy, Strategy, StrategyPlan
-
 logger = logging.getLogger(__name__)
 
 
@@ -78,46 +76,6 @@ class CompiledStrategyProtocol(Protocol):
     def naughty_watched_records(self) -> Sequence[dict[str, Any]]: ...
 
     def naughty_diagnostics(self) -> Mapping[str, int]: ...
-
-
-def _compile_strategy_prepared(
-    strat: Strategy,
-    *,
-    instruments: InstrumentsInput,
-    timeframe: str,
-    missing_bar: MissingBarPolicy,
-    ffill_limit: int | None,
-    sync_grace_ms: int,
-    rebalance_timeout_ms: int,
-    reference_only: Sequence[str],
-    plan: StrategyPlan | None = None,
-) -> NautilusStrategy:
-    """Compile ``strat``, skipping redundant ``inspect()`` when ``plan`` is already bound."""
-    if plan is not None:
-        from naughty.compiler import (  # noqa: PLC0415 - breaks runner <-> compiler cycle
-            compile_strategy,
-        )
-
-        return compile_strategy(
-            strat,
-            instruments=instruments,
-            timeframe=timeframe,
-            missing_bar=missing_bar,
-            ffill_limit=ffill_limit,
-            sync_grace_ms=sync_grace_ms,
-            rebalance_timeout_ms=rebalance_timeout_ms,
-            reference_only=reference_only,
-            _plan=plan,
-        )
-    return strat.compile(
-        instruments=instruments,
-        timeframe=timeframe,
-        missing_bar=missing_bar,
-        ffill_limit=ffill_limit,
-        sync_grace_ms=sync_grace_ms,
-        rebalance_timeout_ms=rebalance_timeout_ms,
-        reference_only=reference_only,
-    )
 
 
 def _resolve_fee_model(dataset: _PreparedDataset, fee_model: FeeModel | None) -> FeeModel:
@@ -413,35 +371,33 @@ class _ReusableBacktestSession:
                     f_mod.set_bar_timestamps(sorted_bar_ts)
 
     def _compute_final_equity(self) -> float:
-        engine = self._engine
+        portfolio = self._engine.portfolio
         base_ccy = self._base_ccy
+
+        def _ccy_val(mapping: Mapping[Currency, Money] | None) -> float | None:
+            money = mapping.get(base_ccy) if mapping else None
+            return float(money.as_double()) if money is not None else None
+
         final_equity = 0.0
         for v in self._traded_venues:
-            account = engine.portfolio.account(v)
+            account = portfolio.account(v)
             if account is None:
                 final_equity += self._per_venue_cap
                 continue
-            if bool(account.is_cash_account()):
-                bal_money = account.balance_total(base_ccy)
-                cash_bal = float(bal_money.as_double()) if bal_money is not None else 0.0
-                mark_map = engine.portfolio.mark_values(v)
-                mark_money = mark_map.get(base_ccy) if mark_map else None
-                mark_val = float(mark_money.as_double()) if mark_money is not None else 0.0
-                final_equity += cash_bal + mark_val
-            else:
-                eq_map = engine.portfolio.equity(v)
-                eq_money = eq_map.get(base_ccy) if eq_map else None
-                if eq_money is not None:
-                    final_equity += float(eq_money.as_double())
-                else:
-                    bal_money = account.balance_total(base_ccy)
-                    cash_bal = float(bal_money.as_double()) if bal_money is not None else 0.0
-                    unreal_map = engine.portfolio.unrealized_pnls(v)
-                    unreal_money = unreal_map.get(base_ccy) if unreal_map else None
-                    unreal_val = (
-                        float(unreal_money.as_double()) if unreal_money is not None else 0.0
-                    )
-                    final_equity += cash_bal + unreal_val
+            if (
+                not bool(account.is_cash_account())
+                and (eq_val := _ccy_val(portfolio.equity(v))) is not None
+            ):
+                final_equity += eq_val
+                continue
+            bal_money = account.balance_total(base_ccy)
+            cash_bal = float(bal_money.as_double()) if bal_money is not None else 0.0
+            extra_map = (
+                portfolio.mark_values(v)
+                if bool(account.is_cash_account())
+                else portfolio.unrealized_pnls(v)
+            )
+            final_equity += cash_bal + (_ccy_val(extra_map) or 0.0)
         return final_equity
 
     def _collect_snapshot_equity(
@@ -483,6 +439,8 @@ class _ReusableBacktestSession:
         n_stats_general: dict[str, Any] = {}
         n_ret_ts = np.empty(0, dtype=np.int64)
         n_ret_vals = np.empty(0, dtype=np.float64)
+        if not self._run_analysis:
+            return n_stats_pnls, n_stats_returns, n_stats_general, n_ret_ts, n_ret_vals
         try:
             nt_res = self._engine.get_result()
             raw_pnls = getattr(nt_res, "stats_pnls", None)
@@ -609,18 +567,13 @@ class _ReusableBacktestSession:
         engine.run()
 
         final_equity = self._compute_final_equity()
-        if self._run_analysis:
-            (
-                n_stats_pnls,
-                n_stats_returns,
-                n_stats_general,
-                n_ret_ts,
-                n_ret_vals,
-            ) = self._extract_nautilus_stats()
-        else:
-            n_stats_pnls, n_stats_returns, n_stats_general = {}, {}, {}
-            n_ret_ts = np.empty(0, dtype=np.int64)
-            n_ret_vals = np.empty(0, dtype=np.float64)
+        (
+            n_stats_pnls,
+            n_stats_returns,
+            n_stats_general,
+            n_ret_ts,
+            n_ret_vals,
+        ) = self._extract_nautilus_stats()
         total_funding_pnl = sum(mod.total_funding_pnl for mod in self._funding_modules)
         positions = [*engine.cache.position_snapshots(), *engine.cache.positions()]
         (
@@ -689,48 +642,8 @@ def execute_nautilus_backtest(
         session.dispose()
 
 
-def _compile_and_execute_prepared(
-    strat: Strategy,
-    *,
-    params: dict[str, Any],
-    dataset: _PreparedDataset,
-    capital: float,
-    missing_bar: MissingBarPolicy,
-    ffill_limit: int | None,
-    sync_grace_ms: int,
-    rebalance_timeout_ms: int,
-    fill_model: Any | None,
-    fee_model: FeeModel | None,
-    settle_funding: bool,
-    plan: StrategyPlan | None = None,
-) -> BacktestResult:
-    compiled = _compile_strategy_prepared(
-        strat,
-        instruments=dataset.instrument_id_strs,
-        timeframe=dataset.timeframe,
-        missing_bar=missing_bar,
-        ffill_limit=ffill_limit,
-        sync_grace_ms=sync_grace_ms,
-        rebalance_timeout_ms=rebalance_timeout_ms,
-        reference_only=tuple(sorted(dataset.reference_symbols)),
-        plan=plan,
-    )
-    return execute_nautilus_backtest(
-        compiled,
-        dataset=dataset,
-        capital=capital,
-        strategy_name=strat.name,
-        params=params,
-        fill_model=fill_model,
-        fee_model=fee_model,
-        settle_funding=settle_funding,
-    )
-
-
 __all__ = [
     "CompiledStrategyProtocol",
     "_ReusableBacktestSession",
-    "_compile_and_execute_prepared",
-    "_compile_strategy_prepared",
     "execute_nautilus_backtest",
 ]

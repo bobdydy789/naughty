@@ -19,6 +19,7 @@ import math
 import time
 from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
@@ -158,27 +159,27 @@ def canonical_hl_coin(symbol: str) -> str:
     return s
 
 
+def _parse_ctx_fields(
+    ctx: Mapping[str, Any], fields: tuple[tuple[str, str], ...]
+) -> dict[str, float]:
+    out = {
+        dest: fv
+        for src, dest in fields
+        if (raw := ctx.get(src)) is not None and math.isfinite(fv := float(raw))
+    }
+    if "premium" not in out and "mark_px" in out and (oracle := out.get("oracle_px", 0.0)) > 0.0:
+        out["premium"] = (out["mark_px"] - oracle) / oracle
+    return out
+
+
 def parse_asset_ctx_entry(ctx: Mapping[str, Any]) -> dict[str, float]:
     """Extract normalized aux stream values from a Hyperliquid REST ``assetCtx`` dict."""
-    out = {dest: float(val) for src, dest in _ASSET_CTX_FIELDS if (val := ctx.get(src)) is not None}
-    if "premium" not in out and "mark_px" in out and "oracle_px" in out and out["oracle_px"] > 0.0:
-        out["premium"] = (out["mark_px"] - out["oracle_px"]) / out["oracle_px"]
-    return out
+    return _parse_ctx_fields(ctx, _ASSET_CTX_FIELDS)
 
 
 def parse_all_dex_asset_ctx_entry(entry: Mapping[str, Any]) -> dict[str, float]:
     """Extract normalized aux streams from a Nautilus ``HyperliquidAllDexsAssetCtxs`` entry."""
-    out: dict[str, float] = {}
-    for src, dest in _WS_ALL_DEX_CTX_FIELDS:
-        raw = entry.get(src)
-        if raw is None:
-            continue
-        fv = float(raw)
-        if math.isfinite(fv):
-            out[dest] = fv
-    if "premium" not in out and "mark_px" in out and "oracle_px" in out and out["oracle_px"] > 0.0:
-        out["premium"] = (out["mark_px"] - out["oracle_px"]) / out["oracle_px"]
-    return out
+    return _parse_ctx_fields(entry, _WS_ALL_DEX_CTX_FIELDS)
 
 
 @contextmanager
@@ -191,10 +192,7 @@ def _hl_http_client(
     if client is not None:
         yield client
         return
-    kwargs: dict[str, Any] = {"http2": False, "timeout": timeout}
-    if transport is not None:
-        kwargs["transport"] = transport
-    with httpx.Client(**kwargs) as owned:
+    with httpx.Client(http2=False, timeout=timeout, transport=transport) as owned:
         yield owned
 
 
@@ -247,21 +245,12 @@ def _iter_meta_and_asset_ctxs(
 
 
 def _normalize_hl_environment(environment: HLEnvironmentLiteral) -> HLEnvironment:
-    if isinstance(environment, HyperliquidEnvironment):
-        return (
-            HLEnvironment.MAINNET
-            if environment == HyperliquidEnvironment.MAINNET
-            else HLEnvironment.TESTNET
-        )
     try:
-        nt_env = HyperliquidEnvironment.from_str(str(environment).strip().lower())
+        return HLEnvironment(str(environment).strip().lower())
     except ValueError:
         raise ValueError(
             f"environment must be 'mainnet' or 'testnet', got {environment!r}"
         ) from None
-    return (
-        HLEnvironment.MAINNET if nt_env == HyperliquidEnvironment.MAINNET else HLEnvironment.TESTNET
-    )
 
 
 def _hl_info_url(environment: HLEnvironmentLiteral) -> str:
@@ -300,15 +289,7 @@ def discover_hl_universe(
         raise ValueError(f"min_day_ntl_vlm must be finite, got {min_day_ntl_vlm!r}")
 
     url = _hl_info_url(environment)
-    policy = RetryPolicy(
-        retries=max(1, int(retries)),
-        status_backoff_factor=_DEFAULT_HL_RETRY.status_backoff_factor,
-        transport_backoff_factor=_DEFAULT_HL_RETRY.transport_backoff_factor,
-        exponential=True,
-        jitter=0.1,
-        min_delay=0.05,
-        max_delay=5.0,
-    )
+    policy = replace(_DEFAULT_HL_RETRY, retries=max(1, int(retries)))
     excluded = {str(s).strip() for s in exclude}
     dexes: list[str | None] = [None]
     if include_hip3 and (dex_clean := dex.strip()):
@@ -363,15 +344,7 @@ def fetch_hl_listing_timestamps_ms(
     atomically via temp sibling + ``Path.replace``.
     """
     url = _hl_info_url(environment)
-    policy = RetryPolicy(
-        retries=max(1, int(retries)),
-        status_backoff_factor=_DEFAULT_HL_RETRY.status_backoff_factor,
-        transport_backoff_factor=_DEFAULT_HL_RETRY.transport_backoff_factor,
-        exponential=True,
-        jitter=0.1,
-        min_delay=0.05,
-        max_delay=5.0,
-    )
+    policy = replace(_DEFAULT_HL_RETRY, retries=max(1, int(retries)))
     requested = list(dict.fromkeys(canonical_hl_coin(c) for c in coins if str(c).strip()))
     path = Path(cache_path) if cache_path is not None else None
 
@@ -469,15 +442,7 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         self._vault_address = vault_address
         self._env_file = Path(env_file) if env_file is not None else None
         self.poll_asset_ctx_secs = max(0.5, float(poll_asset_ctx_secs))
-        self._retry_policy = RetryPolicy(
-            retries=max(1, int(retries)),
-            status_backoff_factor=_DEFAULT_HL_RETRY.status_backoff_factor,
-            transport_backoff_factor=_DEFAULT_HL_RETRY.transport_backoff_factor,
-            exponential=True,
-            jitter=0.1,
-            min_delay=0.05,
-            max_delay=5.0,
-        )
+        self._retry_policy = replace(_DEFAULT_HL_RETRY, retries=max(1, int(retries)))
         self._sleeper = sleeper
 
         presets = build_hl_fee_presets()
@@ -633,14 +598,11 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         client: httpx.Client | None = None,
         transport: httpx.BaseTransport | None = None,
     ) -> Generator[httpx.Client]:
-        if client is not None:
-            yield client
+        if client is None and transport is None:
+            yield self._get_http_client(timeout)
             return
-        if transport is not None:
-            with httpx.Client(http2=False, timeout=timeout, transport=transport) as scoped:
-                yield scoped
-            return
-        yield self._get_http_client(timeout)
+        with _hl_http_client(client, timeout=timeout, transport=transport) as http:
+            yield http
 
     def fetch_asset_ctxs(
         self,
@@ -756,22 +718,18 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
             )
 
         instruments = asyncio.run(_load())
-        active: list[str] = []
-        seen: set[str] = set()
         dex_prefix = f"{self.dex}:" if (self.hip3 and self.dex) else ""
-        for inst in instruments:
-            coin = canonical_hl_coin(str(inst.id))
-            if not coin or coin in seen or coin in excluded:
-                continue
-            if dex_prefix and not coin.startswith(dex_prefix):
-                continue
-            if not self.hip3 and ":" in coin:
-                continue
-            if self._symbols is not None and coin not in self._symbols:
-                continue
-            seen.add(coin)
-            active.append(coin)
-        return active
+        return list(
+            dict.fromkeys(
+                coin
+                for inst in instruments
+                if (coin := canonical_hl_coin(str(inst.id)))
+                and coin not in excluded
+                and (not dex_prefix or coin.startswith(dex_prefix))
+                and (self.hip3 or ":" not in coin)
+                and (self._symbols is None or coin in self._symbols)
+            )
+        )
 
     def fetch_perp_universe(
         self,
@@ -805,19 +763,15 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         universe = body.get("universe") if isinstance(body, Mapping) else []
         if not isinstance(universe, list):
             return []
-        active: list[str] = []
-        for entry in universe:
-            if not isinstance(entry, Mapping):
-                continue
-            if bool(entry.get("isDelisted", False)):
-                continue
-            name = str(entry.get("name", "")).strip()
-            if not name or name in excluded:
-                continue
-            if self._symbols is not None and name not in self._symbols:
-                continue
-            active.append(name)
-        return active
+        return [
+            name
+            for entry in universe
+            if isinstance(entry, Mapping)
+            and not bool(entry.get("isDelisted", False))
+            and (name := str(entry.get("name", "")).strip())
+            and name not in excluded
+            and (self._symbols is None or name in self._symbols)
+        ]
 
     def load_backtest(
         self,

@@ -60,11 +60,7 @@ def _copy_list_ring(buf: list[float], head: int, cap: int, out: np.ndarray) -> n
 
 
 def _clamp_0_100(val: float) -> float:
-    if val < 0.0:
-        return 0.0
-    if val > 100.0:
-        return 100.0
-    return val
+    return 0.0 if val < 0.0 else (100.0 if val > 100.0 else val)
 
 
 @dataclass(slots=True)
@@ -163,21 +159,6 @@ class StreamingStatOp(StrEnum):
     SUM = "sum"
 
 
-_OPS_USING_RING: Final[frozenset[StreamingStatOp]] = frozenset(
-    {
-        StreamingStatOp.RET,
-        StreamingStatOp.MEDIAN,
-    }
-)
-_OPS_USING_ZSCORE: Final[frozenset[StreamingStatOp]] = frozenset(
-    {
-        StreamingStatOp.RET_VOL,
-        StreamingStatOp.STD,
-        StreamingStatOp.ZSCORE,
-    }
-)
-
-
 def _normalize_streaming_op(
     op: RollingOp | StreamingStatOp | StreamingOpLiteral,
 ) -> StreamingStatOp:
@@ -202,22 +183,12 @@ class StreamingRollingStats:
     log: bool = False
     ddof: int = 1
     update: Callable[[float], float] = field(init=False, repr=False, compare=False)
-    _ring: list[float] | None = field(init=False, repr=False, compare=False)
-    _head: int = field(init=False, repr=False, compare=False, default=0)
-    _count: int = field(init=False, repr=False, compare=False, default=0)
-    _scratch: np.ndarray | None = field(init=False, repr=False, compare=False)
-    _dq_idx: deque[int] | None = field(init=False, repr=False, compare=False)
-    _dq_val: deque[float] | None = field(init=False, repr=False, compare=False)
-    _sorted: list[float] | None = field(init=False, repr=False, compare=False)
-    _zscore: ZScore | None = field(init=False, repr=False, compare=False)
-    _sma: SimpleMovingAverage | None = field(init=False, repr=False, compare=False)
-    _std_scale: float = field(init=False, repr=False, compare=False)
-    _z_scale: float = field(init=False, repr=False, compare=False)
-    _mid: int = field(init=False, repr=False, compare=False)
-    _odd_win: bool = field(init=False, repr=False, compare=False)
-    _prev_price: float = field(init=False, repr=False, compare=False, default=math.nan)
+    _reset_op: Callable[[], None] = field(init=False, repr=False, compare=False)
+    _ring: RingBuffer | None = field(init=False, repr=False, compare=False, default=None)
+    _scratch: np.ndarray | None = field(init=False, repr=False, compare=False, default=None)
+    _dq_idx: deque[int] | None = field(init=False, repr=False, compare=False, default=None)
+    _zscore: ZScore | None = field(init=False, repr=False, compare=False, default=None)
     _value: float = field(init=False, repr=False, compare=False, default=math.nan)
-    _step_count: int = field(init=False, repr=False, compare=False, default=0)
     _initialized: bool = field(init=False, repr=False, compare=False, default=False)
 
     def __init__(
@@ -245,55 +216,197 @@ class StreamingRollingStats:
         self.window = checked_win
         self.log = _require_param_bool(log, "log", "StreamingRollingStats")
         self.ddof = checked_ddof
+        self._ring = None
+        self._scratch = None
+        self._dq_idx = None
+        self._zscore = None
+        self._value = _nan
+        self._initialized = False
+        self.update, self._reset_op = self._build_op_handlers(norm_op)
 
-        uses_ring = norm_op in _OPS_USING_RING
-        uses_scratch = norm_op is StreamingStatOp.MEDIAN and checked_win > _MEDIAN_BISECT_MAX_WINDOW
-        uses_deque = norm_op in (StreamingStatOp.MIN, StreamingStatOp.MAX)
-        uses_sorted = norm_op is StreamingStatOp.MEDIAN and checked_win <= _MEDIAN_BISECT_MAX_WINDOW
-        uses_zscore = norm_op in _OPS_USING_ZSCORE
-        uses_sma = norm_op is StreamingStatOp.SUM
+    def _emit(self, val: float) -> float:
+        self._initialized = True
+        self._value = val
+        return val
 
-        self._ring = [_nan] * checked_win if uses_ring else None
-        self._scratch = np.empty(checked_win, dtype=np.float64) if uses_scratch else None
-        self._dq_idx = deque() if uses_deque else None
-        self._dq_val = deque() if uses_deque else None
-        self._sorted = [] if uses_sorted else None
-        self._zscore = ZScore(checked_win) if uses_zscore else None
-        self._sma = SimpleMovingAverage(checked_win) if uses_sma else None
+    def _emit_nan(self) -> float:
+        self._value = _nan
+        return _nan
 
-        self._head = 0
-        self._count = 0
-        if checked_ddof == 1 and checked_win >= 2:
-            self._std_scale = _sqrt(checked_win / (checked_win - 1))
-            self._z_scale = _sqrt((checked_win - 1) / checked_win)
-        else:
-            self._std_scale = 1.0
-            self._z_scale = 1.0
-        self._mid = checked_win >> 1
-        self._odd_win = bool(checked_win & 1)
-        self.update = self._bind_update_fn(norm_op)
-        self.reset()
+    def _build_op_handlers(
+        self, op: StreamingStatOp
+    ) -> tuple[Callable[[float], float], Callable[[], None]]:
+        win = self.window
+        is_log = self.log
+        ddof = self.ddof
 
-    def _bind_update_fn(self, op: StreamingStatOp) -> Callable[[float], float]:
         match op:
             case StreamingStatOp.RET:
-                return self._make_ret_updater(is_log=self.log)
-            case StreamingStatOp.SUM:
-                return self._update_sum
+                ring = RingBuffer(win)
+                self._ring = ring
+
+                def _update_ret(x: float) -> float:
+                    if not _isfinite(x):
+                        return self._emit_nan()
+                    prev = ring.push(x)
+                    if prev != prev:
+                        return self._emit_nan()
+                    if is_log:
+                        out = _log(x / prev) if (x > 0.0 and prev > 0.0) else _nan
+                    else:
+                        out = (x / prev - 1.0) if prev != 0.0 else _nan
+                    return self._emit(out) if _isfinite(out) else self._emit_nan()
+
+                return _update_ret, ring.reset
+
             case StreamingStatOp.RET_VOL:
-                return self._make_ret_vol_updater(is_log=self.log)
+                zs = ZScore(win)
+                self._zscore = zs
+                scale = _sqrt(win / (win - 1)) if (ddof == 1 and win >= 2) else 1.0
+                prev_px = _nan
+
+                def _update_ret_vol(x: float) -> float:
+                    nonlocal prev_px
+                    if not _isfinite(x):
+                        return self._emit_nan()
+                    p = prev_px
+                    prev_px = x
+                    if p == p:
+                        r = (
+                            (_log(x / p) if (x > 0.0 and p > 0.0) else _nan)
+                            if is_log
+                            else ((x / p - 1.0) if p != 0.0 else _nan)
+                        )
+                        if _isfinite(r):
+                            zs.update_raw(r)
+                            if zs.initialized:
+                                return self._emit(zs.std * scale)
+                    return self._emit_nan()
+
+                def _reset_ret_vol() -> None:
+                    nonlocal prev_px
+                    prev_px = _nan
+                    zs.reset()
+
+                return _update_ret_vol, _reset_ret_vol
+
+            case StreamingStatOp.SUM:
+                sma = SimpleMovingAverage(win)
+
+                def _update_sum(x: float) -> float:
+                    if not _isfinite(x):
+                        return self._emit_nan()
+                    sma.update_raw(x)
+                    return self._emit(sma.value * win) if sma.initialized else self._emit_nan()
+
+                return _update_sum, sma.reset
+
             case StreamingStatOp.STD:
-                return self._update_std
+                zs = ZScore(win)
+                self._zscore = zs
+                scale = _sqrt(win / (win - 1)) if (ddof == 1 and win >= 2) else 1.0
+
+                def _update_std(x: float) -> float:
+                    if not _isfinite(x):
+                        return self._emit_nan()
+                    zs.update_raw(x)
+                    return self._emit(zs.std * scale) if zs.initialized else self._emit_nan()
+
+                return _update_std, zs.reset
+
             case StreamingStatOp.ZSCORE:
-                return self._update_zscore
-            case StreamingStatOp.MIN:
-                return self._make_extrema_updater(is_max=False)
-            case StreamingStatOp.MAX:
-                return self._make_extrema_updater(is_max=True)
+                zs = ZScore(win)
+                self._zscore = zs
+                z_scale = _sqrt((win - 1) / win) if (ddof == 1 and win >= 2) else 1.0
+
+                def _update_zscore(x: float) -> float:
+                    if not _isfinite(x):
+                        return self._emit_nan()
+                    zs.update_raw(x)
+                    if zs.initialized:
+                        return self._emit(_nan if zs.std == 0.0 else zs.value * z_scale)
+                    return self._emit_nan()
+
+                return _update_zscore, zs.reset
+
+            case StreamingStatOp.MIN | StreamingStatOp.MAX:
+                is_max = op is StreamingStatOp.MAX
+                dq_i: deque[int] = deque()
+                self._dq_idx = dq_i
+                dq_v: deque[float] = deque()
+                step = 0
+
+                def _update_extrema(x: float) -> float:
+                    nonlocal step
+                    if not _isfinite(x):
+                        return self._emit_nan()
+                    cutoff = step - win
+                    while dq_i and dq_i[0] <= cutoff:
+                        dq_i.popleft()
+                        dq_v.popleft()
+                    if is_max:
+                        while dq_v and dq_v[-1] <= x:
+                            dq_i.pop()
+                            dq_v.pop()
+                    else:
+                        while dq_v and dq_v[-1] >= x:
+                            dq_i.pop()
+                            dq_v.pop()
+                    dq_i.append(step)
+                    dq_v.append(x)
+                    step += 1
+                    return self._emit(dq_v[0]) if step >= win else self._emit_nan()
+
+                def _reset_extrema() -> None:
+                    nonlocal step
+                    dq_i.clear()
+                    dq_v.clear()
+                    step = 0
+
+                return _update_extrema, _reset_extrema
+
             case StreamingStatOp.MEDIAN:
-                if self.window <= _MEDIAN_BISECT_MAX_WINDOW:
-                    return self._update_median_bisect
-                return self._update_median_partition
+                ring = RingBuffer(win)
+                self._ring = ring
+                mid = win >> 1
+                odd_win = bool(win & 1)
+                if win <= _MEDIAN_BISECT_MAX_WINDOW:
+                    s: list[float] = []
+
+                    def _update_median_bisect(x: float) -> float:
+                        if not _isfinite(x):
+                            return self._emit_nan()
+                        evicted = ring.push(x)
+                        if evicted == evicted:
+                            del s[_bisect_left(s, evicted)]
+                        _insort(s, x)
+                        if not ring.full:
+                            return self._emit_nan()
+                        return self._emit(s[mid] if odd_win else 0.5 * (s[mid - 1] + s[mid]))
+
+                    def _reset_median_bisect() -> None:
+                        ring.reset()
+                        s.clear()
+
+                    return _update_median_bisect, _reset_median_bisect
+
+                scratch = np.empty(win, dtype=np.float64)
+                self._scratch = scratch
+
+                def _update_median_partition(x: float) -> float:
+                    if not _isfinite(x):
+                        return self._emit_nan()
+                    ring.push(x)
+                    if not ring.full:
+                        return self._emit_nan()
+                    arr = ring.to_array(scratch)
+                    if odd_win:
+                        arr.partition(mid)
+                        return self._emit(float(arr[mid]))
+                    arr.partition((mid - 1, mid))
+                    return self._emit(0.5 * (float(arr[mid - 1]) + float(arr[mid])))
+
+                return _update_median_partition, ring.reset
 
     @classmethod
     def for_ret(cls, n: int = 1, *, log: bool = False) -> StreamingRollingStats:
@@ -331,237 +444,11 @@ class StreamingRollingStats:
     def value(self) -> float:
         return self._value
 
-    def _make_ret_updater(self, *, is_log: bool) -> Callable[[float], float]:
-        win = self.window
-
-        def _update_ret(x: float) -> float:
-            if not _isfinite(x):
-                self._value = _nan
-                return _nan
-            buf = self._ring
-            if buf is None:
-                return _nan
-            head = self._head
-            if self._count == win:
-                prev = buf[head]
-                buf[head] = x
-                nxt = head + 1
-                self._head = 0 if nxt == win else nxt
-                if is_log:
-                    if x <= 0.0 or prev <= 0.0:
-                        self._value = _nan
-                        return _nan
-                    out = _log(x / prev)
-                else:
-                    if prev == 0.0:
-                        self._value = _nan
-                        return _nan
-                    out = x / prev - 1.0
-                if _isfinite(out):
-                    self._initialized = True
-                    self._value = out
-                    return out
-                self._value = _nan
-                return _nan
-            buf[head] = x
-            nxt = head + 1
-            self._head = 0 if nxt == win else nxt
-            self._count += 1
-            self._value = _nan
-            return _nan
-
-        return _update_ret
-
-    def _make_ret_vol_updater(self, *, is_log: bool) -> Callable[[float], float]:
-        zs = self._zscore
-        scale = self._std_scale
-
-        def _update_ret_vol(x: float) -> float:
-            if not _isfinite(x) or zs is None:
-                self._value = _nan
-                return _nan
-            prev_px = self._prev_price
-            self._prev_price = x
-            if prev_px == prev_px:
-                if is_log:
-                    r = _log(x / prev_px) if (x > 0.0 and prev_px > 0.0) else _nan
-                else:
-                    r = (x / prev_px - 1.0) if prev_px != 0.0 else _nan
-                if _isfinite(r):
-                    zs.update_raw(r)
-                    if zs.initialized:
-                        s_std = zs.std * scale
-                        self._initialized = True
-                        self._value = s_std
-                        return s_std
-            self._value = _nan
-            return _nan
-
-        return _update_ret_vol
-
-    def _update_sum(self, x: float) -> float:
-        sma = self._sma
-        if not _isfinite(x) or sma is None:
-            self._value = _nan
-            return _nan
-        sma.update_raw(x)
-        if sma.initialized:
-            run_sum = sma.value * self.window
-            self._initialized = True
-            self._value = run_sum
-            return run_sum
-        self._value = _nan
-        return _nan
-
-    def _update_std(self, x: float) -> float:
-        zs = self._zscore
-        if not _isfinite(x) or zs is None:
-            self._value = _nan
-            return _nan
-        zs.update_raw(x)
-        if zs.initialized:
-            s_std = zs.std * self._std_scale
-            self._initialized = True
-            self._value = s_std
-            return s_std
-        self._value = _nan
-        return _nan
-
-    def _update_zscore(self, x: float) -> float:
-        zs = self._zscore
-        if not _isfinite(x) or zs is None:
-            self._value = _nan
-            return _nan
-        zs.update_raw(x)
-        if zs.initialized:
-            self._initialized = True
-            out = _nan if zs.std == 0.0 else zs.value * self._z_scale
-            self._value = out
-            return out
-        self._value = _nan
-        return _nan
-
-    def _make_extrema_updater(self, *, is_max: bool) -> Callable[[float], float]:
-        win = self.window
-
-        def _update_extrema(x: float) -> float:
-            if not _isfinite(x):
-                self._value = _nan
-                return _nan
-            dq_i = self._dq_idx
-            dq_v = self._dq_val
-            if dq_i is None or dq_v is None:
-                return _nan
-            step = self._step_count
-            cutoff = step - win
-            while dq_i and dq_i[0] <= cutoff:
-                dq_i.popleft()
-                dq_v.popleft()
-            if is_max:
-                while dq_v and dq_v[-1] <= x:
-                    dq_i.pop()
-                    dq_v.pop()
-            else:
-                while dq_v and dq_v[-1] >= x:
-                    dq_i.pop()
-                    dq_v.pop()
-            dq_i.append(step)
-            dq_v.append(x)
-            step += 1
-            self._step_count = step
-            if step >= win:
-                out = dq_v[0]
-                self._initialized = True
-                self._value = out
-                return out
-            self._value = _nan
-            return _nan
-
-        return _update_extrema
-
-    def _update_median_bisect(self, x: float) -> float:
-        if not _isfinite(x):
-            self._value = _nan
-            return _nan
-        buf = self._ring
-        s = self._sorted
-        if buf is None or s is None:
-            return _nan
-        head = self._head
-        win = self.window
-        if self._count == win:
-            evicted = buf[head]
-            buf[head] = x
-            nxt = head + 1
-            self._head = 0 if nxt == win else nxt
-            del s[_bisect_left(s, evicted)]
-            _insort(s, x)
-        else:
-            buf[head] = x
-            nxt = head + 1
-            self._head = 0 if nxt == win else nxt
-            cnt = self._count + 1
-            self._count = cnt
-            _insort(s, x)
-            if cnt < win:
-                self._value = _nan
-                return _nan
-        mid = self._mid
-        out = s[mid] if self._odd_win else 0.5 * (s[mid - 1] + s[mid])
-        self._initialized = True
-        self._value = out
-        return out
-
-    def _update_median_partition(self, x: float) -> float:
-        if not _isfinite(x):
-            self._value = _nan
-            return _nan
-        buf = self._ring
-        scratch = self._scratch
-        if buf is None or scratch is None:
-            return _nan
-        head = self._head
-        win = self.window
-        buf[head] = x
-        nxt = head + 1
-        self._head = 0 if nxt == win else nxt
-        if self._count < win:
-            self._count += 1
-            if self._count < win:
-                self._value = _nan
-                return _nan
-        arr = _copy_list_ring(buf, self._head, win, scratch)
-        mid = self._mid
-        if self._odd_win:
-            arr.partition(mid)
-            out = float(arr[mid])
-        else:
-            arr.partition((mid - 1, mid))
-            out = 0.5 * (float(arr[mid - 1]) + float(arr[mid]))
-        self._initialized = True
-        self._value = out
-        return out
-
     def reset(self) -> None:
         """Reset all streaming buffers and running accumulators."""
-        if self._ring is not None:
-            self._ring = [_nan] * self.window
-        self._head = 0
-        self._count = 0
-        self._prev_price = _nan
+        self._reset_op()
         self._value = _nan
-        self._step_count = 0
         self._initialized = False
-        if self._dq_idx is not None:
-            self._dq_idx.clear()
-        if self._dq_val is not None:
-            self._dq_val.clear()
-        if self._sorted is not None:
-            self._sorted.clear()
-        if self._zscore is not None:
-            self._zscore.reset()
-        if self._sma is not None:
-            self._sma.reset()
 
 
 @dataclass(slots=True)
@@ -722,18 +609,10 @@ class StreamingRollingBeta:
         """Reset streaming buffers and bivariate accumulators."""
         self._ring_y = [_nan] * self.window
         self._ring_x = [_nan] * self.window
-        self._head = 0
-        self._count = 0
-        self._mean_y = 0.0
-        self._mean_x = 0.0
-        self._m2_x = 0.0
-        self._cov_xy = 0.0
-        self._value = _nan
-        self._prev_x = _nan
-        self._peak_m2_x = 0.0
-        self._resync_counter = 0
+        self._head = self._count = self._resync_counter = self._flat_run_x = 0
+        self._mean_y = self._mean_x = self._m2_x = self._cov_xy = self._peak_m2_x = 0.0
+        self._value = self._prev_x = _nan
         self._initialized = False
-        self._flat_run_x = 0
 
 
 @dataclass(slots=True)
@@ -850,7 +729,6 @@ class StreamingUdf:
     _full_views: tuple[tuple[np.ndarray, ...], ...] | None = field(
         init=False, repr=False, compare=False
     )
-    _full_views_1: tuple[np.ndarray, ...] | None = field(init=False, repr=False, compare=False)
     _pos: int = field(init=False, repr=False, compare=False, default=0)
     _count: int = field(init=False, repr=False, compare=False, default=0)
     _kwargs: dict[str, Any] = field(init=False, repr=False, compare=False)
@@ -879,28 +757,15 @@ class StreamingUdf:
         mbufs = tuple(
             np.full(2 * checked_win, np.nan, dtype=np.float64) for _ in range(checked_inputs)
         )
-        ro_list: list[np.ndarray] = []
-        for mb in mbufs:
-            rv = mb.view()
+        ro_mbufs = tuple(mb.view() for mb in mbufs)
+        for rv in ro_mbufs:
             rv.flags.writeable = False
-            ro_list.append(rv)
-        ro_mbufs = tuple(ro_list)
 
-        if checked_win <= _UDF_PREALLOC_VIEWS_MAX_W:
-            if checked_inputs == 1:
-                ro0 = ro_mbufs[0]
-                full_views_1: tuple[np.ndarray, ...] | None = tuple(
-                    ro0[p : p + checked_win] for p in range(checked_win)
-                )
-                full_views: tuple[tuple[np.ndarray, ...], ...] | None = None
-            else:
-                full_views_1 = None
-                full_views = tuple(
-                    tuple(rv[p : p + checked_win] for rv in ro_mbufs) for p in range(checked_win)
-                )
-        else:
-            full_views_1 = None
-            full_views = None
+        full_views: tuple[tuple[np.ndarray, ...], ...] | None = (
+            tuple(tuple(rv[p : p + checked_win] for rv in ro_mbufs) for p in range(checked_win))
+            if checked_win <= _UDF_PREALLOC_VIEWS_MAX_W
+            else None
+        )
 
         self.fn = fn
         self.num_inputs = checked_inputs
@@ -911,7 +776,6 @@ class StreamingUdf:
         self._mbufs = mbufs
         self._ro_mbufs = ro_mbufs
         self._full_views = full_views
-        self._full_views_1 = full_views_1
         self._pos = 0
         self._count = 0
         self._kwargs = dict(params_tup)
@@ -964,39 +828,14 @@ class StreamingUdf:
         if len(values) != n_in:
             raise InvalidExprError(f"StreamingUdf expected {n_in} input values, got {len(values)}.")
 
-        win = self.window
-        if n_in == 1:
-            v0 = values[0]
-            if not _isfinite(v0):
-                self._value = _nan
-                return _nan
-            pos = self._pos
-            mb0 = self._mbufs[0]
-            mb0[pos] = v0
-            mb0[pos + win] = v0
-            pos, cnt, vc = self._advance_cursors()
-            if vc < self.warmup:
-                self._value = _nan
-                return _nan
-            if cnt < win:
-                view0 = self._ro_mbufs[0][:cnt]
-            elif self._full_views_1 is not None:
-                view0 = self._full_views_1[pos]
-            else:
-                view0 = self._ro_mbufs[0][pos : pos + win]
-            raw = float(self.fn(view0, **self._kwargs) if self._has_kwargs else self.fn(view0))
-            self._value = raw if _isfinite(raw) else _nan
-            return self._value
-
         for v in values:
             if not _isfinite(v):
                 self._value = _nan
                 return _nan
 
+        win = self.window
         pos = self._pos
-        for idx in range(n_in):
-            mb = self._mbufs[idx]
-            val = values[idx]
+        for mb, val in zip(self._mbufs, values, strict=True):
             mb[pos] = val
             mb[pos + win] = val
         pos, cnt, vc = self._advance_cursors()
@@ -1038,25 +877,27 @@ class StreamingUdf:
         raw_bufs = state.get("buffers")
         win = self.window
         if isinstance(raw_bufs, list) and len(raw_bufs) == len(self._mbufs):
-            loaded_cnt = 0
-            loaded_pos = 0
+            loaded_cnt = loaded_pos = 0
             for idx, (mb, items) in enumerate(zip(self._mbufs, raw_bufs, strict=True)):
-                if isinstance(items, list):
-                    pos = 0
-                    cnt = 0
-                    for item in items:
-                        if isinstance(item, int | float) and not isinstance(item, bool):
-                            fval = float(item)
-                            if _isfinite(fval):
-                                mb[pos] = fval
-                                mb[pos + win] = fval
-                                nxt = pos + 1
-                                pos = 0 if nxt == win else nxt
-                                if cnt < win:
-                                    cnt += 1
-                    if idx == 0:
-                        loaded_cnt = cnt
-                        loaded_pos = pos
+                if not isinstance(items, list):
+                    continue
+                valid_vals = [
+                    float(item)
+                    for item in items
+                    if isinstance(item, int | float)
+                    and not isinstance(item, bool)
+                    and _isfinite(float(item))
+                ]
+                if valid_vals:
+                    tail = valid_vals[-win:]
+                    cnt = len(tail)
+                    mb[:cnt] = tail
+                    mb[win : win + cnt] = tail
+                    pos = 0 if cnt == win else cnt
+                else:
+                    cnt = pos = 0
+                if idx == 0:
+                    loaded_cnt, loaded_pos = cnt, pos
             self._count = loaded_cnt
             self._pos = loaded_pos
         raw_cnt = state.get("valid_count")

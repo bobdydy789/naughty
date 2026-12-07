@@ -10,8 +10,9 @@ from enum import StrEnum
 from math import isfinite as _isfinite
 from math import nan as _NAN
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final
 
+import numpy as np
 from nautilus_trader.indicators import (
     AdaptiveMovingAverage,
     AverageTrueRange,
@@ -45,8 +46,12 @@ from nautilus_trader.model import (
 )
 
 from naughty.expr import (
+    BarField,
+    BinaryOp,
     CompilationError,
     InvalidExprError,
+    StreamField,
+    UnaryOp,
     parse_clock_time_sec,
     parse_timeframe_spec,
     resolve_zoneinfo,
@@ -87,7 +92,6 @@ from naughty.ta import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    import numpy as np
     from nautilus_trader.common import Clock
 
 _BAR_FIELD_COL: Final[dict[str, int]] = {
@@ -142,6 +146,25 @@ _SINGLE_PERIOD_NAUTILUS: Final[dict[type[Any], Any]] = {
     HmaExpr: HullMovingAverage,
     RsiExpr: RelativeStrengthIndex,
 }
+_NAUTILUS_SCALAR_EXPRS: Final[tuple[type[Any], ...]] = (
+    *_SINGLE_PERIOD_NAUTILUS,
+    KamaExpr,
+    AtrExpr,
+)
+_STREAMING_EXPRS: Final[tuple[type[Any], ...]] = (
+    EwmaExpr,
+    AdxExpr,
+    RetExpr,
+    RetVolExpr,
+    RollingStatExpr,
+    RollingBetaExpr,
+    UdfExpr,
+)
+_ATR_MA_TYPE: Final[dict[str, MovingAverageType]] = {
+    "sma": MovingAverageType.Simple,
+    "ema": MovingAverageType.Exponential,
+    "wilder": MovingAverageType.Wilder,
+}
 
 
 class _MultiKind(StrEnum):
@@ -152,17 +175,75 @@ class _MultiKind(StrEnum):
     DONCHIAN = "donchian"
 
 
-class _NautilusScalarIndicator(Protocol):
-    initialized: bool
-    value: float
-
-    def update_raw(self, *args: float) -> None: ...
-    def reset(self) -> None: ...
+def _resolve_field_col(expr: BarField | StreamField, aux_name_to_col: Mapping[str, int]) -> int:
+    if isinstance(expr, BarField):
+        return _BAR_FIELD_COL[expr.field]
+    return _BAR_FIELD_COL[expr.name] if expr.name in _BAR_FIELD_COL else aux_name_to_col[expr.name]
 
 
-class _StreamingEvaluator(Protocol):
-    def update(self, *args: float) -> float: ...
-    def reset(self) -> None: ...
+def _eval_unary_arr(op: UnaryOp, src: np.ndarray) -> np.ndarray:
+    match op:
+        case UnaryOp.NEG:
+            return -src
+        case UnaryOp.ABS:
+            return np.abs(src)
+        case UnaryOp.LOG:
+            return np.where(np.isfinite(src) & (src > 0.0), np.log(src), np.nan)
+        case UnaryOp.NOT:
+            return ~src
+        case UnaryOp.AS_FLOAT:
+            return np.where(src, 1.0, 0.0)
+
+
+def _eval_binary_arr(op: BinaryOp, is_bool: bool, la: np.ndarray, ra: np.ndarray) -> np.ndarray:
+    if is_bool:
+        match op:
+            case BinaryOp.EQ:
+                return la == ra
+            case BinaryOp.NE:
+                return la != ra
+            case BinaryOp.AND:
+                return la & ra
+            case BinaryOp.OR:
+                return la | ra
+            case _:
+                raise CompilationError(f"Unsupported bool BinaryOp {op}")
+    match op:
+        case BinaryOp.ADD:
+            return la + ra
+        case BinaryOp.SUB:
+            return la - ra
+        case BinaryOp.MUL:
+            return la * ra
+        case BinaryOp.DIV:
+            raw = np.where(ra != 0.0, la / ra, np.nan)
+            return np.where(np.isfinite(raw), raw, np.nan)
+        case BinaryOp.POW:
+            raw = np.power(la, ra)
+            return np.where(np.isfinite(raw), raw, np.nan)
+        case BinaryOp.LT:
+            return la < ra
+        case BinaryOp.LE:
+            return la <= ra
+        case BinaryOp.GT:
+            return la > ra
+        case BinaryOp.GE:
+            return la >= ra
+        case BinaryOp.EQ:
+            return la == ra
+        case BinaryOp.NE:
+            return np.isfinite(la) & np.isfinite(ra) & (la != ra)
+        case _:
+            raise CompilationError(f"Unsupported float BinaryOp {op}")
+
+
+def _clip_arr(arr: np.ndarray, lower: float | None, upper: float | None) -> np.ndarray:
+    out = arr.copy()
+    if lower is not None:
+        out = np.where(np.isnan(out), np.nan, np.maximum(out, lower))
+    if upper is not None:
+        out = np.where(np.isnan(out), np.nan, np.minimum(out, upper))
+    return out
 
 
 def _is_timeframe_boundary(ts_event: int, tf_ns: int) -> bool:
@@ -452,14 +533,7 @@ def _make_nautilus_scalar_indicator(expr: Any) -> Any:
     if isinstance(expr, KamaExpr):
         return AdaptiveMovingAverage(expr.period, expr.fast_period, expr.slow_period)
     if isinstance(expr, AtrExpr):
-        ma_t = (
-            MovingAverageType.Simple
-            if expr.method == "sma"
-            else (
-                MovingAverageType.Exponential if expr.method == "ema" else MovingAverageType.Wilder
-            )
-        )
-        return AverageTrueRange(expr.period, ma_t)
+        return AverageTrueRange(expr.period, _ATR_MA_TYPE[expr.method])
     return _SINGLE_PERIOD_NAUTILUS[type(expr)](expr.period)
 
 

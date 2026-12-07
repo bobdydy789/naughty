@@ -24,12 +24,12 @@ from naughty.runner.data import (
     _parse_window_bounds_ns,
     _prepare_execution_dataset,
     _PreparedDataset,
+    _validate_bar_timestamps,
 )
 from naughty.runner.results import BacktestResult, SweepResult
 from naughty.runner.session import (
-    _compile_and_execute_prepared,
-    _compile_strategy_prepared,
     _ReusableBacktestSession,
+    execute_nautilus_backtest,
 )
 from naughty.strategy import (
     InstrumentsInput,
@@ -192,7 +192,6 @@ def shutdown_sweep_pool() -> None:
         entry[1].shutdown(wait=True, cancel_futures=True)
 
 
-_shutdown_sweep_pool = shutdown_sweep_pool
 atexit.register(shutdown_sweep_pool)
 
 
@@ -244,8 +243,7 @@ def _run_sweep_worker_chunk(
     out: list[tuple[int, BacktestResult]] = []
     try:
         for item in indexed_items:
-            compiled = _compile_strategy_prepared(
-                item.strategy,
+            compiled = item.strategy.compile(
                 instruments=cfg.dataset.instrument_id_strs,
                 timeframe=cfg.dataset.timeframe,
                 missing_bar=cfg.missing_bar,
@@ -253,7 +251,7 @@ def _run_sweep_worker_chunk(
                 sync_grace_ms=cfg.sync_grace_ms,
                 rebalance_timeout_ms=cfg.rebalance_timeout_ms,
                 reference_only=cfg.ref_tuple,
-                plan=item.bound_plan,
+                _plan=item.bound_plan,
             )
             res = session.run_strategy(
                 compiled,
@@ -283,8 +281,7 @@ def _validate_window_and_tf(
     start: TimeBound | None,
     end: TimeBound | None,
 ) -> None:
-    if bar_timestamps not in ("close", "open"):
-        raise InvalidExprError(f"bar_timestamps must be 'close' or 'open', got {bar_timestamps!r}.")
+    _validate_bar_timestamps(bar_timestamps)
     parse_timeframe_ns(timeframe)
     _parse_window_bounds_ns(start, end)
 
@@ -341,25 +338,32 @@ def run(
         fees=fees,
         bar_timestamps=bar_timestamps,
     )
+    ref_only = tuple(sorted(dataset.reference_symbols))
     bound_plan = strategy.inspect(
         timeframe=timeframe,
         instruments=dataset.instrument_id_strs,
         symbol=symbol,
-        reference_only=tuple(sorted(dataset.reference_symbols)),
+        reference_only=ref_only,
     )
-    return _compile_and_execute_prepared(
-        strategy,
-        params={},
-        dataset=dataset,
-        capital=capital,
+    compiled = strategy.compile(
+        instruments=dataset.instrument_id_strs,
+        timeframe=dataset.timeframe,
         missing_bar=missing_bar,
         ffill_limit=ffill_limit,
         sync_grace_ms=sync_grace_ms,
         rebalance_timeout_ms=rebalance_timeout_ms,
+        reference_only=ref_only,
+        _plan=bound_plan,
+    )
+    return execute_nautilus_backtest(
+        compiled,
+        dataset=dataset,
+        capital=capital,
+        strategy_name=strategy.name,
+        params={},
         fill_model=fill_model,
         fee_model=fee_model,
         settle_funding=settle_funding,
-        plan=bound_plan,
     )
 
 
@@ -508,23 +512,16 @@ def sweep[**P](
         paired = _run_sweep_worker_chunk((shared_cfg, indexed_items))
         results = tuple(res for _, res in paired)
     else:
-        chunks: list[tuple[_SweepSharedConfig, list[_SweepIndexedItem]]] = [
-            (shared_cfg, indexed_items[w::eff_workers]) for w in range(eff_workers)
-        ]
+        chunks = [(shared_cfg, indexed_items[w::eff_workers]) for w in range(eff_workers)]
         try:
-            pool = _get_sweep_pool(eff_workers)
-            chunk_outputs = list(pool.map(_run_sweep_worker_chunk, chunks))
+            chunk_outputs = list(_get_sweep_pool(eff_workers).map(_run_sweep_worker_chunk, chunks))
         except BrokenProcessPool:
             logger.warning("Sweep worker pool broken; restarting pool and retrying sweep.")
             shutdown_sweep_pool()
-            pool = _get_sweep_pool(eff_workers)
-            chunk_outputs = list(pool.map(_run_sweep_worker_chunk, chunks))
+            chunk_outputs = list(_get_sweep_pool(eff_workers).map(_run_sweep_worker_chunk, chunks))
 
-        ordered: list[BacktestResult | None] = [None] * n_tasks
-        for chunk_res in chunk_outputs:
-            for orig_idx, res in chunk_res:
-                ordered[orig_idx] = res
-        results = tuple(r for r in ordered if r is not None)
+        by_idx = {orig_idx: res for chunk_res in chunk_outputs for orig_idx, res in chunk_res}
+        results = tuple(by_idx[i] for i in range(n_tasks))
 
     return SweepResult(template_name=template.name, results=results)
 
