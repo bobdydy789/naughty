@@ -20,10 +20,17 @@ from naughty.expr import (
     UnaryOp,
     parse_clock_time_sec,
     parse_timeframe_ns,
+    require_bool_expr,
+    require_float_expr,
     resolve_zoneinfo,
     validate_symbol,
 )
-from naughty.expr.validation import UNIT_NS, require_finite_number
+from naughty.expr.validation import (
+    UNIT_NS,
+    require_bool_flag,
+    require_finite_number,
+    require_int_ge,
+)
 from naughty.portfolio import (
     PortfolioModel,
     model_exclude_symbols,
@@ -34,6 +41,7 @@ from naughty.portfolio import (
 
 type ReenterLiteral = Literal["on_reset", "immediate"]
 type OppositeLiteral = Literal["ignore", "reverse"]
+type EntryConflictLiteral = Literal["skip", "oco"]
 type StopAnchorLiteral = Literal["fill_price", "limit_price"]
 type StopRefLiteral = Literal["rebalance_px", "avg_entry"]
 type StopCooldownLiteral = Literal["next_rebalance", "on_sign_flip"]
@@ -44,6 +52,13 @@ type InstrumentsInput = Mapping[str, str | InstrumentId] | Sequence[str | Instru
 
 _DURATION_RE: Final[re.Pattern[str]] = re.compile(r"^([0-9]+)(b|ms|s|m|h|d|w)$")
 _WALL_DURATION_NS: Final[dict[str, int]] = {"ms": 1_000_000, **UNIT_NS}
+
+
+def _require_type[T](val: object, cls: type[T], label: str | None = None) -> T:
+    if not isinstance(val, cls):
+        prefix = f"{label} must be {cls.__name__}" if label else f"Expected {cls.__name__}"
+        raise InvalidExprError(f"{prefix}, got {val!r}.")
+    return val
 
 
 def _validate_strategy_name(name: str) -> str:
@@ -133,27 +148,27 @@ class DurationSpec:
             raise InvalidExprError(
                 f"DurationSpec.raw must be a non-empty string, got {self.raw!r}."
             )
-        if not isinstance(self.kind, DurationKind):
-            raise InvalidExprError(f"Expected DurationKind, got {self.kind!r}.")
-        if self.kind is DurationKind.BARS:
-            if (
-                isinstance(self.bars, bool)
-                or not isinstance(self.bars, int)
-                or self.bars < 1
-                or self.nanoseconds is not None
-            ):
-                raise InvalidExprError(
-                    "BARS DurationSpec requires integer bars >= 1 and nanoseconds=None."
-                )
-        elif (
-            isinstance(self.nanoseconds, bool)
-            or not isinstance(self.nanoseconds, int)
-            or self.nanoseconds <= 0
-            or self.bars is not None
-        ):
-            raise InvalidExprError(
-                "WALL DurationSpec requires integer nanoseconds > 0 and bars=None."
+        _require_type(self.kind, DurationKind)
+        active, other, err = (
+            (
+                self.bars,
+                self.nanoseconds,
+                "BARS DurationSpec requires integer bars >= 1 and nanoseconds=None.",
             )
+            if self.kind is DurationKind.BARS
+            else (
+                self.nanoseconds,
+                self.bars,
+                "WALL DurationSpec requires integer nanoseconds > 0 and bars=None.",
+            )
+        )
+        if (
+            isinstance(active, bool)
+            or not isinstance(active, int)
+            or active < 1
+            or other is not None
+        ):
+            raise InvalidExprError(err)
 
 
 def parse_duration(spec: str) -> DurationSpec:
@@ -195,10 +210,8 @@ class PriceRule:
     expr: Expr[float]
 
     def __post_init__(self) -> None:
-        if not isinstance(self.kind, PriceRuleKind):
-            raise InvalidExprError(f"Expected PriceRuleKind, got {self.kind!r}.")
-        if not isinstance(self.expr, Expr) or self.expr.dtype is not ExprDType.FLOAT:
-            raise InvalidExprError("PriceRule.expr must be an Expr[float].")
+        _require_type(self.kind, PriceRuleKind)
+        require_float_expr(self.expr, "PriceRule.expr")
         const_val = _extract_constant_float(self.expr)
         if const_val is not None:
             if not math.isfinite(const_val):
@@ -360,26 +373,20 @@ class OrderSpec:
     expire: DurationSpec | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.kind, OrderKind):
-            raise InvalidExprError(f"Expected OrderKind, got {self.kind!r}.")
-        if not isinstance(self.post_only, bool):
-            raise InvalidExprError(f"post_only must be a bool, got {self.post_only!r}.")
-        if self.expire is not None and not isinstance(self.expire, DurationSpec):
-            raise InvalidExprError(f"expire must be a DurationSpec or None, got {self.expire!r}.")
-        match self.kind:
-            case OrderKind.MARKET:
-                if self.price is not None or self.post_only or self.expire is not None:
-                    raise InvalidExprError(
-                        "Order.market() cannot specify price, post_only=True, or expire."
-                    )
-            case OrderKind.LIMIT:
-                if not isinstance(self.price, PriceRule):
-                    raise InvalidExprError("Order.limit() requires a PriceRule.")
-            case OrderKind.STOP:
-                if not isinstance(self.price, PriceRule):
-                    raise InvalidExprError("Order.stop() requires a PriceRule.")
-                if self.post_only:
-                    raise InvalidExprError("Order.stop() cannot set post_only=True.")
+        _require_type(self.kind, OrderKind)
+        require_bool_flag(self.post_only, "post_only")
+        if self.expire is not None:
+            _require_type(self.expire, DurationSpec, "expire")
+        if self.kind is OrderKind.MARKET:
+            if self.price is not None or self.post_only or self.expire is not None:
+                raise InvalidExprError(
+                    "Order.market() cannot specify price, post_only=True, or expire."
+                )
+        else:
+            if not isinstance(self.price, PriceRule):
+                raise InvalidExprError(f"Order.{self.kind.value}() requires a PriceRule.")
+            if self.kind is OrderKind.STOP and self.post_only:
+                raise InvalidExprError("Order.stop() cannot set post_only=True.")
 
 
 _DEFAULT_MARKET_ORDER: Final[OrderSpec] = OrderSpec(kind=OrderKind.MARKET)
@@ -460,15 +467,11 @@ class StopLossSpec:
     cooldown: StopCooldown = StopCooldown.NEXT_REBALANCE
 
     def __post_init__(self) -> None:
-        if not isinstance(self.rule, PriceRule):
-            raise InvalidExprError(f"Expected PriceRule, got {self.rule!r}.")
+        _require_type(self.rule, PriceRule)
         _validate_positive_risk_rule(self.rule, "stop_loss")
-        if not isinstance(self.sl_anchor, StopAnchor):
-            raise InvalidExprError(f"Expected StopAnchor, got {self.sl_anchor!r}.")
-        if not isinstance(self.ref, StopRef):
-            raise InvalidExprError(f"Expected StopRef, got {self.ref!r}.")
-        if not isinstance(self.cooldown, StopCooldown):
-            raise InvalidExprError(f"Expected StopCooldown, got {self.cooldown!r}.")
+        _require_type(self.sl_anchor, StopAnchor)
+        _require_type(self.ref, StopRef)
+        _require_type(self.cooldown, StopCooldown)
 
 
 class SizeKind(StrEnum):
@@ -491,12 +494,10 @@ class SizeSpec:
     rank_by: Expr[float] | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.kind, SizeKind):
-            raise InvalidExprError(f"Expected SizeKind, got {self.kind!r}.")
+        _require_type(self.kind, SizeKind)
         if self.kind in (SizeKind.PCT_EQUITY, SizeKind.RISK_PCT, SizeKind.QTY):
-            if not isinstance(self.expr, Expr) or self.expr.dtype is not ExprDType.FLOAT:
-                raise InvalidExprError(f"SizeSpec ({self.kind.value}) requires an Expr[float].")
-            const_val = _extract_constant_float(self.expr)
+            expr = require_float_expr(self.expr, f"SizeSpec ({self.kind.value})")
+            const_val = _extract_constant_float(expr)
             if const_val is not None and (not math.isfinite(const_val) or const_val <= 0.0):
                 raise InvalidExprError(
                     f"SizeSpec {self.kind.value} literal must be > 0.0, got {const_val}."
@@ -504,24 +505,16 @@ class SizeSpec:
         elif self.expr is not None:
             raise InvalidExprError("SizeSpec (equal_weight) cannot carry a scalar sizing expr.")
 
-        if self.max_slots is not None and (
-            isinstance(self.max_slots, bool)
-            or not isinstance(self.max_slots, int)
-            or self.max_slots < 1
-        ):
-            raise InvalidExprError(
-                f"max_slots must be an integer >= 1 or None, got {self.max_slots!r}."
-            )
+        if self.max_slots is not None:
+            require_int_ge(self.max_slots, "max_slots", 1)
 
         gross = require_finite_number(self.max_gross, "max_gross")
         if gross <= 0.0:
             raise InvalidExprError(f"max_gross must be > 0.0, got {gross}.")
         object.__setattr__(self, "max_gross", float(gross))
 
-        if self.rank_by is not None and (
-            not isinstance(self.rank_by, Expr) or self.rank_by.dtype is not ExprDType.FLOAT
-        ):
-            raise InvalidExprError("rank_by must be an Expr[float] or None.")
+        if self.rank_by is not None:
+            require_float_expr(self.rank_by, "rank_by")
 
 
 @dataclass(frozen=True, slots=True)
@@ -560,10 +553,9 @@ def _check_scale_out_group(
         if val is None:
             continue
         if is_rule:
-            if not isinstance(val, PriceRule):
-                raise InvalidExprError(f"scale_out.{label} must be a PriceRule, got {val!r}.")
-        elif not isinstance(val, Expr) or val.dtype is not ExprDType.FLOAT:
-            raise InvalidExprError(f"scale_out.{label} must be Expr[float] or None.")
+            _require_type(val, PriceRule, f"scale_out.{label}")
+        else:
+            require_float_expr(val, f"scale_out.{label}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -609,11 +601,8 @@ class ScaleOutSpec:
         _check_scale_out_group(
             "runner_target", self.runner_target, self.long_runner_target, self.short_runner_target
         )
-        if self.runner_max_hold is not None and not isinstance(self.runner_max_hold, DurationSpec):
-            raise InvalidExprError(
-                "scale_out.runner_max_hold must be DurationSpec or None, "
-                f"got {self.runner_max_hold!r}."
-            )
+        if self.runner_max_hold is not None:
+            _require_type(self.runner_max_hold, DurationSpec, "scale_out.runner_max_hold")
 
 
 # --- Strategy Rule Containers ---
@@ -631,6 +620,13 @@ class OppositePolicy(StrEnum):
 
     IGNORE = "ignore"
     REVERSE = "reverse"
+
+
+class EntryConflictPolicy(StrEnum):
+    """Behavior when both Mode A long and short enter signals fire on the same flat bar."""
+
+    SKIP = "skip"
+    OCO = "oco"
 
 
 class DriftMode(StrEnum):
@@ -656,10 +652,8 @@ class UniverseSpec:
     exclude: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if self.where is not None and (
-            not isinstance(self.where, Expr) or self.where.dtype is not ExprDType.BOOL
-        ):
-            raise InvalidExprError("UniverseSpec.where must be Expr[bool] or None.")
+        if self.where is not None:
+            require_bool_expr(self.where, "UniverseSpec.where")
         for sym in self.exclude:
             validate_symbol(sym)
 
@@ -675,16 +669,11 @@ class SideRule:
     on_opposite: OppositePolicy = OppositePolicy.IGNORE
 
     def __post_init__(self) -> None:
-        if not isinstance(self.enter, Expr) or self.enter.dtype is not ExprDType.BOOL:
-            raise InvalidExprError("SideRule.enter must be Expr[bool].")
-        if not isinstance(self.exit, Expr) or self.exit.dtype is not ExprDType.BOOL:
-            raise InvalidExprError("SideRule.exit must be Expr[bool].")
-        if not isinstance(self.order, OrderSpec):
-            raise InvalidExprError(f"SideRule.order must be OrderSpec, got {self.order!r}.")
-        if not isinstance(self.reenter, ReenterMode):
-            raise InvalidExprError(f"Expected ReenterMode, got {self.reenter!r}.")
-        if not isinstance(self.on_opposite, OppositePolicy):
-            raise InvalidExprError(f"Expected OppositePolicy, got {self.on_opposite!r}.")
+        require_bool_expr(self.enter, "SideRule.enter")
+        require_bool_expr(self.exit, "SideRule.exit")
+        _require_type(self.order, OrderSpec, "SideRule.order")
+        _require_type(self.reenter, ReenterMode)
+        _require_type(self.on_opposite, OppositePolicy)
 
 
 @dataclass(frozen=True, slots=True)
@@ -706,10 +695,8 @@ class WeightsSpec:
         )
         if active_sources != 1:
             raise InvalidExprError("WeightsSpec requires exactly one of expr, legs, or model.")
-        if self.expr is not None and (
-            not isinstance(self.expr, Expr) or self.expr.dtype is not ExprDType.FLOAT
-        ):
-            raise InvalidExprError("WeightsSpec.expr must be an Expr[float].")
+        if self.expr is not None:
+            require_float_expr(self.expr, "WeightsSpec.expr")
         if self.legs is not None:
             if len(self.legs) == 0:
                 raise InvalidExprError("Mode B dict weights cannot be empty.")
@@ -719,10 +706,7 @@ class WeightsSpec:
                 if sym in seen:
                     raise InvalidExprError(f"Duplicate symbol {sym!r} in Mode B dict weights.")
                 seen.add(sym)
-                if not isinstance(leg_expr, Expr) or leg_expr.dtype is not ExprDType.FLOAT:
-                    raise InvalidExprError(
-                        f"Mode B weight for {sym!r} must be Expr[float], got {leg_expr!r}."
-                    )
+                require_float_expr(leg_expr, f"Mode B weight for {sym!r}")
         if self.model is not None:
             if not isinstance(self.model, PortfolioModel):
                 raise InvalidExprError(
@@ -736,20 +720,13 @@ class WeightsSpec:
             model_history_window(self.model)
         if self.every is not None:
             parse_timeframe_ns(self.every)
-        drift_num = require_finite_number(self.drift, "weights(drift=...)")
-        if drift_num < 0.0:
-            raise InvalidExprError(f"weights(drift=...) must be >= 0.0, got {drift_num}.")
-        object.__setattr__(self, "drift", float(drift_num))
-        rel_drift_num = require_finite_number(self.rel_drift, "weights(rel_drift=...)")
-        if rel_drift_num < 0.0:
-            raise InvalidExprError(f"weights(rel_drift=...) must be >= 0.0, got {rel_drift_num}.")
-        object.__setattr__(self, "rel_drift", float(rel_drift_num))
-        if not isinstance(self.always_close_zero, bool):
-            raise InvalidExprError(
-                f"weights(always_close_zero=...) must be a bool, got {self.always_close_zero!r}."
-            )
-        if not isinstance(self.drift_mode, DriftMode):
-            raise InvalidExprError(f"Expected DriftMode, got {self.drift_mode!r}.")
+        for attr in ("drift", "rel_drift"):
+            num = require_finite_number(getattr(self, attr), f"weights({attr}=...)")
+            if num < 0.0:
+                raise InvalidExprError(f"weights({attr}=...) must be >= 0.0, got {num}.")
+            object.__setattr__(self, attr, float(num))
+        require_bool_flag(self.always_close_zero, "weights(always_close_zero=...)")
+        _require_type(self.drift_mode, DriftMode)
 
     @property
     def is_dict(self) -> bool:
@@ -767,6 +744,8 @@ __all__ = [
     "DriftModeLiteral",
     "DurationKind",
     "DurationSpec",
+    "EntryConflictLiteral",
+    "EntryConflictPolicy",
     "InstrumentsInput",
     "MissingBarPolicy",
     "OppositeLiteral",

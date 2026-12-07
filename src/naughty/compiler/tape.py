@@ -16,6 +16,8 @@ import numpy as np
 from naughty.compiler._primitives import (
     _BAR_FIELD_COL,
     _COOLDOWN_NEVER_FIRED,
+    _decode_opt_float,
+    _encode_opt_float,
     _extract_multi_output_values,
     _make_multi_output_spec,
     _make_nautilus_scalar_indicator,
@@ -45,6 +47,8 @@ from naughty.expr import (
     WhenExpr,
     parse_timeframe_ns,
 )
+from naughty.expr.ast import ValueWhenExpr
+from naughty.expr.session import _NO_SESSION, SessionRangeFieldExpr, SessionRangeNode
 from naughty.ta import (
     AdxExpr,
     AtrExpr,
@@ -659,6 +663,127 @@ class _CooldownExec:
 
 
 @dataclass(slots=True)
+class _ValueWhenExec:
+    slot_id: int
+    src_slot_id: int
+    when_slot_id: int
+    reset_slot_id: int | None
+    is_vec: bool
+    sym_idx: int | None
+    ref_indices: tuple[int, ...]
+    latches: np.ndarray
+
+    def step(
+        self,
+        fbuf: np.ndarray,
+        bbuf: np.ndarray,
+        ohlcv_tf: np.ndarray,
+        step_active_tf: np.ndarray,
+    ) -> None:
+        del ohlcv_tf
+        rst_sid = self.reset_slot_id
+        for idx in range(self.latches.shape[0]):
+            if not _lane_active(step_active_tf, idx, self.sym_idx, self.ref_indices, self.is_vec):
+                continue
+
+            do_rst = rst_sid is not None and bool(bbuf[rst_sid, idx])
+            do_when = bool(bbuf[self.when_slot_id, idx])
+            if not do_rst and not do_when:
+                continue
+
+            val = _NAN if do_rst else float(self.latches[idx])
+            if do_when:
+                sv = float(fbuf[self.src_slot_id, idx])
+                if _isfinite(sv):
+                    val = sv
+            self.latches[idx] = val
+            _write_slot(fbuf, self.slot_id, idx, val, self.is_vec)
+
+    def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
+        del bbuf
+        self.latches.fill(_NAN)
+        fbuf[self.slot_id, :] = _NAN
+
+
+@dataclass(slots=True)
+class _SessionRangeExec:
+    slot_id: int
+    expr: SessionRangeNode
+    high_slot_id: int
+    low_slot_id: int
+    ts_box: np.ndarray
+    is_vec: bool
+    sym_idx: int | None
+    ref_indices: tuple[int, ...]
+    last_session_ids: np.ndarray
+    running_high: np.ndarray
+    running_low: np.ndarray
+    multi_buf: np.ndarray
+    proj_slots: list[tuple[int, int]]
+
+    def _write_lane(self, fbuf: np.ndarray, idx: int) -> None:
+        rh = float(self.running_high[idx])
+        rl = float(self.running_low[idx])
+        col: int | slice = idx if self.is_vec else slice(None)
+        for f_i, v in enumerate((rh, rl, 0.5 * (rh + rl), rh - rl)):
+            self.multi_buf[f_i, col] = v
+        fbuf[self.slot_id, col] = rh
+
+    def sync_outputs(self, fbuf: np.ndarray) -> None:
+        """Refresh ``multi_buf``, root ``fbuf``, and dependent projection slots from state."""
+        for idx in range(self.last_session_ids.shape[0]):
+            self._write_lane(fbuf, idx)
+        for proj_sid, f_idx in self.proj_slots:
+            fbuf[proj_sid, :] = self.multi_buf[f_idx, :]
+
+    def step(
+        self,
+        fbuf: np.ndarray,
+        bbuf: np.ndarray,
+        ohlcv_tf: np.ndarray,
+        step_active_tf: np.ndarray,
+    ) -> None:
+        del bbuf, ohlcv_tf
+        ts_ns = int(self.ts_box[0])
+        if ts_ns <= 0:
+            return
+        sess_id = self.expr.evaluate_session_id_ns(ts_ns)
+        if sess_id == _NO_SESSION:
+            return
+        for idx in range(self.last_session_ids.shape[0]):
+            if not _lane_active(step_active_tf, idx, self.sym_idx, self.ref_indices, self.is_vec):
+                continue
+            changed = False
+            if int(self.last_session_ids[idx]) != sess_id:
+                self.last_session_ids[idx] = sess_id
+                self.running_high[idx] = _NAN
+                self.running_low[idx] = _NAN
+                changed = True
+            hv = float(fbuf[self.high_slot_id, idx])
+            lv = float(fbuf[self.low_slot_id, idx])
+            if _isfinite(hv):
+                rh = float(self.running_high[idx])
+                if _isnan(rh) or hv > rh:
+                    self.running_high[idx] = hv
+                    changed = True
+            if _isfinite(lv):
+                rl = float(self.running_low[idx])
+                if _isnan(rl) or lv < rl:
+                    self.running_low[idx] = lv
+                    changed = True
+            if changed:
+                self._write_lane(fbuf, idx)
+
+    def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
+        del bbuf
+        self.last_session_ids.fill(_NO_SESSION)
+        self.running_high.fill(_NAN)
+        self.running_low.fill(_NAN)
+        self.multi_buf.fill(_NAN)
+        fbuf[self.slot_id, :] = _NAN
+
+
+@dataclass(slots=True)
 class _CsExec:
     slot_id: int
     src_slot_id: int
@@ -807,22 +932,15 @@ class _MultiOutputRootExec:
             self._write_vals(idx, _extract_multi_output_values(self.kind, ind), fbuf)
 
     def _write_nan(self, idx: int, fbuf: np.ndarray) -> None:
-        if self.is_vec:
-            self.multi_buf[:, idx] = _NAN
-            fbuf[self.slot_id, idx] = _NAN
-        else:
-            self.multi_buf[:, :] = _NAN
-            fbuf[self.slot_id, :] = _NAN
+        col: int | slice = idx if self.is_vec else slice(None)
+        self.multi_buf[:, col] = _NAN
+        fbuf[self.slot_id, col] = _NAN
 
     def _write_vals(self, idx: int, vals: tuple[float, ...], fbuf: np.ndarray) -> None:
-        if self.is_vec:
-            for f_i, v in enumerate(vals):
-                self.multi_buf[f_i, idx] = v
-            fbuf[self.slot_id, idx] = vals[0]
-        else:
-            for f_i, v in enumerate(vals):
-                self.multi_buf[f_i, :] = v
-            fbuf[self.slot_id, :] = vals[0]
+        col: int | slice = idx if self.is_vec else slice(None)
+        for f_i, v in enumerate(vals):
+            self.multi_buf[f_i, col] = v
+        fbuf[self.slot_id, col] = vals[0]
 
     def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
         del bbuf
@@ -986,6 +1104,8 @@ class CompiledTape:
     sub_tapes: tuple[CompiledSubTape, ...]
     hold_execs: dict[int, _HoldExec]
     cooldown_execs: dict[int, _CooldownExec]
+    value_when_execs: dict[int, _ValueWhenExec]
+    session_range_execs: dict[int, _SessionRangeExec]
     udf_execs: dict[int, _StreamingExec]
     fbuf: np.ndarray
     bbuf: np.ndarray
@@ -1015,6 +1135,13 @@ class CompiledTape:
             for ex in sub.executors:
                 ex.reset(self.fbuf, self.bbuf)
 
+    def _load_1d_list(self, raw: object, target: np.ndarray, cast_fn: Callable[[Any], Any]) -> bool:
+        if not isinstance(raw, list) or len(raw) != target.shape[0]:
+            return False
+        for idx, v in enumerate(raw):
+            target[idx] = cast_fn(v)
+        return True
+
     def dump_hold_state(self) -> dict[str, list[bool]]:
         return {
             str(sid): [bool(v) for v in ex.latches.tolist()] for sid, ex in self.hold_execs.items()
@@ -1024,22 +1151,19 @@ class CompiledTape:
         for sid_str, vals in raw.items():
             sid = int(sid_str)
             ex = self.hold_execs.get(sid)
-            if ex is not None and isinstance(vals, list) and len(vals) == ex.latches.shape[0]:
-                for idx, v in enumerate(vals):
-                    b_val = bool(v)
-                    ex.latches[idx] = b_val
-                    _write_slot(self.bbuf, sid, idx, b_val, ex.is_vec)
+            if ex is not None and self._load_1d_list(vals, ex.latches, bool):
+                for idx, v in enumerate(ex.latches.tolist()):
+                    _write_slot(self.bbuf, sid, idx, bool(v), ex.is_vec)
 
     def dump_cooldown_state(self) -> dict[str, dict[str, list[int] | list[bool]]]:
-        out: dict[str, dict[str, list[int] | list[bool]]] = {}
-        for sid, ex in self.cooldown_execs.items():
-            lanes = ex.last_fired.shape[0]
-            out[str(sid)] = {
+        return {
+            str(sid): {
                 "step_counts": [int(v) for v in ex.step_counts.tolist()],
                 "last_fired": [int(v) for v in ex.last_fired.tolist()],
-                "outputs": [bool(self.bbuf[sid, idx]) for idx in range(lanes)],
+                "outputs": [bool(self.bbuf[sid, idx]) for idx in range(ex.last_fired.shape[0])],
             }
-        return out
+            for sid, ex in self.cooldown_execs.items()
+        }
 
     def load_cooldown_state(self, raw: Mapping[str, object]) -> None:
         for sid_str, entry in raw.items():
@@ -1048,15 +1172,9 @@ class CompiledTape:
             if ex is None or not isinstance(entry, Mapping):
                 continue
             lanes = ex.last_fired.shape[0]
-            sc_raw = entry.get("step_counts")
-            lf_raw = entry.get("last_fired")
+            self._load_1d_list(entry.get("step_counts"), ex.step_counts, int)
+            self._load_1d_list(entry.get("last_fired"), ex.last_fired, int)
             out_raw = entry.get("outputs")
-            if isinstance(sc_raw, list) and len(sc_raw) == lanes:
-                for idx, v in enumerate(sc_raw):
-                    ex.step_counts[idx] = int(v)
-            if isinstance(lf_raw, list) and len(lf_raw) == lanes:
-                for idx, v in enumerate(lf_raw):
-                    ex.last_fired[idx] = int(v)
             out_list = out_raw if isinstance(out_raw, list) and len(out_raw) == lanes else None
             for idx in range(lanes):
                 b_val = (
@@ -1068,6 +1186,41 @@ class CompiledTape:
                     )
                 )
                 _write_slot(self.bbuf, sid, idx, b_val, ex.is_vec)
+
+    def dump_value_when_state(self) -> dict[str, list[float | None]]:
+        return {
+            str(sid): [_encode_opt_float(float(v)) for v in ex.latches.tolist()]
+            for sid, ex in self.value_when_execs.items()
+        }
+
+    def load_value_when_state(self, raw: Mapping[str, object]) -> None:
+        for sid_str, vals in raw.items():
+            sid = int(sid_str)
+            ex = self.value_when_execs.get(sid)
+            if ex is not None and self._load_1d_list(vals, ex.latches, _decode_opt_float):
+                for idx, v in enumerate(ex.latches.tolist()):
+                    _write_slot(self.fbuf, sid, idx, float(v), ex.is_vec)
+
+    def dump_session_range_state(self) -> dict[str, dict[str, list[int] | list[float | None]]]:
+        return {
+            str(sid): {
+                "last_session_ids": [int(v) for v in ex.last_session_ids.tolist()],
+                "running_high": [_encode_opt_float(float(v)) for v in ex.running_high.tolist()],
+                "running_low": [_encode_opt_float(float(v)) for v in ex.running_low.tolist()],
+            }
+            for sid, ex in self.session_range_execs.items()
+        }
+
+    def load_session_range_state(self, raw: Mapping[str, object]) -> None:
+        for sid_str, entry in raw.items():
+            sid = int(sid_str)
+            ex = self.session_range_execs.get(sid)
+            if ex is None or not isinstance(entry, Mapping):
+                continue
+            self._load_1d_list(entry.get("last_session_ids"), ex.last_session_ids, int)
+            self._load_1d_list(entry.get("running_high"), ex.running_high, _decode_opt_float)
+            self._load_1d_list(entry.get("running_low"), ex.running_low, _decode_opt_float)
+            ex.sync_outputs(self.fbuf)
 
     def dump_udf_state(self) -> dict[str, list[dict[str, Any]]]:
         return {
@@ -1090,6 +1243,29 @@ class CompiledTape:
                     ev.load_state(st)
                     _write_slot(self.fbuf, sid, idx, ev.value, ex.is_vec)
 
+    def dump_stateful_slots(self) -> dict[str, Any]:
+        """Dump all stateful slot maps under their canonical persisted-payload keys."""
+        return {
+            "hold_latches": self.dump_hold_state(),
+            "cooldown_states": self.dump_cooldown_state(),
+            "value_when_latches": self.dump_value_when_state(),
+            "session_range_states": self.dump_session_range_state(),
+            "udf_states": self.dump_udf_state(),
+        }
+
+    def load_stateful_slots(self, raw: Mapping[str, object]) -> None:
+        """Restore all present stateful slot maps from a persisted payload or snapshot."""
+        for key, loader in (
+            ("hold_latches", self.load_hold_state),
+            ("cooldown_states", self.load_cooldown_state),
+            ("value_when_latches", self.load_value_when_state),
+            ("session_range_states", self.load_session_range_state),
+            ("udf_states", self.load_udf_state),
+        ):
+            section = raw.get(key)
+            if isinstance(section, Mapping):
+                loader(section)
+
 
 def _build_slot_executor(
     slot: SlotSpec,
@@ -1103,6 +1279,8 @@ def _build_slot_executor(
     multi_buffers: dict[int, np.ndarray],
     hold_execs: dict[int, _HoldExec],
     cooldown_execs: dict[int, _CooldownExec],
+    value_when_execs: dict[int, _ValueWhenExec],
+    session_range_execs: dict[int, _SessionRangeExec],
     udf_execs: dict[int, _StreamingExec],
 ) -> _SlotExecutor:
     sid = slot.slot_id
@@ -1150,21 +1328,21 @@ def _build_slot_executor(
             is_b = dt is ExprDType.BOOL
             return _LiteralExec(slot_id=sid, value=bool(val) if is_b else float(val), is_bool=is_b)
 
-        case BarField(field=fname, symbol=sym):
-            return _BarFieldExec(
-                slot_id=sid,
-                col_idx=_BAR_FIELD_COL[fname],
-                num_tradable=num_tradable,
-                sym_idx=sym_to_idx[sym] if sym is not None else None,
+        case BarField() | StreamField():
+            col = (
+                _BAR_FIELD_COL[expr.field]
+                if isinstance(expr, BarField)
+                else (
+                    _BAR_FIELD_COL[expr.name]
+                    if expr.name in _BAR_FIELD_COL
+                    else aux_name_to_col[expr.name]
+                )
             )
-
-        case StreamField(name=sname, symbol=sym):
-            col = _BAR_FIELD_COL[sname] if sname in _BAR_FIELD_COL else aux_name_to_col[sname]
             return _BarFieldExec(
                 slot_id=sid,
                 col_idx=col,
                 num_tradable=num_tradable,
-                sym_idx=sym_to_idx[sym] if sym is not None else None,
+                sym_idx=sym_to_idx[expr.symbol] if expr.symbol is not None else None,
             )
 
         case SessionClockExpr():
@@ -1275,6 +1453,55 @@ def _build_slot_executor(
             cooldown_execs[sid] = cd_exec
             return cd_exec
 
+        case ValueWhenExpr(reset=reset_expr):
+            vw_exec = _ValueWhenExec(
+                slot_id=sid,
+                src_slot_id=slot.child_slots[0],
+                when_slot_id=slot.child_slots[1],
+                reset_slot_id=slot.child_slots[2] if reset_expr is not None else None,
+                is_vec=is_vec,
+                sym_idx=sym_idx,
+                ref_indices=ref_indices,
+                latches=np.full(lanes, _NAN, dtype=np.float64),
+            )
+            value_when_execs[sid] = vw_exec
+            return vw_exec
+
+        case SessionRangeNode():
+            mbuf = np.full((4, width), _NAN, dtype=np.float64)
+            multi_buffers[sid] = mbuf
+            sr_exec = _SessionRangeExec(
+                slot_id=sid,
+                expr=expr,
+                high_slot_id=slot.child_slots[0],
+                low_slot_id=slot.child_slots[1],
+                ts_box=ts_box,
+                is_vec=is_vec,
+                sym_idx=sym_idx,
+                ref_indices=ref_indices,
+                last_session_ids=np.full(lanes, _NO_SESSION, dtype=np.int64),
+                running_high=np.full(lanes, _NAN, dtype=np.float64),
+                running_low=np.full(lanes, _NAN, dtype=np.float64),
+                multi_buf=mbuf,
+                proj_slots=[],
+            )
+            session_range_execs[sid] = sr_exec
+            return sr_exec
+
+        case (
+            OutputFieldExpr(root=root_node, field_name=fname)
+            | SessionRangeFieldExpr(root=root_node, field_name=fname)
+        ):
+            root_sid = slot.child_slots[0]
+            f_idx = root_node.output_fields().index(fname)
+            if isinstance(expr, SessionRangeFieldExpr):
+                session_range_execs[root_sid].proj_slots.append((sid, f_idx))
+            return _OutputFieldProjExec(
+                slot_id=sid,
+                field_idx=f_idx,
+                multi_buf=multi_buffers[root_sid],
+            )
+
         case CsExpr():
             return _CsExec(
                 slot_id=sid,
@@ -1315,13 +1542,6 @@ def _build_slot_executor(
                 indicators=tuple(factory() for _ in range(lanes)),
                 valid_counts=np.zeros(lanes, dtype=np.int64),
                 multi_buf=mbuf,
-            )
-
-        case OutputFieldExpr(root=root_node, field_name=fname):
-            return _OutputFieldProjExec(
-                slot_id=sid,
-                field_idx=root_node.output_fields().index(fname),
-                multi_buf=multi_buffers[slot.child_slots[0]],
             )
 
         case (
@@ -1374,6 +1594,8 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
     multi_buffers: dict[int, np.ndarray] = {}
     hold_execs: dict[int, _HoldExec] = {}
     cooldown_execs: dict[int, _CooldownExec] = {}
+    value_when_execs: dict[int, _ValueWhenExec] = {}
+    session_range_execs: dict[int, _SessionRangeExec] = {}
     udf_execs: dict[int, _StreamingExec] = {}
     execs_by_tf: dict[str, list[_SlotExecutor]] = {tf: [] for tf in plan.timeframes}
     consts_by_tf: dict[str, list[_LiteralExec]] = {tf: [] for tf in plan.timeframes}
@@ -1398,6 +1620,8 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
             multi_buffers=multi_buffers,
             hold_execs=hold_execs,
             cooldown_execs=cooldown_execs,
+            value_when_execs=value_when_execs,
+            session_range_execs=session_range_execs,
             udf_execs=udf_execs,
         )
         ex.reset(fbuf, bbuf)
@@ -1444,6 +1668,8 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
         sub_tapes=sub_tapes,
         hold_execs=hold_execs,
         cooldown_execs=cooldown_execs,
+        value_when_execs=value_when_execs,
+        session_range_execs=session_range_execs,
         udf_execs=udf_execs,
         fbuf=fbuf,
         bbuf=bbuf,

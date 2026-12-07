@@ -231,7 +231,9 @@ def _scale_waterfill_1d(active: np.ndarray, *, gross: float, max_abs: float | No
         w = active * scale
         return w if max_w <= cap else w.clip(-cap, cap)
 
-    s_list = np.sort(abs_active).tolist()
+    s_sorted = np.sort(abs_active)
+    s_list = s_sorted.tolist()
+    prefix_list = np.cumsum(s_sorted).tolist()
     k = m - 1
     pinned_cnt = 0
     cur_scale = scale
@@ -247,7 +249,7 @@ def _scale_waterfill_1d(active: np.ndarray, *, gross: float, max_abs: float | No
         pinned_thresh = v
         k = j
         rem_gross = gross - pinned_cnt * cap
-        rem_l1 = sum(s_list[: k + 1]) if rem_gross > 0.0 and k >= 0 else 0.0
+        rem_l1 = prefix_list[k] if rem_gross > 0.0 and k >= 0 else 0.0
         if rem_l1 <= 0.0:
             cur_scale = 0.0
             break
@@ -272,9 +274,7 @@ def _zscore_1d(active: np.ndarray) -> np.ndarray:
         return np.zeros(m, dtype=np.float64)
     diff = active - _mean_finite_1d(active)
     ss = float(np.dot(diff, diff))
-    if not math.isfinite(ss) or ss <= 0.0:
-        return np.zeros(m, dtype=np.float64)
-    std = math.sqrt(ss / float(m - 1))
+    std = math.sqrt(ss / float(m - 1)) if math.isfinite(ss) and ss > 0.0 else 0.0
     if not math.isfinite(std) or std == 0.0:
         return np.zeros(m, dtype=np.float64)
     diff /= std
@@ -637,10 +637,8 @@ def eval_cs_op_2d(
 
     with np.errstate(over="ignore", invalid="ignore"):
         match op:
-            case CsOp.TOP:
-                return _top_bottom_2d(vals, valid, node.k, is_top=True)
-            case CsOp.BOTTOM:
-                return _top_bottom_2d(vals, valid, node.k, is_top=False)
+            case CsOp.TOP | CsOp.BOTTOM:
+                return _top_bottom_2d(vals, valid, node.k, is_top=op is CsOp.TOP)
             case CsOp.SCALE:
                 return _scale_waterfill_2d(vals, valid, gross=node.gross, max_abs=node.max_abs)
             case CsOp.DEMEAN:
@@ -651,10 +649,8 @@ def eval_cs_op_2d(
                 return _rank_2d(vals, valid, pct=node.pct)
             case CsOp.WINSORIZE:
                 return _winsorize_2d(vals, valid, node.p)
-            case CsOp.SUM:
-                return _aggregate_2d(vals, valid, mask, is_mean=False)
-            case CsOp.MEAN:
-                return _aggregate_2d(vals, valid, mask, is_mean=True)
+            case CsOp.SUM | CsOp.MEAN:
+                return _aggregate_2d(vals, valid, mask, is_mean=op is CsOp.MEAN)
             case _ as unreachable:
                 assert_never(unreachable)
 

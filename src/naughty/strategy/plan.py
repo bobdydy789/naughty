@@ -19,6 +19,7 @@ from naughty.expr import (
     parse_timeframe_ns,
     validate_symbol,
 )
+from naughty.strategy.specs import EntryConflictPolicy
 
 if TYPE_CHECKING:
     from naughty.strategy.specs import InstrumentsInput, PriceRule, StrategyMode
@@ -162,6 +163,7 @@ class StrategyPlan:
     min_resolution: ResolutionLiteral = "bar"
     adapter_names: tuple[str, ...] = ()
     uses_portfolio_model: bool = False
+    entry_conflict_policy: EntryConflictPolicy = EntryConflictPolicy.SKIP
     # Root slot indices into `slots`
     universe_where_slot: int | None = None
     long_enter_slot: int | None = None
@@ -230,6 +232,8 @@ class StrategyPlan:
             lines.append(f"  adapters: [{', '.join(self.adapter_names)}]")
         if self.uses_portfolio_model:
             lines.append("  uses_portfolio_model: True")
+        if self.entry_conflict_policy is not EntryConflictPolicy.SKIP:
+            lines.append(f"  entry_conflict: {self.entry_conflict_policy.value}")
         if self.tradable_symbols is not None:
             lines.append(f"  tradable_symbols: [{', '.join(self.tradable_symbols)}]")
         if self.reference_only_symbols:

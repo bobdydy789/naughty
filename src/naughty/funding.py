@@ -144,19 +144,26 @@ def resolve_funding_settlement_rates(
     nz_s = nz_mask if order is None else nz_mask[order]
 
     settle_mask: np.ndarray | None = None
-    if not bool((nz_s & ((ts_s % _HOUR_NS) != 0)).any()):
-        settle_mask = nz_s.copy()
-        if ts_s.size > 1:
-            settle_mask[1:] &= ts_s[1:] > ts_s[:-1]
+    nz_idx = np.flatnonzero(nz_s)
+    nz_ts = ts_s[nz_idx]
+    if not bool(((nz_ts % _HOUR_NS) != 0).any()):
+        settle_mask = np.zeros(ts_s.shape[0], dtype=np.bool_)
+        if nz_idx.size > 1:
+            nz_idx = nz_idx[np.concatenate(([True], nz_ts[1:] > nz_ts[:-1]))]
+        settle_mask[nz_idx] = True
     else:
         # Preserve genuine pre-masked sparse off-:00 settlement schedules (<= 1 non-zero event per
-        # closed UTC hour AND explicit finite 0.0 non-settlement bars present in every active hour).
+        # closed UTC hour AND explicit finite 0.0 non-settlement bars at distinct timestamps in
+        # every active hour).
         zero_mask = np.isfinite(rates_s) & (rates_s == 0.0)
         if bool(zero_mask.any()):
             closed_hours = (ts_s - 1) // _HOUR_NS
-            nz_hours = closed_hours[nz_s]
-            if np.unique(nz_hours).size == int(nz_hours.size) and bool(
-                np.all(np.isin(nz_hours, closed_hours[zero_mask]))
+            nz_hours = closed_hours[nz_idx]
+            other_zero_mask = zero_mask & ~np.isin(ts_s, nz_ts)
+            if (
+                np.unique(nz_hours).size == int(nz_hours.size)
+                and bool(other_zero_mask.any())
+                and bool(np.all(np.isin(nz_hours, closed_hours[other_zero_mask])))
             ):
                 settle_mask = nz_s
 
@@ -238,16 +245,11 @@ def _build_funding_schedule(
     parsed_entries: list[tuple[InstrumentId, np.ndarray, np.ndarray, np.ndarray, bool]] = []
     for raw_key, raw_series in series_by_instrument.items():
         iid = raw_key if isinstance(raw_key, InstrumentId) else InstrumentId.from_str(str(raw_key))
-        if isinstance(raw_series, InstrumentFundingSeries):
-            series = raw_series
-        else:
-            ts_a, rate_a, mark_a = raw_series
-            series = InstrumentFundingSeries(
-                instrument_id=iid,
-                ts_event=ts_a,
-                funding_rate=rate_a,
-                mark_price=mark_a,
-            )
+        series = (
+            raw_series
+            if isinstance(raw_series, InstrumentFundingSeries)
+            else InstrumentFundingSeries(iid, *raw_series)
+        )
         nz_mask = np.isfinite(series.funding_rate) & (series.funding_rate != 0.0)
         if not bool(nz_mask.any()):
             continue
@@ -387,14 +389,14 @@ class PerpFundingModule(SimulationModule):
         boundary return ``None`` in O(1) without querying ``context.positions``. Passing ``None``
         disables the optimization and restores per-event position snapshotting.
         """
-        if sorted_bar_ts_ns is None or not self._schedule:
-            self._snap_ts = None
-            self._sync_next_thresholds()
-            return
-        bar_ts = np.asarray(sorted_bar_ts_ns, dtype=np.int64)
-        if bar_ts.ndim != 1:
+        bar_ts = (
+            np.asarray(sorted_bar_ts_ns, dtype=np.int64)
+            if sorted_bar_ts_ns is not None and self._schedule
+            else None
+        )
+        if bar_ts is not None and bar_ts.ndim != 1:
             raise ValueError(f"sorted_bar_ts_ns must be a 1D array, got shape {bar_ts.shape}.")
-        if bar_ts.size == 0:
+        if bar_ts is None or bar_ts.size == 0:
             self._snap_ts = None
             self._sync_next_thresholds()
             return
@@ -499,9 +501,9 @@ class PerpFundingModule(SimulationModule):
             else self._snapshot_open_positions(_context)
         )
 
-        ccy_totals: dict[Currency, float] | None = None
-        ccy_inst_deltas: dict[Currency, dict[str, float]] | None = None
-        ccy_counts: dict[Currency, int] | None = None
+        ccy_totals: dict[Currency, float] = {}
+        ccy_inst_deltas: dict[Currency, dict[str, float]] = {}
+        ccy_counts: dict[Currency, int] = {}
         isfinite = math.isfinite
 
         while idx < n_sched and schedule[idx][0] <= ts_now:
@@ -524,17 +526,9 @@ class PerpFundingModule(SimulationModule):
                 )
                 if not isfinite(cashflow) or cashflow == 0.0:
                     continue
-                if ccy_totals is None:
-                    ccy_totals = {}
-                    ccy_inst_deltas = {}
-                    ccy_counts = {}
-                assert ccy_inst_deltas is not None and ccy_counts is not None
                 ccy_totals[ccy] = ccy_totals.get(ccy, 0.0) + cashflow
-                inst_map = ccy_inst_deltas.get(ccy)
-                if inst_map is None:
-                    ccy_inst_deltas[ccy] = {iid_str: cashflow}
-                else:
-                    inst_map[iid_str] = inst_map.get(iid_str, 0.0) + cashflow
+                inst_map = ccy_inst_deltas.setdefault(ccy, {})
+                inst_map[iid_str] = inst_map.get(iid_str, 0.0) + cashflow
                 ccy_counts[ccy] = ccy_counts.get(ccy, 0) + 1
 
         self._schedule_idx = idx
@@ -545,7 +539,6 @@ class PerpFundingModule(SimulationModule):
         if not ccy_totals:
             return None
 
-        assert ccy_inst_deltas is not None and ccy_counts is not None
         adjustments: list[Money] = []
         pending: list[_PendingVenueAdjustment] = []
         for ccy, raw_amount in ccy_totals.items():
@@ -628,10 +621,7 @@ class PendingPositionSnapshot:
     quantities: tuple[tuple[str, float], ...]
 
     def qty_for(self, symbol: str) -> float:
-        for sym, qty in self.quantities:
-            if sym == symbol:
-                return qty
-        return 0.0
+        return next((qty for sym, qty in self.quantities if sym == symbol), 0.0)
 
     def symbols(self) -> tuple[str, ...]:
         return tuple(sym for sym, _ in self.quantities)
@@ -732,10 +722,7 @@ class FundingLedgerSnapshot:
     settled_ts_by_symbol: tuple[tuple[str, int], ...] = ()
 
     def settled_ts_for(self, symbol: str) -> int:
-        for sym, ts in self.settled_ts_by_symbol:
-            if sym == symbol:
-                return ts
-        return -1
+        return next((ts for sym, ts in self.settled_ts_by_symbol if sym == symbol), -1)
 
     def to_dict(self) -> FundingLedgerSnapshotDict:
         return {
@@ -784,35 +771,34 @@ class FundingLedgerSnapshot:
         )
 
 
-def _coerce_int(raw: object, field_name: str) -> int:
+def _coerce_num[T: (int, float)](raw: object, typ: type[T], field_name: str) -> T:
     if isinstance(raw, bool) or not isinstance(raw, int | float | str):
-        raise TypeError(f"Expected integer for {field_name}, got {raw!r}.")
-    return int(raw)
+        label = "integer" if typ is int else "float"
+        raise TypeError(f"Expected {label} for {field_name}, got {raw!r}.")
+    return typ(raw)
+
+
+def _coerce_int(raw: object, field_name: str) -> int:
+    return _coerce_num(raw, int, field_name)
 
 
 def _coerce_float(raw: object, field_name: str) -> float:
-    if isinstance(raw, bool) or not isinstance(raw, int | float | str):
-        raise TypeError(f"Expected float for {field_name}, got {raw!r}.")
-    return float(raw)
+    return _coerce_num(raw, float, field_name)
 
 
 def _has_nonzero_qty(qty_map: Mapping[str, float]) -> bool:
-    for raw_q in qty_map.values():
-        q_f = float(raw_q)
-        if math.isfinite(q_f) and q_f != 0.0:
-            return True
-    return False
+    return any(math.isfinite(q := float(v)) and q != 0.0 for v in qty_map.values())
 
 
 def _clean_nonzero_qty_pairs[K](qty_map: Mapping[K, object]) -> tuple[tuple[str, float], ...]:
-    items: list[tuple[str, float]] = []
-    for sym, raw_q in sorted(qty_map.items(), key=lambda kv: str(kv[0])):
-        if isinstance(raw_q, bool) or not isinstance(raw_q, int | float | str):
-            continue
-        q_f = float(raw_q)
-        if math.isfinite(q_f) and q_f != 0.0:
-            items.append((str(sym), q_f))
-    return tuple(items)
+    return tuple(
+        (str(sym), q_f)
+        for sym, raw_q in sorted(qty_map.items(), key=lambda kv: str(kv[0]))
+        if not isinstance(raw_q, bool)
+        and isinstance(raw_q, int | float | str)
+        and math.isfinite(q_f := float(raw_q))
+        and q_f != 0.0
+    )
 
 
 def _upsert_settled_ts(
@@ -821,8 +807,7 @@ def _upsert_settled_ts(
     ts_event: int,
 ) -> tuple[tuple[tuple[str, int], ...], dict[str, int]]:
     mapping = dict(settled)
-    prev = mapping.get(symbol, -1)
-    if ts_event > prev:
+    if ts_event > mapping.get(symbol, -1):
         mapping[symbol] = ts_event
         return tuple(sorted(mapping.items())), mapping
     return settled, mapping
@@ -833,16 +818,13 @@ def _prune_settled_snapshots(
     settled_map: Mapping[str, int],
     watermark_ns: int,
 ) -> tuple[PendingPositionSnapshot, ...]:
-    kept: list[PendingPositionSnapshot] = []
-    for snap in snapshots:
-        if not snap.quantities:
-            continue
-        if snap.cutoff_ns <= watermark_ns:
-            continue
-        all_done = all(settled_map.get(sym, -1) >= snap.cutoff_ns for sym, _ in snap.quantities)
-        if not all_done:
-            kept.append(snap)
-    return tuple(kept)
+    return tuple(
+        snap
+        for snap in snapshots
+        if snap.quantities
+        and snap.cutoff_ns > watermark_ns
+        and not all(settled_map.get(sym, -1) >= snap.cutoff_ns for sym, _ in snap.quantities)
+    )
 
 
 def _phase_for(snapshots: tuple[PendingPositionSnapshot, ...]) -> FundingLedgerPhase:
@@ -896,31 +878,25 @@ def _handle_funding_settlement(
     if ts_event <= state.settled_ts_for(sym):
         return state, None
 
-    attributed_via_snapshot = False
-    matched_snap: PendingPositionSnapshot | None = None
-    if allow_snapshot_attribution:
-        for snap in state.pending_snapshots:
-            if ts_event <= snap.cutoff_ns:
-                matched_snap = snap
-                break
+    matched_snap = (
+        next((snap for snap in state.pending_snapshots if ts_event <= snap.cutoff_ns), None)
+        if allow_snapshot_attribution
+        else None
+    )
 
     # Reject historical events at/before startup watermark unless covered by a pending snapshot.
     if matched_snap is None and ts_event <= state.watermark_ns:
         return state, None
 
+    attributed_via_snapshot = matched_snap is not None
     if matched_snap is not None:
         signed_qty = matched_snap.qty_for(sym)
-        attributed_via_snapshot = True
     else:
         raw_q = float(event.current_qty.get(sym, 0.0))
         signed_qty = raw_q if math.isfinite(raw_q) else 0.0
 
     new_settled, settled_map = _upsert_settled_ts(state.settled_ts_by_symbol, sym, ts_event)
-    new_snaps = (
-        _prune_settled_snapshots(state.pending_snapshots, settled_map, state.watermark_ns)
-        if state.pending_snapshots
-        else ()
-    )
+    new_snaps = _prune_settled_snapshots(state.pending_snapshots, settled_map, state.watermark_ns)
     new_phase = _phase_for(new_snaps)
 
     if signed_qty == 0.0:
@@ -985,10 +961,11 @@ def _handle_advance_clock(
     if state.pending_snapshots:
         safe_ns = min(safe_ns, state.pending_snapshots[0].cutoff_ns - 1)
     new_wm = max(state.watermark_ns, safe_ns)
-    if not state.pending_snapshots:
-        return replace(state, phase=FundingLedgerPhase.IDLE, watermark_ns=new_wm), None
-    settled_map = dict(state.settled_ts_by_symbol)
-    new_snaps = _prune_settled_snapshots(state.pending_snapshots, settled_map, new_wm)
+    new_snaps = (
+        _prune_settled_snapshots(state.pending_snapshots, dict(state.settled_ts_by_symbol), new_wm)
+        if state.pending_snapshots
+        else ()
+    )
     return (
         replace(
             state,
@@ -1035,13 +1012,11 @@ class FundingLedgerFSM:
             raise ValueError(
                 f"max_records must be a positive integer or None, got {max_records!r}."
             )
-        if initial_state is not None:
-            self._state = initial_state
-        else:
-            self._state = FundingLedgerSnapshot(
-                phase=FundingLedgerPhase.IDLE,
-                watermark_ns=int(initial_watermark_ns),
-            )
+        self._state = (
+            initial_state
+            if initial_state is not None
+            else FundingLedgerSnapshot(watermark_ns=int(initial_watermark_ns))
+        )
         self._records: deque[FundingSettlementRecord] = deque(maxlen=max_records)
 
     @property

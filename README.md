@@ -1,15 +1,16 @@
 # naughty
 
-**Declarative, strictly causal, statically typed Python 3.15 DSL that compiles directly into native [NautilusTrader](https://github.com/nautechsystems/nautilus_trader) (`v2.0.0rc10` Rust/PyO3) `Strategy` instances—with pluggable Hyperliquid (HIP-3 + Perps), 0xArchive, and TradFi adapters.**
+**Declarative, strictly causal, statically typed Python 3.15 DSL that compiles directly into native [NautilusTrader](https://github.com/nautechsystems/nautilus_trader) (`v2.0.0rc10` Rust/PyO3) `Strategy` instances—with pluggable Hyperliquid (HIP-3 + Perps), Binance (Vision + Nautilus), 0xArchive, and TradFi adapters.**
 
-`naughty` (`import naughty as nt`) unifies OHLCV, microstructure/derivative streams (`oi`, `premium`, `funding`, `buy_vol`, `sell_vol`, `spread`, `l1_depth_usd`), cross-venue reference feeds (`TradFi -> Hyperliquid`), DST-aware session clocks, bar/tick resolutions, Nautilus Rust tearsheets, and live paper/sandbox execution through **one declarative `nt.Strategy` AST**.
+`naughty` (`import naughty as nt`) unifies OHLCV, microstructure/derivative streams (`oi`, `premium`, `funding`, `buy_vol`, `sell_vol`, `spread`, `l1_depth_usd`, `force_cancels`), cross-venue reference feeds (`TradFi -> Hyperliquid`), DST-aware session clocks & intraday `session_range`, O(1) `value_when` / `cooldown` latches, masked rolling stats, Mode-A directional risk & OCO straddle entries, bar/tick resolutions, Nautilus Rust tearsheets, and live paper/sandbox execution through **one declarative `nt.Strategy` AST**.
 
 - **One Unified AST, Research to Live:** The exact same `nt.Strategy` runs fast backtests (`nt.run`), parallel sweeps (`nt.sweep`), interactive Plotly tearsheets (`res.tearsheet`), paper trading on live exchange feeds (`nt.paper`), and live execution (`nt.live`).
 - **Pluggable, Capability-Driven Adapters (`.use(...)`):**
   - `nt.Hyperliquid(hip3=True, ...)` wraps Nautilus v2's native Rust `HyperliquidDataClient`, `HyperliquidExecutionClient`, and `SandboxExecutionClient` (including negative maker rebates, HIP-3 `xyz:XYZ100`, `discover_universe()`, and `fetch_listing_timestamps_ms()`).
-  - `nt.OxArchive(...)` inspects `strat.inspect()` to load/fetch ONLY the auxiliary streams (`oi`, `premium`, `buy_vol`, `l1_depth_usd`, `liq_*`) and resolution (`bar` vs `tick`) your strategy actually requires—with strict `snap_ts_ms <= bar_close_ms` causality, `crossed=True` `(trade_id, order_id)` dedup, and live WebSocket liquidation streaming (`OxArchiveLiveLiquidationStream`) wired directly into `nt.paper()` / `nt.live()`.
+  - `nt.Binance(market="usdm"|"coinm"|"spot", ...)` (aliased `nt.BinanceVision`) fetches free `data.binance.vision` historical klines (auto-shifted to bar-close UTC ns) and snapped 4h/8h `fundingRate` streams (`funding` + `funding_settlement`) with offline Parquet caching, fee presets (`BINANCE_FEE_PRESETS`), and zero-key Nautilus config builders (`build_nautilus_binance_configs`).
+  - `nt.OxArchive(...)` inspects `strat.inspect()` to load/fetch ONLY the auxiliary streams (`oi`, `premium`, `buy_vol`, `l1_depth_usd`, `liq_*`, `force_cancels`) and resolution (`bar` vs `tick`) your strategy actually requires—with a fast 1m server path, strict `snap_ts_ms <= bar_close_ms` causality, `crossed=True` `(trade_id, order_id)` dedup, and live WebSocket liquidation streaming (`OxArchiveLiveLiquidationStream`) wired directly into `nt.paper()` / `nt.live()`.
   - `nt.ParquetTradFi(...)` / `nt.YahooTradFi(...)` / `nt.TradFi(...)` stream data-only (`tradeable=False`) reference series (`^VIX`, `^VXN`, `NQ=F`, `QQQ`) causally into `CompiledTape` so TradFi signals can trade Hyperliquid without ever routing orders to TradFi symbols.
-- **Multi-Sleeve Composition, Stateful DSL Ops & Parity Verification:** First-class O(1) greedy `Expr.cooldown(bars)`, expanding-window `@nt.indicator(window=..., min_periods=...)`, mixed-timeframe Mode B `nt.CompositePortfolioModel` + `nt.SleeveSpec` + `nt.CausalBarRollup`, and 3-way batch/hydrated/checkpoint `nt.verify_parity(...)`.
+- **Multi-Sleeve Composition, Stateful DSL Ops & Parity Verification:** First-class O(1) greedy `Expr.cooldown(bars)`, `Expr.value_when(cond, reset=...)`, `nt.session_range(...)`, `masked_*` + `weekday_mask()`, `.entry_conflict("oco")`, directional Mode-A `.stop_loss`/`.take_profit`/`.max_hold`, expanding-window `@nt.indicator(window=..., min_periods=...)`, mixed-timeframe Mode B `nt.CompositePortfolioModel` + `nt.SleeveSpec` + `nt.CausalBarRollup`, and 3-way batch/hydrated/checkpoint `nt.verify_parity(...)`.
 - **Native Nautilus Rust Indicators & Tearsheets:** Wraps Nautilus v2's compiled Rust `nautilus_trader.indicators` (`sma`, `ema`, `rma`, `wma`, `dema`, `hma`, `kama`, `bbands`, `atr`, `keltner`, `donchian`) and `nautilus_trader.analysis` (`PortfolioAnalyzer` + interactive Plotly `create_tearsheet`).
 - **Zero Implicit State Machines:** Immutable frozen AST nodes, explicit algebraic FSMs, atomic JSON state persistence (`nt.StateDirLock`, `nt.load_live_state`), and 100% clean `ruff` + `ty` static checking.
 
@@ -30,7 +31,7 @@ To add `naughty` to a Python `>= 3.15` project managed by `uv`:
 ```toml
 [project]
 requires-python = ">=3.15"
-dependencies = ["naughty>=0.3.1"]
+dependencies = ["naughty>=0.4.0"]
 
 [tool.uv]
 prerelease = "allow"

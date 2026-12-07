@@ -158,7 +158,7 @@ def _pl_ts_ms_col(df: pl.DataFrame, col: str) -> pl.Expr | None:
     num_i = pl.when(num_f.is_finite()).then(num_f.cast(pl.Int64, strict=False)).otherwise(None)
     with_tz = pl.when(s.str.contains(_ISO_TZ_SUFFIX_RE)).then(s).otherwise(s + "Z")
     iso_us = with_tz.str.to_datetime(time_unit="us", time_zone="UTC", strict=False).dt.epoch("us")
-    iso_ms = (iso_us + pl.when(iso_us >= 0).then(500).otherwise(-500)) // 1000
+    iso_ms = (iso_us + 500) // 1000
     return (
         pl.when(s.str.len_bytes() > 0)
         .then(pl.coalesce([s.cast(pl.Int64, strict=False), num_i, iso_ms]))

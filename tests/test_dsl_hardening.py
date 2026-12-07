@@ -262,12 +262,12 @@ def test_package_contracts_version_and_strategy_shadowing_preserved() -> None:
     assert callable(nt.strategy) and nt.strategy is strategy
     strategy_pkg = importlib.import_module("naughty.strategy")
     assert strategy_pkg.Strategy is Strategy
-    assert len(nt.__all__) == 117
-    assert len(expr.__all__) == 56
-    assert len(ta.__all__) == 78
+    assert len(nt.__all__) == 137
+    assert len(expr.__all__) == 64
+    assert len(ta.__all__) == 84
     assert len(cs.__all__) == 5
     assert len(streams.__all__) == 26
-    assert len(strategy_pkg.__all__) == 41
+    assert len(strategy_pkg.__all__) == 43
 
 
 def test_universe_where_slot_precedes_cs_weights_slot() -> None:
@@ -279,3 +279,26 @@ def test_universe_where_slot_precedes_cs_weights_slot() -> None:
     plan = strat.inspect(timeframe="1h")
     assert plan.universe_where_slot is not None and plan.weights_slot is not None
     assert plan.universe_where_slot < plan.weights_slot
+
+
+def test_cs_scale_waterfill_prefix_sum_precision_and_large_universe() -> None:
+    # Extreme dynamic range where subtracting pinned weights from total l1 would lose precision
+    vals = np.array([1e12, -1e12, 1e-6, -2e-6, 3e-6], dtype=np.float64)
+    out = cs.eval_cs_op(close.cs.scale(gross=1.0, max_abs=0.25), vals)
+    assert out == pytest.approx([0.25, -0.25, 0.5 / 6.0, -1.0 / 6.0, 0.25])
+    assert float(np.sum(np.abs(out))) == pytest.approx(1.0)
+
+    # Larger universe (many pinned iterations) stays exact and sums to gross
+    rng = np.random.default_rng(42)
+    big = rng.lognormal(mean=0.0, sigma=2.5, size=500) * rng.choice([-1.0, 1.0], size=500)
+    out_big = cs.eval_cs_op(close.cs.scale(gross=2.0, max_abs=0.01), big)
+    assert float(np.max(np.abs(out_big))) <= 0.01 + 1e-12
+    assert float(np.sum(np.abs(out_big))) == pytest.approx(2.0, rel=1e-9)
+
+
+def test_require_bool_expr_export_and_validation() -> None:
+    cond = close > 0.0
+    assert expr.require_bool_expr(cond, "test") is cond
+    for bad in (close, True, 1, "x"):
+        with pytest.raises(InvalidExprError, match="Expr\\[bool\\]"):
+            expr.require_bool_expr(bad, "test")

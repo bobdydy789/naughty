@@ -1,6 +1,6 @@
-# `naughty` — Unified DSL, Adapter & Live Runtime Specification (v0.3)
+# `naughty` — Unified DSL, Adapter & Live Runtime Specification (v0.4)
 
-> Complete technical specification for `naughty` (`src/naughty/`): declarative strictly causal AST, auxiliary stream registry, pluggable adapters (`Hyperliquid`, `OxArchive`, `ParquetTradFi` / `YahooTradFi`), Rust-backed `nautilus_trader.indicators` & `nautilus_trader.analysis` tearsheets, and NautilusTrader v2 `LiveNode` paper/live execution.
+> Complete technical specification for `naughty` (`src/naughty/`): declarative strictly causal AST, auxiliary stream registry, pluggable adapters (`Hyperliquid`, `Binance` / `BinanceVision`, `OxArchive`, `ParquetTradFi` / `YahooTradFi`), Rust-backed `nautilus_trader.indicators` & `nautilus_trader.analysis` tearsheets, and NautilusTrader v2 `LiveNode` paper/live execution.
 
 ---
 
@@ -10,7 +10,8 @@
 2. **Strict Causality (Zero Lookahead):**
    - Higher timeframes (`.tf("4h")`) step exclusively on closed bars; `.tf()` is strictly `>= base_timeframe`.
    - Lag operator `.lag(n)` requires `n >= 1`.
-   - `OxArchive` L1 orderbook alignment enforces `snap_ts_ms <= bar_close_ms`; trades require `crossed is True` and deduplicate strictly on `(trade_id, order_id)`; derivatives endpoints are queried without `?interval=`.
+   - `OxArchive` uses server-side `1m` endpoints (`candles`/`liquidations/volume`/`orders/flow` with `?interval=1m`) when neither L1 book sizes nor taker split are requested, falling back to raw L1 orderbook (`snap_ts_ms <= bar_close_ms`) + `crossed=True` `(trade_id, order_id)`-deduped trades; raw `/openinterest` & `/funding` snapshot endpoints omit `?interval=`.
+   - `Binance` / `BinanceVision` shifts open-timestamped `data.binance.vision` klines to close timestamps (`open + bar_duration`, UTC ns) and snaps 4h/8h `fundingRate` `calc_time` to exact minute boundaries into `funding_settlement` (sum-aggregated on resample) and causally forward-filled `funding` (`snap_ts <= bar_close`).
    - `ParquetTradFi` / `YahooTradFi` stamp daily closes at `16:00 America/New_York` (UTC ns) and intraday bars at `open + bar_duration` (UTC ns), and backward-align causally (`ref_ts <= bar_ts`) onto finer base timeframes.
 3. **Single Unified AST Across All Venues & Resolutions:** Microstructure (`buy_vol`, `sell_vol`, `spread`, `l1_depth_usd`), derivatives (`oi`, `premium`, `funding`, `liq_*`), cross-venue reference feeds (`^VIX`, `^VXN`, `NQ=F`, `QQQ`), and `bar` vs `tick` execution all compile through the exact same `nt.Strategy` -> `CompiledTape` -> `NaughtyStrategy` pipeline.
 4. **Native NautilusTrader v2 Rust Backing:** Wraps Nautilus v2's compiled Rust `nautilus_trader.indicators`, `nautilus_trader.analysis` (`PortfolioAnalyzer` + Plotly `create_tearsheet`), `nautilus_trader.adapters.hyperliquid`, and `nautilus_trader.adapters.sandbox`.
@@ -23,16 +24,17 @@
 | Module | Responsibility |
 | :--- | :--- |
 | `streams.py` | Auxiliary stream registry (`stream()`, standard stream leaves, `AUX_RESAMPLE_AGG`), `AuxStreamUpdate`, `AdapterCapabilities`, `AdapterDataBundle`, `AdapterProtocol`. |
-| `expr.py` | Immutable typed AST (`Expr[float]`, `Expr[bool]`), `CooldownExpr` / `cooldown()`, `in_session(...)`, `hold(...)`, `when(...)`, `all_of`/`any_of`/`not_`, `bps()`, scoping (`.on()`, `.tf()`, `.lag()`, `.cooldown()`). |
-| `ta.py` | Functional & fluent TA suite backed by Nautilus Rust indicators (`sma`, `ema`, `ewma`, `rma`, `wma`, `dema`, `hma`, `kama`, `vwma`, `bbands`, `std`, `atr`, `keltner`, `donchian`, `rsi`, `adx`, `median`, `sum_`, `ret`, `zscore`, `rolling_beta`), plus `@indicator(window=..., warmup=None, *, min_periods=None)` & checkpointable `StreamingUdf`. |
-| `cs.py` | Universe-masked cross-sectional operators (`.cs.rank`, `.cs.zscore`, `.cs.demean`, `.cs.winsorize`, `.cs.scale`). |
+| `expr/` | Immutable typed AST (`Expr[float]`, `Expr[bool]`), `CooldownExpr`, `ValueWhenExpr` / `value_when()`, `SessionClockExpr` / `in_session(...)`, `SessionRangeNode` / `session_range(...)`, `hold(...)`, `when(...)`, `all_of`/`any_of`/`not_`, `bps()`, scoping (`.on()`, `.tf()`, `.lag()`, `.cooldown()`, `.value_when()`). |
+| `ta/` | Functional & fluent TA suite backed by Nautilus Rust indicators (`sma`, `ema`, `ewma`, `rma`, `wma`, `dema`, `hma`, `kama`, `vwma`, `bbands`, `std`, `atr`, `keltner`, `donchian`, `rsi`, `adx`, `median`, `sum_`, `ret`, `zscore`, `rolling_beta`), masked rolling stats (`masked_mean`, `masked_sum`, `masked_std`, `masked_max`, `masked_min`, `weekday_mask`), plus `@indicator(window=..., warmup=None, *, min_periods=None)` & checkpointable `StreamingUdf`. |
+| `cs.py` | Universe-masked cross-sectional operators (`.cs.rank`, `.cs.zscore`, `.cs.demean`, `.cs.winsorize`, `.cs.top`, `.cs.bottom`, `.cs.scale`, `.cs.sum`, `.cs.mean`). |
 | `portfolio.py` | Stateful Mode B `PortfolioModel` protocol (`BarSnapshot`, `BarHistoryEntry`, `PortfolioContext`), `CausalBarRollup`, frozen `SleeveSpec`, and `CompositePortfolioModel`. |
-| `funding.py` | Explicit perpetual funding accounting (`FundingLedgerFSM`, `PerpFundingModule`, hourly `:00` settlement records). |
-| `strategy.py` | Frozen `Strategy` (with typed `.compile(...) -> NaughtyStrategy`), `StrategyTemplate` (`@nt.strategy`, `Range`, `Choice`), Mode A (`.long`/`.short`, `.size`, `.stop_loss`, `.take_profit`, `.trailing_stop`, `.scale_out`, `.max_hold`, `.session_flatten`), Mode B (`.weights`, `.universe`), `.use(*adapters)`, `.resolution(...)`, and static `strat.inspect(...) -> StrategyPlan`. |
-| `compiler.py` | DAG toposort + scoped CSE, flat NumPy `CompiledTape` (including O(1) `_CooldownExec` & expanding `StreamingUdf` serialization), `BarrierFSM`, Mode A `LifecycleFSM` (including 2-leg scale-out & dynamic TP), Mode B `RebalancerFSM`, `NaughtyStrategy` (`naughty_set_aux`, `naughty_hydrate_warmup_frames`, `on_save`/`on_load`). |
-| `runner.py` | `nt.run(...)`, `nt.sweep(...)`, `PRESET_VENUES` (`HYPERLIQUID_HIP3`, `HYPERLIQUID_PERP`, `BINANCE_PERP`, `BINANCE_SPOT`, `BYBIT_PERP`, `EQUITY`), `Fees` (including negative maker rebates, `include_spread`, `stop_slip_offset`), `BacktestResult` (`.summary`, `.diagnose`, `.stats`, `.monthly`, `.trades`, `.equity_curve`, `.watched`, `.tearsheet`). |
-| `adapters/` | `base.py` (causal alignment, dedup, resampling, tick synthesis), `oxarchive.py` (`OxArchive`, `OxArchiveClient`, `LiquidationTick`, `OxArchiveLiveLiquidationStream`), `hyperliquid.py` (`Hyperliquid`, fee presets, HIP-3 `metaAndAssetCtxs`, `discover_hl_universe`, `fetch_hl_listing_timestamps_ms`), `tradfi.py` (`ParquetTradFi`, `YahooTradFi`, `TradFi`). |
-| `live.py` | `nt.paper(...)`, `nt.live(...)`, `LiveResult`, `LiveSubscriptionPlan`, `StateDirLock`, `StateDirLockError`, `load_live_state(...)`, `ParityReport`, `verify_parity(...)`, Nautilus v2 `LiveNode` + `HyperliquidDataClient` + `SandboxExecutionClient` / `HyperliquidExecutionClient` + live `OxArchiveLiveLiquidationStream` bridge + atomic JSON state & JSONL logs. |
+| `funding.py` | Explicit perpetual funding accounting (`FundingLedgerFSM`, `PerpFundingModule`, `resolve_funding_settlement_rates` for causal sub-hourly `:00` / explicit `funding_settlement` schedules). |
+| `strategy/` | Frozen `Strategy` (with typed `.compile(...) -> NaughtyStrategy`), `StrategyTemplate` (`@nt.strategy`, `Range`, `Choice`), Mode A (`.long`/`.short`, `.entry_conflict`, `.size`, shared or directional `.stop_loss`/`.take_profit`/`.max_hold`, `.trailing_stop`, `.scale_out`, `.session_flatten`), Mode B (`.weights`, `.universe`), `.use(*adapters)`, `.resolution(...)`, and static `strat.inspect(...) -> StrategyPlan`. |
+| `compiler/` | DAG toposort + scoped CSE, flat NumPy `CompiledTape` (O(1) `_CooldownExec`, `_ValueWhenExec`, `_SessionRangeExec`, expanding `StreamingUdf`), vectorized batch `precompute`, `BarrierFSM`, Mode A `LifecycleFSM` (including OCO straddle entries, 2-leg scale-out, directional risk & dynamic TP), Mode B `RebalancerFSM`, `NaughtyStrategy` (`on_save`/`on_load`). |
+| `runner/` | `nt.run(...)`, `nt.sweep(...)` (with causal `[start, end]` window slicing on explicit `data=` and structural adapter deduplication), `PRESET_VENUES`, `Fees` (negative maker rebates, `include_spread`, `stop_slip_offset`), `BacktestResult` (`.summary`, `.diagnose`, `.stats`, `.monthly`, `.trades`, `.equity_curve`, `.watched`, `.tearsheet`). |
+| `adapters/` | `base.py` (causal alignment, dedup, resampling, tick synthesis), `oxarchive/` (`OxArchive`, `OxArchiveClient`, `OxArchiveLiveLiquidationStream`), `binance/` (`Binance`, `BinanceVision`, `BINANCE_FEE_PRESETS`, `build_nautilus_binance_configs`), `hyperliquid.py` (`Hyperliquid`, fee presets, HIP-3 `metaAndAssetCtxs`, `discover_hl_universe`, `fetch_hl_listing_timestamps_ms`), `tradfi.py` (`ParquetTradFi`, `YahooTradFi`, `TradFi`). |
+| `live/` | `nt.paper(...)`, `nt.live(...)`, `LiveResult`, `LiveSubscriptionPlan`, `StateDirLock`, `StateDirLockError`, `load_live_state(...)`, `ParityReport`, `verify_parity(..., bar_timestamps="close")`, Nautilus v2 `LiveNode` + `HyperliquidDataClient` + `SandboxExecutionClient` / `HyperliquidExecutionClient` + live `OxArchiveLiveLiquidationStream` bridge + atomic JSON state & JSONL logs. |
+| `cli.py` | `naughty` CLI (`init`, `backtest`, `run dry|paper|live`) with bundled project and skill templates. |
 
 ---
 
@@ -51,8 +53,9 @@ Standard pre-defined stream leaves (available via `from naughty.streams import .
 | `l1_depth_usd` | USD (`(bid_sz + ask_sz) * close`) | `last` | `OxArchive`, `Hyperliquid` (`QuoteTick`) |
 | `buy_vol`, `sell_vol` | Native coin volume | `sum` | `OxArchive`, `Hyperliquid` (`TradeTick`) |
 | `liq_buy_usd`, `liq_sell_usd` | USD notional | `sum` | `OxArchive` |
+| `force_cancels` | Non-negative count | `sum` | `OxArchive` (`/orders/{sym}/flow?interval=1m`) |
 
-Custom auxiliary streams are created with `nt.stream("custom_col")` (supports subscripting `nt.stream("custom_col")["SYM"]`, `.lag(n)`, `.tf(...)`, `.on("SYM")`, `.cs.*`).
+`AUX_RESAMPLE_AGG` also maps `"funding_settlement"` to `"sum"` so explicit per-bar funding settlement schedules (such as `Binance` 4h/8h settlements) sum cleanly across higher-timeframe resamples and `CausalBarRollup`. Custom auxiliary streams are created with `nt.stream("custom_col")` (supports subscripting `nt.stream("custom_col")["SYM"]`, `.lag(n)`, `.tf(...)`, `.on("SYM")`, `.cs.*`).
 
 ---
 
@@ -96,7 +99,12 @@ When adapters are attached via `.use(...)`, if a strategy references an auxiliar
      - `OxArchiveClient.fetch_liquidations_window(coin, start_ms, end_ms) -> list[LiquidationTick]`.
      - `OxArchiveLiveLiquidationStream(symbols, *, api_key=None, max_symbols_per_ws=10, ws_url=OXARCHIVE_WS_URL, on_tick=None, on_status=None, ws_connect=None, ...)`: thread-safe WebSocket streamer over `wss://api.0xarchive.io/ws` chunking `<= max_symbols_per_ws` symbols per connection, exponential reconnect backoff, `start()`/`stop()`/`drain()`/`push()`, and redacted API keys in `__repr__` & error callbacks.
    - Exposes `hydrate_warmup(symbol, *, lookback_minutes=90, timeframe="1m")` and `build_liquidation_stream(symbols, ...)` for live/paper warmup and liquidation streaming.
-3. **`ParquetTradFi(dir_or_map, *, symbols=None, default_tf="1d")` / `YahooTradFi(symbols, *, cache_dir=None, interval="1d")` / `TradFi(...)`**
+3. **`Binance(market="usdm"|"coinm"|"spot", cache_dir=None, *, fees=None, fee_preset=None, include_funding=True, include_daily=False, ...)`** (aliased `BinanceVision`)
+   - Downloads free `data.binance.vision` monthly/daily klines (shifting open timestamps to close timestamps) and 4h/8h perpetual `fundingRate` archives into an atomic offline Parquet cache.
+   - Emits both `funding_settlement` (snapped to exact minute boundaries for `PerpFundingModule`) and causally forward-filled `funding` (for DSL guards).
+   - Resolves Nautilus `InstrumentId`s as `<SYM>-PERP.BINANCE` (`usdm`) and `<SYM>.BINANCE` (`spot` and `coinm`).
+   - Exposes `BINANCE_FEE_PRESETS` (including `"tradfi_perp"` at 0/4 bps) and zero-key `build_nautilus_binance_configs(...)` (`BinanceClientConfigs` NamedTuple).
+4. **`ParquetTradFi(dir_or_map, *, symbols=None, default_tf="1d")` / `YahooTradFi(symbols, *, cache_dir=None, interval="1d")` / `TradFi(...)`**
    - Always `tradeable=False`.
    - Directory auto-discovery maps `^VIX` <-> `vix_1d.parquet`, `^VXN` <-> `vxn_1d.parquet`, `NQ=F` <-> `nqf_1h.parquet` / `nqf_1d.parquet`, `QQQ` <-> `qqq_1h.parquet` / `qqq_1d.parquet`, `^NDX` <-> `ndx_1d.parquet`, `^IRX` <-> `irx_1d.parquet`.
 
@@ -104,19 +112,24 @@ When adapters are attached via `.use(...)`, if a strategy references an auxiliar
 
 ## 5. Session Clock, Mode A Exits & TA Suite
 
-### DST-Aware Session Clock
-- `nt.in_session(tz="America/New_York", start="17:00", end="09:24", *, exclude=("02:00-05:00",), sunday_start="18:00", skip_half_hour=False, weekdays=None) -> Expr[bool]`
+### DST-Aware Session Clock, Session Ranges & `value_when`
+- `nt.in_session(tz="America/New_York", start="17:00", end="09:24", *, exclude=("02:00-05:00",), exclude_dates=(), exclude_month_days=(), sunday_start="18:00", skip_half_hour=False, weekdays=None) -> Expr[bool]`
   - Evaluates causally from each bar's UTC `ts_event` converted to `ZoneInfo(tz)`.
   - Overnight windows (`start > end`, e.g. `17:00` -> `09:24`) wrap cleanly across midnight.
-  - `exclude` accepts strings (`"02:00-05:00"`) or tuples (`("02:00", "05:00")`).
-  - `sunday_start="18:00"` excludes Sunday bars prior to `18:00` local time.
-  - `skip_half_hour=True` excludes bars whose local minute is `:00` or `:30`.
+  - `exclude` accepts strings (`"02:00-05:00"`) or tuples (`("02:00", "05:00")`); `exclude_dates` excludes exact local dates (`"YYYY-MM-DD"` / `date`); `exclude_month_days` excludes recurring annual holidays (`"MM-DD"` / `(month, day)`).
+  - `sunday_start="18:00"` excludes Sunday bars prior to `18:00` local time; `skip_half_hour=True` excludes bars whose local minute is `:00` or `:30`.
+- `nt.session_range(tz, start, end, *, weekdays=None, high_expr=None, low_expr=None) -> SessionRangeOutput(high, low, mid, width)`:
+  - Accumulates causal running highs/lows over inclusive close-timestamp bounds `[start, end]`, resetting on each new session (including overnight wraps—where `weekdays` filters on the session anchor weekday—and DST transitions) and holding completed range values between sessions. Fully checkpointed across `on_save()`/`on_load()`.
+- `expr.value_when(cond, *, reset=None)` / `nt.value_when(source, when, *, reset=None)`:
+  - O(1) strictly causal float latch initialized to `NaN`; on same-bar conflict (`when[t]` and `reset[t]` both True), `reset` clears first and a finite `source[t]` latches immediately.
 - `strat.session_flatten("09:30", tz="America/New_York")` forces a clean market flatten at the session bell.
 
-### Mode A Sizing, Dynamic TP & 2-Leg Scale-Out
+### Mode A Sizing, Directional Risk, OCO Entries, Dynamic TP & 2-Leg Scale-Out
 - `.size(pct_equity=..., risk_pct=..., equal_weight=..., qty=...)`: `qty=` sizes fixed contract/coin units (e.g. `qty=20.0`).
-- `.stop_loss(pct=|offset=|at=...)`
-- `.take_profit(pct=|offset=|at=..., dynamic=False)`: `dynamic=True` re-evaluates the TP expression on each bar while open.
+- `.entry_conflict("skip"|"oco")`: `"oco"` submits a paired `ContingencyType.OCO` resting buy + sell entry straddle when both `long.enter` and `short.enter` trigger on the same flat bar (requires non-market entries on both sides and `sl_anchor="fill_price"`; first fill cancels the sibling; unfilled leg expiry/rejection also cancels the sibling identically across backtest and live).
+- `.stop_loss(pct=|offset=|at=|long=|short=|long_pct=|short_pct=|long_offset=|short_offset=|long_at=|short_at=..., sl_anchor="fill_price"|"limit_price")` (Mode A supports shared or directional per-side rules; Mode B supports shared only).
+- `.take_profit(pct=|offset=|at=|long=|short=|long_pct=|short_pct=|long_offset=|short_offset=|long_at=|short_at=..., dynamic=False)`: `dynamic=True` re-evaluates the TP expression on each bar while open.
+- `.max_hold(duration=None, *, long=None, short=None)`: supports shared or directional long/short hold limits.
 - `.scale_out(fraction=0.5, *, target=None, long_target=None, short_target=None, pct=None, offset=None, at=None, be_trigger=None, long_be_trigger=None, short_be_trigger=None, be_offset=0.0, runner_target=None, long_runner_target=None, short_runner_target=None, runner_max_hold=None)`:
   - Exits `fraction` (e.g. `0.5`) at core `target` (or side-specific `long_target`/`short_target`), ratchets the runner stop to `entry +/- be_offset` once price crosses `be_trigger` (or `long_be_trigger`/`short_be_trigger`), and exits the remaining `1 - fraction` runner at `runner_target` (or `long_runner_target`/`short_runner_target`), ratcheted stop, or `runner_max_hold`.
   - Directional kwargs (`long_target`/`short_target`, `long_be_trigger`/`short_be_trigger`, `long_runner_target`/`short_runner_target`) are mutually exclusive with their symmetric counterparts (`target`/`pct`/`offset`/`at`, `be_trigger`, `runner_target`) and compile to separate slots selected automatically from the open position's side (`OrderSide.BUY` vs `OrderSide.SELL`) without requiring `nt.hold(...)`.
@@ -129,7 +142,7 @@ When adapters are attached via `.use(...)`, if a strategy references an auxiliar
   - `atr(period=14, *, method="wilder"|"sma"|"ema")` (Rust `AverageTrueRange`)
   - `keltner(period=20, mult=2.0, atr_period=14)` (Rust `KeltnerChannel`)
   - `donchian(period=20)` (Rust `DonchianChannel`)
-- **Rolling Reducers & Oscillators:** `median(x, n)` / `.median(n)`, `sum_(x, n)` / `.sum(n)`, `rsi(14)`, `adx(14)`, `ret(n)`, `ret_vol(n)`, `zscore(n)`, `rolling_beta(other, n)`.
+- **Rolling Reducers, Masked Stats & Oscillators:** `median(x, n)` / `.median(n)`, `sum_(x, n)` / `.sum(n)`, `rsi(14)`, `adx(14)`, `ret(n)`, `ret_vol(n)`, `zscore(n)`, `rolling_beta(other, n)`, plus `masked_mean`, `masked_sum`, `masked_std`, `masked_max`, `masked_min` (`source, where, period, *, lookback=None`; bounded `lookback` calendar-bar ring buffer defaults to `max(period * 2, period + 14)`—pass larger `lookback=` for sparse `<50%` masks, and note `plan.warmup_by_tf` reports `period` bars) and `weekday_mask(tz="UTC", *, closed_bar=True)` (`closed_bar=True` requires `tz="UTC"` for `00:00Z`-closing `.tf("1d")` bars; use `closed_bar=False` for intraday or non-UTC bars).
 - **Causal Cooldown (`CooldownExpr`):**
   - `expr.cooldown(bars)` or `nt.cooldown(source, bars)` on any `Expr[bool]` with `bars >= 1` (`int`, not `bool`).
   - Greedy non-retriggering refractory window in O(1) per bar (`_CooldownExec` in `CompiledTape`): fires `True` at step `t` when `source` is valid `True` and `t - last_fired >= bars` (`last_fired` initialized to `-1_000_000_000`), suppresses `t+1 .. t+bars-1` to `False`, and re-arms at `t+bars`. `intrinsic_warmup() == 0` (so `warmup == source.warmup`). Full `.on()`, `.tf()`, `.lag()`, CSE, `reset()`, and `on_save()`/`on_load()` serialization.
@@ -183,6 +196,6 @@ When adapters are attached via `.use(...)`, if a strategy references an auxiliar
   - Guards `state_dir` with exclusive non-blocking `StateDirLock` (`StateDirLockError` on contention), writes atomic `state.json` + `strategy_state.json` (temp file + `fsync` + `os.replace`) and structured `events.jsonl`, readable via `nt.load_live_state(state_dir)`.
 - `nt.live(strat, *, confirm_live=True, private_key=None, stop_event=None, on_bar_step=None, ...) -> LiveResult`
   - Requires explicit `confirm_live=True`; uses native Rust `HyperliquidExecutionClient` on `Environment.LIVE`.
-- `nt.verify_parity(strategy, *, data, timeframe, warmup_bars=None, restart_bar=None, capital=100_000.0, venue=None, fees=None, atol=1e-9) -> ParityReport`
+- `nt.verify_parity(strategy, *, data, timeframe, warmup_bars=None, restart_bar=None, capital=100_000.0, venue=None, fees=None, bar_timestamps="close", atol=1e-9) -> ParityReport`
   - Frozen `ParityReport(passed, mode, compared_bars, max_abs_diff, mismatches, batch_trades, hydrated_trades)`.
   - Verifies exact 3-way parity over post-warmup bars `[W .. N)` across: (a) full batch `[0 .. N)` (+ `BacktestEngine` trade/lifecycle check), (b) hydrated `[0 .. W)` + incremental `[W .. N)`, and (c) hydrated `[0 .. W)` + `[W .. R)` -> `on_save()` -> fresh `on_load()` -> `[R .. N)` for both Mode A signals/lifecycles/watches and Mode B `PortfolioModel` weights.

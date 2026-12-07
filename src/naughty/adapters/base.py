@@ -55,7 +55,7 @@ NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
 MAX_ALLOWED_RPS: Final[float] = 42.0
 _FIXED_RAW_UNIT: Final[int] = int(Price(1.0, 0).raw)
 _FIXED_PRECISION: Final[int] = round(math.log10(_FIXED_RAW_UNIT))
-_FALLBACK_VERSION: Final[str] = "0.3.1"
+_FALLBACK_VERSION: Final[str] = "0.4.0"
 
 
 class AdapterError(NaughtyError):
@@ -222,6 +222,8 @@ def coerce_date(value: date | datetime | str) -> date:
 
 def parse_ts_ms(val: object) -> int:
     """Parse epoch milliseconds (int/float/numeric str) or ISO-8601 timestamp into UTC ms."""
+    if isinstance(val, bool):
+        raise TypeError(f"Expected timestamp int/float/str, got bool: {val!r}")
     if isinstance(val, (int, float, np.integer, np.floating)):
         return int(val)
     s = str(val).strip()
@@ -504,38 +506,45 @@ def aggregate_liquidations_1m(
     return liq_buy, liq_sell
 
 
-def resample_enriched_bars(df_1m: pl.DataFrame, timeframe: str) -> pl.DataFrame:
-    """Causally resample 1-minute enriched Polars bars to ``timeframe`` (e.g. ``'3m'``, ``'1h'``).
+_DAY_NS: Final[int] = 86_400 * 1_000_000_000
+_MONDAY_EPOCH_OFFSET_NS: Final[int] = 4 * _DAY_NS
 
-    Preserves exact bar-close timestamp alignment (``ts_event`` = last minute close in bucket):
-    - ``open``: first
-    - ``high``: max
-    - ``low``: min
-    - ``close``: last
-    - ``volume`` and additive flow streams (``buy_vol``, ``sell_vol``, ``liq_*``): sum
-    - state/snapshot streams (``oi``, ``premium``, ``funding``, ``spread``, ``bid_sz``,
-      ``ask_sz``, ``l1_depth_usd``, ``oracle_px``, ``mark_px``): last
+
+def resample_enriched_bars(
+    df_1m: pl.DataFrame,
+    timeframe: str,
+    *,
+    source_timeframe: str = "1m",
+    drop_incomplete: bool = False,
+) -> pl.DataFrame:
+    """Causally resample close-timestamped enriched bars to a coarser ``timeframe``.
+
+    Preserves exact bar-close alignment (Monday-anchored UTC buckets for ``*w``),
+    summing ``volume`` / ``funding_settlement`` / additive ``AUX_RESAMPLE_AGG`` streams
+    and taking ``last`` for state streams. Completed buckets stamp exact ``bucket_close``;
+    ``drop_incomplete=True`` drops leading/trailing partial edge buckets.
     """
-    tf = timeframe.strip().lower()
-    if df_1m.is_empty() or tf == "1m":
+    src_tf, tgt_tf = source_timeframe.strip().lower(), timeframe.strip().lower()
+    src_ns, tgt_ns = timeframe_to_ns(src_tf), timeframe_to_ns(tgt_tf)
+    if tgt_ns < src_ns:
+        raise ValueError(f"Cannot resample {src_tf!r} bars to finer timeframe {timeframe!r}")
+    if df_1m.is_empty() or tgt_ns == src_ns:
         return df_1m
 
-    step_ns = timeframe_to_ns(tf)
-    one_min_ns = 60_000_000_000
-    if step_ns < one_min_ns:
-        raise ValueError(f"Cannot resample 1m bars to finer timeframe {timeframe!r}")
-    if step_ns == one_min_ns:
-        return df_1m
+    sorted_df = (
+        df_1m if df_1m.height <= 1 or df_1m["ts_event"].is_sorted() else df_1m.sort("ts_event")
+    )
+    first_open_ns = int(sorted_df["ts_event"][0]) - src_ns
+    last_close_ns = int(sorted_df["ts_event"][-1])
 
-    # Each 1m row has close timestamp ts_event; its bar open is (ts_event - 1m).
-    # Bucketing by (ts_event - 1m) // step_ns ensures e.g. 16:01, 16:02, 16:03 -> 16:03 bucket!
+    origin_ns = _MONDAY_EPOCH_OFFSET_NS if tgt_tf.endswith("w") else 0
     bucket_col = "_naughty_bucket"
-    work = df_1m.sort("ts_event").with_columns(
-        ((pl.col("ts_event").cast(pl.Int64) - one_min_ns) // step_ns).alias(bucket_col)
+    work = sorted_df.with_columns(
+        ((pl.col("ts_event").cast(pl.Int64) - origin_ns - 1) // tgt_ns).alias(bucket_col)
     )
 
     aggs: list[pl.Expr] = [
-        pl.col("ts_event").last().alias("ts_event"),
+        pl.col("ts_event").last().alias("_last_ts"),
         pl.col("open").first().alias("open"),
         pl.col("high").max().alias("high"),
         pl.col("low").min().alias("low"),
@@ -543,15 +552,32 @@ def resample_enriched_bars(df_1m: pl.DataFrame, timeframe: str) -> pl.DataFrame:
         pl.col("volume").sum().alias("volume"),
     ]
     handled = {"ts_event", "open", "high", "low", "close", "volume", bucket_col}
-    for col in df_1m.columns:
+    for col in sorted_df.columns:
         if col in handled:
             continue
-        agg_expr = (
-            pl.col(col).sum() if AUX_RESAMPLE_AGG.get(col, "last") == "sum" else pl.col(col).last()
+        agg = "sum" if col == "funding_settlement" else AUX_RESAMPLE_AGG.get(col, "last")
+        c = pl.col(col)
+        aggs.append(
+            (c.sum() if agg == "sum" else c.mean() if agg == "mean" else c.last()).alias(col)
         )
-        aggs.append(agg_expr.alias(col))
 
-    return work.group_by(bucket_col, maintain_order=True).agg(aggs).drop(bucket_col)
+    grouped = work.group_by(bucket_col, maintain_order=True).agg(aggs)
+    bucket_close_expr = (pl.col(bucket_col) + 1) * tgt_ns + origin_ns
+    if drop_incomplete:
+        grouped = grouped.filter(
+            ((bucket_close_expr - tgt_ns) >= first_open_ns) & (bucket_close_expr <= last_close_ns)
+        )
+        ts_expr = bucket_close_expr.cast(pl.Int64).alias("ts_event")
+    else:
+        ts_expr = (
+            pl.when(bucket_close_expr <= last_close_ns)
+            .then(bucket_close_expr)
+            .otherwise(pl.col("_last_ts"))
+            .cast(pl.Int64)
+            .alias("ts_event")
+        )
+
+    return grouped.with_columns(ts_expr).select([c for c in sorted_df.columns if c != bucket_col])
 
 
 def synthesize_ticks_from_bars(

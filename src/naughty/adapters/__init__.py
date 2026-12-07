@@ -20,6 +20,20 @@ from naughty.adapters.base import (
     resample_enriched_bars,
     synthesize_ticks_from_bars,
 )
+from naughty.adapters.binance import (
+    BINANCE_FEE_PRESETS,
+    BINANCE_PERP_STREAMS,
+    Binance,
+    BinanceClientConfigs,
+    BinanceEnvironmentLiteral,
+    BinanceMarket,
+    BinanceMarketLiteral,
+    BinanceVision,
+    build_binance_fee_presets,
+    build_nautilus_binance_configs,
+    canonical_binance_symbol,
+    resolve_binance_instrument_id,
+)
 from naughty.adapters.hyperliquid import (
     HYPERLIQUID_LIVE_STREAMS,
     HLEnvironment,
@@ -46,6 +60,8 @@ from naughty.adapters.tradfi import (
 )
 
 __all__ = [
+    "BINANCE_FEE_PRESETS",
+    "BINANCE_PERP_STREAMS",
     "HYPERLIQUID_LIVE_STREAMS",
     "OXARCHIVE_LIVE_STREAMS",
     "OXARCHIVE_STREAMS",
@@ -58,6 +74,12 @@ __all__ = [
     "AdapterRequestError",
     "AuxStreamUpdate",
     "BaseAdapter",
+    "Binance",
+    "BinanceClientConfigs",
+    "BinanceEnvironmentLiteral",
+    "BinanceMarket",
+    "BinanceMarketLiteral",
+    "BinanceVision",
     "HLEnvironment",
     "HLFeePreset",
     "Hyperliquid",
@@ -71,13 +93,17 @@ __all__ = [
     "TokenBucket",
     "TradFi",
     "YahooTradFi",
+    "build_binance_fee_presets",
     "build_hl_fee_presets",
+    "build_nautilus_binance_configs",
+    "canonical_binance_symbol",
     "canonical_hl_coin",
     "discover_hl_universe",
     "fetch_hl_listing_timestamps_ms",
     "is_tradfi_reference_symbol",
     "load_env_secret",
     "resample_enriched_bars",
+    "resolve_binance_instrument_id",
     "resolve_hl_instrument_id",
     "synthesize_ticks_from_bars",
 ]

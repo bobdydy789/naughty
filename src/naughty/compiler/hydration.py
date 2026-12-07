@@ -95,33 +95,32 @@ def populate_aux_for_step(
             cursor += 1
         aux_series[(tf_idx, sym_i)] = (ts_arr, col_map, cursor)
         return
-    default_vals = live_aux_by_tf_sym.get((None, sym_i))
-    if default_vals is not None:
-        for col_i, val in default_vals.items():
-            ohlcv_tf[sym_i, col_i] = val
-    tf_vals = live_aux_by_tf_sym.get((tf_idx, sym_i))
-    if tf_vals is not None:
-        for col_i, val in tf_vals.items():
-            ohlcv_tf[sym_i, col_i] = val
+    for key in ((None, sym_i), (tf_idx, sym_i)):
+        vals = live_aux_by_tf_sym.get(key)
+        if vals is not None:
+            for col_i, val in vals.items():
+                ohlcv_tf[sym_i, col_i] = val
 
 
-def _save_tape_state(tape: CompiledTape, loaded_from_state: bool) -> tuple[Any, Any, Any] | None:
-    if not loaded_from_state:
-        return None
-    return (
-        tape.dump_hold_state(),
-        tape.dump_cooldown_state(),
-        tape.dump_udf_state(),
-    )
-
-
-def _restore_tape_state(tape: CompiledTape, saved: tuple[Any, Any, Any] | None) -> None:
-    if saved is None:
-        return
-    latches, cooldowns, udfs = saved
-    tape.load_hold_state(latches)
-    tape.load_cooldown_state(cooldowns)
-    tape.load_udf_state(udfs)
+def _write_ohlcv_row(
+    tape: CompiledTape,
+    tf_idx: int,
+    sym_i: int,
+    o_v: float,
+    h_v: float,
+    l_v: float,
+    c_v: float,
+    vol_v: float,
+) -> None:
+    ohlcv_tf = tape.ohlcv[tf_idx]
+    ohlcv_tf[sym_i, 0] = o_v
+    ohlcv_tf[sym_i, 1] = h_v
+    ohlcv_tf[sym_i, 2] = l_v
+    ohlcv_tf[sym_i, 3] = c_v
+    ohlcv_tf[sym_i, 4] = vol_v
+    if math.isfinite(c_v):
+        tape.prev_close[tf_idx, sym_i] = c_v
+        tape.has_init_bar[tf_idx, sym_i] = True
 
 
 def hydrate_frames(
@@ -194,7 +193,7 @@ def hydrate_frames(
         return 0
 
     events.sort()
-    saved_state = _save_tape_state(tape, loaded_from_state)
+    saved_state = tape.dump_stateful_slots() if loaded_from_state else None
     max_ts_by_tf_sym: dict[tuple[int, int], int] = {}
     latest_finite_aux_by_sym: dict[int, dict[int, float]] = {}
     max_tradable_ts = -1
@@ -203,21 +202,22 @@ def hydrate_frames(
         nonlocal max_tradable_ts
         _, _, series_tf, mapped_aux = tf_series_list[l_idx]
         ohlcv_tf = tape.ohlcv[tf_idx]
-        c_v = float(series_tf.close[row_i])
-        ohlcv_tf[sym_i, 0] = float(series_tf.open[row_i])
-        ohlcv_tf[sym_i, 1] = float(series_tf.high[row_i])
-        ohlcv_tf[sym_i, 2] = float(series_tf.low[row_i])
-        ohlcv_tf[sym_i, 3] = c_v
-        ohlcv_tf[sym_i, 4] = float(series_tf.volume[row_i])
+        _write_ohlcv_row(
+            tape,
+            tf_idx,
+            sym_i,
+            float(series_tf.open[row_i]),
+            float(series_tf.high[row_i]),
+            float(series_tf.low[row_i]),
+            float(series_tf.close[row_i]),
+            float(series_tf.volume[row_i]),
+        )
         sym_aux_latest = latest_finite_aux_by_sym.setdefault(sym_i, {})
         for col_i, arr in mapped_aux:
             a_v = float(arr[row_i])
             ohlcv_tf[sym_i, col_i] = a_v
             if math.isfinite(a_v) and (tf_idx == tape.base_tf_idx or col_i not in sym_aux_latest):
                 sym_aux_latest[col_i] = a_v
-        if math.isfinite(c_v):
-            tape.prev_close[tf_idx, sym_i] = c_v
-            tape.has_init_bar[tf_idx, sym_i] = True
         key = (tf_idx, sym_i)
         if ts_ev > max_ts_by_tf_sym.get(key, -1):
             max_ts_by_tf_sym[key] = ts_ev
@@ -302,7 +302,8 @@ def hydrate_frames(
             sub.step(tape.fbuf, tape.bbuf, ohlcv_tf, active_tf)
             _maybe_notify_model(tf_idx, ts_ev)
 
-    _restore_tape_state(tape, saved_state)
+    if saved_state is not None:
+        tape.load_stateful_slots(saved_state)
 
     for sym_i, aux_vals in latest_finite_aux_by_sym.items():
         if aux_vals:
@@ -344,35 +345,24 @@ def update_reference_bar(
     if sym_idx is None:
         return False
 
-    o_v = float(open_px)
-    h_v = float(high_px)
-    l_v = float(low_px)
-    c_v = float(close_px)
-    vol_v = float(volume)
-    if not (
-        math.isfinite(o_v)
-        and math.isfinite(h_v)
-        and math.isfinite(l_v)
-        and math.isfinite(c_v)
-        and math.isfinite(vol_v)
-    ):
+    o_v, h_v, l_v, c_v, vol_v = (
+        float(open_px),
+        float(high_px),
+        float(low_px),
+        float(close_px),
+        float(volume),
+    )
+    if not all(math.isfinite(v) for v in (o_v, h_v, l_v, c_v, vol_v)):
         return False
 
+    subs_for_sym = [sub for sub in tape.sub_tapes if sym_idx in sub.sym_indices]
     if timeframe is not None:
-        exact = [
-            sub
-            for sub in tape.sub_tapes
-            if sub.timeframe == timeframe and sym_idx in sub.sym_indices
-        ]
-        if exact:
-            matching_subs = exact
-        else:
+        matching_subs = [sub for sub in subs_for_sym if sub.timeframe == timeframe]
+        if not matching_subs:
             req_ns = parse_timeframe_ns(timeframe)
-            matching_subs = [
-                sub for sub in tape.sub_tapes if sym_idx in sub.sym_indices and sub.tf_ns <= req_ns
-            ]
+            matching_subs = [sub for sub in subs_for_sym if sub.tf_ns <= req_ns]
     else:
-        matching_subs = [sub for sub in tape.sub_tapes if sym_idx in sub.sym_indices]
+        matching_subs = subs_for_sym
 
     if not matching_subs:
         return False
@@ -391,13 +381,7 @@ def update_reference_bar(
 
         ohlcv_tf = tape.ohlcv[tf_idx]
         active_tf = tape.step_active[tf_idx]
-        ohlcv_tf[sym_idx, 0] = o_v
-        ohlcv_tf[sym_idx, 1] = h_v
-        ohlcv_tf[sym_idx, 2] = l_v
-        ohlcv_tf[sym_idx, 3] = c_v
-        ohlcv_tf[sym_idx, 4] = vol_v
-        tape.prev_close[tf_idx, sym_idx] = c_v
-        tape.has_init_bar[tf_idx, sym_idx] = True
+        _write_ohlcv_row(tape, tf_idx, sym_idx, o_v, h_v, l_v, c_v, vol_v)
 
         active_tf.fill(False)
         active_tf[sym_idx] = True
@@ -438,7 +422,7 @@ def ingest_historical_warmup_bars(
 ) -> None:
     if not bars:
         return
-    saved_state = _save_tape_state(tape, loaded_from_state)
+    saved_state = tape.dump_stateful_slots() if loaded_from_state else None
     sorted_bars = sorted(bars, key=lambda b: int(b.ts_event))
     pending_model_ts: int | None = None
     pending_model_bars: dict[str, BarSnapshot] = {}
@@ -481,15 +465,16 @@ def ingest_historical_warmup_bars(
             _flush_pending_model()
         ohlcv_tf = tape.ohlcv[tf_idx]
         active_tf = tape.step_active[tf_idx]
-        c_v = float(bar.close.as_double())
-        ohlcv_tf[sym_idx, 0] = float(bar.open.as_double())
-        ohlcv_tf[sym_idx, 1] = float(bar.high.as_double())
-        ohlcv_tf[sym_idx, 2] = float(bar.low.as_double())
-        ohlcv_tf[sym_idx, 3] = c_v
-        ohlcv_tf[sym_idx, 4] = float(bar.volume.as_double())
-        if math.isfinite(c_v):
-            tape.prev_close[tf_idx, sym_idx] = c_v
-            tape.has_init_bar[tf_idx, sym_idx] = True
+        _write_ohlcv_row(
+            tape,
+            tf_idx,
+            sym_idx,
+            float(bar.open.as_double()),
+            float(bar.high.as_double()),
+            float(bar.low.as_double()),
+            float(bar.close.as_double()),
+            float(bar.volume.as_double()),
+        )
         tape.missing_streak[tf_idx, sym_idx] = 0
         tape.bar_is_ffilled[tf_idx, sym_idx] = False
         tape.stale_expired[tf_idx, sym_idx] = False
@@ -514,4 +499,6 @@ def ingest_historical_warmup_bars(
             sym_aux = extract_sym_aux(tape, ohlcv_tf, sym_idx)
             pending_model_aux[sym] = MappingProxyType(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP
     _flush_pending_model()
-    _restore_tape_state(tape, saved_state)
+    if saved_state is not None:
+        tape.load_stateful_slots(saved_state)
+    sync_timeframe_bridges(tape)

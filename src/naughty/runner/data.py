@@ -73,6 +73,7 @@ _TIMESTAMP_CANDIDATES: Final[tuple[str, ...]] = (
     "ts_init",
 )
 _REQUIRED_OHLCV: Final[tuple[str, ...]] = ("open", "high", "low", "close", "volume")
+_DATA_FILE_SUFFIXES: Final[frozenset[str]] = frozenset({".parquet", ".pq", ".csv"})
 _DAY_NS: Final[int] = 86_400 * 1_000_000_000
 _EPOCH_UTC: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
 _DATE_ONLY_RE: Final[re.Pattern[str]] = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -274,12 +275,12 @@ def _slice_ticks_window(
     """Causally slice tick objects by ``max(ts_event, ts_init)`` to ``[start_ns, end_ns]``."""
     if not ticks or (start_ns is None and end_ns is None):
         return list(ticks)
-    out: list[Any] = []
-    for tick in ticks:
-        ts_ns = _tick_causal_ts_ns(tick)
-        if (start_ns is None or ts_ns >= start_ns) and (end_ns is None or ts_ns <= end_ns):
-            out.append(tick)
-    return out
+    return [
+        tick
+        for tick in ticks
+        for ts_ns in (_tick_causal_ts_ns(tick),)
+        if (start_ns is None or ts_ns >= start_ns) and (end_ns is None or ts_ns <= end_ns)
+    ]
 
 
 class QuantizedOhlcv(NamedTuple):
@@ -320,28 +321,20 @@ def _extract_col_timestamps_ns(series: pl.Series, ts_col: str) -> np.ndarray:
     if series.null_count() > 0:
         raise CompilationError(f"Timestamp column {ts_col!r} cannot contain null values.")
     dtype = series.dtype
+    dt_s: pl.Series | None = None
     if isinstance(dtype, pl.Datetime):
-        return (
-            series.dt.convert_time_zone("UTC")
-            .dt.epoch("ns")
-            .to_numpy()
-            .astype(np.int64, copy=False)
-        )
-    if dtype == pl.Date:
-        return (
-            series.cast(pl.Datetime("ns", "UTC"))
-            .dt.epoch("ns")
-            .to_numpy()
-            .astype(np.int64, copy=False)
-        )
-    if dtype == pl.String:
+        dt_s = series.dt.convert_time_zone("UTC")
+    elif dtype == pl.Date:
+        dt_s = series.cast(pl.Datetime("ns", "UTC"))
+    elif dtype == pl.String:
         try:
-            parsed = series.str.to_datetime(time_unit="ns", time_zone="UTC")
+            dt_s = series.str.to_datetime(time_unit="ns", time_zone="UTC")
         except pl.exceptions.PolarsError as exc:
             raise CompilationError(
                 f"Failed to parse string timestamp column {ts_col!r}: {exc}."
             ) from exc
-        return parsed.dt.epoch("ns").to_numpy().astype(np.int64, copy=False)
+    if dt_s is not None:
+        return dt_s.dt.epoch("ns").to_numpy().astype(np.int64, copy=False)
     if dtype.is_integer():
         arr = series.to_numpy().astype(np.int64, copy=False)
         if arr.size == 0:
@@ -426,17 +419,15 @@ def _pandas_to_polars_no_pyarrow(pdf: pd.DataFrame) -> pl.DataFrame:
             vals_ns: Any = _masked(dt_ns.tolist(), int, mask_list) if has_na else dt_ns.to_numpy()
             epoch_s = pl.Series(col_name, vals_ns, dtype=pl.Int64)
             cols.append(pl.from_epoch(epoch_s, time_unit="ns").dt.replace_time_zone("UTC"))
-        elif pd.api.types.is_bool_dtype(s.dtype):
+        elif pd.api.types.is_bool_dtype(s.dtype) or pd.api.types.is_integer_dtype(s.dtype):
+            is_b = pd.api.types.is_bool_dtype(s.dtype)
+            py_t: Any = bool if is_b else int
+            np_t: Any = np.bool_ if is_b else np.int64
+            pl_t: Any = pl.Boolean if is_b else pl.Int64
             cols.append(
-                pl.Series(col_name, _masked(s.tolist(), bool, mask_list), dtype=pl.Boolean)
+                pl.Series(col_name, _masked(s.tolist(), py_t, mask_list), dtype=pl_t)
                 if has_na
-                else pl.Series(col_name, s.to_numpy(dtype=np.bool_))
-            )
-        elif pd.api.types.is_integer_dtype(s.dtype):
-            cols.append(
-                pl.Series(col_name, _masked(s.tolist(), int, mask_list), dtype=pl.Int64)
-                if has_na
-                else pl.Series(col_name, s.to_numpy(dtype=np.int64))
+                else pl.Series(col_name, s.to_numpy(dtype=np_t))
             )
         elif pd.api.types.is_float_dtype(s.dtype):
             cols.append(pl.Series(col_name, s.to_numpy(dtype=np.float64, na_value=np.nan)))
@@ -458,9 +449,28 @@ def _to_polars_frame(source: SingleDataSource) -> pl.DataFrame:
     if isinstance(source, str | Path):
         path = Path(source)
         if not path.exists() or not path.is_file():
-            raise CompilationError(f"Parquet file not found: {path}.")
-        return pl.read_parquet(path)
+            raise CompilationError(f"Data file not found: {path}.")
+        is_csv = path.suffix.lower() == ".csv"
+        try:
+            return (
+                pl.read_csv(path, try_parse_dates=True, infer_schema_length=10_000)
+                if is_csv
+                else pl.read_parquet(path)
+            )
+        except pl.exceptions.PolarsError as exc:
+            kind = "CSV" if is_csv else "Parquet"
+            raise CompilationError(f"Failed to read {kind} file {path}: {exc}.") from exc
     raise CompilationError(f"Unsupported data source type {type(source).__name__!r}.")
+
+
+def _sort_unique_ts(ts: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+    if ts.size <= 1 or bool(np.all(ts[1:] > ts[:-1])):
+        return ts, None
+    order = np.argsort(ts, kind="mergesort")
+    ts = ts[order]
+    if bool(np.any(np.diff(ts) <= 0)):
+        raise CompilationError("Duplicate timestamps detected in single-symbol OHLCV series.")
+    return ts, order
 
 
 def _validate_ohlcv_arrays(ohlcv: Mapping[str, np.ndarray]) -> None:
@@ -517,13 +527,7 @@ def _validate_or_normalize_bar_series(series: BarArraySeries) -> BarArraySeries:
         for aux_k, aux_v in series.aux.items()
     }
 
-    if n <= 1 or bool(np.all(ts[1:] > ts[:-1])):
-        order: np.ndarray | None = None
-    else:
-        order = np.argsort(ts, kind="mergesort")
-        ts = ts[order]
-        if n > 1 and bool(np.any(np.diff(ts) <= 0)):
-            raise CompilationError("Duplicate timestamps detected in single-symbol OHLCV series.")
+    ts, order = _sort_unique_ts(ts)
 
     def _ordered_f64(arr: np.ndarray) -> np.ndarray:
         return np.ascontiguousarray(arr if order is None else arr[order], dtype=np.float64)
@@ -568,14 +572,9 @@ def _normalize_ohlcv_frame_window(
         if raw_col.lower() not in skip_lower and df.get_column(raw_col).dtype.is_numeric()
     ]
 
-    ts = _extract_timestamps_ns(df, shift_open_ns=base_ns if bar_timestamps == "open" else 0)
-    if ts.size <= 1 or bool(np.all(ts[1:] > ts[:-1])):
-        order: np.ndarray | None = None
-    else:
-        order = np.argsort(ts, kind="mergesort")
-        ts = ts[order]
-        if ts.size > 1 and np.any(np.diff(ts) <= 0):
-            raise CompilationError("Duplicate timestamps detected in single-symbol OHLCV series.")
+    ts, order = _sort_unique_ts(
+        _extract_timestamps_ns(df, shift_open_ns=base_ns if bar_timestamps == "open" else 0)
+    )
 
     if start_ns is not None or end_ns is not None:
         n = int(ts.shape[0])
@@ -670,41 +669,24 @@ def _resample_aux_columns(
         agg = AUX_RESAMPLE_AGG.get(aux_name, "last")
         fin = np.isfinite(sl_arr)
         if bool(np.all(fin)):
-            if agg == "sum":
-                out_aux[aux_name] = np.ascontiguousarray(
-                    np.add.reduceat(sl_arr, rel_starts), dtype=np.float64
-                )
-            elif agg == "mean":
-                counts_f = (v_ends - v_starts).astype(np.float64)
-                out_aux[aux_name] = np.ascontiguousarray(
-                    np.add.reduceat(sl_arr, rel_starts) / counts_f, dtype=np.float64
-                )
+            if agg in ("sum", "mean"):
+                res = np.add.reduceat(sl_arr, rel_starts)
+                if agg == "mean":
+                    res = res / (v_ends - v_starts).astype(np.float64)
             else:
-                out_aux[aux_name] = np.ascontiguousarray(sl_arr[rel_ends - 1], dtype=np.float64)
-            continue
-
-        if agg == "sum":
-            fin_counts = np.add.reduceat(fin.astype(np.int64), rel_starts)
-            sums = np.add.reduceat(np.where(fin, sl_arr, 0.0), rel_starts)
-            out_aux[aux_name] = np.ascontiguousarray(
-                np.where(fin_counts > 0, sums, np.nan), dtype=np.float64
-            )
-        elif agg == "mean":
+                res = sl_arr[rel_ends - 1]
+        elif agg in ("sum", "mean"):
             fin_counts = np.add.reduceat(fin.astype(np.int64), rel_starts)
             sums = np.add.reduceat(np.where(fin, sl_arr, 0.0), rel_starts)
             has_fin = fin_counts > 0
-            out_aux[aux_name] = np.ascontiguousarray(
-                np.where(has_fin, sums / np.where(has_fin, fin_counts, 1), np.nan),
-                dtype=np.float64,
-            )
+            vals = sums / np.where(has_fin, fin_counts, 1) if agg == "mean" else sums
+            res = np.where(has_fin, vals, np.nan)
         else:
             if arange_idx is None:
                 arange_idx = np.arange(seg_len, dtype=np.intp)
             last_fin = np.maximum.reduceat(np.where(fin, arange_idx, -1), rel_starts)
-            out_aux[aux_name] = np.ascontiguousarray(
-                np.where(last_fin >= 0, sl_arr[np.maximum(last_fin, 0)], np.nan),
-                dtype=np.float64,
-            )
+            res = np.where(last_fin >= 0, sl_arr[np.maximum(last_fin, 0)], np.nan)
+        out_aux[aux_name] = np.ascontiguousarray(res, dtype=np.float64)
     return out_aux
 
 
@@ -741,12 +723,8 @@ def resample_closed_bars(
     # locate bucket runs in O(N) without O(N log N) sorting.
     n = int(bucket_closes.shape[0])
     change = np.flatnonzero(bucket_closes[1:] != bucket_closes[:-1]) + 1
-    starts = np.empty(change.size + 1, dtype=np.intp)
-    starts[0] = 0
-    starts[1:] = change
-    ends = np.empty(change.size + 1, dtype=np.intp)
-    ends[:-1] = change
-    ends[-1] = n
+    starts = np.concatenate((np.zeros(1, dtype=np.intp), change))
+    ends = np.concatenate((change, np.array([n], dtype=np.intp)))
     unique_closes = bucket_closes[starts]
 
     valid_idx = np.flatnonzero(
@@ -791,56 +769,34 @@ def resample_closed_bars(
 
 
 def _precision_from_min_and_sample(min_px: float, sample: Sequence[float]) -> int:
-    if min_px >= 100.0:
-        base_prec = 2
-    elif min_px >= 1.0:
-        base_prec = 4
-    elif min_px >= 0.01:
-        base_prec = 6
-    else:
-        base_prec = 8
-
-    observed = base_prec
+    observed = 2 if min_px >= 100.0 else (4 if min_px >= 1.0 else (6 if min_px >= 0.01 else 8))
     for val in sample:
         text = f"{val:.8f}".rstrip("0")
         dot_idx = text.find(".")
-        if dot_idx >= 0:
-            frac_len = len(text) - dot_idx - 1
-            if frac_len > observed:
-                observed = frac_len
-                if observed >= 8:
-                    return 8
+        if dot_idx >= 0 and (frac_len := len(text) - dot_idx - 1) > observed:
+            observed = frac_len
+            if observed >= 8:
+                return 8
     return min(max(observed, 2), 8)
 
 
 def _infer_arrays_price_precision(*arrays: np.ndarray) -> int:
     min_px = math.inf
+    sample: list[float] = []
+    remaining = _PRICE_SAMPLE_LIMIT
     for arr in arrays:
         if arr.size == 0:
             continue
         arr_min = float(np.min(arr))
-        if arr_min <= 0.0:
-            pos = arr[arr > 0.0]
-            if pos.size == 0:
-                continue
-            arr_min = float(np.min(pos))
-        if arr_min < min_px:
-            min_px = arr_min
-    if not math.isfinite(min_px):
-        return 4
-
-    sample: list[float] = []
-    remaining = _PRICE_SAMPLE_LIMIT
-    for arr in arrays:
-        if remaining <= 0:
-            break
-        if arr.size == 0:
+        src = arr if arr_min > 0.0 else arr[arr > 0.0]
+        if src.size == 0:
             continue
-        src = arr if float(np.min(arr)) > 0.0 else arr[arr > 0.0]
-        take = src[: min(src.size, remaining)].tolist()
-        sample.extend(take)
-        remaining -= len(take)
-    return _precision_from_min_and_sample(min_px, sample)
+        min_px = min(min_px, arr_min if arr_min > 0.0 else float(np.min(src)))
+        if remaining > 0:
+            take = src[: min(src.size, remaining)].tolist()
+            sample.extend(take)
+            remaining -= len(take)
+    return _precision_from_min_and_sample(min_px, sample) if math.isfinite(min_px) else 4
 
 
 def infer_price_precision(prices: np.ndarray) -> int:
@@ -1198,6 +1154,7 @@ def _ingest_catalog(
     timeframe: str,
     instruments: InstrumentsInput | None,
     bar_timestamps: BarTimestampAlignment = "close",
+    reference_symbols: frozenset[str] = frozenset(),
     start_ns: int | None = None,
     end_ns: int | None = None,
     keep_syms: frozenset[str] | None = None,
@@ -1224,7 +1181,7 @@ def _ingest_catalog(
         bar_timestamps=bar_timestamps,
         start_ns=start_ns,
         end_ns=end_ns,
-        reference_symbols=frozenset(),
+        reference_symbols=reference_symbols,
         source_label="ParquetDataCatalog",
     )
     precisions = {
@@ -1556,13 +1513,16 @@ def _ingest_user_data(
         if not path.exists():
             raise CompilationError(f"Data path does not exist: {path}.")
         if path.is_dir():
-            parquet_files = sorted(path.glob("*.parquet"))
-            if (path / "data").is_dir() or not parquet_files:
+            data_files = sorted(
+                p for p in path.iterdir() if p.is_file() and p.suffix.lower() in _DATA_FILE_SUFFIXES
+            )
+            if (path / "data").is_dir() or not data_files:
                 data = ParquetDataCatalog(str(path))
             else:
-                avail_dir = {validate_symbol(p.stem) for p in parquet_files}
+                paired = [(validate_symbol(p.stem), p) for p in data_files]
+                avail_dir = {sym for sym, _ in paired}
                 dir_series = {
-                    sym_stem: {
+                    sym: {
                         timeframe: _normalize_ohlcv_frame_window(
                             p,
                             timeframe=timeframe,
@@ -1571,9 +1531,8 @@ def _ingest_user_data(
                             end_ns=end_ns,
                         )
                     }
-                    for p in parquet_files
-                    for sym_stem in (validate_symbol(p.stem),)
-                    if keep_syms is None or sym_stem in keep_syms
+                    for sym, p in paired
+                    if keep_syms is None or sym in keep_syms
                 }
                 return dir_series, None, {}, {}, avail_dir
     if isinstance(data, ParquetDataCatalog):
@@ -1582,6 +1541,7 @@ def _ingest_user_data(
             timeframe=timeframe,
             instruments=instruments,
             bar_timestamps=bar_timestamps,
+            reference_symbols=reference_symbols,
             start_ns=start_ns,
             end_ns=end_ns,
             keep_syms=keep_syms,
@@ -1801,9 +1761,7 @@ def _prepare_dataset(
         if data.tradeable_symbols is not None:
             explicit_traded.update(validate_symbol(s) for s in data.tradeable_symbols)
         bundle_only_refs = frozenset(
-            validate_symbol(s)
-            for s in data.reference_symbols
-            if validate_symbol(s) not in explicit_traded
+            sv for s in data.reference_symbols if (sv := validate_symbol(s)) not in explicit_traded
         )
         effective_refs = effective_refs | bundle_only_refs
         for k, v in data.instruments.items():
@@ -1853,11 +1811,10 @@ def _prepare_dataset(
             keep_syms=keep_syms,
         )
         user_syms = set(user_series)
-        for sym_k in user_syms:
-            precisions.pop(sym_k, None)
-        precisions.update(user_precs)
         for sym_k, tf_dict in user_series.items():
+            precisions.pop(sym_k, None)
             series_by_sym[sym_k] = dict(tf_dict)
+        precisions.update(user_precs)
 
     if keep_syms is not None:
         all_available = set(series_by_sym) | avail_user_syms
@@ -1920,7 +1877,7 @@ def _prepare_dataset(
         for sym_k, tick_list in tick_src.items():
             sym_valid = validate_symbol(sym_k)
             if sym_valid in inst_map:
-                final_ticks[sym_k] = (
+                final_ticks[sym_valid] = (
                     _slice_ticks_window(tick_list, start_ns=start_ns, end_ns=end_ns)
                     if has_window and slice_cond(sym_valid)
                     else list(tick_list)
@@ -1985,15 +1942,9 @@ def _prepare_execution_dataset(
         )
         ref_syms = ref_syms | bundle_refs
 
-    bundle_data = data if isinstance(data, AdapterDataBundle) else None
-    bundle_venue = (
-        bundle_data.venue_spec
-        if bundle_data is not None and isinstance(bundle_data.venue_spec, VenueSpec)
-        else None
-    )
-    bundle_fees = (
-        bundle_data.fees if bundle_data is not None and isinstance(bundle_data.fees, Fees) else None
-    )
+    is_bundle = isinstance(data, AdapterDataBundle)
+    bundle_venue = data.venue_spec if is_bundle and isinstance(data.venue_spec, VenueSpec) else None
+    bundle_fees = data.fees if is_bundle and isinstance(data.fees, Fees) else None
     effective_venue: str | VenueSpec = (
         venue if venue is not None else (adapter_venue or bundle_venue or "BINANCE_PERP")
     )

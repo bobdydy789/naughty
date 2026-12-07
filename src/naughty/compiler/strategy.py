@@ -247,6 +247,7 @@ class NaughtyStrategy(NautilusStrategy):
                 short_max_hold=strategy_spec.short_max_hold_spec,
                 runner_max_hold=runner_mh,
                 session_flatten=strategy_spec.session_flatten_spec,
+                entry_conflict=strategy_spec.entry_conflict_policy,
             )
             for sym in self._tradable_symbols
         )
@@ -945,6 +946,10 @@ class NaughtyStrategy(NautilusStrategy):
             portfolio=self.portfolio,
             clock=self.clock,
             strategy_id=self.strategy_id,
+            cancel_order_cb=self._mode_a.safe_cancel_order,
+            protect_position_cb=lambda idx: self._mode_a.spawn_or_resize_fill_protection(
+                idx, precomp=self._precomp
+            ),
         )
 
     def on_start(self) -> None:
@@ -1012,6 +1017,7 @@ class NaughtyStrategy(NautilusStrategy):
         for lfsm in self._lifecycles:
             lfsm.ctx = LifecycleContext()
         self._order_to_tradable_idx.clear()
+        self._mode_a.reset()
         self._rebalancer.reset()
         for k in _DIAGNOSTIC_KEYS:
             self._diagnostics[k] = 0
@@ -1281,7 +1287,9 @@ class NaughtyStrategy(NautilusStrategy):
         self._valuation.mark_order_filled()
         match self._plan.mode:
             case StrategyMode.MODE_A:
-                self._mode_a.on_order_filled(event, precomp=self._precomp)
+                self._mode_a.on_order_filled(
+                    event, precomp=self._precomp, is_live=self._barrier.is_live
+                )
             case StrategyMode.MODE_B:
                 cid = event.client_order_id
                 if self._mode_a.is_order_fully_filled(cid) and self._rebalancer.on_order_terminal(

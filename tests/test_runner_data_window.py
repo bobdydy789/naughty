@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 import polars as pl
 import pytest
-from nautilus_trader.model import Bar, InstrumentId, QuoteTick
+from nautilus_trader.model import Bar, InstrumentId, Price, Quantity, QuoteTick
 from nautilus_trader.persistence import ParquetDataCatalog
 
 import naughty as nt
@@ -1314,3 +1314,74 @@ def test_symbol_and_symbols_scoping_and_errors() -> None:
         nt.run(single_strat, data=btc_df, timeframe="5m", symbols=cast("Any", "BTC"))
     with pytest.raises(InvalidExprError, match="empty"):
         nt.run(single_strat, data=btc_df, timeframe="5m", symbols=[])
+
+
+def test_catalog_reference_symbols_csv_dir_and_canonical_tick_keys(
+    tmp_path: Path, spy_1d_df: pl.DataFrame
+) -> None:
+    """Verify catalog reference_symbols forwarding, CSV directory loading, and tick key norm."""
+    btc_5m = _make_5m_frame(_DAY5_START, n_bars=48, base_price=100.0, slope=0.2)
+    prep_kw: dict[str, Any] = {
+        "timeframe": "5m",
+        "required_timeframes": ("5m",),
+        "venue_spec": PRESET_VENUES["HYPERLIQUID_PERP"],
+    }
+
+    # 1. ParquetDataCatalog with 5m traded symbol + 1d reference symbol (no 5m ^VIX bars)
+    cat_dir = tmp_path / "ref_catalog"
+    cat_dir.mkdir()
+    cat = ParquetDataCatalog(str(cat_dir))
+    btc_inst = build_synthetic_instrument(
+        alias="BTC",
+        instrument_id=InstrumentId.from_str("BTC-USD-PERP.HYPERLIQUID"),
+        venue_spec=PRESET_VENUES["HYPERLIQUID_PERP"],
+        price_precision=2,
+    )
+    vix_inst = build_synthetic_instrument(
+        alias="^VIX",
+        instrument_id=InstrumentId.from_str("^VIX.TRADFI"),
+        venue_spec=PRESET_VENUES["EQUITY"],
+        price_precision=2,
+    )
+    cat.write_instruments([btc_inst, vix_inst])
+    for df_s, inst, tf in ((btc_5m, btc_inst, "5m"), (spy_1d_df, vix_inst, "1d")):
+        cat.write_bars(
+            series_to_nautilus_bars(
+                normalize_ohlcv_frame(df_s, timeframe=tf), instrument=inst, timeframe=tf
+            )
+        )
+    prepared_cat = _prepare_dataset(cat, **prep_kw, reference_symbols=frozenset({"^VIX"}))
+    assert "^VIX" in prepared_cat.reference_symbols
+    assert len(prepared_cat.bars_by_symbol_tf["^VIX"]["5m"]) == 48
+    assert float(prepared_cat.bars_by_symbol_tf["^VIX"]["5m"].close[0]) == pytest.approx(502.0)
+
+    # 2. AdapterDataBundle & ticks_by_symbol validate and canonicalize tick keys
+    first_ts = int(normalize_ohlcv_frame(btc_5m, timeframe="5m").ts_event[0])
+    tick = QuoteTick(
+        btc_inst.id,
+        Price(100.0, 2),
+        Price(100.01, 2),
+        Quantity(1.0, 4),
+        Quantity(1.0, 4),
+        first_ts,
+        first_ts,
+    )
+    bundle = AdapterDataBundle(bars={"BTC": {"5m": btc_5m}}, ticks={"BTC": [tick]})
+    prepared_bundle = _prepare_dataset(bundle, **prep_kw)
+    assert list(prepared_bundle.ticks_by_symbol) == ["BTC"]
+    assert len(prepared_bundle.ticks_by_symbol["BTC"]) == 1
+    with pytest.raises(InvalidExprError, match="Symbol"):
+        _prepare_dataset({"BTC": btc_5m}, **prep_kw, ticks_by_symbol={" BTC ": [tick]})
+
+    # 3. Direct nt.run(data=csv_dir) loads per-symbol CSV files cleanly
+    csv_dir = tmp_path / "direct_csvs"
+    csv_dir.mkdir()
+    btc_5m.write_csv(csv_dir / "BTC.csv")
+    strat = (
+        nt.Strategy("csv_dir_test")
+        .long(enter=nt.close > sma(nt.close, 4), exit=nt.close < sma(nt.close, 4))
+        .size(pct_equity=0.5)
+    )
+    res_csv = nt.run(strat, data=csv_dir, timeframe="5m", symbol="BTC")
+    res_df = nt.run(strat, data=btc_5m, timeframe="5m", symbol="BTC")
+    assert res_csv.equity_curve().equals(res_df.equity_curve())

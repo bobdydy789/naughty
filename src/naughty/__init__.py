@@ -7,6 +7,11 @@ from importlib.metadata import version as _pkg_version
 
 from naughty import adapters, cs, portfolio, streams, ta
 from naughty.adapters import (
+    BINANCE_FEE_PRESETS,
+    Binance,
+    BinanceClientConfigs,
+    BinanceMarket,
+    BinanceVision,
     Hyperliquid,
     LiquidationTick,
     OxArchive,
@@ -14,6 +19,8 @@ from naughty.adapters import (
     ParquetTradFi,
     TradFi,
     YahooTradFi,
+    build_binance_fee_presets,
+    build_nautilus_binance_configs,
 )
 from naughty.compiler import BarFreshness, NaughtyStrategy, NaughtyStrategyConfig, compile_strategy
 from naughty.expr import (
@@ -24,7 +31,11 @@ from naughty.expr import (
     InvalidExprError,
     NaughtyError,
     SessionClockExpr,
+    SessionRangeFieldExpr,
+    SessionRangeNode,
+    SessionRangeOutput,
     StreamField,
+    ValueWhenExpr,
     all_of,
     any_of,
     bps,
@@ -36,7 +47,9 @@ from naughty.expr import (
     low,
     not_,
     open_,
+    session_range,
     stream,
+    value_when,
     volume,
     when,
 )
@@ -86,6 +99,7 @@ from naughty.strategy import (
     DriftMode,
     DurationKind,
     DurationSpec,
+    EntryConflictPolicy,
     Order,
     OrderKind,
     OrderSpec,
@@ -129,14 +143,23 @@ from naughty.streams import (
     sell_vol,
     spread,
 )
-from naughty.ta import indicator
+from naughty.ta import (
+    indicator,
+    masked_max,
+    masked_mean,
+    masked_min,
+    masked_std,
+    masked_sum,
+    weekday_mask,
+)
 
 try:
     __version__: str = _pkg_version("naughty")
 except PackageNotFoundError:
-    __version__ = "0.3.1"
+    __version__ = "0.4.0"
 
 __all__ = [
+    "BINANCE_FEE_PRESETS",
     "PRESET_VENUES",
     "AdapterCapabilities",
     "AdapterDataBundle",
@@ -148,6 +171,10 @@ __all__ = [
     "BarFreshness",
     "BarHistoryEntry",
     "BarSnapshot",
+    "Binance",
+    "BinanceClientConfigs",
+    "BinanceMarket",
+    "BinanceVision",
     "CausalBarRollup",
     "Choice",
     "CompilationError",
@@ -156,6 +183,7 @@ __all__ = [
     "DriftMode",
     "DurationKind",
     "DurationSpec",
+    "EntryConflictPolicy",
     "Expr",
     "ExprDType",
     "Fees",
@@ -191,6 +219,9 @@ __all__ = [
     "ScaleOutSpec",
     "SessionClockExpr",
     "SessionFlattenSpec",
+    "SessionRangeFieldExpr",
+    "SessionRangeNode",
+    "SessionRangeOutput",
     "SizeKind",
     "SizeSpec",
     "SleeveSpec",
@@ -205,6 +236,7 @@ __all__ = [
     "StreamField",
     "SweepResult",
     "TradFi",
+    "ValueWhenExpr",
     "VenueSpec",
     "WarmupAdapterProtocol",
     "WeightsSpec",
@@ -216,6 +248,8 @@ __all__ = [
     "ask_sz",
     "bid_sz",
     "bps",
+    "build_binance_fee_presets",
+    "build_nautilus_binance_configs",
     "buy_vol",
     "close",
     "compile_strategy",
@@ -234,6 +268,11 @@ __all__ = [
     "load_live_state",
     "low",
     "mark_px",
+    "masked_max",
+    "masked_mean",
+    "masked_min",
+    "masked_std",
+    "masked_sum",
     "not_",
     "oi",
     "open_",
@@ -245,13 +284,16 @@ __all__ = [
     "resolve_instrument_map",
     "run",
     "sell_vol",
+    "session_range",
     "spread",
     "strategy",
     "stream",
     "streams",
     "sweep",
     "ta",
+    "value_when",
     "verify_parity",
     "volume",
+    "weekday_mask",
     "when",
 ]

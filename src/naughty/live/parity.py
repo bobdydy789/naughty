@@ -14,11 +14,31 @@ import polars as pl
 
 from naughty.adapters.hyperliquid import build_hl_fee_presets
 from naughty.compiler import BarrierPhase, FlushBatch, NaughtyStrategy, _is_timeframe_boundary
-from naughty.expr import CompilationError
-from naughty.runner.data import BarArraySeries, _prepare_dataset, _PreparedDataset
+from naughty.expr import CompilationError, parse_timeframe_ns
+from naughty.portfolio import model_history_window
+from naughty.runner.data import (
+    BarArraySeries,
+    BarTimestampAlignment,
+    _prepare_dataset,
+    _PreparedDataset,
+    _validate_bar_timestamps,
+)
 from naughty.runner.session import execute_nautilus_backtest
 from naughty.runner.venues import Fees, VenueSpec, resolve_venue_spec
-from naughty.strategy import Strategy, StrategyMode
+from naughty.strategy import Strategy, StrategyMode, StrategyPlan
+from naughty.ta import (
+    AdxExpr,
+    AtrExpr,
+    BBandsNode,
+    DemaExpr,
+    EmaExpr,
+    EwmaExpr,
+    KamaExpr,
+    KeltnerNode,
+    MacdNode,
+    RmaExpr,
+    RsiExpr,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +80,8 @@ class _StepSnapshot:
     weights: dict[str, float]
     signals: dict[str, dict[str, float | bool]]
     hold_latches: dict[str, Any]
+    value_when_latches: dict[str, list[float | None]]
+    session_range_states: dict[str, dict[str, list[int] | list[float | None]]]
 
 
 def _clone_strategy_fresh(strategy: Strategy) -> Strategy:
@@ -179,11 +201,7 @@ def _index_dataset_bars_by_ts(
             for t_val, ov, hv, lv, cv, vv in zip(
                 ts_list, o_list, h_list, l_list, c_list, v_list, strict=True
             ):
-                bucket = by_ts.get(t_val)
-                if bucket is None:
-                    by_ts[t_val] = {key: (ov, hv, lv, cv, vv)}
-                else:
-                    bucket[key] = (ov, hv, lv, cv, vv)
+                by_ts.setdefault(t_val, {})[key] = (ov, hv, lv, cv, vv)
     return by_ts
 
 
@@ -242,6 +260,8 @@ def _capture_step_snapshot(
         weights=weights,
         signals=signals,
         hold_latches=tape.dump_hold_state(),
+        value_when_latches=tape.dump_value_when_state(),
+        session_range_states=tape.dump_session_range_state(),
     )
 
 
@@ -288,11 +308,20 @@ def _step_compiled_range(
     return snaps
 
 
+def _risk_kinds(fr: Any) -> tuple[str | None, str | None, str | None]:
+    if fr is None:
+        return (None, None, None)
+    return (
+        fr.sl_kind.value if fr.sl_kind is not None else None,
+        fr.tp_kind.value if fr.tp_kind is not None else None,
+        fr.trail_kind.value if fr.trail_kind is not None else None,
+    )
+
+
 def _snapshot_mode_a_lifecycles(compiled: Any) -> dict[str, tuple[object, ...]]:
     out: dict[str, tuple[object, ...]] = {}
     for sym, lfsm in zip(compiled._tradable_symbols, compiled._lifecycles, strict=True):
         ctx = lfsm.ctx
-        fr = ctx.frozen_risk
         out[sym] = (
             ctx.state.value,
             ctx.side.name if ctx.side is not None else None,
@@ -300,9 +329,11 @@ def _snapshot_mode_a_lifecycles(compiled: Any) -> dict[str, tuple[object, ...]]:
             ctx.hold_bars_elapsed,
             ctx.scale_out_done,
             ctx.be_moved,
-            fr.sl_kind.value if fr.sl_kind is not None else None,
-            fr.tp_kind.value if fr.tp_kind is not None else None,
-            fr.trail_kind.value if fr.trail_kind is not None else None,
+            *_risk_kinds(ctx.frozen_risk),
+            ctx.oco_side.name if ctx.oco_side is not None else None,
+            ctx.oco_entry_order_id is not None,
+            ctx.entry_bars_elapsed,
+            *_risk_kinds(ctx.oco_frozen_risk),
         )
     return out
 
@@ -377,6 +408,24 @@ def _compare_step_traces(
             if not ok:
                 mismatches.append(f"{label} ts={ts} {tag} ref={ref_map[key]} != {oth_map[key]}")
 
+    def _check_opt_float_list(
+        ts: int, tag: str, r_vals: Sequence[float | None], o_vals: Sequence[float | None]
+    ) -> None:
+        nonlocal max_diff
+        if len(r_vals) != len(o_vals):
+            mismatches.append(f"{label} ts={ts} {tag} len {len(r_vals)} != {len(o_vals)}")
+            return
+        for lane_i, (rv, ov) in enumerate(zip(r_vals, o_vals, strict=True)):
+            ok, diff = _compare_numeric_or_bool(
+                math.nan if rv is None else float(rv),
+                math.nan if ov is None else float(ov),
+                atol=atol,
+            )
+            if math.isfinite(diff):
+                max_diff = max(max_diff, diff)
+            if not ok:
+                mismatches.append(f"{label} ts={ts} {tag}[{lane_i}] ref={rv} != {ov}")
+
     for ref_s, oth_s in zip(ref_trace, other_trace, strict=False):
         if ref_s.ts_event != oth_s.ts_event:
             mismatches.append(
@@ -397,7 +446,87 @@ def _compare_step_traces(
             mismatches.append(
                 f"{label} ts={ts} hold_latches ref={ref_s.hold_latches} != {oth_s.hold_latches}"
             )
+        if set(ref_s.value_when_latches) != set(oth_s.value_when_latches):
+            mismatches.append(
+                f"{label} ts={ts} value_when_latches keys "
+                f"ref={sorted(ref_s.value_when_latches)} != {sorted(oth_s.value_when_latches)}"
+            )
+        else:
+            for sid_k in sorted(ref_s.value_when_latches):
+                _check_opt_float_list(
+                    ts,
+                    f"value_when[{sid_k}]",
+                    ref_s.value_when_latches[sid_k],
+                    oth_s.value_when_latches[sid_k],
+                )
+        if set(ref_s.session_range_states) != set(oth_s.session_range_states):
+            mismatches.append(
+                f"{label} ts={ts} session_range_states keys "
+                f"ref={sorted(ref_s.session_range_states)} != {sorted(oth_s.session_range_states)}"
+            )
+        else:
+            for sid_k in sorted(ref_s.session_range_states):
+                r_sr = ref_s.session_range_states[sid_k]
+                o_sr = oth_s.session_range_states[sid_k]
+                if r_sr.get("last_session_ids") != o_sr.get("last_session_ids"):
+                    mismatches.append(
+                        f"{label} ts={ts} session_range[{sid_k}].last_session_ids "
+                        f"ref={r_sr.get('last_session_ids')} != {o_sr.get('last_session_ids')}"
+                    )
+                for field_k in ("running_high", "running_low"):
+                    _check_opt_float_list(
+                        ts,
+                        f"session_range[{sid_k}].{field_k}",
+                        r_sr.get(field_k, []),
+                        o_sr.get(field_k, []),
+                    )
     return max_diff
+
+
+_IIR_EXPR_TYPES = (
+    EmaExpr,
+    RmaExpr,
+    DemaExpr,
+    RsiExpr,
+    KamaExpr,
+    AtrExpr,
+    EwmaExpr,
+    AdxExpr,
+    MacdNode,
+    KeltnerNode,
+)
+
+
+def _plan_has_iir_indicator(plan: StrategyPlan) -> bool:
+    """Return True if ``plan`` contains any infinite-impulse-response indicator slot."""
+    return any(
+        isinstance(slot.expr, _IIR_EXPR_TYPES)
+        or (isinstance(slot.expr, BBandsNode) and slot.expr.ma == "ema")
+        for slot in plan.slots
+    )
+
+
+def _required_checkpoint_warmup_bars(
+    plan: StrategyPlan,
+    strategy: Strategy,
+    *,
+    base_timeframe: str,
+) -> int:
+    """Compute exact base-bar lookback needed to hydrate FIR indicators across all timeframes."""
+    base_ns = parse_timeframe_ns(base_timeframe)
+    req = 1
+    for tf in plan.timeframes:
+        tf_warmup = int(plan.warmup_by_tf.get(tf, 0))
+        req = max(
+            req,
+            tf_warmup
+            if tf == base_timeframe
+            else (tf_warmup + 2) * max(1, parse_timeframe_ns(tf) // base_ns),
+        )
+    w_spec = strategy.weights_spec
+    if w_spec is not None and w_spec.model is not None:
+        req = max(req, model_history_window(w_spec.model))
+    return req
 
 
 def _resolve_parity_indices(
@@ -442,6 +571,7 @@ def verify_parity(
     capital: float = 100_000.0,
     venue: str | VenueSpec | None = None,
     fees: Fees | str | None = None,
+    bar_timestamps: BarTimestampAlignment = "close",
     atol: float = 1e-9,
 ) -> ParityReport:
     """Verify 3-way replay & checkpoint parity across batch, hydrated, and restarted execution.
@@ -453,9 +583,13 @@ def verify_parity(
       (c) Fresh compiled strategy hydrated via ``naughty_hydrate_warmup_frames([0 .. W))``, fed
           ``[W .. R)``, checkpointed via ``on_save()``, loaded into a brand-new compiled strategy
           via ``on_load()``, and fed ``[R .. N)``.
+
+    ``bar_timestamps`` matches :func:`naughty.run` (``"close"`` default, or ``"open"`` to shift
+    open-timestamped input frames forward by one bar duration once at ingestion).
     """
     if not isinstance(data, Mapping) or not data:
         raise ValueError("data must be a non-empty mapping of symbol -> DataFrame")
+    _validate_bar_timestamps(bar_timestamps)
     if isinstance(atol, bool) or not math.isfinite(float(atol)) or float(atol) < 0.0:
         raise ValueError(f"atol must be a finite non-negative float, got {atol!r}")
     eff_atol = float(atol)
@@ -481,6 +615,7 @@ def verify_parity(
         required_timeframes=pre_plan.timeframes,
         venue_spec=venue_spec,
         referenced_symbols=pre_plan.referenced_symbols,
+        bar_timestamps=bar_timestamps,
         reference_symbols=frozenset(pre_plan.reference_symbols),
     )
 
@@ -508,17 +643,24 @@ def verify_parity(
     ts_r = ts_list[r_idx]
     eval_ts = ts_list[w_idx:]
 
-    def _frames_before(ts_excl: int) -> dict[str, pl.DataFrame]:
+    def _frames_window(ts_min: int | None, ts_excl: int) -> dict[str, pl.DataFrame]:
         return {
             sym: _bar_series_to_polars(
                 full_dataset.bars_by_symbol_tf[sym][timeframe],
+                ts_min=ts_min,
                 ts_max_exclusive=ts_excl,
             )
             for sym in full_dataset.instrument_id_strs
         }
 
-    frames_0_w = _frames_before(ts_w)
-    frames_0_r = _frames_before(ts_r)
+    frames_0_w = _frames_window(None, ts_w)
+    c2_start_ts: int | None = None
+    if not _plan_has_iir_indicator(pre_plan):
+        req_bars = _required_checkpoint_warmup_bars(pre_plan, strategy, base_timeframe=timeframe)
+        trunc_start_idx = max(0, r_idx - req_bars)
+        if trunc_start_idx > 0:
+            c2_start_ts = ts_list[trunc_start_idx]
+    frames_c2_warmup = _frames_window(c2_start_ts, ts_r)
     post_warmup_dataset = _slice_prepared_dataset(full_dataset, ts_min=ts_w)
     inst_ids = full_dataset.instrument_id_strs
 
@@ -529,28 +671,30 @@ def verify_parity(
             reference_only=ref_tuple,
         )
 
-    # Path (a): Full batch step-by-step on [0 .. N) + BacktestEngine sanity check
-    comp_a = _compile_fresh()
-    trace_a = _step_compiled_range(
-        comp_a,
-        full_dataset,
-        ts_list,
-        record_from_ts=ts_w,
-        capital=capital,
-    )
+    def _run_bt(
+        dataset: _PreparedDataset,
+        *,
+        warmup_frames: dict[str, pl.DataFrame] | None = None,
+        record_lifecycles: bool = False,
+    ) -> tuple[NaughtyStrategy, Any, dict[int, dict[str, tuple[object, ...]]]]:
+        comp = _compile_fresh()
+        if warmup_frames is not None:
+            comp.naughty_hydrate_warmup_frames(warmup_frames, base_timeframe=timeframe)
+        rec = (
+            _attach_lifecycle_recorder(comp, record_from_ts=ts_w)
+            if record_lifecycles and pre_plan.mode is StrategyMode.MODE_A
+            else {}
+        )
+        res = execute_nautilus_backtest(
+            comp, dataset=dataset, capital=capital, strategy_name=strategy.name
+        )
+        return comp, res, rec
 
-    comp_a_bt = _compile_fresh()
-    batch_lifecycles = (
-        _attach_lifecycle_recorder(comp_a_bt, record_from_ts=ts_w)
-        if pre_plan.mode is StrategyMode.MODE_A
-        else {}
+    # Path (a): Full batch step-by-step on [0 .. N) + BacktestEngine sanity check
+    trace_a = _step_compiled_range(
+        _compile_fresh(), full_dataset, ts_list, record_from_ts=ts_w, capital=capital
     )
-    batch_res = execute_nautilus_backtest(
-        comp_a_bt,
-        dataset=full_dataset,
-        capital=capital,
-        strategy_name=strategy.name,
-    )
+    _, batch_res, batch_lifecycles = _run_bt(full_dataset, record_lifecycles=True)
     batch_trades = int(batch_res.metrics["trade_count"])
     batch_trades_df = batch_res.trades()
     warmup_trades = (
@@ -563,25 +707,10 @@ def verify_parity(
     comp_b = _compile_fresh()
     comp_b.naughty_hydrate_warmup_frames(frames_0_w, base_timeframe=timeframe)
     trace_b = _step_compiled_range(
-        comp_b,
-        full_dataset,
-        eval_ts,
-        record_from_ts=ts_w,
-        capital=capital,
+        comp_b, full_dataset, eval_ts, record_from_ts=ts_w, capital=capital
     )
-
-    comp_b_bt = _compile_fresh()
-    comp_b_bt.naughty_hydrate_warmup_frames(frames_0_w, base_timeframe=timeframe)
-    hydrated_lifecycles = (
-        _attach_lifecycle_recorder(comp_b_bt, record_from_ts=ts_w)
-        if pre_plan.mode is StrategyMode.MODE_A
-        else {}
-    )
-    hydrated_res = execute_nautilus_backtest(
-        comp_b_bt,
-        dataset=post_warmup_dataset,
-        capital=capital,
-        strategy_name=strategy.name,
+    _, hydrated_res, hydrated_lifecycles = _run_bt(
+        post_warmup_dataset, warmup_frames=frames_0_w, record_lifecycles=True
     )
     hydrated_trades = int(hydrated_res.metrics["trade_count"])
 
@@ -589,23 +718,15 @@ def verify_parity(
     comp_c1 = _compile_fresh()
     comp_c1.naughty_hydrate_warmup_frames(frames_0_w, base_timeframe=timeframe)
     trace_c1 = _step_compiled_range(
-        comp_c1,
-        full_dataset,
-        ts_list[w_idx:r_idx],
-        record_from_ts=ts_w,
-        capital=capital,
+        comp_c1, full_dataset, ts_list[w_idx:r_idx], record_from_ts=ts_w, capital=capital
     )
     saved_blob = comp_c1.on_save()
 
     comp_c2 = _compile_fresh()
     comp_c2.on_load(saved_blob)
-    comp_c2.naughty_hydrate_warmup_frames(frames_0_r, base_timeframe=timeframe)
+    comp_c2.naughty_hydrate_warmup_frames(frames_c2_warmup, base_timeframe=timeframe)
     trace_c2 = _step_compiled_range(
-        comp_c2,
-        full_dataset,
-        ts_list[r_idx:],
-        record_from_ts=ts_r,
-        capital=capital,
+        comp_c2, full_dataset, ts_list[r_idx:], record_from_ts=ts_r, capital=capital
     )
     trace_c = [*trace_c1, *trace_c2]
 
@@ -639,21 +760,11 @@ def verify_parity(
 
     if pre_plan.mode is StrategyMode.MODE_A:
         pre_restart_post_w_dataset = _slice_prepared_dataset(
-            full_dataset,
-            ts_min=ts_w,
-            ts_max_exclusive=ts_r,
+            full_dataset, ts_min=ts_w, ts_max_exclusive=ts_r
         )
-        comp_c1_bt = _compile_fresh()
-        comp_c1_bt.naughty_hydrate_warmup_frames(frames_0_w, base_timeframe=timeframe)
-        execute_nautilus_backtest(
-            comp_c1_bt,
-            dataset=pre_restart_post_w_dataset,
-            capital=capital,
-            strategy_name=strategy.name,
-        )
-        bt_blob = comp_c1_bt.on_save()
+        comp_c1_bt, _, _ = _run_bt(pre_restart_post_w_dataset, warmup_frames=frames_0_w)
         comp_c2_bt = _compile_fresh()
-        comp_c2_bt.on_load(bt_blob)
+        comp_c2_bt.on_load(comp_c1_bt.on_save())
         for sym, l1, l2 in zip(
             comp_c1_bt._tradable_symbols,
             comp_c1_bt._lifecycles,

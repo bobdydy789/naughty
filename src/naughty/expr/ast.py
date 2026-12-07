@@ -110,7 +110,29 @@ def require_float_expr(expr: object, label: str) -> Expr[float]:
     return cast("Expr[float]", expr)
 
 
+def require_bool_expr(expr: object, label: str) -> Expr[bool]:
+    """Validate that ``expr`` is an ``Expr[bool]`` instance."""
+    if not isinstance(expr, Expr) or expr.dtype is not ExprDType.BOOL:
+        raise InvalidExprError(f"{label} requires an Expr[bool], got {expr!r}.")
+    return cast("Expr[bool]", expr)
+
+
 _require_float_expr = require_float_expr
+
+
+def _try_import_optional(module_name: str) -> None:
+    try:
+        importlib.import_module(module_name)
+    except ModuleNotFoundError as exc:
+        if exc.name != module_name:
+            raise
+
+
+def _validate_stream_name(name: str, label: str) -> None:
+    if not isinstance(name, str) or not name or name != name.strip():
+        raise InvalidExprError(
+            f"{label} must be a non-empty string without surrounding whitespace, got {name!r}."
+        )
 
 
 def _rebind_field_value(val: Any, symbol: str) -> Any:
@@ -258,10 +280,7 @@ class Expr[T: (float, bool)](metaclass=_ExprMeta):
         )
 
     def __hash__(self) -> int:
-        try:
-            cached = self._cached_hash
-        except AttributeError:
-            cached = None
+        cached = getattr(self, "_cached_hash", None)
         if cached is not None:
             return cached
         cls = type(self)
@@ -309,46 +328,19 @@ class Expr[T: (float, bool)](metaclass=_ExprMeta):
 
     def _subtree_meta(self) -> tuple[bool, bool, bool, frozenset[str], frozenset[str]]:
         """Cached ``(has_unbound, has_cs, has_tf, referenced_symbols, required_streams)``."""
-        try:
-            meta = self._cached_meta
-        except AttributeError:
-            meta = None
+        meta = getattr(self, "_cached_meta", None)
         if meta is not None:
             return meta
         kids = self.children()
         if not kids:
             meta = (False, self.is_cs_node(), False, frozenset(), frozenset())
         else:
-            has_unbound = False
-            has_cs = self.is_cs_node()
-            has_tf = False
-            syms: set[str] | None = None
-            streams: set[str] | None = None
-            for child in kids:
-                if not has_unbound and child.has_unbound_leaves():
-                    has_unbound = True
-                if not has_cs and child.has_cs_node():
-                    has_cs = True
-                if not has_tf and child.has_tf_node():
-                    has_tf = True
-                c_syms = child.referenced_symbols()
-                if c_syms:
-                    if syms is None:
-                        syms = set(c_syms)
-                    else:
-                        syms.update(c_syms)
-                c_streams = child.required_streams()
-                if c_streams:
-                    if streams is None:
-                        streams = set(c_streams)
-                    else:
-                        streams.update(c_streams)
             meta = (
-                has_unbound,
-                has_cs,
-                has_tf,
-                frozenset(syms) if syms is not None else frozenset(),
-                frozenset(streams) if streams is not None else frozenset(),
+                any(c.has_unbound_leaves() for c in kids),
+                self.is_cs_node() or any(c.has_cs_node() for c in kids),
+                any(c.has_tf_node() for c in kids),
+                frozenset().union(*(c.referenced_symbols() for c in kids)),
+                frozenset().union(*(c.required_streams() for c in kids)),
             )
         object.__setattr__(self, "_cached_meta", meta)
         return meta
@@ -412,6 +404,16 @@ class Expr[T: (float, bool)](metaclass=_ExprMeta):
         self._require_bool("cooldown")
         return CooldownExpr(cast("Expr[bool]", self), bars)
 
+    def value_when(
+        self,
+        cond: Expr[bool] | bool,
+        *,
+        reset: Expr[bool] | bool | None = None,
+    ) -> ValueWhenExpr:
+        """Latch this float expression whenever ``cond`` is True (optionally reset to NaN)."""
+        self._require_float("value_when")
+        return value_when(cast("Expr[float]", self), cond, reset=reset)
+
     def as_float(self) -> Expr[float]:
         """Explicitly cast ``Expr[bool]`` to ``Expr[float]`` (``True -> 1.0``, ``False -> 0.0``)."""
         if self.dtype is ExprDType.FLOAT:
@@ -467,11 +469,7 @@ class Expr[T: (float, bool)](metaclass=_ExprMeta):
         self._require_float(name)
         fn = _TA_DISPATCH.get(name)
         if fn is None:
-            try:
-                importlib.import_module("naughty.ta")
-            except ModuleNotFoundError as exc:
-                if exc.name != "naughty.ta":
-                    raise
+            _try_import_optional("naughty.ta")
             fn = _TA_DISPATCH.get(name)
         if fn is None:
             raise NotImplementedError(
@@ -605,11 +603,7 @@ class Expr[T: (float, bool)](metaclass=_ExprMeta):
         """Access cross-sectional universe operators (``rank``, ``zscore``, ``demean``, etc.)."""
         self._require_float("cs")
         if _CS_FACTORY is None:
-            try:
-                importlib.import_module("naughty.cs")
-            except ModuleNotFoundError as exc:
-                if exc.name != "naughty.cs":
-                    raise
+            _try_import_optional("naughty.cs")
         if _CS_FACTORY is None:
             raise NotImplementedError(
                 "Cross-sectional namespace 'cs' is not registered (naughty.cs unavailable)."
@@ -893,18 +887,12 @@ class StreamField(_SymbolLeafExpr):
     symbol: str | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.name, str) or not self.name or self.name != self.name.strip():
-            raise InvalidExprError(
-                "Stream name must be a non-empty string without surrounding whitespace, "
-                f"got {self.name!r}."
-            )
+        _validate_stream_name(self.name, "Stream name")
         if self.symbol is not None:
             validate_symbol(self.symbol)
 
     def required_streams(self) -> frozenset[str]:
-        if self.name in OHLCV_BAR_FIELDS:
-            return frozenset()
-        return frozenset((self.name,))
+        return frozenset() if self.name in OHLCV_BAR_FIELDS else frozenset((self.name,))
 
     def rebind_symbol(self, symbol: str) -> Self:
         validate_symbol(symbol)
@@ -913,11 +901,7 @@ class StreamField(_SymbolLeafExpr):
 
 def stream(name: str, symbol: str | None = None) -> BarField | StreamField:
     """Reference any named OHLCV or auxiliary float64 stream (e.g. ``nt.stream('oi')``)."""
-    if not isinstance(name, str) or not name or name != name.strip():
-        raise InvalidExprError(
-            "stream() name must be a non-empty string without surrounding whitespace, "
-            f"got {name!r}."
-        )
+    _validate_stream_name(name, "stream() name")
     if name in OHLCV_BAR_FIELDS:
         return BarField(cast("BarFieldName", name), symbol=symbol)
     return StreamField(name=name, symbol=symbol)
@@ -1103,10 +1087,8 @@ class HoldExpr(Expr[bool]):
     on_conflict: HoldConflict = HoldConflict.EXIT
 
     def __post_init__(self) -> None:
-        if not isinstance(self.enter, Expr) or self.enter.dtype is not ExprDType.BOOL:
-            raise InvalidExprError("HoldExpr enter must be Expr[bool].")
-        if not isinstance(self.exit, Expr) or self.exit.dtype is not ExprDType.BOOL:
-            raise InvalidExprError("HoldExpr exit must be Expr[bool].")
+        require_bool_expr(self.enter, "HoldExpr enter")
+        require_bool_expr(self.exit, "HoldExpr exit")
         if not isinstance(self.on_conflict, HoldConflict):
             raise InvalidExprError(
                 f"HoldExpr on_conflict must be a HoldConflict enum, got {self.on_conflict!r}."
@@ -1128,8 +1110,7 @@ class CooldownExpr(Expr[bool]):
     bars: int
 
     def __post_init__(self) -> None:
-        if not isinstance(self.source, Expr) or self.source.dtype is not ExprDType.BOOL:
-            raise InvalidExprError("CooldownExpr source must be Expr[bool].")
+        require_bool_expr(self.source, "CooldownExpr source")
         require_int_ge(self.bars, "cooldown(bars)", 1)
 
     @property
@@ -1138,6 +1119,39 @@ class CooldownExpr(Expr[bool]):
 
     def children(self) -> tuple[Expr[Any], ...]:
         return (self.source,)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class ValueWhenExpr(Expr[float]):
+    """Strictly causal O(1) stateful float latch initialized to ``NaN``.
+
+    On each active bar ``t``:
+    - If ``reset`` is provided and ``reset[t]`` is True, the latch clears to ``NaN`` first.
+    - If ``when[t]`` is True and ``isfinite(source[t])``, the latch updates to ``source[t]``
+      (taking priority over a simultaneous ``reset[t]`` on the same bar when ``source[t]``
+      is finite; if ``source[t]`` is non-finite and ``reset[t]`` is True, the latch stays
+      reset to ``NaN``).
+    - Otherwise, the previously latched float (or ``NaN`` if never latched or reset) is emitted.
+    """
+
+    source: Expr[float]
+    when: Expr[bool]
+    reset: Expr[bool] | None = None
+
+    def __post_init__(self) -> None:
+        require_float_expr(self.source, "ValueWhenExpr source")
+        require_bool_expr(self.when, "ValueWhenExpr when")
+        if self.reset is not None:
+            require_bool_expr(self.reset, "ValueWhenExpr reset")
+
+    @property
+    def dtype(self) -> ExprDType:
+        return ExprDType.FLOAT
+
+    def children(self) -> tuple[Expr[Any], ...]:
+        if self.reset is not None:
+            return (self.source, self.when, self.reset)
+        return (self.source, self.when)
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -1157,8 +1171,7 @@ class WhenExpr[T: (float, bool)](Expr[T]):
             if not isinstance(item, tuple) or len(item) != 2:
                 raise InvalidExprError(f"WhenExpr branch {idx} must be a (cond, val) 2-tuple.")
             cond, val = item
-            if not isinstance(cond, Expr) or cond.dtype is not ExprDType.BOOL:
-                raise InvalidExprError(f"WhenExpr branch {idx} condition must be Expr[bool].")
+            require_bool_expr(cond, f"WhenExpr branch {idx} condition")
             if not isinstance(val, Expr):
                 raise InvalidExprError(
                     f"WhenExpr branch {idx} value must be an Expr, got {type(val).__name__}."
@@ -1174,12 +1187,7 @@ class WhenExpr[T: (float, bool)](Expr[T]):
         return self.otherwise_val.dtype
 
     def children(self) -> tuple[Expr[Any], ...]:
-        flat: list[Expr[Any]] = []
-        for cond, val in self.branches:
-            flat.append(cond)
-            flat.append(val)
-        flat.append(self.otherwise_val)
-        return tuple(flat)
+        return (*(e for pair in self.branches for e in pair), self.otherwise_val)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1197,8 +1205,7 @@ class WhenBuilder[T: (float, bool)]:
         if not self.branches:
             raise InvalidExprError("WhenBuilder requires at least one branch.")
         for idx, (cond, val) in enumerate(self.branches):
-            if not isinstance(cond, Expr) or cond.dtype is not ExprDType.BOOL:
-                raise InvalidExprError(f"WhenBuilder branch {idx} condition must be Expr[bool].")
+            require_bool_expr(cond, f"WhenBuilder branch {idx} condition")
             if not isinstance(val, Expr) or val.dtype is not self._value_dtype:
                 raise InvalidExprError(
                     f"WhenBuilder branch {idx} value must have dtype {self._value_dtype.value}."
@@ -1358,6 +1365,26 @@ def cooldown(source: Expr[bool], bars: int) -> CooldownExpr:
     return CooldownExpr(source=source, bars=bars)
 
 
+def value_when(
+    source: Expr[float] | float | int,
+    when: Expr[bool] | bool,
+    *,
+    reset: Expr[bool] | bool | None = None,
+) -> ValueWhenExpr:
+    """Construct a causal O(1) stateful float latch ``ValueWhenExpr`` initialized to ``NaN``.
+
+    Same-bar conflict rule when both ``when`` and ``reset`` are True on bar ``t``:
+    ``reset`` clears the latch to ``NaN`` first, and then ``when`` latches ``source[t]`` if
+    ``isfinite(source[t])`` (so a simultaneous ``when`` with a finite ``source`` latches the
+    fresh value, while a simultaneous ``when`` with a non-finite ``source`` leaves the latch
+    reset to ``NaN``).
+    """
+    src_expr = _as_float_expr(source, "value_when")
+    when_expr = _as_bool_expr(when, "value_when")
+    reset_expr = _as_bool_expr(reset, "value_when") if reset is not None else None
+    return ValueWhenExpr(source=src_expr, when=when_expr, reset=reset_expr)
+
+
 __all__ = [
     "ARITHMETIC_BINARY_OPS",
     "COMPARISON_BINARY_OPS",
@@ -1384,6 +1411,7 @@ __all__ = [
     "TimeframeExpr",
     "UnaryExpr",
     "UnaryOp",
+    "ValueWhenExpr",
     "WhenBuilder",
     "WhenExpr",
     "all_of",
@@ -1400,8 +1428,10 @@ __all__ = [
     "register_cs_factory",
     "register_ta_method",
     "register_ta_methods",
+    "require_bool_expr",
     "require_float_expr",
     "stream",
+    "value_when",
     "volume",
     "when",
 ]

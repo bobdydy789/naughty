@@ -35,6 +35,14 @@ from naughty.ta.builders import (
     wma,
     zscore,
 )
+from naughty.ta.masked import (
+    masked_max,
+    masked_mean,
+    masked_min,
+    masked_std,
+    masked_sum,
+    weekday_mask,
+)
 from naughty.ta.nodes import (
     AdxExpr,
     AtrExpr,
@@ -144,6 +152,11 @@ __all__ = [
     "low",
     "lowest",
     "macd",
+    "masked_max",
+    "masked_mean",
+    "masked_min",
+    "masked_std",
+    "masked_sum",
     "median",
     "open_",
     "ret",
@@ -160,6 +173,7 @@ __all__ = [
     "sum_",
     "volume",
     "vwma",
+    "weekday_mask",
     "wma",
     "zscore",
 ]

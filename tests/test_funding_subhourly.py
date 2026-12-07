@@ -73,6 +73,10 @@ def _run_hl_funding(
     )
 
 
+_DUP_H1 = np.array([_T0_NS + _HOUR_NS] * 2, dtype=np.int64)
+_DUP_15M = np.array([_T0_NS + 15 * _MIN_NS] * 2, dtype=np.int64)
+
+
 def _sparse(n: int, entries: dict[int, float]) -> np.ndarray:
     arr = np.zeros(n, dtype=np.float64)
     for idx, val in entries.items():
@@ -197,6 +201,11 @@ def _sparse(n: int, entries: dict[int, float]) -> np.ndarray:
             [1, 2],
             [0.01, 0.01],
         ),
+        # Duplicate :00 rows (leading 0.0 / NaN kept; double non-zero 1x) & degenerate off-:00 dup
+        (_DUP_H1, np.array([0.0, 0.002]), _MIN_NS, None, [1], [0.002]),
+        (_DUP_H1, np.array([np.nan, 0.002]), _MIN_NS, None, [1], [0.002]),
+        (_DUP_H1, np.array([0.002, 0.002]), _MIN_NS, None, [0], [0.002]),
+        (_DUP_15M, np.array([0.0, 0.002]), _MIN_NS, None, [], []),
     ],
 )
 def test_resolve_funding_settlement_rates_schedules(

@@ -14,6 +14,7 @@ from naughty.compiler._primitives import (
     _STATE_BLOB_KEY,
     _decode_opt_float,
     _encode_opt_float,
+    _next_flatten_ts_ns,
 )
 from naughty.compiler.barrier import BarrierFSM, BarrierPhase
 from naughty.compiler.hydration import sync_timeframe_bridges
@@ -61,9 +62,7 @@ def save_strategy_state(
         "has_init_bar": tape.has_init_bar.tolist(),
         "missing_streak": tape.missing_streak.tolist(),
         "stale_expired": tape.stale_expired.tolist(),
-        "hold_latches": tape.dump_hold_state(),
-        "cooldown_states": tape.dump_cooldown_state(),
-        "udf_states": tape.dump_udf_state(),
+        **tape.dump_stateful_slots(),
         "lifecycles": {
             sym: lfsm.ctx.to_dict() for sym, lfsm in zip(tradable_symbols, lifecycles, strict=True)
         },
@@ -109,18 +108,7 @@ def load_strategy_state(
     _load_2d_array(payload.get("missing_streak"), tape.missing_streak, int)
     _load_2d_array(payload.get("stale_expired"), tape.stale_expired, bool)
 
-    hold_raw = payload.get("hold_latches")
-    if isinstance(hold_raw, dict):
-        tape.load_hold_state(hold_raw)
-
-    cd_raw = payload.get("cooldown_states")
-    if isinstance(cd_raw, dict):
-        tape.load_cooldown_state(cd_raw)
-
-    udf_raw = payload.get("udf_states")
-    if isinstance(udf_raw, dict):
-        tape.load_udf_state(udf_raw)
-
+    tape.load_stateful_slots(payload)
     sync_timeframe_bridges(tape)
 
     lc_map = payload.get("lifecycles")
@@ -172,6 +160,8 @@ def reconcile_open_state(
     portfolio: Any,
     clock: Any,
     strategy_id: StrategyId,
+    cancel_order_cb: Callable[[ClientOrderId | None], None] | None = None,
+    protect_position_cb: Callable[[int], None] | None = None,
 ) -> None:
     """Reconcile persisted/fresh OMS FSM state against live venue open positions and orders."""
     if mode is StrategyMode.MODE_B:
@@ -199,32 +189,99 @@ def reconcile_open_state(
 
     for idx, iid in enumerate(tradable_inst_ids):
         lfsm = lifecycles[idx]
+        lctx = lfsm.ctx
         net_qty = float(portfolio.net_position(iid))
         open_orders = cache.orders_open(instrument_id=iid, strategy_id=strategy_id)
+        open_by_cid = {o.client_order_id: o for o in open_orders}
 
         if abs(net_qty) > _QTY_EPS:
             side = OrderSide.BUY if net_qty > 0.0 else OrderSide.SELL
             open_pos = cache.positions_open(instrument_id=iid, strategy_id=strategy_id)
-            avg_px = float(open_pos[0].avg_px_open) if open_pos else lfsm.ctx.avg_entry_px
-            lfsm.ctx.side = side
-            lfsm.ctx.filled_qty = abs(net_qty)
-            lfsm.ctx.avg_entry_px = avg_px
-            if lfsm.ctx.state in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT):
-                lfsm.ctx.opened_ts_event = clock.timestamp_ns()
-                lfsm.ctx.state = LifecycleState.OPEN_PROTECTED
+            avg_px = float(open_pos[0].avg_px_open) if open_pos else lctx.avg_entry_px
+            raw_ts_opened = getattr(open_pos[0], "ts_opened", None) if open_pos else None
+            opened_ts = (
+                int(raw_ts_opened)
+                if isinstance(raw_ts_opened, int)
+                and not isinstance(raw_ts_opened, bool)
+                and raw_ts_opened > 0
+                else int(clock.timestamp_ns())
+            )
+            was_entry_working = lctx.state is LifecycleState.ENTRY_WORKING
+
+            if was_entry_working:
+                sibling_cid = (
+                    lfsm.promote_oco_entry()
+                    if (lctx.oco_side is side and lctx.oco_entry_order_id is not None)
+                    else lfsm.clear_oco_entry()
+                )
+                if (
+                    sibling_cid is not None
+                    and sibling_cid in open_by_cid
+                    and cancel_order_cb is not None
+                ):
+                    cancel_order_cb(sibling_cid)
+                if lctx.entry_order_id is not None and lctx.entry_order_id not in open_by_cid:
+                    lctx.entry_order_id = None
+                lctx.opened_ts_event = opened_ts
+                lctx.hold_bars_elapsed = 0
+                if lfsm._session_flatten is not None and opened_ts > 0:
+                    lctx.flatten_deadline_ns = _next_flatten_ts_ns(opened_ts, lfsm._session_flatten)
+                lctx.state = LifecycleState.OPEN_PROTECTED
+            elif lctx.state in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT):
+                lctx.opened_ts_event = opened_ts
+                lctx.state = LifecycleState.OPEN_PROTECTED
+
+            lctx.side = side
+            lctx.filled_qty = abs(net_qty)
+            lctx.avg_entry_px = avg_px
+
+            for attr in ("sl_order_id", "tp_order_id", "trail_order_id", "scale_out_order_id"):
+                cid = getattr(lctx, attr)
+                if cid is not None and cid not in open_by_cid:
+                    setattr(lctx, attr, None)
+
             for o in open_orders:
                 cid = o.client_order_id
                 order_to_tradable_idx[cid] = idx
                 if o.order_type is OrderType.STOP_MARKET and bool(o.is_reduce_only):
-                    lfsm.ctx.sl_order_id = cid
+                    lctx.sl_order_id = cid
                 elif o.order_type is OrderType.LIMIT and bool(o.is_reduce_only):
-                    lfsm.ctx.tp_order_id = cid
+                    lctx.tp_order_id = cid
                 elif o.order_type is OrderType.TRAILING_STOP_MARKET:
-                    lfsm.ctx.trail_order_id = cid
+                    lctx.trail_order_id = cid
+
+            if was_entry_working and protect_position_cb is not None:
+                protect_position_cb(idx)
+        elif lctx.state is LifecycleState.ENTRY_WORKING:
+            primary_open = lctx.entry_order_id is not None and lctx.entry_order_id in open_by_cid
+            oco_open = (
+                lctx.oco_entry_order_id is not None and lctx.oco_entry_order_id in open_by_cid
+            )
+            if primary_open and oco_open:
+                assert lctx.entry_order_id is not None and lctx.oco_entry_order_id is not None
+                order_to_tradable_idx[lctx.entry_order_id] = idx
+                order_to_tradable_idx[lctx.oco_entry_order_id] = idx
+            elif primary_open or oco_open:
+                should_cancel = oco_open or lctx.oco_entry_order_id is not None
+                if oco_open:
+                    lfsm.promote_oco_entry()
+                else:
+                    lfsm.clear_oco_entry()
+                assert lctx.entry_order_id is not None
+                order_to_tradable_idx[lctx.entry_order_id] = idx
+                if should_cancel and cancel_order_cb is not None:
+                    cancel_order_cb(lctx.entry_order_id)
+            else:
+                if cancel_order_cb is not None:
+                    for stale_cid in (lctx.sl_order_id, lctx.tp_order_id, lctx.trail_order_id):
+                        if stale_cid is not None and stale_cid in open_by_cid:
+                            cancel_order_cb(stale_cid)
+                lctx.clear_position_fields()
+                lctx.state = LifecycleState.FLAT_READY
         elif (
             not loaded_from_state
             and not open_orders
-            and lfsm.ctx.state not in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT)
+            and lctx.state not in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT)
         ):
-            lfsm.ctx.clear_position_fields()
-            lfsm.ctx.state = LifecycleState.FLAT_READY
+            lctx.clear_position_fields()
+            lctx.state = LifecycleState.FLAT_READY

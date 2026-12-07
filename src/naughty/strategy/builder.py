@@ -16,7 +16,7 @@ from naughty.expr import (
     parse_timeframe_ns,
     validate_symbol,
 )
-from naughty.expr.validation import require_finite_number
+from naughty.expr.validation import require_bool_flag, require_finite_number
 from naughty.portfolio import (
     PortfolioModel,
     model_exclude_symbols,
@@ -29,6 +29,8 @@ from naughty.strategy.specs import (
     DriftMode,
     DriftModeLiteral,
     DurationSpec,
+    EntryConflictLiteral,
+    EntryConflictPolicy,
     InstrumentsInput,
     MissingBarPolicy,
     OppositeLiteral,
@@ -60,6 +62,7 @@ from naughty.strategy.specs import (
     _parse_directional_price_rules,
     _parse_enum,
     _parse_opt_duration,
+    _require_type,
     _resolve_directional_pair,
     _validate_positive_risk_rule,
     _validate_strategy_name,
@@ -97,42 +100,38 @@ class Strategy:
     short_max_hold_spec: DurationSpec | None = None
     session_flatten_spec: SessionFlattenSpec | None = None
     scale_out_spec: ScaleOutSpec | None = None
+    entry_conflict_policy: EntryConflictPolicy = EntryConflictPolicy.SKIP
     adapters: tuple[AdapterProtocol, ...] = ()
     resolution_mode: ResolutionModeLiteral = "auto"
     watched: tuple[tuple[str, Expr[Any]], ...] = ()
 
     def __post_init__(self) -> None:
         _validate_strategy_name(self.name)
-        if not isinstance(self.universe_spec, UniverseSpec):
-            raise InvalidExprError(
-                f"Strategy.universe_spec must be UniverseSpec, got {self.universe_spec!r}."
-            )
-        for attr, val, cls in (
-            ("long_rule", self.long_rule, SideRule),
-            ("short_rule", self.short_rule, SideRule),
-            ("size_spec", self.size_spec, SizeSpec),
-            ("weights_spec", self.weights_spec, WeightsSpec),
-            ("stop_loss_spec", self.stop_loss_spec, StopLossSpec),
-            ("long_stop_loss_spec", self.long_stop_loss_spec, StopLossSpec),
-            ("short_stop_loss_spec", self.short_stop_loss_spec, StopLossSpec),
-            ("take_profit_rule", self.take_profit_rule, PriceRule),
-            ("long_take_profit_rule", self.long_take_profit_rule, PriceRule),
-            ("short_take_profit_rule", self.short_take_profit_rule, PriceRule),
-            ("trailing_stop_rule", self.trailing_stop_rule, PriceRule),
-            ("max_hold_spec", self.max_hold_spec, DurationSpec),
-            ("long_max_hold_spec", self.long_max_hold_spec, DurationSpec),
-            ("short_max_hold_spec", self.short_max_hold_spec, DurationSpec),
-            ("session_flatten_spec", self.session_flatten_spec, SessionFlattenSpec),
-            ("scale_out_spec", self.scale_out_spec, ScaleOutSpec),
+        _require_type(self.universe_spec, UniverseSpec, "Strategy.universe_spec")
+        _require_type(
+            self.entry_conflict_policy, EntryConflictPolicy, "Strategy.entry_conflict_policy"
+        )
+        require_bool_flag(self.take_profit_dynamic, "Strategy.take_profit_dynamic")
+        for attr, cls in (
+            ("long_rule", SideRule),
+            ("short_rule", SideRule),
+            ("size_spec", SizeSpec),
+            ("weights_spec", WeightsSpec),
+            ("stop_loss_spec", StopLossSpec),
+            ("long_stop_loss_spec", StopLossSpec),
+            ("short_stop_loss_spec", StopLossSpec),
+            ("take_profit_rule", PriceRule),
+            ("long_take_profit_rule", PriceRule),
+            ("short_take_profit_rule", PriceRule),
+            ("trailing_stop_rule", PriceRule),
+            ("max_hold_spec", DurationSpec),
+            ("long_max_hold_spec", DurationSpec),
+            ("short_max_hold_spec", DurationSpec),
+            ("session_flatten_spec", SessionFlattenSpec),
+            ("scale_out_spec", ScaleOutSpec),
         ):
-            if val is not None and not isinstance(val, cls):
-                raise InvalidExprError(
-                    f"Strategy.{attr} must be {cls.__name__} or None, got {val!r}."
-                )
-        if not isinstance(self.take_profit_dynamic, bool):
-            raise InvalidExprError(
-                f"Strategy.take_profit_dynamic must be a bool, got {self.take_profit_dynamic!r}."
-            )
+            if (val := getattr(self, attr)) is not None:
+                _require_type(val, cls, f"Strategy.{attr}")
         for tp_rule in (
             self.take_profit_rule,
             self.long_take_profit_rule,
@@ -148,27 +147,11 @@ class Strategy:
             raise InvalidExprError(
                 f"resolution_mode must be 'auto', 'bar', or 'tick', got {self.resolution_mode!r}."
             )
-        for base_attr, shared_v, long_v, short_v in (
-            (
-                "stop_loss_spec",
-                self.stop_loss_spec,
-                self.long_stop_loss_spec,
-                self.short_stop_loss_spec,
-            ),
-            (
-                "take_profit_rule",
-                self.take_profit_rule,
-                self.long_take_profit_rule,
-                self.short_take_profit_rule,
-            ),
-            (
-                "max_hold_spec",
-                self.max_hold_spec,
-                self.long_max_hold_spec,
-                self.short_max_hold_spec,
-            ),
-        ):
-            if shared_v is not None and (long_v is not None or short_v is not None):
+        for base_attr in ("stop_loss_spec", "take_profit_rule", "max_hold_spec"):
+            if getattr(self, base_attr) is not None and (
+                getattr(self, f"long_{base_attr}") is not None
+                or getattr(self, f"short_{base_attr}") is not None
+            ):
                 raise InvalidExprError(
                     f"Strategy cannot combine shared {base_attr} with directional "
                     f"long_{base_attr}/short_{base_attr}."
@@ -277,6 +260,16 @@ class Strategy:
             ),
         )
 
+    def entry_conflict(
+        self,
+        policy: EntryConflictLiteral | EntryConflictPolicy,
+    ) -> Strategy:
+        """Configure behavior when both Mode A long and short enter signals fire on a flat bar."""
+        return replace(
+            self,
+            entry_conflict_policy=_parse_enum(policy, EntryConflictPolicy, "entry_conflict"),
+        )
+
     def size(
         self,
         *,
@@ -290,8 +283,7 @@ class Strategy:
         rank_by: Expr[float] | None = None,
     ) -> Strategy:
         """Return a new ``Strategy`` with Mode A position sizing policy."""
-        if not isinstance(equal_weight, bool):
-            raise InvalidExprError(f"equal_weight must be a bool, got {equal_weight!r}.")
+        require_bool_flag(equal_weight, "equal_weight")
         if max_gross is not None and max_leverage is not None:
             raise InvalidExprError("Specify at most one of max_gross or max_leverage.")
         resolved_gross = (
@@ -496,8 +488,7 @@ class Strategy:
         dynamic: bool = False,
     ) -> Strategy:
         """Return a new ``Strategy`` with a Mode A (shared or directional) take-profit target."""
-        if not isinstance(dynamic, bool):
-            raise InvalidExprError(f"take_profit(dynamic=...) must be a bool, got {dynamic!r}.")
+        require_bool_flag(dynamic, "take_profit(dynamic=...)")
         shared_rule, long_rule, short_rule = _parse_directional_price_rules(
             pct=pct,
             offset=offset,
@@ -696,32 +687,47 @@ class Strategy:
                     builder.add_explicit_symbol(sym)
                     leg_weight_slots[sym] = builder.intern_root(leg_expr)
 
-        stop_loss_slot = builder.intern_rule(
-            self.stop_loss_spec.rule if self.stop_loss_spec is not None else None
+        stop_loss_slot, stop_loss_long_slot, stop_loss_short_slot = (
+            builder.intern_rule(s.rule if s is not None else None)
+            for s in (self.stop_loss_spec, self.long_stop_loss_spec, self.short_stop_loss_spec)
         )
-        stop_loss_long_slot = builder.intern_rule(
-            self.long_stop_loss_spec.rule if self.long_stop_loss_spec is not None else None
+        take_profit_slot, take_profit_long_slot, take_profit_short_slot = (
+            builder.intern_rule(r)
+            for r in (
+                self.take_profit_rule,
+                self.long_take_profit_rule,
+                self.short_take_profit_rule,
+            )
         )
-        stop_loss_short_slot = builder.intern_rule(
-            self.short_stop_loss_spec.rule if self.short_stop_loss_spec is not None else None
-        )
-        take_profit_slot = builder.intern_rule(self.take_profit_rule)
-        take_profit_long_slot = builder.intern_rule(self.long_take_profit_rule)
-        take_profit_short_slot = builder.intern_rule(self.short_take_profit_rule)
         trailing_stop_slot = builder.intern_rule(self.trailing_stop_rule)
         so = self.scale_out_spec
-        scale_out_target_slot = builder.intern_rule(so.target if so else None)
-        scale_out_long_target_slot = builder.intern_rule(so.long_target if so else None)
-        scale_out_short_target_slot = builder.intern_rule(so.short_target if so else None)
-        scale_out_be_trigger_slot = builder.intern_opt(so.be_trigger if so else None)
-        scale_out_long_be_trigger_slot = builder.intern_opt(so.long_be_trigger if so else None)
-        scale_out_short_be_trigger_slot = builder.intern_opt(so.short_be_trigger if so else None)
-        scale_out_runner_target_slot = builder.intern_rule(so.runner_target if so else None)
-        scale_out_long_runner_target_slot = builder.intern_rule(
-            so.long_runner_target if so else None
+        scale_out_target_slot, scale_out_long_target_slot, scale_out_short_target_slot = (
+            builder.intern_rule(r)
+            for r in ((so.target, so.long_target, so.short_target) if so else (None, None, None))
         )
-        scale_out_short_runner_target_slot = builder.intern_rule(
-            so.short_runner_target if so else None
+        (
+            scale_out_be_trigger_slot,
+            scale_out_long_be_trigger_slot,
+            scale_out_short_be_trigger_slot,
+        ) = (
+            builder.intern_opt(e)
+            for e in (
+                (so.be_trigger, so.long_be_trigger, so.short_be_trigger)
+                if so
+                else (None, None, None)
+            )
+        )
+        (
+            scale_out_runner_target_slot,
+            scale_out_long_runner_target_slot,
+            scale_out_short_runner_target_slot,
+        ) = (
+            builder.intern_rule(r)
+            for r in (
+                (so.runner_target, so.long_runner_target, so.short_runner_target)
+                if so
+                else (None, None, None)
+            )
         )
         watch_slots = {
             watch_name: builder.intern_root(watch_expr) for watch_name, watch_expr in self.watched
@@ -788,6 +794,7 @@ class Strategy:
             min_resolution=min_resolution,
             adapter_names=adapter_names,
             uses_portfolio_model=model_obj is not None,
+            entry_conflict_policy=self.entry_conflict_policy,
             universe_where_slot=universe_where_slot,
             long_enter_slot=long_enter_slot,
             long_exit_slot=long_exit_slot,
@@ -846,8 +853,7 @@ class Strategy:
         if has_mode_a:
             self._validate_mode_a(warnings)
             return StrategyMode.MODE_A
-        if weights_spec is None:
-            raise InvalidExprError(f"Mode B strategy {self.name!r} requires .weights(...).")
+        assert weights_spec is not None
         self._validate_mode_b(weights_spec, timeframe=timeframe, excluded_set=excluded_set)
         return StrategyMode.MODE_B
 
@@ -987,6 +993,26 @@ class Strategy:
                 f"Mode A strategy {self.name!r} requires an explicit .size(...) policy."
             )
         all_sl_specs = (self.stop_loss_spec, self.long_stop_loss_spec, self.short_stop_loss_spec)
+        if self.entry_conflict_policy is EntryConflictPolicy.OCO:
+            if self.long_rule is None or self.short_rule is None:
+                raise InvalidExprError(
+                    f"Mode A strategy {self.name!r} with .entry_conflict('oco') requires both "
+                    ".long(...) and .short(...) rules."
+                )
+            if OrderKind.MARKET in (self.long_rule.order.kind, self.short_rule.order.kind):
+                raise InvalidExprError(
+                    f"Mode A strategy {self.name!r} with .entry_conflict('oco') requires "
+                    "non-market orders (Order.stop() or Order.limit()) on both .long() and "
+                    ".short()."
+                )
+            if any(
+                sl_spec is not None and sl_spec.sl_anchor is StopAnchor.LIMIT_PRICE
+                for sl_spec in all_sl_specs
+            ):
+                raise InvalidExprError(
+                    f"Mode A strategy {self.name!r} cannot combine .entry_conflict('oco') with "
+                    "stop_loss(sl_anchor='limit_price'); use sl_anchor='fill_price'."
+                )
         long_sl, short_sl = _resolve_directional_pair(
             self.stop_loss_spec, self.long_stop_loss_spec, self.short_stop_loss_spec
         )
@@ -1039,6 +1065,13 @@ class Strategy:
         excluded_set: frozenset[str],
     ) -> None:
         for spec_val, msg in (
+            (
+                self.entry_conflict_policy
+                if self.entry_conflict_policy is not EntryConflictPolicy.SKIP
+                else None,
+                f".entry_conflict({self.entry_conflict_policy.value!r}) is only valid for Mode A "
+                "(.long/.short), not Mode B (.weights).",
+            ),
             (
                 self.size_spec,
                 ".size(...) is only valid for Mode A (.long/.short), not Mode B (.weights).",

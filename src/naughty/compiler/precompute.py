@@ -44,6 +44,8 @@ from naughty.expr import (
     UnaryOp,
     WhenExpr,
 )
+from naughty.expr.ast import ValueWhenExpr
+from naughty.expr.session import _NO_SESSION, SessionRangeFieldExpr, SessionRangeNode
 from naughty.ta import (
     AdxExpr,
     AtrExpr,
@@ -107,6 +109,8 @@ class PrecompFinalSync:
     stale_expired: np.ndarray
     hold: dict[int, np.ndarray]
     cooldown: dict[int, tuple[np.ndarray, np.ndarray, list[bool]]]
+    value_when: dict[int, np.ndarray]
+    session_range: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]]
     udf: dict[int, list[dict[str, Any]]]
 
 
@@ -953,6 +957,112 @@ def _eval_cooldown_batch(
     return res_arr, (final_sc, final_lf, final_out)
 
 
+def _eval_value_when_batch(
+    src_arr: np.ndarray,
+    when_arr: np.ndarray,
+    reset_arr: np.ndarray | None,
+    l_act: np.ndarray,
+    all_act: bool,
+    t_tf: int,
+    lanes: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    if t_tf == 0:
+        return (
+            np.empty((0, lanes), dtype=np.float64),
+            np.full(lanes, _NAN, dtype=np.float64),
+        )
+    valid_upd = when_arr & np.isfinite(src_arr)
+    if not all_act:
+        valid_upd = valid_upd & l_act
+    if reset_arr is not None:
+        rst_eff = reset_arr if all_act else (reset_arr & l_act)
+        event = valid_upd | rst_eff
+    else:
+        event = valid_upd
+
+    row_idx = np.arange(t_tf, dtype=np.intp)[:, None]
+    last_ev = np.maximum.accumulate(np.where(event, row_idx, -1), axis=0)
+    has_ev = last_ev >= 0
+    safe_idx = np.where(has_ev, last_ev, 0)
+    lane_idx = np.arange(lanes, dtype=np.intp)[None, :]
+    vals_src = np.where(valid_upd, src_arr, _NAN) if reset_arr is not None else src_arr
+    res_arr = np.ascontiguousarray(
+        np.where(has_ev, vals_src[safe_idx, lane_idx], _NAN), dtype=np.float64
+    )
+    return res_arr, res_arr[-1].copy()
+
+
+def _segment_prefix_high_low(
+    act_sids: np.ndarray,
+    h_sub: np.ndarray,
+    l_sub: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute per-session causal running max/min over compacted in-session rows."""
+    n_act = int(act_sids.shape[0])
+    comp_hi = np.where(np.isfinite(h_sub), h_sub, -np.inf)
+    comp_lo = np.where(np.isfinite(l_sub), l_sub, np.inf)
+    if n_act > 1:
+        splits = np.flatnonzero(act_sids[1:] != act_sids[:-1]) + 1
+        bounds = (0, *splits.tolist(), n_act)
+    else:
+        bounds = (0, n_act)
+    for b_i in range(len(bounds) - 1):
+        s0 = bounds[b_i]
+        s1 = bounds[b_i + 1]
+        if s1 - s0 > 1:
+            comp_hi[s0:s1] = np.maximum.accumulate(comp_hi[s0:s1], axis=0)
+            comp_lo[s0:s1] = np.minimum.accumulate(comp_lo[s0:s1], axis=0)
+    comp_hi = np.where(np.isfinite(comp_hi), comp_hi, _NAN)
+    comp_lo = np.where(np.isfinite(comp_lo), comp_lo, _NAN)
+    return comp_hi, comp_lo
+
+
+def _eval_session_range_batch(
+    sess_ids: np.ndarray,
+    high_arr: np.ndarray,
+    low_arr: np.ndarray,
+    l_act: np.ndarray,
+    all_act: bool,
+    t_tf: int,
+    lanes: int,
+) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    m_arr = np.full((4, t_tf, lanes), _NAN, dtype=np.float64)
+    final_sids = np.full(lanes, _NO_SESSION, dtype=np.int64)
+    final_high = np.full(lanes, _NAN, dtype=np.float64)
+    final_low = np.full(lanes, _NAN, dtype=np.float64)
+    if t_tf == 0:
+        return m_arr, (final_sids, final_high, final_low)
+
+    base_in = sess_ids != _NO_SESSION
+
+    def _fill(mask: np.ndarray, h_in: np.ndarray, l_in: np.ndarray, col: int | slice) -> None:
+        act_rows = np.flatnonzero(mask)
+        if act_rows.size == 0:
+            return
+        act_sids = sess_ids[act_rows]
+        comp_hi, comp_lo = _segment_prefix_high_low(act_sids, h_in[act_rows], l_in[act_rows])
+        comp_idx = np.cumsum(mask, dtype=np.intp) - 1
+        has_seen = comp_idx >= 0
+        safe_c = np.where(has_seen, comp_idx, 0)
+        seen_m = has_seen[:, None] if h_in.ndim == 2 else has_seen
+        hi_out = np.where(seen_m, comp_hi[safe_c], _NAN)
+        lo_out = np.where(seen_m, comp_lo[safe_c], _NAN)
+        m_arr[0, :, col] = hi_out
+        m_arr[1, :, col] = lo_out
+        m_arr[2, :, col] = 0.5 * (hi_out + lo_out)
+        m_arr[3, :, col] = hi_out - lo_out
+        final_sids[col] = int(act_sids[-1])
+        final_high[col] = comp_hi[-1]
+        final_low[col] = comp_lo[-1]
+
+    if all_act:
+        _fill(base_in, high_arr, low_arr, slice(None))
+    else:
+        for idx in range(lanes):
+            _fill(base_in & l_act[:, idx], high_arr[:, idx], low_arr[:, idx], idx)
+    return m_arr, (final_sids, final_high, final_low)
+
+
 def _eval_all_slots(
     plan: StrategyPlan,
     tape: CompiledTape,
@@ -966,6 +1076,8 @@ def _eval_all_slots(
     dict[int, np.ndarray],
     dict[int, np.ndarray],
     dict[int, tuple[np.ndarray, np.ndarray, list[bool]]],
+    dict[int, np.ndarray],
+    dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]],
     dict[int, list[dict[str, Any]]],
 ]:
     sub_tapes = tape.sub_tapes
@@ -980,11 +1092,20 @@ def _eval_all_slots(
     multi_slot_vals: dict[int, np.ndarray] = {}
     hold_final: dict[int, np.ndarray] = {}
     cooldown_final: dict[int, tuple[np.ndarray, np.ndarray, list[bool]]] = {}
+    value_when_final: dict[int, np.ndarray] = {}
+    session_range_final: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     udf_final: dict[int, list[dict[str, Any]]] = {}
 
     uni_where_slot = plan.universe_where_slot
     uni_where_cse = (
         plan.slots[uni_where_slot].expr.cse_key() if uni_where_slot is not None else None
+    )
+    cse_side_tables: tuple[tuple[type, dict[int, Any]], ...] = (
+        (MultiOutputRoot, multi_slot_vals),
+        (HoldExpr, hold_final),
+        (CooldownExpr, cooldown_final),
+        (ValueWhenExpr, value_when_final),
+        (UdfExpr, udf_final),
     )
 
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
@@ -1011,19 +1132,15 @@ def _eval_all_slots(
                     dtype=np.bool_ if is_b else np.float64,
                 )
                 continue
-            if isinstance(expr, BarField):
-                col_i = _BAR_FIELD_COL[expr.field]
-                if expr.symbol is not None:
-                    si = sym_to_idx[expr.symbol]
-                    slot_vals[sid] = ohlcv_tf[:, si : si + 1, col_i]
-                else:
-                    slot_vals[sid] = ohlcv_tf[:, :num_tradable, col_i]
-                continue
-            if isinstance(expr, StreamField):
+            if isinstance(expr, BarField | StreamField):
                 col_i = (
-                    _BAR_FIELD_COL[expr.name]
-                    if expr.name in _BAR_FIELD_COL
-                    else aux_name_to_col[expr.name]
+                    _BAR_FIELD_COL[expr.field]
+                    if isinstance(expr, BarField)
+                    else (
+                        _BAR_FIELD_COL[expr.name]
+                        if expr.name in _BAR_FIELD_COL
+                        else aux_name_to_col[expr.name]
+                    )
                 )
                 if expr.symbol is not None:
                     si = sym_to_idx[expr.symbol]
@@ -1031,7 +1148,7 @@ def _eval_all_slots(
                 else:
                     slot_vals[sid] = ohlcv_tf[:, :num_tradable, col_i]
                 continue
-            if isinstance(expr, OutputFieldExpr):
+            if isinstance(expr, OutputFieldExpr | SessionRangeFieldExpr):
                 f_idx = expr.root.output_fields().index(expr.field_name)
                 slot_vals[sid] = multi_slot_vals[slot.child_slots[0]][f_idx]
                 continue
@@ -1057,24 +1174,15 @@ def _eval_all_slots(
                 )
                 hit = cse_cache.get(s_cache_key)
                 if hit is not None:
-                    if isinstance(expr, MultiOutputRoot):
-                        root_arr, m_arr = hit
-                        slot_vals[sid] = root_arr
-                        multi_slot_vals[sid] = m_arr
-                    elif isinstance(expr, HoldExpr):
-                        out_arr, st_latches = hit
-                        slot_vals[sid] = out_arr
-                        hold_final[sid] = st_latches
-                    elif isinstance(expr, CooldownExpr):
-                        out_arr, cd_st = hit
-                        slot_vals[sid] = out_arr
-                        cooldown_final[sid] = cd_st
-                    elif isinstance(expr, UdfExpr):
-                        out_arr, udf_st = hit
-                        slot_vals[sid] = out_arr
-                        udf_final[sid] = udf_st
+                    if isinstance(expr, SessionRangeNode):
+                        slot_vals[sid], multi_slot_vals[sid], session_range_final[sid] = hit
                     else:
-                        slot_vals[sid] = hit
+                        for cls, tbl in cse_side_tables:
+                            if isinstance(expr, cls):
+                                slot_vals[sid], tbl[sid] = hit
+                                break
+                        else:
+                            slot_vals[sid] = hit
                     continue
 
             res_arr = _eval_single_slot(
@@ -1091,6 +1199,8 @@ def _eval_all_slots(
                 multi_slot_vals=multi_slot_vals,
                 hold_final=hold_final,
                 cooldown_final=cooldown_final,
+                value_when_final=value_when_final,
+                session_range_final=session_range_final,
                 udf_final=udf_final,
                 sym_to_idx=sym_to_idx,
                 sym_idx=sym_idx,
@@ -1101,18 +1211,28 @@ def _eval_all_slots(
             )
             slot_vals[sid] = res_arr
             if cse_cache is not None and s_cache_key is not None:
-                if isinstance(expr, MultiOutputRoot):
-                    cse_cache[s_cache_key] = (res_arr, multi_slot_vals[sid])
-                elif isinstance(expr, HoldExpr):
-                    cse_cache[s_cache_key] = (res_arr, hold_final[sid])
-                elif isinstance(expr, CooldownExpr):
-                    cse_cache[s_cache_key] = (res_arr, cooldown_final[sid])
-                elif isinstance(expr, UdfExpr):
-                    cse_cache[s_cache_key] = (res_arr, udf_final[sid])
+                if isinstance(expr, SessionRangeNode):
+                    cse_cache[s_cache_key] = (
+                        res_arr,
+                        multi_slot_vals[sid],
+                        session_range_final[sid],
+                    )
                 else:
-                    cse_cache[s_cache_key] = res_arr
+                    for cls, tbl in cse_side_tables:
+                        if isinstance(expr, cls):
+                            cse_cache[s_cache_key] = (res_arr, tbl[sid])
+                            break
+                    else:
+                        cse_cache[s_cache_key] = res_arr
 
-    return slot_vals, hold_final, cooldown_final, udf_final
+    return (
+        slot_vals,
+        hold_final,
+        cooldown_final,
+        value_when_final,
+        session_range_final,
+        udf_final,
+    )
 
 
 def _eval_single_slot(
@@ -1130,6 +1250,8 @@ def _eval_single_slot(
     multi_slot_vals: dict[int, np.ndarray],
     hold_final: dict[int, np.ndarray],
     cooldown_final: dict[int, tuple[np.ndarray, np.ndarray, list[bool]]],
+    value_when_final: dict[int, np.ndarray],
+    session_range_final: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]],
     udf_final: dict[int, list[dict[str, Any]]],
     sym_to_idx: dict[str, int],
     sym_idx: int | None,
@@ -1260,6 +1382,33 @@ def _eval_single_slot(
         cooldown_final[sid] = cd_st
         return res_arr
 
+    if isinstance(expr, ValueWhenExpr):
+        src_arr = np.broadcast_to(slot_vals[slot.child_slots[0]], (t_tf, lanes))
+        when_arr = np.broadcast_to(slot_vals[slot.child_slots[1]], (t_tf, lanes))
+        reset_arr = (
+            np.broadcast_to(slot_vals[slot.child_slots[2]], (t_tf, lanes))
+            if expr.reset is not None
+            else None
+        )
+        res_arr, vw_latches = _eval_value_when_batch(
+            src_arr, when_arr, reset_arr, l_act, all_act, t_tf, lanes
+        )
+        value_when_final[sid] = vw_latches
+        return res_arr
+
+    if isinstance(expr, SessionRangeNode):
+        sess_ids = expr.evaluate_session_id_ns_array(ts_tf)
+        if t_tf > 0 and bool(np.any(ts_tf <= 0)):
+            sess_ids = np.where(ts_tf > 0, sess_ids, _NO_SESSION)
+        h_arr = np.broadcast_to(slot_vals[slot.child_slots[0]], (t_tf, lanes))
+        l_arr = np.broadcast_to(slot_vals[slot.child_slots[1]], (t_tf, lanes))
+        m_arr, sr_st = _eval_session_range_batch(
+            sess_ids, h_arr, l_arr, l_act, all_act, t_tf, lanes
+        )
+        multi_slot_vals[sid] = m_arr
+        session_range_final[sid] = sr_st
+        return m_arr[0]
+
     in_arrs = [np.broadcast_to(slot_vals[cs], (t_tf, lanes)) for cs in slot.child_slots]
 
     if isinstance(
@@ -1321,7 +1470,14 @@ def precompute_backtest_tape(
         int(schedule.all_flush_ts[0]),
         int(schedule.all_flush_ts[-1]),
     )
-    slot_vals, hold_final, cooldown_final, udf_final = _eval_all_slots(
+    (
+        slot_vals,
+        hold_final,
+        cooldown_final,
+        value_when_final,
+        session_range_final,
+        udf_final,
+    ) = _eval_all_slots(
         plan,
         tape,
         frames,
@@ -1343,21 +1499,18 @@ def precompute_backtest_tape(
         if sid in slot_vals
     }
 
-    flists: dict[int, tuple[list[float], ...]] = {}
-    for sid, arr in fslots.items():
-        if arr.shape[1] == 1:
-            c0 = arr[:, 0].tolist()
-            flists[sid] = (c0,) * num_tradable
-        else:
-            flists[sid] = tuple(arr[:, i].tolist() for i in range(num_tradable))
+    def _to_lane_lists(slots: dict[int, np.ndarray]) -> dict[int, tuple[list[Any], ...]]:
+        return {
+            sid: (
+                (arr[:, 0].tolist(),) * num_tradable
+                if arr.shape[1] == 1
+                else tuple(arr[:, i].tolist() for i in range(num_tradable))
+            )
+            for sid, arr in slots.items()
+        }
 
-    blists: dict[int, tuple[list[bool], ...]] = {}
-    for sid, arr in bslots.items():
-        if arr.shape[1] == 1:
-            c0_b = arr[:, 0].tolist()
-            blists[sid] = (c0_b,) * num_tradable
-        else:
-            blists[sid] = tuple(arr[:, i].tolist() for i in range(num_tradable))
+    flists: dict[int, tuple[list[float], ...]] = _to_lane_lists(fslots)
+    blists: dict[int, tuple[list[bool], ...]] = _to_lane_lists(bslots)
 
     base_ohlcv_3d = frames.ohlcv_3d[base_tf_idx]
     base_active_2d = frames.active_2d[base_tf_idx]
@@ -1406,20 +1559,15 @@ def precompute_backtest_tape(
             aux_slice = base_ohlcv_3d[:, sub_syms, :][:, :, aux_col_indices]
             model_aux_has_any = np.any(np.isfinite(aux_slice), axis=(1, 2)).tolist()
 
-    if num_tradable == 1:
-        sa_active = active_lists[0]
-        sa_uni = (
-            blists[plan.universe_where_slot][0] if plan.universe_where_slot is not None else None
-        )
-        sa_long_en = blists[plan.long_enter_slot][0] if plan.long_enter_slot is not None else None
-        sa_short_en = (
-            blists[plan.short_enter_slot][0] if plan.short_enter_slot is not None else None
-        )
-        sa_long_ex = blists[plan.long_exit_slot][0] if plan.long_exit_slot is not None else None
-        sa_short_ex = blists[plan.short_exit_slot][0] if plan.short_exit_slot is not None else None
-    else:
-        sa_active = []
-        sa_uni = sa_long_en = sa_short_en = sa_long_ex = sa_short_ex = None
+    def _sa_col(slot_id: int | None) -> list[bool] | None:
+        return blists[slot_id][0] if (num_tradable == 1 and slot_id is not None) else None
+
+    sa_active = active_lists[0] if num_tradable == 1 else []
+    sa_uni = _sa_col(plan.universe_where_slot)
+    sa_long_en = _sa_col(plan.long_enter_slot)
+    sa_short_en = _sa_col(plan.short_enter_slot)
+    sa_long_ex = _sa_col(plan.long_exit_slot)
+    sa_short_ex = _sa_col(plan.short_exit_slot)
 
     base_ts_list = base_ts_grid.tolist()
     state = PrecomputedTapeState(
@@ -1460,6 +1608,8 @@ def precompute_backtest_tape(
             stale_expired=frames.final_stale,
             hold=hold_final,
             cooldown=cooldown_final,
+            value_when=value_when_final,
+            session_range=session_range_final,
             udf=udf_final,
         ),
     )
@@ -1486,6 +1636,19 @@ def sync_precomp_final_state_to_tape(state: PrecomputedTapeState, tape: Compiled
             ex.last_fired[...] = lf
             for idx, b_val in enumerate(out_b):
                 _write_slot(tape.bbuf, sid, idx, bool(b_val), ex.is_vec)
+    for sid, latches in sync.value_when.items():
+        ex = tape.value_when_execs.get(sid)
+        if ex is not None:
+            ex.latches[...] = latches
+            for idx, f_val in enumerate(latches.tolist()):
+                _write_slot(tape.fbuf, sid, idx, float(f_val), ex.is_vec)
+    for sid, (sids_arr, hi_arr, lo_arr) in sync.session_range.items():
+        ex = tape.session_range_execs.get(sid)
+        if ex is not None:
+            ex.last_session_ids[...] = sids_arr
+            ex.running_high[...] = hi_arr
+            ex.running_low[...] = lo_arr
+            ex.sync_outputs(tape.fbuf)
     for sid, states in sync.udf.items():
         ex = tape.udf_execs.get(sid)
         if ex is not None:

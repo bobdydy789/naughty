@@ -1,0 +1,643 @@
+"""Binance Vision historical data adapter and NautilusTrader Binance config helpers."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import replace
+from enum import StrEnum
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple
+
+from nautilus_trader.adapters.binance import (
+    BinanceDataClientConfig,
+    BinanceEnvironment,
+    BinanceExecutionClientConfig,
+    BinanceProductType,
+)
+from nautilus_trader.model import AccountId
+
+from naughty.adapters._http import (
+    PooledHttpClientMixin,
+    RetryPolicy,
+    request_with_retry,
+)
+from naughty.adapters.base import (
+    _MONDAY_EPOCH_OFFSET_NS,
+    AdapterRequestError,
+    BaseAdapter,
+    is_tradfi_reference_symbol,
+    timeframe_to_ns,
+)
+from naughty.adapters.binance.cache import (
+    filter_archive_keys,
+    is_cache_hit,
+    read_meta,
+    sync_archive_cache,
+    ts_window_expr,
+    validate_binance_symbol_token,
+)
+from naughty.adapters.binance.parsers import (
+    _FIVE_MIN_NS,
+    _FUNDING_SCHEMA,
+    _KLINE_SCHEMA,
+    _ONE_MIN_NS,
+    align_binance_funding,
+    archive_date_span,
+    parse_binance_funding_csv,
+    parse_binance_klines_csv,
+    parse_bound_utc_ns,
+    parse_s3_listing_xml,
+    resample_binance_bars,
+)
+from naughty.expr import bps
+from naughty.runner.venues import PRESET_VENUES, Fees, VenueSpec
+from naughty.streams import AdapterCapabilities, AdapterDataBundle
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+    from datetime import date, datetime
+
+    import httpx
+    import polars as pl
+
+    from naughty.strategy import StrategyPlan
+
+BINANCE_VISION_BASE_URL: Final[str] = "https://data.binance.vision"
+BINANCE_VISION_LISTING_URL: Final[str] = (
+    "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
+)
+BINANCE_VISION_TIMEFRAMES: Final[frozenset[str]] = frozenset(
+    {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d"}
+)
+BINANCE_PERP_STREAMS: Final[frozenset[str]] = frozenset({"funding", "funding_settlement"})
+
+
+class BinanceMarket(StrEnum):
+    """Binance market segment supported by ``data.binance.vision`` and Nautilus."""
+
+    USDM = "usdm"
+    COINM = "coinm"
+    SPOT = "spot"
+
+
+type BinanceMarketLiteral = BinanceMarket | Literal["usdm", "coinm", "spot"]
+type BinanceEnvironmentLiteral = Literal["live", "mainnet", "testnet", "demo"]
+
+_MARKET_PRODUCT_TYPES: Final[dict[BinanceMarket, BinanceProductType]] = {
+    BinanceMarket.USDM: BinanceProductType.USD_M,
+    BinanceMarket.COINM: BinanceProductType.COIN_M,
+    BinanceMarket.SPOT: BinanceProductType.SPOT,
+}
+_MARKET_PREFIX_ROOTS: Final[dict[BinanceMarket, str]] = {
+    BinanceMarket.USDM: "data/futures/um",
+    BinanceMarket.COINM: "data/futures/cm",
+    BinanceMarket.SPOT: "data/spot",
+}
+_BINANCE_ENVIRONMENTS: Final[dict[str, BinanceEnvironment]] = {
+    "live": BinanceEnvironment.LIVE,
+    "mainnet": BinanceEnvironment.LIVE,
+    "testnet": BinanceEnvironment.TESTNET,
+    "demo": BinanceEnvironment.DEMO,
+}
+
+BINANCE_FEE_PRESETS: Final[dict[str, Fees]] = {
+    "default": Fees(maker=bps(2.0), taker=bps(4.0)),
+    "usdm": Fees(maker=bps(2.0), taker=bps(4.0)),
+    "coinm": Fees(maker=bps(2.0), taker=bps(4.0)),
+    "spot": Fees(maker=bps(10.0), taker=bps(10.0)),
+    "tradfi_perp": Fees(maker=0.0, taker=bps(4.0)),
+}
+
+
+def build_binance_fee_presets() -> dict[str, Fees]:
+    """Return a mutable copy of standard Binance fee presets (including ``tradfi_perp``)."""
+    return dict(BINANCE_FEE_PRESETS)
+
+
+def _normalize_binance_market(market: BinanceMarketLiteral) -> BinanceMarket:
+    if isinstance(market, BinanceMarket):
+        return market
+    try:
+        return BinanceMarket(str(market).strip().lower())
+    except ValueError:
+        raise ValueError(f"market must be 'usdm', 'coinm', or 'spot', got {market!r}") from None
+
+
+def _normalize_binance_environment(
+    environment: BinanceEnvironment | BinanceEnvironmentLiteral,
+) -> BinanceEnvironment:
+    if isinstance(environment, BinanceEnvironment):
+        return environment
+    if (env := _BINANCE_ENVIRONMENTS.get(str(environment).strip().lower())) is not None:
+        return env
+    raise ValueError(
+        f"environment must be 'live', 'mainnet', 'testnet', or 'demo', got {environment!r}"
+    )
+
+
+def canonical_binance_symbol(symbol: str) -> str:
+    """Return the raw uppercase Binance symbol identifier (e.g. ``'XAUUSDT'``, ``'BTCUSDT'``)."""
+    return symbol.strip().upper().removesuffix(".BINANCE").removesuffix("-PERP")
+
+
+def resolve_binance_instrument_id(
+    symbol: str,
+    *,
+    market: BinanceMarketLiteral = BinanceMarket.USDM,
+) -> str:
+    """Map a canonical symbol to its Nautilus ``InstrumentId`` string on ``BINANCE``."""
+    mkt = _normalize_binance_market(market)
+    s = symbol.strip().upper()
+    if s.endswith(".BINANCE"):
+        return s
+    suffix = "" if (mkt is not BinanceMarket.USDM or s.endswith("-PERP")) else "-PERP"
+    return f"{s}{suffix}.BINANCE"
+
+
+class BinanceClientConfigs(NamedTuple):
+    """Pair of upstream NautilusTrader Binance data & execution client configs."""
+
+    data: BinanceDataClientConfig
+    execution: BinanceExecutionClientConfig
+
+
+def build_nautilus_binance_configs(
+    *,
+    market: BinanceMarketLiteral = BinanceMarket.USDM,
+    environment: BinanceEnvironment | BinanceEnvironmentLiteral = "live",
+    account_id: AccountId | str = "BINANCE-001",
+    api_key: str | None = None,
+    api_secret: str | None = None,
+    us: bool = False,
+    base_url_http: str | None = None,
+    base_url_ws: str | None = None,
+    base_url_ws_trading: str | None = None,
+    use_ws_trading: bool = True,
+    default_taker_fee: float | None = None,
+) -> BinanceClientConfigs:
+    """Build upstream NautilusTrader Binance data and execution client configs."""
+    product_type = _MARKET_PRODUCT_TYPES[_normalize_binance_market(market)]
+    nt_env = _normalize_binance_environment(environment)
+    resolved_acct = account_id if isinstance(account_id, AccountId) else AccountId(str(account_id))
+    return BinanceClientConfigs(
+        data=BinanceDataClientConfig(
+            product_type=product_type,
+            environment=nt_env,
+            base_url_http=base_url_http,
+            base_url_ws=base_url_ws,
+            api_key=api_key,
+            api_secret=api_secret,
+            us=bool(us),
+        ),
+        execution=BinanceExecutionClientConfig(
+            account_id=resolved_acct,
+            product_type=product_type,
+            environment=nt_env,
+            base_url_http=base_url_http,
+            base_url_ws=base_url_ws,
+            base_url_ws_trading=base_url_ws_trading,
+            use_ws_trading=bool(use_ws_trading),
+            default_taker_fee=default_taker_fee,
+            us=bool(us),
+            api_key=api_key,
+            api_secret=api_secret,
+        ),
+    )
+
+
+def _compute_kline_scan_bounds(
+    *,
+    start_ns: int | None,
+    end_ns: int | None,
+    source_tf: str,
+    target_tf: str,
+    include_funding: bool,
+) -> tuple[int | None, int | None]:
+    """Compute causal Parquet scan bounds including bucket/funding lookback margin."""
+    src_ns, tgt_ns = timeframe_to_ns(source_tf), timeframe_to_ns(target_tf)
+    resampling = source_tf != target_tf
+    scan_start: int | None = None
+    if start_ns is not None:
+        if resampling:
+            origin_ns = _MONDAY_EPOCH_OFFSET_NS if target_tf.endswith("w") else 0
+            scan_start = ((start_ns - origin_ns - 1) // tgt_ns) * tgt_ns + origin_ns - src_ns
+        else:
+            scan_start = start_ns - max(src_ns, _FIVE_MIN_NS) if include_funding else start_ns
+    scan_end = (end_ns + tgt_ns) if (end_ns is not None and resampling) else end_ns
+    return scan_start, scan_end
+
+
+class Binance(PooledHttpClientMixin, BaseAdapter):
+    """Pluggable Binance data & venue adapter backed by free ``data.binance.vision`` archives.
+
+    Downloads monthly (and optional daily) kline and perpetual ``fundingRate`` zip archives,
+    aligns timestamps causally to UTC bar-close nanoseconds, caches Parquet locally, and
+    provides Nautilus venue/fee presets and client config builders.
+    """
+
+    def __init__(
+        self,
+        *,
+        market: BinanceMarketLiteral = "usdm",
+        cache_dir: str | Path | None = None,
+        fees: Fees | None = None,
+        include_funding: bool = True,
+        include_daily: bool = False,
+        base_url: str = BINANCE_VISION_BASE_URL,
+        listing_url: str = BINANCE_VISION_LISTING_URL,
+        timeout_s: float = 60.0,
+        fee_preset: str | None = None,
+        symbols: Sequence[str] | None = None,
+        transport: httpx.BaseTransport | None = None,
+        retries: int = 3,
+        sleeper: Callable[[float], None] | None = None,
+    ) -> None:
+        self.market: BinanceMarket = _normalize_binance_market(market)
+        self._name = f"binance_{self.market.value}"
+
+        if isinstance(timeout_s, bool) or not math.isfinite(float(timeout_s)) or timeout_s <= 0.0:
+            raise ValueError(f"timeout_s must be a positive finite float, got {timeout_s!r}")
+        self.timeout_s = float(timeout_s)
+
+        if fees is not None and fee_preset is not None:
+            raise ValueError("Specify either fees or fee_preset, not both.")
+
+        base_venue = PRESET_VENUES[
+            "BINANCE_SPOT" if self.market is BinanceMarket.SPOT else "BINANCE_PERP"
+        ]
+        if fees is not None:
+            if not isinstance(fees, Fees):
+                raise TypeError(f"fees must be a Fees instance, got {type(fees).__name__!r}")
+            resolved_fees = fees
+        elif fee_preset is not None:
+            resolved_fees = self.fee_preset(fee_preset)
+        else:
+            resolved_fees = base_venue.fees
+
+        self._fees = resolved_fees
+        self._venue_spec = replace(base_venue, fees=resolved_fees)
+        self.include_funding = bool(include_funding) and self.market is not BinanceMarket.SPOT
+        self.include_daily = bool(include_daily)
+        self.base_url = base_url.rstrip("/")
+        self.listing_url = listing_url.rstrip("/")
+        self._cache_dir = (
+            Path(cache_dir)
+            if cache_dir is not None
+            else (Path.home() / ".cache" / "naughty" / "binance" / self.market.value)
+        )
+        self._symbols: frozenset[str] | None = frozenset(symbols) if symbols is not None else None
+        self._retry_policy = RetryPolicy(
+            retries=max(1, int(retries)),
+            status_backoff_factor=0.25,
+            transport_backoff_factor=0.25,
+            exponential=True,
+            jitter=0.1,
+            min_delay=0.05,
+            max_delay=10.0,
+        )
+        self._sleeper = sleeper
+        self._init_http_pool(timeout=self.timeout_s, transport=transport)
+
+    def __repr__(self) -> str:
+        return (
+            f"Binance(market={self.market.value!r}, cache_dir={str(self._cache_dir)!r}, "
+            f"include_funding={self.include_funding!r}, include_daily={self.include_daily!r})"
+        )
+
+    @classmethod
+    def fee_preset(cls, name: str) -> Fees:
+        """Look up a named Binance fee preset from ``BINANCE_FEE_PRESETS``."""
+        key = name.strip().lower()
+        if key not in BINANCE_FEE_PRESETS:
+            raise ValueError(
+                f"Unknown Binance fee_preset {name!r}; choose from {sorted(BINANCE_FEE_PRESETS)}"
+            )
+        return BINANCE_FEE_PRESETS[key]
+
+    @property
+    def cache_dir(self) -> Path:
+        return self._cache_dir
+
+    @property
+    def venue_spec(self) -> VenueSpec:
+        return self._venue_spec
+
+    @property
+    def default_fees(self) -> Fees:
+        return self._fees
+
+    @property
+    def fees(self) -> Fees:
+        return self._fees
+
+    def capabilities(self) -> AdapterCapabilities:
+        return AdapterCapabilities(
+            name=self._name,
+            provides_ohlcv=True,
+            provides_streams=BINANCE_PERP_STREAMS if self.include_funding else frozenset(),
+            resolutions=frozenset({"bar"}),
+            supports_execution=False,
+            supports_live=False,
+            tradeable=True,
+            symbols=self._symbols,
+            venue_spec=self._venue_spec,
+            default_fees=self._fees,
+        )
+
+    def can_provide_symbol(self, symbol: str) -> bool:
+        return not is_tradfi_reference_symbol(symbol) and (
+            self._symbols is None or symbol in self._symbols
+        )
+
+    def resolve_instrument_id(self, symbol: str) -> str:
+        """Map ``symbol`` to its Nautilus ``InstrumentId`` on ``BINANCE``."""
+        return resolve_binance_instrument_id(symbol, market=self.market)
+
+    def build_nautilus_configs(
+        self,
+        *,
+        environment: BinanceEnvironment | BinanceEnvironmentLiteral = "live",
+        account_id: AccountId | str = "BINANCE-001",
+        api_key: str | None = None,
+        api_secret: str | None = None,
+        us: bool = False,
+        base_url_http: str | None = None,
+        base_url_ws: str | None = None,
+        base_url_ws_trading: str | None = None,
+        use_ws_trading: bool = True,
+        default_taker_fee: float | None = None,
+    ) -> BinanceClientConfigs:
+        """Build upstream NautilusTrader Binance data & execution client configs for this market."""
+        return build_nautilus_binance_configs(
+            market=self.market,
+            environment=environment,
+            account_id=account_id,
+            api_key=api_key,
+            api_secret=api_secret,
+            us=us,
+            base_url_http=base_url_http,
+            base_url_ws=base_url_ws,
+            base_url_ws_trading=base_url_ws_trading,
+            use_ws_trading=use_ws_trading,
+            default_taker_fee=(
+                self._fees.taker if default_taker_fee is None else default_taker_fee
+            ),
+        )
+
+    def _vision_prefix(self, cadence: str, dataset: str, *parts: str) -> str:
+        return f"{_MARKET_PREFIX_ROOTS[self.market]}/{cadence}/{dataset}/{'/'.join(parts)}/"
+
+    def _cache_paths(self, kind: str, stem: str) -> tuple[Path, Path]:
+        base = self._cache_dir / kind
+        return base / f"{stem}.parquet", base / f"{stem}.meta.json"
+
+    def _http_get(self, url: str, *, params: dict[str, str] | None = None) -> httpx.Response:
+        return request_with_retry(
+            self._get_http_client(self.timeout_s),
+            "GET",
+            url,
+            policy=self._retry_policy,
+            sleeper=self._sleeper,
+            service_label="BinanceVision",
+            params=params,
+        )
+
+    def _list_s3_zips(self, prefix: str, *, allow_not_found: bool = False) -> list[str]:
+        keys: list[str] = []
+        seen_tokens: set[str] = set()
+        token: str | None = None
+        while True:
+            params = {"list-type": "2", "prefix": prefix}
+            if token is not None:
+                params["continuation-token"] = token
+            try:
+                resp = self._http_get(self.listing_url, params=params)
+            except AdapterRequestError as exc:
+                if allow_not_found and exc.status_code == 404:
+                    return []
+                raise
+            page_keys, next_token = parse_s3_listing_xml(resp.text)
+            keys.extend(page_keys)
+            if next_token is None or next_token in seen_tokens:
+                break
+            seen_tokens.add(next_token)
+            token = next_token
+        return sorted(set(keys))
+
+    def _download_zip_bytes(self, key: str) -> bytes:
+        return self._http_get(f"{self.base_url}/{key.lstrip('/')}").content
+
+    def _resolve_kline_target_keys(
+        self,
+        sym_upper: str,
+        tf: str,
+        *,
+        req_start: date | None,
+        req_end: date | None,
+        include_daily: bool,
+    ) -> list[str]:
+        monthly_keys = self._list_s3_zips(
+            self._vision_prefix("monthly", "klines", sym_upper, tf), allow_not_found=True
+        )
+        monthly_months = frozenset(
+            (span[0].year, span[0].month)
+            for key in monthly_keys
+            if (span := archive_date_span(key)) is not None and not span[2]
+        )
+        target_keys = filter_archive_keys(
+            monthly_keys, req_start=req_start, req_end=req_end, buffer_days=1
+        )
+        if include_daily:
+            daily_keys = self._list_s3_zips(
+                self._vision_prefix("daily", "klines", sym_upper, tf), allow_not_found=True
+            )
+            target_keys.extend(
+                filter_archive_keys(
+                    daily_keys,
+                    req_start=req_start,
+                    req_end=req_end,
+                    buffer_days=1,
+                    exclude_months=monthly_months,
+                )
+            )
+        return target_keys
+
+    def load_bars(
+        self,
+        symbols: str | Sequence[str],
+        *,
+        timeframe: str = "1m",
+        start: str | date | datetime | None = None,
+        end: str | date | datetime | None = None,
+        include_funding: bool | None = None,
+        include_daily: bool | None = None,
+        refresh: bool = False,
+    ) -> AdapterDataBundle:
+        """Load close-timestamped Binance OHLCV (and optional funding) bars into a bundle."""
+        raw_syms = [symbols] if isinstance(symbols, str) else list(symbols)
+        sym_list = list(dict.fromkeys(s.strip() for s in raw_syms if s.strip()))
+        if not sym_list:
+            raise ValueError("symbols must contain at least one symbol.")
+
+        tf = timeframe.strip().lower()
+        if timeframe_to_ns(tf) < _ONE_MIN_NS:
+            raise ValueError(
+                f"Unsupported Binance timeframe {timeframe!r}: minimum supported timeframe is '1m'."
+            )
+
+        start_ns, req_start = (
+            parse_bound_utc_ns(start, bound="start") if start is not None else (None, None)
+        )
+        end_ns, req_end = parse_bound_utc_ns(end, bound="end") if end is not None else (None, None)
+        if start_ns is not None and end_ns is not None and start_ns > end_ns:
+            raise ValueError(f"start ({start!r}) must be <= end ({end!r}).")
+
+        eff_funding = (
+            self.include_funding
+            if include_funding is None
+            else (bool(include_funding) and self.market is not BinanceMarket.SPOT)
+        )
+        eff_daily = self.include_daily if include_daily is None else bool(include_daily)
+
+        bars: dict[str, dict[str, pl.DataFrame]] = {}
+        instruments: dict[str, str] = {}
+
+        for sym in sym_list:
+            sym_upper = validate_binance_symbol_token(canonical_binance_symbol(sym))
+
+            preloaded_1m_meta: dict[str, object] | None = None
+            source_tf = "1m" if (tf == "1m" or tf not in BINANCE_VISION_TIMEFRAMES) else tf
+            if source_tf != "1m" and not refresh:
+                pq_1m, meta_1m_path = self._cache_paths("klines", f"{sym_upper}_1m")
+                cand_meta = read_meta(meta_1m_path) if pq_1m.is_file() else {}
+                if is_cache_hit(
+                    pq_1m, cand_meta, req_start=req_start, req_end=req_end, require_daily=eff_daily
+                ):
+                    source_tf = "1m"
+                    preloaded_1m_meta = cand_meta
+
+            scan_start_ns, scan_end_ns = _compute_kline_scan_bounds(
+                start_ns=start_ns,
+                end_ns=end_ns,
+                source_tf=source_tf,
+                target_tf=tf,
+                include_funding=eff_funding,
+            )
+
+            k_pq, k_meta = self._cache_paths("klines", f"{sym_upper}_{source_tf}")
+            df = sync_archive_cache(
+                pq_path=k_pq,
+                meta_path=k_meta,
+                schema=_KLINE_SCHEMA,
+                meta_fields={
+                    "symbol": sym_upper,
+                    "market": self.market.value,
+                    "timeframe": source_tf,
+                },
+                req_start=req_start,
+                req_end=req_end,
+                require_daily=eff_daily,
+                refresh=refresh,
+                resolve_target_keys=lambda s=sym_upper, t=source_tf: (
+                    self._resolve_kline_target_keys(
+                        s, t, req_start=req_start, req_end=req_end, include_daily=eff_daily
+                    )
+                ),
+                download_zip=self._download_zip_bytes,
+                parse_csv=lambda raw, t=source_tf: parse_binance_klines_csv(raw, timeframe=t),
+                slice_start_ns=scan_start_ns,
+                slice_end_ns=scan_end_ns,
+                preloaded_meta=preloaded_1m_meta if source_tf == "1m" else None,
+            )
+
+            if eff_funding:
+                f_pq, f_meta = self._cache_paths("funding", f"{sym_upper}_funding")
+                funding_df = sync_archive_cache(
+                    pq_path=f_pq,
+                    meta_path=f_meta,
+                    schema=_FUNDING_SCHEMA,
+                    meta_fields={"symbol": sym_upper, "market": self.market.value},
+                    req_start=req_start,
+                    req_end=req_end,
+                    require_daily=False,
+                    refresh=refresh,
+                    resolve_target_keys=lambda s=sym_upper: filter_archive_keys(
+                        self._list_s3_zips(
+                            self._vision_prefix("monthly", "fundingRate", s), allow_not_found=True
+                        ),
+                        req_start=req_start,
+                        req_end=req_end,
+                        buffer_days=2,
+                    ),
+                    download_zip=self._download_zip_bytes,
+                    parse_csv=parse_binance_funding_csv,
+                    slice_start_ns=None,
+                    slice_end_ns=scan_end_ns,
+                )
+                df = align_binance_funding(df, funding_df, timeframe=source_tf)
+
+            if source_tf != tf and not df.is_empty():
+                df = resample_binance_bars(df, source_timeframe=source_tf, target_timeframe=tf)
+
+            if not df.is_empty() and (win_expr := ts_window_expr(start_ns, end_ns)) is not None:
+                df = df.filter(win_expr)
+
+            if not df.is_empty():
+                bars[sym] = {tf: df}
+                instruments[sym] = self.resolve_instrument_id(sym)
+
+        return AdapterDataBundle(
+            bars=bars,
+            instruments=instruments,
+            tradeable_symbols=frozenset(bars),
+            reference_symbols=frozenset(),
+            venue_spec=self._venue_spec,
+            fees=self._fees,
+        )
+
+    def load_backtest(
+        self,
+        plan: StrategyPlan | object | None,
+        *,
+        timeframe: str,
+        symbols: Sequence[str] | None = None,
+        start: str | date | datetime | None = None,
+        end: str | date | datetime | None = None,
+    ) -> AdapterDataBundle | None:
+        """Load historical Binance bars/funding for ``nt.run(strat.use(Binance(...)))``."""
+        if symbols is not None:
+            candidate_syms = [s for s in symbols if self.can_provide_symbol(s)]
+        else:
+            traded = (
+                getattr(plan, "traded_symbols", None)
+                or getattr(plan, "tradable_symbols", None)
+                or ()
+            )
+            candidate_syms = [s for s in traded if self.can_provide_symbol(s)] or sorted(
+                self._symbols or ()
+            )
+        if not candidate_syms:
+            return None
+        bundle = self.load_bars(candidate_syms, timeframe=timeframe, start=start, end=end)
+        return bundle if bundle.bars else None
+
+
+BinanceVision = Binance
+
+__all__ = [
+    "BINANCE_FEE_PRESETS",
+    "BINANCE_PERP_STREAMS",
+    "BINANCE_VISION_BASE_URL",
+    "BINANCE_VISION_LISTING_URL",
+    "BINANCE_VISION_TIMEFRAMES",
+    "Binance",
+    "BinanceClientConfigs",
+    "BinanceEnvironmentLiteral",
+    "BinanceMarket",
+    "BinanceMarketLiteral",
+    "BinanceVision",
+    "build_binance_fee_presets",
+    "build_nautilus_binance_configs",
+    "canonical_binance_symbol",
+    "resolve_binance_instrument_id",
+]

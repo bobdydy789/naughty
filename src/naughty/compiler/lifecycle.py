@@ -28,7 +28,7 @@ from naughty.strategy import (
     SideRule,
     StopAnchor,
 )
-from naughty.strategy.specs import _resolve_directional_pair
+from naughty.strategy.specs import EntryConflictPolicy, _resolve_directional_pair
 
 
 class LifecycleState(StrEnum):
@@ -58,6 +58,7 @@ class UnfilledTerminationOutcome(StrEnum):
 
     NONE = "none"
     CANCEL_BRACKET_CHILDREN = "cancel_bracket_children"
+    CANCEL_OCO_SIBLING = "cancel_oco_sibling"
     RESIZE_PARTIAL_PROTECTION = "resize_partial_protection"
     RECOVER_OPEN_POSITION = "recover_open_position"
     RECOVER_FLAT_POSITION = "recover_flat_position"
@@ -119,6 +120,10 @@ def _parse_side(val: object) -> OrderSide | None:
     return None
 
 
+def _fmt_side(side: OrderSide | None) -> str | None:
+    return side.name if side is not None else None
+
+
 @dataclass(slots=True)
 class LifecycleContext:
     """Explicit mutable state context for one tradable instrument's ``LifecycleFSM``."""
@@ -128,6 +133,10 @@ class LifecycleContext:
     lockout_side: OrderSide | None = None
     pending_reverse_side: OrderSide | None = None
     entry_order_id: ClientOrderId | None = None
+    oco_side: OrderSide | None = None
+    oco_entry_order_id: ClientOrderId | None = None
+    oco_entry_deadline_ns: int | None = None
+    oco_frozen_risk: FrozenRiskSpec | None = None
     sl_order_id: ClientOrderId | None = None
     tp_order_id: ClientOrderId | None = None
     trail_order_id: ClientOrderId | None = None
@@ -151,6 +160,10 @@ class LifecycleContext:
     def clear_position_fields(self) -> None:
         self.side = None
         self.entry_order_id = None
+        self.oco_side = None
+        self.oco_entry_order_id = None
+        self.oco_entry_deadline_ns = None
+        self.oco_frozen_risk = None
         self.sl_order_id = None
         self.tp_order_id = None
         self.trail_order_id = None
@@ -177,6 +190,7 @@ class LifecycleContext:
             cid
             for cid in (
                 self.entry_order_id,
+                self.oco_entry_order_id,
                 self.sl_order_id,
                 self.tp_order_id,
                 self.trail_order_id,
@@ -189,12 +203,16 @@ class LifecycleContext:
     def to_dict(self) -> dict[str, object]:
         return {
             "state": self.state.value,
-            "side": self.side.name if self.side is not None else None,
-            "lockout_side": self.lockout_side.name if self.lockout_side is not None else None,
-            "pending_reverse_side": (
-                self.pending_reverse_side.name if self.pending_reverse_side is not None else None
-            ),
+            "side": _fmt_side(self.side),
+            "lockout_side": _fmt_side(self.lockout_side),
+            "pending_reverse_side": _fmt_side(self.pending_reverse_side),
             "entry_order_id": _fmt_cid(self.entry_order_id),
+            "oco_side": _fmt_side(self.oco_side),
+            "oco_entry_order_id": _fmt_cid(self.oco_entry_order_id),
+            "oco_entry_deadline_ns": self.oco_entry_deadline_ns,
+            "oco_frozen_risk": (
+                self.oco_frozen_risk.to_dict() if self.oco_frozen_risk is not None else None
+            ),
             "sl_order_id": _fmt_cid(self.sl_order_id),
             "tp_order_id": _fmt_cid(self.tp_order_id),
             "trail_order_id": _fmt_cid(self.trail_order_id),
@@ -219,18 +237,19 @@ class LifecycleContext:
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> LifecycleContext:
         fr_raw = raw.get("frozen_risk")
+        oco_fr_raw = raw.get("oco_frozen_risk")
         filled_raw = raw.get("filled_qty", 0.0)
         filled_f = float(filled_raw) if isinstance(filled_raw, int | float) else 0.0
         prot_raw = raw.get("protected_qty", filled_f)
         prot_f = float(prot_raw) if isinstance(prot_raw, int | float) else filled_f
 
-        def _as_int(key: str, default: int = 0) -> int:
-            v = raw.get(key, default)
-            return int(v) if isinstance(v, int) and not isinstance(v, bool) else default
-
         def _as_opt_int(key: str) -> int | None:
             v = raw.get(key)
             return int(v) if isinstance(v, int) and not isinstance(v, bool) else None
+
+        def _as_int(key: str, default: int = 0) -> int:
+            v = _as_opt_int(key)
+            return default if v is None else v
 
         return cls(
             state=LifecycleState(str(raw.get("state", LifecycleState.FLAT_READY.value))),
@@ -238,6 +257,12 @@ class LifecycleContext:
             lockout_side=_parse_side(raw.get("lockout_side")),
             pending_reverse_side=_parse_side(raw.get("pending_reverse_side")),
             entry_order_id=_parse_cid(raw.get("entry_order_id")),
+            oco_side=_parse_side(raw.get("oco_side")),
+            oco_entry_order_id=_parse_cid(raw.get("oco_entry_order_id")),
+            oco_entry_deadline_ns=_as_opt_int("oco_entry_deadline_ns"),
+            oco_frozen_risk=(
+                FrozenRiskSpec.from_dict(oco_fr_raw) if isinstance(oco_fr_raw, Mapping) else None
+            ),
             sl_order_id=_parse_cid(raw.get("sl_order_id")),
             tp_order_id=_parse_cid(raw.get("tp_order_id")),
             trail_order_id=_parse_cid(raw.get("trail_order_id")),
@@ -268,6 +293,7 @@ class LifecycleFSM:
     """Explicit ``match/case`` OMS state machine for a single Mode A symbol."""
 
     __slots__ = (
+        "_entry_conflict",
         "_long_max_hold",
         "_long_rule",
         "_runner_max_hold",
@@ -289,6 +315,7 @@ class LifecycleFSM:
         short_max_hold: DurationSpec | None = None,
         runner_max_hold: DurationSpec | None = None,
         session_flatten: SessionFlattenSpec | None = None,
+        entry_conflict: EntryConflictPolicy = EntryConflictPolicy.SKIP,
     ) -> None:
         self.symbol = symbol
         self._long_rule = long_rule
@@ -298,6 +325,7 @@ class LifecycleFSM:
         )
         self._runner_max_hold = runner_max_hold
         self._session_flatten = session_flatten
+        self._entry_conflict = entry_conflict
         self.ctx = LifecycleContext()
 
     @property
@@ -309,21 +337,33 @@ class LifecycleFSM:
             return self._long_rule
         return self._short_rule if side is OrderSide.SELL else None
 
-    def _entry_expired(self, ts_event: int, order_spec: OrderSpec) -> bool:
+    def _is_order_expired(
+        self,
+        ts_event: int,
+        order_spec: OrderSpec,
+        deadline_ns: int | None,
+    ) -> bool:
         exp = order_spec.expire
         if exp is None:
             return False
         match exp.kind:
             case DurationKind.BARS:
                 assert exp.bars is not None
-                if ts_event > self.ctx.entry_submitted_ts:
-                    self.ctx.entry_bars_elapsed += 1
                 return self.ctx.entry_bars_elapsed >= exp.bars
             case DurationKind.WALL:
-                return (
-                    self.ctx.entry_deadline_ns is not None
-                    and ts_event >= self.ctx.entry_deadline_ns
-                )
+                return deadline_ns is not None and ts_event >= deadline_ns
+
+    def _check_entry_expiry(
+        self,
+        ts_event: int,
+        legs: tuple[tuple[SideRule | None, int | None], ...],
+    ) -> bool:
+        active = [(r.order, dl) for r, dl in legs if r is not None]
+        if ts_event > self.ctx.entry_submitted_ts and any(
+            o.expire is not None and o.expire.kind is DurationKind.BARS for o, _ in active
+        ):
+            self.ctx.entry_bars_elapsed += 1
+        return any(self._is_order_expired(ts_event, o, dl) for o, dl in active)
 
     def _max_hold_reached(self, ts_event: int) -> bool:
         if ts_event > self.ctx.opened_ts_event:
@@ -391,13 +431,18 @@ class LifecycleFSM:
                 return LifecycleStepDecision(), False
 
             case LifecycleState.ENTRY_WORKING:
-                if self._session_flatten_reached(ts_event):
-                    return (
-                        LifecycleStepDecision(action=LifecycleActionKind.CANCEL_EXPIRED_ENTRY),
-                        False,
-                    )
-                rule = self._rule_for_side(self.ctx.side)
-                if rule is not None and self._entry_expired(ts_event, rule.order):
+                oco_rule = (
+                    self._rule_for_side(self.ctx.oco_side)
+                    if self.ctx.oco_entry_order_id is not None
+                    else None
+                )
+                if self._session_flatten_reached(ts_event) or self._check_entry_expiry(
+                    ts_event,
+                    (
+                        (self._rule_for_side(self.ctx.side), self.ctx.entry_deadline_ns),
+                        (oco_rule, self.ctx.oco_entry_deadline_ns),
+                    ),
+                ):
                     return (
                         LifecycleStepDecision(action=LifecycleActionKind.CANCEL_EXPIRED_ENTRY),
                         False,
@@ -407,9 +452,9 @@ class LifecycleFSM:
             case LifecycleState.OPEN_PROTECTED:
                 rule = self._rule_for_side(self.ctx.side)
                 expired_partial = (
-                    self.ctx.entry_order_id is not None
-                    and rule is not None
-                    and self._entry_expired(ts_event, rule.order)
+                    self._check_entry_expiry(ts_event, ((rule, self.ctx.entry_deadline_ns),))
+                    if self.ctx.entry_order_id is not None
+                    else False
                 )
 
                 if self._session_flatten_reached(ts_event):
@@ -428,14 +473,18 @@ class LifecycleFSM:
 
                 # Simultaneous long.enter & short.enter conflict
                 if same_enter and opp_enter:
+                    is_conflict = self._entry_conflict is EntryConflictPolicy.SKIP
                     if same_exit:
-                        return LifecycleStepDecision(action=LifecycleActionKind.CLOSE_SIGNAL), True
+                        return (
+                            LifecycleStepDecision(action=LifecycleActionKind.CLOSE_SIGNAL),
+                            is_conflict,
+                        )
                     if expired_partial:
                         return (
                             LifecycleStepDecision(action=LifecycleActionKind.CANCEL_EXPIRED_ENTRY),
-                            True,
+                            is_conflict,
                         )
-                    return LifecycleStepDecision(), True
+                    return LifecycleStepDecision(), is_conflict
 
                 # Opposite signal with REVERSE policy (unless same-side enter is also True)
                 if (
@@ -476,6 +525,10 @@ class LifecycleFSM:
         frozen_risk: FrozenRiskSpec,
         sl_order_id: ClientOrderId | None = None,
         tp_order_id: ClientOrderId | None = None,
+        oco_side: OrderSide | None = None,
+        oco_entry_order_id: ClientOrderId | None = None,
+        oco_deadline_ns: int | None = None,
+        oco_frozen_risk: FrozenRiskSpec | None = None,
     ) -> None:
         """Transition ``FLAT_READY | FLAT_LOCKOUT -> ENTRY_WORKING`` BEFORE submitting entry."""
         if self.ctx.state not in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT):
@@ -485,10 +538,14 @@ class LifecycleFSM:
         if (
             self.ctx.state is LifecycleState.FLAT_LOCKOUT
             and self.ctx.lockout_side is not None
-            and side is self.ctx.lockout_side
+            and (
+                side is self.ctx.lockout_side
+                or (oco_side is not None and oco_side is self.ctx.lockout_side)
+            )
         ):
             raise RuntimeError(
-                f"Cannot enter locked-out side {side} for {self.symbol} in FLAT_LOCKOUT."
+                f"Cannot enter locked-out side {self.ctx.lockout_side} "
+                f"for {self.symbol} in FLAT_LOCKOUT."
             )
         self.ctx.clear_position_fields()
         self.ctx.state = LifecycleState.ENTRY_WORKING
@@ -496,6 +553,10 @@ class LifecycleFSM:
         self.ctx.lockout_side = None
         self.ctx.pending_reverse_side = None
         self.ctx.entry_order_id = entry_order_id
+        self.ctx.oco_side = oco_side
+        self.ctx.oco_entry_order_id = oco_entry_order_id
+        self.ctx.oco_entry_deadline_ns = oco_deadline_ns
+        self.ctx.oco_frozen_risk = oco_frozen_risk
         self.ctx.sl_order_id = sl_order_id
         self.ctx.tp_order_id = tp_order_id
         self.ctx.entry_submitted_ts = ts_event
@@ -507,6 +568,26 @@ class LifecycleFSM:
         )
         self.ctx.frozen_risk = frozen_risk
 
+    def clear_oco_entry(self) -> ClientOrderId | None:
+        """Clear sibling OCO entry metadata and return its order ID if present."""
+        oco_cid = self.ctx.oco_entry_order_id
+        self.ctx.oco_entry_order_id = None
+        self.ctx.oco_side = None
+        self.ctx.oco_entry_deadline_ns = None
+        self.ctx.oco_frozen_risk = None
+        return oco_cid
+
+    def promote_oco_entry(self) -> ClientOrderId | None:
+        """Promote the sibling OCO entry leg into the primary slot, returning old primary ID."""
+        old_primary = self.ctx.entry_order_id
+        self.ctx.entry_order_id = self.ctx.oco_entry_order_id
+        self.ctx.side = self.ctx.oco_side
+        self.ctx.entry_deadline_ns = self.ctx.oco_entry_deadline_ns
+        if self.ctx.oco_frozen_risk is not None:
+            self.ctx.frozen_risk = self.ctx.oco_frozen_risk
+        self.clear_oco_entry()
+        return old_primary
+
     def begin_exit(
         self,
         *,
@@ -517,6 +598,7 @@ class LifecycleFSM:
         if self.ctx.state is not LifecycleState.OPEN_PROTECTED:
             return
         self.ctx.entry_order_id = None
+        self.clear_oco_entry()
         self.ctx.sl_order_id = None
         self.ctx.tp_order_id = None
         self.ctx.trail_order_id = None
@@ -550,6 +632,7 @@ class LifecycleFSM:
             self.ctx.entry_order_id = None
 
         if self.ctx.state is LifecycleState.ENTRY_WORKING:
+            self.clear_oco_entry()
             self.ctx.opened_ts_event = ts_event
             self.ctx.hold_bars_elapsed = 0
             if self._session_flatten is not None and ts_event > 0:
@@ -572,6 +655,9 @@ class LifecycleFSM:
         match self.ctx.state:
             case LifecycleState.ENTRY_WORKING:
                 if self.ctx.entry_order_id == cid:
+                    if self.ctx.oco_entry_order_id is not None:
+                        self.promote_oco_entry()
+                        return UnfilledTerminationOutcome.CANCEL_OCO_SIBLING
                     has_children = (
                         self.ctx.sl_order_id is not None or self.ctx.tp_order_id is not None
                     )
@@ -582,6 +668,13 @@ class LifecycleFSM:
                         if has_children
                         else UnfilledTerminationOutcome.NONE
                     )
+                if self.ctx.oco_entry_order_id == cid:
+                    self.clear_oco_entry()
+                    if self.ctx.entry_order_id is None:
+                        self.ctx.clear_position_fields()
+                        self.ctx.state = LifecycleState.FLAT_READY
+                        return UnfilledTerminationOutcome.NONE
+                    return UnfilledTerminationOutcome.CANCEL_OCO_SIBLING
                 if self.ctx.sl_order_id == cid:
                     self.ctx.sl_order_id = None
                 elif self.ctx.tp_order_id == cid:

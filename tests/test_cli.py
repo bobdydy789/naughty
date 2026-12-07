@@ -210,23 +210,42 @@ def test_backtest_and_direct_execution_of_starter_ema_cross(
     out = capsys.readouterr().out
     assert "ema_cross" in out and "Diagnostics:" in out
 
-    parquet_path = tmp_path / "btc_1h.parquet"
-    runpy.run_path(str(strat_file))["load_data"](300).write_parquet(parquet_path)
-    rc_pq = cli.main(
-        [
-            "backtest",
-            str(strat_file),
-            "--data",
-            str(parquet_path),
-            "--timeframe",
-            "1h",
-            "--symbol",
-            "BTC",
-            "--json",
-        ]
+    df_starter = runpy.run_path(str(strat_file))["load_data"](300)
+    pq_path, csv_path, csv_dir = (
+        tmp_path / "btc_1h.parquet",
+        tmp_path / "btc_1h.csv",
+        tmp_path / "csv_dir",
     )
-    assert rc_pq == 0
-    assert json.loads(capsys.readouterr().out)["strategy"] == "ema_cross"
+    csv_dir.mkdir()
+    df_starter.write_parquet(pq_path)
+    df_starter.write_csv(csv_path)
+    df_starter.write_csv(csv_dir / "BTC.csv")
+
+    payloads = []
+    for src in (pq_path, csv_path, csv_dir):
+        rc_src = cli.main(
+            [
+                "backtest",
+                str(strat_file),
+                "--data",
+                str(src),
+                "--timeframe",
+                "1h",
+                "--symbol",
+                "BTC",
+                "--json",
+            ]
+        )
+        assert rc_src == 0
+        payloads.append(json.loads(capsys.readouterr().out))
+    assert payloads[0]["strategy"] == "ema_cross"
+    for p in payloads[1:]:
+        assert p["final_equity"] == pytest.approx(payloads[0]["final_equity"])
+
+    bad_csv = tmp_path / "empty.csv"
+    bad_csv.write_text("", encoding="utf-8")
+    assert cli.main(["backtest", str(strat_file), "--data", str(bad_csv), "--symbol", "BTC"]) == 1
+    assert "Failed to read CSV" in capsys.readouterr().err
 
     runpy.run_path(str(strat_file), run_name="__main__")
     assert "Plan: ema_cross" in capsys.readouterr().out
