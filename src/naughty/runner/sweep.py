@@ -16,14 +16,14 @@ from typing import TYPE_CHECKING, Any, Final
 import numpy as np
 import polars as pl
 
-from naughty.expr import InvalidExprError, parse_timeframe_ns
+from naughty.expr import InvalidExprError, WallDurationInput, parse_timeframe_ns
 from naughty.runner.data import (
     BarTimestampAlignment,
     DataInput,
     TimeBound,
-    _parse_window_bounds_ns,
     _prepare_execution_dataset,
     _PreparedDataset,
+    _resolve_window_bounds_ns,
     _validate_bar_timestamps,
 )
 from naughty.runner.results import BacktestResult, SweepResult
@@ -281,10 +281,11 @@ def _validate_window_and_tf(
     bar_timestamps: BarTimestampAlignment,
     start: TimeBound | None,
     end: TimeBound | None,
+    duration: WallDurationInput | None = None,
 ) -> None:
     _validate_bar_timestamps(bar_timestamps)
     parse_timeframe_ns(timeframe)
-    _parse_window_bounds_ns(start, end)
+    _resolve_window_bounds_ns(start, end, duration)
 
 
 def run(
@@ -297,6 +298,7 @@ def run(
     symbols: Sequence[str] | None = None,
     start: TimeBound | None = None,
     end: TimeBound | None = None,
+    duration: WallDurationInput | None = None,
     missing_bar: MissingBarPolicy = "ffill",
     ffill_limit: int | None = None,
     capital: float = 100_000.0,
@@ -320,7 +322,7 @@ def run(
             f"run() expects a Strategy instance, got {type(strategy).__name__!r}."
         )
 
-    _validate_window_and_tf(timeframe, bar_timestamps, start, end)
+    _validate_window_and_tf(timeframe, bar_timestamps, start, end, duration)
     pre_plan = strategy.inspect(timeframe=timeframe, symbol=symbol)
     dataset = _prepare_execution_dataset(
         data,
@@ -335,6 +337,7 @@ def run(
         instruments=instruments,
         start=start,
         end=end,
+        duration=duration,
         venue=venue,
         fees=fees,
         bar_timestamps=bar_timestamps,
@@ -380,6 +383,7 @@ def sweep[**P](
     symbols: Sequence[str] | None = None,
     start: TimeBound | None = None,
     end: TimeBound | None = None,
+    duration: WallDurationInput | None = None,
     missing_bar: MissingBarPolicy = "ffill",
     ffill_limit: int | None = None,
     capital: float = 100_000.0,
@@ -402,7 +406,7 @@ def sweep[**P](
     ):
         raise InvalidExprError(f"max_workers must be an integer >= 1 or None, got {max_workers!r}.")
     validated_capital = _validate_capital(capital)
-    _validate_window_and_tf(timeframe, bar_timestamps, start, end)
+    _validate_window_and_tf(timeframe, bar_timestamps, start, end, duration)
 
     grid = template.expand_grid(where=where)
     if not grid:
@@ -454,6 +458,7 @@ def sweep[**P](
         instruments=instruments,
         start=start,
         end=end,
+        duration=duration,
         venue=venue,
         fees=fees,
         bar_timestamps=bar_timestamps,

@@ -69,6 +69,8 @@ def test_cli_version(capsys: CaptureFixture[str]) -> None:
         ["run", "dry", "--help"],
         ["run", "paper", "--help"],
         ["run", "live", "--help"],
+        ["stop", "--help"],
+        ["report", "--help"],
     ],
 )
 def test_cli_help_examples(argv: list[str], capsys: CaptureFixture[str]) -> None:

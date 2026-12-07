@@ -36,6 +36,7 @@ from naughty.expr import (
     SessionRangeOutput,
     StreamField,
     ValueWhenExpr,
+    WallDurationInput,
     all_of,
     any_of,
     bps,
@@ -47,6 +48,7 @@ from naughty.expr import (
     low,
     not_,
     open_,
+    parse_wall_duration_ns,
     session_range,
     stream,
     value_when,
@@ -66,8 +68,12 @@ from naughty.funding import (
     RebalanceCutoffEvent,
 )
 from naughty.live import (
+    LiveLedger,
+    LiveLedgerReader,
     LiveResult,
     ParityReport,
+    RunManifest,
+    RunStatus,
     StateDirLock,
     StateDirLockError,
     live,
@@ -156,7 +162,7 @@ from naughty.ta import (
 try:
     __version__: str = _pkg_version("naughty")
 except PackageNotFoundError:
-    __version__ = "0.4.3"
+    __version__ = "0.5.0"
 
 __all__ = [
     "BINANCE_FEE_PRESETS",
@@ -196,6 +202,8 @@ __all__ = [
     "InstrumentFundingSeries",
     "InvalidExprError",
     "LiquidationTick",
+    "LiveLedger",
+    "LiveLedgerReader",
     "LiveResult",
     "NaughtyError",
     "NaughtyStrategy",
@@ -216,6 +224,8 @@ __all__ = [
     "PriceRuleKind",
     "Range",
     "RebalanceCutoffEvent",
+    "RunManifest",
+    "RunStatus",
     "ScaleOutSpec",
     "SessionClockExpr",
     "SessionFlattenSpec",
@@ -238,6 +248,7 @@ __all__ = [
     "TradFi",
     "ValueWhenExpr",
     "VenueSpec",
+    "WallDurationInput",
     "WarmupAdapterProtocol",
     "WeightsSpec",
     "YahooTradFi",
@@ -279,6 +290,7 @@ __all__ = [
     "oracle_px",
     "paper",
     "parse_duration",
+    "parse_wall_duration_ns",
     "portfolio",
     "premium",
     "resolve_instrument_map",

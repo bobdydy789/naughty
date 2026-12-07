@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from datetime import timedelta
 from functools import lru_cache
 from typing import Final, Literal, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -12,10 +13,13 @@ from naughty.expr.errors import InvalidExprError
 
 type BarFieldName = Literal["open", "high", "low", "close", "volume"]
 type TimeframeUnit = Literal["s", "m", "h", "d", "w"]
+type WallDurationInput = str | timedelta
 
 OHLCV_BAR_FIELDS: Final[frozenset[str]] = frozenset({"open", "high", "low", "close", "volume"})
 
 _TIMEFRAME_RE: Final[re.Pattern[str]] = re.compile(r"^([1-9][0-9]*)([smhdw])$")
+_WALL_DURATION_FULL_RE: Final[re.Pattern[str]] = re.compile(r"^(?:[0-9]+[smhdw])+$")
+_WALL_DURATION_PART_RE: Final[re.Pattern[str]] = re.compile(r"([0-9]+)([smhdw])")
 _CLOCK_TIME_RE: Final[re.Pattern[str]] = re.compile(r"^([0-9]{1,2}):([0-9]{2})(?::([0-9]{2}))?$")
 
 UNIT_NS: Final[dict[str, int]] = {
@@ -67,6 +71,47 @@ def parse_timeframe_ns(tf: str) -> int:
     if not isinstance(tf, str):
         raise InvalidExprError(f"Timeframe must be a string, got {type(tf).__name__!r}.")
     return _parse_timeframe_ns_cached(tf)
+
+
+@lru_cache(maxsize=512)
+def _parse_wall_duration_str_ns(raw: str) -> int:
+    if not raw or _WALL_DURATION_FULL_RE.match(raw) is None:
+        raise InvalidExprError(
+            f"Invalid wall-clock duration {raw!r}; expected positive components with units "
+            "in {'s','m','h','d','w'} (e.g. '30m', '24h', '7d', '1d12h', '2h30m')."
+        )
+    total_ns = 0
+    seen_units: set[str] = set()
+    for match in _WALL_DURATION_PART_RE.finditer(raw):
+        count = int(match.group(1))
+        unit = match.group(2)
+        if unit in seen_units:
+            raise InvalidExprError(f"Duplicate duration unit {unit!r} in duration {raw!r}.")
+        if count <= 0:
+            raise InvalidExprError(
+                f"Duration {raw!r} must specify strictly positive counts (> 0); "
+                f"got {match.group(0)!r}."
+            )
+        seen_units.add(unit)
+        total_ns += count * UNIT_NS[unit]
+    return total_ns
+
+
+def parse_wall_duration_ns(spec: WallDurationInput) -> int:
+    """Parse a strictly positive wall-clock duration (``'7d'``, ``'1d12h'``, ``timedelta``) to ns.
+
+    Rejects empty strings, zero/negative values, duplicate units, and bar literals (``'10b'``).
+    """
+    if isinstance(spec, timedelta):
+        total_ns = (spec.days * 86_400 + spec.seconds) * 1_000_000_000 + spec.microseconds * 1_000
+        if total_ns <= 0:
+            raise InvalidExprError(f"Duration must be strictly positive (> 0), got {spec!r}.")
+        return total_ns
+    if not isinstance(spec, str):
+        raise InvalidExprError(
+            f"Wall-clock duration must be a string or timedelta, got {type(spec).__name__!r}."
+        )
+    return _parse_wall_duration_str_ns(spec.strip())
 
 
 @lru_cache(maxsize=256)
@@ -154,9 +199,11 @@ __all__ = [
     "UNIT_NS",
     "BarFieldName",
     "TimeframeUnit",
+    "WallDurationInput",
     "parse_clock_time_sec",
     "parse_timeframe_ns",
     "parse_timeframe_spec",
+    "parse_wall_duration_ns",
     "require_bool_flag",
     "require_ddof",
     "require_finite_number",

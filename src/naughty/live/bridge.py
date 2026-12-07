@@ -41,6 +41,7 @@ if TYPE_CHECKING:
         OxArchive,
         OxArchiveLiveLiquidationStream,
     )
+    from naughty.live.ledger import LiveLedger
 
 logger = logging.getLogger(__name__)
 
@@ -222,6 +223,10 @@ class _LiveAuxBridgeActor(DataActor):
         self._htf_tf_specs: tuple[tuple[str, int], ...] = ()
         self._sub_plan: LiveSubscriptionPlan = _DEFAULT_FULL_SUB_PLAN
         self._funding_ledger: FundingLedgerFSM | None = None
+        self._ledger: LiveLedger | None = None
+        self._last_mark_sync_mono: float = 0.0
+        self._latest_marks: dict[str, float] = {}
+        self._dirty_marks: dict[str, float] = {}
         self._on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None
         self._max_seconds: float | None = None
         self._stop_callback: Callable[[], None] | None = None
@@ -277,6 +282,7 @@ class _LiveAuxBridgeActor(DataActor):
         reference_symbols: tuple[str, ...],
         subscription_plan: LiveSubscriptionPlan | None = None,
         funding_ledger: FundingLedgerFSM | None = None,
+        ledger: LiveLedger | None = None,
         strategy_state_path: Path | None = None,
         ox_adapter: OxArchive | None = None,
         on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
@@ -307,6 +313,10 @@ class _LiveAuxBridgeActor(DataActor):
             k: sym for sym in traded_symbols for k in (sym, canonical_hl_coin(sym))
         }
         self._funding_ledger = funding_ledger
+        self._ledger = ledger
+        self._last_mark_sync_mono = 0.0
+        self._latest_marks.clear()
+        self._dirty_marks.clear()
         self._on_bar_step = on_bar_step
         if max_seconds is not None and (
             isinstance(max_seconds, bool)
@@ -369,6 +379,50 @@ class _LiveAuxBridgeActor(DataActor):
             and math.isfinite(sq := float(pos.signed_qty))
             and sq != 0.0
         }
+
+    def _sync_ledger_mtm(self, ts_event: int, *, record_snapshot: bool = False) -> None:
+        ledger = self._ledger
+        if ledger is None:
+            return
+        effective_marks = (
+            {**self.last_prices, **self._latest_marks} if self._latest_marks else self.last_prices
+        )
+        if effective_marks:
+            self._dirty_marks.clear()
+            self._last_mark_sync_mono = time.monotonic()
+            try:
+                ledger.update_mark_prices(effective_marks, ts_updated=ts_event)
+            except Exception as exc:
+                self._logger.log("ledger_mtm_warning", error=str(exc))
+        if not record_snapshot:
+            return
+        compiled = self._compiled
+        if compiled is None:
+            return
+        valuation = getattr(compiled, "_valuation", None)
+        if valuation is None:
+            return
+        try:
+            acct_eq = float(
+                valuation.compute_portfolio_equity(
+                    portfolio=compiled.portfolio,
+                    cache=compiled.cache,
+                    is_live=True,
+                )
+            )
+        except Exception:
+            return
+        if not math.isfinite(acct_eq):
+            return
+        funding_pnl = (
+            float(self._funding_ledger.cumulative_funding)
+            if self._funding_ledger is not None
+            else 0.0
+        )
+        try:
+            ledger.record_equity_snapshot(ts_event=ts_event, equity=acct_eq + funding_pnl)
+        except Exception as exc:
+            self._logger.log("ledger_snapshot_warning", error=str(exc))
 
     def _checkpoint_state(self, *, reason: str) -> None:
         if self._strategy_state_path is None or self._compiled is None:
@@ -830,7 +884,19 @@ class _LiveAuxBridgeActor(DataActor):
         self.mark_updates += 1
         px = float(mark_price.value.as_double())
         self.last_prices.setdefault(sym, px)
-        self._emit_aux(sym, {"mark_px": px}, ts_event=int(mark_price.ts_event))
+        ts_ev = int(mark_price.ts_event)
+        if math.isfinite(px) and px > 0.0:
+            self._latest_marks[sym] = px
+        self._emit_aux(sym, {"mark_px": px}, ts_event=ts_ev)
+        if self._ledger is not None and math.isfinite(px) and px > 0.0:
+            self._dirty_marks[sym] = px
+            now_mono = time.monotonic()
+            if (now_mono - self._last_mark_sync_mono) >= 1.0:
+                self._last_mark_sync_mono = now_mono
+                batch = dict(self._dirty_marks)
+                self._dirty_marks.clear()
+                with contextlib.suppress(Exception):
+                    self._ledger.update_mark_prices(batch, ts_updated=ts_ev)
 
     def on_index_price(self, index_price: Any) -> None:
         if (sym := self._resolve_event_symbol(index_price)) is None:
@@ -867,6 +933,12 @@ class _LiveAuxBridgeActor(DataActor):
         )
         if rec is not None:
             self._logger.log("funding_settlement", **rec.to_dict())
+            if self._ledger is not None:
+                try:
+                    self._ledger.record_funding(rec)
+                except Exception as exc:
+                    self._logger.log("ledger_funding_warning", error=str(exc))
+                self._sync_ledger_mtm(ts_ns, record_snapshot=True)
             self._checkpoint_state(reason="funding_settlement")
 
     def on_bar(self, bar: Any) -> None:
@@ -886,6 +958,7 @@ class _LiveAuxBridgeActor(DataActor):
         # rebalance has finished -> checkpoint & emit bar_step before updating last_prices.
         if 0 <= self._last_bar_ts_seen < bar_ts:
             if self._last_bar_ts_seen > self._last_checkpoint_ts_ns:
+                self._sync_ledger_mtm(self._last_bar_ts_seen, record_snapshot=True)
                 self._checkpoint_state(reason="bar_flush")
                 self._last_checkpoint_ts_ns = self._last_bar_ts_seen
             self._emit_bar_step(self._last_bar_ts_seen)
@@ -963,6 +1036,10 @@ class _LiveAuxBridgeActor(DataActor):
         self._drain_liquidation_stream()
         if self._last_bar_ts_seen >= 0:
             self._emit_bar_step(self._last_bar_ts_seen)
+        self._sync_ledger_mtm(
+            self._last_bar_ts_seen if self._last_bar_ts_seen > 0 else time.time_ns(),
+            record_snapshot=True,
+        )
         self._checkpoint_state(reason=reason)
 
     def on_stop(self) -> None:

@@ -34,6 +34,13 @@ from naughty.live.bridge import (
     _LiveAuxBridgeActor,
     build_live_subscription_plan,
 )
+from naughty.live.ledger import LiveLedger, LiveLedgerObserver
+from naughty.live.service import (
+    RUN_MANIFEST_FILENAME,
+    load_run_manifest,
+    mark_manifest_started,
+    mark_manifest_stopped,
+)
 from naughty.live.state import (
     StateDirLock,
     _atomic_write_json,
@@ -87,6 +94,7 @@ class LiveResult:
     funding_pnl: float = 0.0
     funding_settlements: int = 0
     strategy_state_path: Path | None = None
+    ledger_path: Path | None = None
 
     def summary(self) -> str:
         """Human-readable one-line summary of the live/paper session."""
@@ -329,6 +337,7 @@ def _run_node(
     settle_funding: bool = True,
     ffill_limit: int | None = None,
     state_dir: str | Path | None = None,
+    run_name: str | None = None,
     max_seconds: float | None = None,
     hydrate_warmup: bool = False,
     warmup_minutes: int = 90,
@@ -347,6 +356,7 @@ def _run_node(
     cache_database_config: CacheDatabaseConfig | None = None,
     data_engine_config: LiveDataEngineConfig | None = None,
     exec_engine_config: LiveExecutionEngineConfig | None = None,
+    _manifest_target: str | None = None,
 ) -> LiveResult:
     if max_seconds is not None and (
         isinstance(max_seconds, bool)
@@ -416,10 +426,41 @@ def _run_node(
     state_path = (state_root / "state.json") if state_root is not None else None
     strategy_state_path = (state_root / "strategy_state.json") if state_root is not None else None
     events_path = (state_root / "events.jsonl") if state_root is not None else None
+    ledger_path: Path | None = None
 
     with contextlib.ExitStack() as stack:
+        ledger: LiveLedger | None = None
+        eff_run_name = run_name or (state_root.name if state_root is not None else strategy.name)
         if state_root is not None:
             stack.enter_context(StateDirLock(state_root))
+            if (
+                _manifest_target is not None
+                or run_name is not None
+                or (state_root / RUN_MANIFEST_FILENAME).is_file()
+            ):
+                existing_manifest = load_run_manifest(state_root)
+                eff_target = (
+                    _manifest_target
+                    if _manifest_target is not None
+                    else (
+                        existing_manifest.target
+                        if existing_manifest is not None and existing_manifest.target
+                        else strategy.name
+                    )
+                )
+                mark_manifest_started(
+                    state_dir=state_root,
+                    name=eff_run_name,
+                    mode=mode,
+                    strategy_name=strategy.name,
+                    target=eff_target,
+                    timeframe=timeframe,
+                    symbols=traded_syms,
+                )
+                stack.callback(mark_manifest_stopped, state_root)
+            ledger = LiveLedger.for_state_dir(state_root)
+            stack.callback(ledger.close)
+            ledger_path = ledger.path
 
         event_logger = _JsonlEventLogger(events_path)
         stack.callback(event_logger.close)
@@ -443,6 +484,28 @@ def _run_node(
 
         if funding_ledger is None and settle_funding and mode == "paper":
             funding_ledger = FundingLedgerFSM(initial_watermark_ns=floor_hour_ns(time.time_ns()))
+
+        symbol_by_inst_id = {InstrumentId.from_str(inst_map[sym]): sym for sym in traded_syms}
+        if ledger is not None:
+            ledger.record_session_start(
+                run_name=eff_run_name,
+                mode=mode,
+                strategy_name=strategy.name,
+                trader_id=trader_id,
+                timeframe=timeframe,
+                environment=hl_adapter.environment,
+                symbols=traded_syms,
+                reference_symbols=ref_syms,
+                initial_capital=float(capital) if mode == "paper" else 0.0,
+                quote_currency="USDC",
+            )
+            compiled.naughty_set_observer(
+                LiveLedgerObserver(
+                    ledger,
+                    symbol_by_inst_id=symbol_by_inst_id,
+                    funding_ledger=funding_ledger,
+                )
+            )
 
         compiled.naughty_set_subscribed_bar_types(
             tuple(
@@ -525,7 +588,7 @@ def _run_node(
         bridge = _LiveAuxBridgeActor(DataActorConfig())
         bridge.configure(
             compiled_strategy=compiled,
-            symbol_by_inst_id={InstrumentId.from_str(inst_map[sym]): sym for sym in traded_syms},
+            symbol_by_inst_id=symbol_by_inst_id,
             hl_adapter=hl_adapter,
             tradfi_adapters=tradfi_adapters,
             event_logger=event_logger,
@@ -537,6 +600,7 @@ def _run_node(
             reference_symbols=ref_syms,
             subscription_plan=sub_plan,
             funding_ledger=funding_ledger,
+            ledger=ledger,
             strategy_state_path=strategy_state_path,
             ox_adapter=ox_adapter,
             on_bar_step=on_bar_step,
@@ -575,6 +639,11 @@ def _run_node(
             if stop_watcher is not None and stop_watcher.is_alive():
                 stop_watcher.join(timeout=1.0)
             bridge.shutdown(reason="shutdown")
+            if ledger is not None:
+                try:
+                    ledger.record_session_stop(stopped_at_ns=time.time_ns())
+                except Exception as exc:
+                    event_logger.log("ledger_stop_warning", error=str(exc))
             if strategy_state_path is not None:
                 try:
                     save_strategy_state(strategy_state_path, compiled, funding_ledger)
@@ -606,6 +675,7 @@ def _run_node(
             funding_pnl=funding_ledger.cumulative_funding if funding_ledger is not None else 0.0,
             funding_settlements=funding_ledger.settlement_seq if funding_ledger is not None else 0,
             strategy_state_path=strategy_state_path,
+            ledger_path=ledger_path,
         )
 
         if state_path is not None:
@@ -636,6 +706,7 @@ def paper(
     settle_funding: bool = True,
     ffill_limit: int | None = None,
     state_dir: str | Path | None = None,
+    run_name: str | None = None,
     max_seconds: float | None = None,
     hydrate_warmup: bool = False,
     warmup_minutes: int = 90,
@@ -648,6 +719,7 @@ def paper(
     cache_database_config: CacheDatabaseConfig | None = None,
     data_engine_config: LiveDataEngineConfig | None = None,
     exec_engine_config: LiveExecutionEngineConfig | None = None,
+    _manifest_target: str | None = None,
 ) -> LiveResult:
     """Run ``strategy`` in paper-trading mode against live exchange market data + Nautilus Sandbox.
 
@@ -669,6 +741,7 @@ def paper(
         settle_funding=settle_funding,
         ffill_limit=ffill_limit,
         state_dir=state_dir,
+        run_name=run_name,
         max_seconds=max_seconds,
         hydrate_warmup=hydrate_warmup,
         warmup_minutes=warmup_minutes,
@@ -681,6 +754,7 @@ def paper(
         cache_database_config=cache_database_config,
         data_engine_config=data_engine_config,
         exec_engine_config=exec_engine_config,
+        _manifest_target=_manifest_target,
     )
 
 
@@ -694,6 +768,7 @@ def live(
     settle_funding: bool = True,
     ffill_limit: int | None = None,
     state_dir: str | Path | None = None,
+    run_name: str | None = None,
     max_seconds: float | None = None,
     hydrate_warmup: bool = False,
     warmup_minutes: int = 90,
@@ -713,6 +788,7 @@ def live(
     cache_database_config: CacheDatabaseConfig | None = None,
     data_engine_config: LiveDataEngineConfig | None = None,
     exec_engine_config: LiveExecutionEngineConfig | None = None,
+    _manifest_target: str | None = None,
 ) -> LiveResult:
     """Run ``strategy`` live with real capital on NautilusTrader v2 ``HyperliquidExecutionClient``.
 
@@ -733,6 +809,7 @@ def live(
         settle_funding=settle_funding,
         ffill_limit=ffill_limit,
         state_dir=state_dir,
+        run_name=run_name,
         max_seconds=max_seconds,
         hydrate_warmup=hydrate_warmup,
         warmup_minutes=warmup_minutes,
@@ -751,6 +828,7 @@ def live(
         cache_database_config=cache_database_config,
         data_engine_config=data_engine_config,
         exec_engine_config=exec_engine_config,
+        _manifest_target=_manifest_target,
     )
 
 

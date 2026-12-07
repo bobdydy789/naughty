@@ -33,8 +33,10 @@ from nautilus_trader.persistence import ParquetDataCatalog
 from naughty.expr import (
     CompilationError,
     InvalidExprError,
+    WallDurationInput,
     parse_timeframe_ns,
     parse_timeframe_spec,
+    parse_wall_duration_ns,
     validate_symbol,
 )
 from naughty.runner.venues import (
@@ -229,6 +231,50 @@ def _parse_window_bounds_ns(
     if start_ns is not None and end_ns is not None and start_ns > end_ns:
         raise InvalidExprError(f"Invalid time window: start ({start!r}) must be <= end ({end!r}).")
     return start_ns, end_ns
+
+
+def _resolve_window_bounds_ns(
+    start: TimeBound | None,
+    end: TimeBound | None,
+    duration: WallDurationInput | None = None,
+) -> tuple[int | None, int | None, int | None]:
+    """Resolve ``(start, end, duration)`` into ``(start_ns, end_ns, trailing_duration_ns)``.
+
+    Rejects specifying all three of ``start``, ``end``, and ``duration``. When ``duration`` is
+    paired with ``start`` or ``end``, derives the opposite bound directly; when ``duration`` is
+    passed alone, returns ``(None, None, duration_ns)`` so callers anchor to ``now(UTC)``
+    (adapter-backed) or dataset ``max_ts`` (offline local data).
+    """
+    if start is not None and end is not None and duration is not None:
+        raise InvalidExprError(
+            "Cannot specify all three of start, end, and duration; pass at most two."
+        )
+    duration_ns = parse_wall_duration_ns(duration) if duration is not None else None
+    start_ns, end_ns = _parse_window_bounds_ns(start, end)
+    if duration_ns is not None:
+        if start_ns is not None:
+            return start_ns, start_ns + duration_ns, None
+        if end_ns is not None:
+            return end_ns - duration_ns, end_ns, None
+        return None, None, duration_ns
+    return start_ns, end_ns, None
+
+
+def _utc_now_ns() -> int:
+    """Return current UTC wall-clock timestamp in integer Unix nanoseconds."""
+    return _datetime_to_utc_ns(datetime.now(tz=UTC))
+
+
+def _format_ns_utc_iso(ts_ns: int) -> str:
+    """Format a UTC Unix nanosecond timestamp as a canonical ISO-8601 string."""
+    secs, sub_ns = divmod(int(ts_ns), 1_000_000_000)
+    dt_utc = datetime.fromtimestamp(secs, tz=UTC)
+    if sub_ns == 0:
+        return dt_utc.isoformat()
+    if sub_ns % 1_000 == 0:
+        return dt_utc.replace(microsecond=sub_ns // 1_000).isoformat()
+    base_iso = dt_utc.isoformat()
+    return f"{base_iso[:-6]}.{sub_ns:09d}{base_iso[-6:]}"
 
 
 def _format_adapter_bound(value: TimeBound | None) -> str | None:
@@ -1745,8 +1791,10 @@ def _prepare_dataset(
     ticks_by_symbol: Mapping[str, list[Any]] | None = None,
     start: TimeBound | None = None,
     end: TimeBound | None = None,
+    duration: WallDurationInput | None = None,
     _ticks_from_adapters: bool = False,
     _parsed_bounds_ns: tuple[int | None, int | None] | None = None,
+    _trailing_duration_ns: int | None = None,
 ) -> _PreparedDataset:
     parse_timeframe_ns(timeframe)
     _validate_bar_timestamps(bar_timestamps)
@@ -1758,9 +1806,11 @@ def _prepare_dataset(
             )
         if len(symbols) == 0:
             raise InvalidExprError("symbols cannot be empty when provided.")
-    start_ns, end_ns = (
-        _parsed_bounds_ns if _parsed_bounds_ns is not None else _parse_window_bounds_ns(start, end)
-    )
+    if _parsed_bounds_ns is not None:
+        start_ns, end_ns = _parsed_bounds_ns
+        trailing_duration_ns = _trailing_duration_ns
+    else:
+        start_ns, end_ns, trailing_duration_ns = _resolve_window_bounds_ns(start, end, duration)
     requested_traded_list = _collect_explicit_symbols(symbol, symbols)
     requested_traded = frozenset(requested_traded_list)
 
@@ -1862,14 +1912,41 @@ def _prepare_dataset(
         reference_symbols=effective_refs,
         venue_spec=venue_spec,
     )
+    if trailing_duration_ns is not None:
+        tradable_max_ts = [
+            int(base_s.ts_event[-1])
+            for alias in inst_map
+            if alias not in effective_refs
+            and (base_s := series_by_sym[alias].get(timeframe)) is not None
+            and len(base_s) > 0
+        ]
+        if not tradable_max_ts:
+            raise CompilationError(
+                f"Cannot anchor duration={duration!r}: no tradable base-timeframe "
+                f"({timeframe!r}) bars found."
+            )
+        end_ns = max(tradable_max_ts)
+        start_ns = end_ns - trailing_duration_ns
+        slice_targets = user_syms if data is not None else set(series_by_sym)
+        for sym_k in slice_targets:
+            if sym_k in series_by_sym:
+                series_by_sym[sym_k] = {
+                    tf_k: _slice_bar_series(bar_s, start_ns=start_ns, end_ns=end_ns)
+                    for tf_k, bar_s in series_by_sym[sym_k].items()
+                }
     if data is not None and (start_ns is not None or end_ns is not None):
         for alias in inst_map:
             if alias in effective_refs:
                 continue
             base_series = series_by_sym[alias].get(timeframe)
             if base_series is not None and len(base_series) == 0:
+                window_desc = (
+                    f"duration={duration!r}"
+                    if duration is not None and start is None and end is None
+                    else f"start={start!r}, end={end!r}"
+                )
                 raise CompilationError(
-                    f"Time window [start={start!r}, end={end!r}] left zero base-timeframe "
+                    f"Time window [{window_desc}] left zero base-timeframe "
                     f"({timeframe!r}) bars for tradable symbol {alias!r}."
                 )
     completed_series = _complete_timeframes(
@@ -1922,11 +1999,12 @@ def _prepare_execution_dataset(
     instruments: InstrumentsInput | None,
     start: TimeBound | None,
     end: TimeBound | None,
+    duration: WallDurationInput | None = None,
     venue: str | VenueSpec | None,
     fees: Fees | None,
     bar_timestamps: BarTimestampAlignment,
 ) -> _PreparedDataset:
-    bounds_ns = _parse_window_bounds_ns(start, end)
+    start_ns, end_ns, trailing_duration_ns = _resolve_window_bounds_ns(start, end, duration)
     adapter_bars: dict[str, dict[str, pl.DataFrame]] | None = None
     adapter_insts: dict[str, str] | None = None
     adapter_specs: dict[str, Any] | None = None
@@ -1936,6 +2014,20 @@ def _prepare_execution_dataset(
     ref_syms = base_reference_symbols
 
     if adapters:
+        if trailing_duration_ns is not None and data is None:
+            end_ns = _utc_now_ns()
+            start_ns = end_ns - trailing_duration_ns
+            trailing_duration_ns = None
+        adapter_start = (
+            _format_adapter_bound(start)
+            if start is not None
+            else (_format_ns_utc_iso(start_ns) if start_ns is not None else None)
+        )
+        adapter_end = (
+            _format_adapter_bound(end)
+            if end is not None
+            else (_format_ns_utc_iso(end_ns) if end_ns is not None else None)
+        )
         (
             adapter_bars,
             adapter_insts,
@@ -1951,8 +2043,8 @@ def _prepare_execution_dataset(
             symbol=symbol,
             symbols=symbols,
             instruments=instruments,
-            start=_format_adapter_bound(start),
-            end=_format_adapter_bound(end),
+            start=adapter_start,
+            end=adapter_end,
         )
         ref_syms = ref_syms | bundle_refs
 
@@ -1984,8 +2076,10 @@ def _prepare_execution_dataset(
         ticks_by_symbol=ticks_by_sym,
         start=start,
         end=end,
+        duration=duration,
         _ticks_from_adapters=bool(ticks_by_sym),
-        _parsed_bounds_ns=bounds_ns,
+        _parsed_bounds_ns=(start_ns, end_ns),
+        _trailing_duration_ns=trailing_duration_ns,
     )
 
 
@@ -2001,13 +2095,16 @@ __all__ = [
     "_PreparedDataset",
     "_align_reference_series_asof",
     "_format_adapter_bound",
+    "_format_ns_utc_iso",
     "_parse_time_bound_ns",
     "_parse_window_bounds_ns",
     "_prepare_dataset",
     "_prepare_execution_dataset",
     "_require_pandas",
+    "_resolve_window_bounds_ns",
     "_series_to_bars_and_quantized",
     "_slice_bar_series",
+    "_utc_now_ns",
     "_validate_or_normalize_bar_series",
     "infer_price_precision",
     "normalize_ohlcv_frame",

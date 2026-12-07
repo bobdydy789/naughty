@@ -1,4 +1,4 @@
-"""Command-line interface for ``naughty`` (``init``, ``backtest``, ``run``)."""
+"""Command-line interface for ``naughty`` (init, backtest, run, stop, report)."""
 
 from __future__ import annotations
 
@@ -24,7 +24,26 @@ from typing import TYPE_CHECKING, Any, Final, TextIO
 
 import naughty as nt
 from naughty.adapters.hyperliquid import resolve_hl_instrument_id
-from naughty.expr import NaughtyError
+from naughty.expr import InvalidExprError, NaughtyError, parse_wall_duration_ns
+from naughty.live.ledger import LEDGER_FILENAME
+from naughty.live.report import (
+    ReportSection,
+    build_run_report,
+    format_run_report,
+    report_to_json_payload,
+)
+from naughty.live.service import (
+    CommandRunner,
+    ServiceError,
+    build_service_exec_start,
+    default_command_runner,
+    default_run_name,
+    default_runs_root,
+    install_and_start_service,
+    resolve_run_dir,
+    sanitize_run_name,
+    stop_run,
+)
 from naughty.strategy import Strategy, StrategyTemplate
 
 if TYPE_CHECKING:
@@ -46,6 +65,7 @@ _CONVENTIONAL_STRATEGY_NAMES: Final[tuple[str, ...]] = (
 _DATA_FILE_SUFFIXES: Final[frozenset[str]] = frozenset({".parquet", ".pq", ".csv"})
 _LITERAL_PARAMS: Final[dict[str, Any]] = {"true": True, "false": False, "none": None}
 _SLUG_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
+_SERVICE_COMMAND_RUNNER: CommandRunner = default_command_runner
 
 _ANSI_RESET: Final[str] = "\033[0m"
 _ANSI_BOLD: Final[str] = "\033[1m"
@@ -141,6 +161,41 @@ def _validate_positive_int(value: int, flag_name: str) -> int:
     if value <= 0:
         raise CliError(f"{flag_name} must be a positive integer, got {value!r}.", exit_code=2)
     return value
+
+
+def _validate_nonneg_int(value: int, flag_name: str) -> int:
+    if value < 0:
+        raise CliError(
+            f"{flag_name} must be a non-negative integer (>= 0), got {value!r}.",
+            exit_code=2,
+        )
+    return value
+
+
+def _parse_cli_duration_ns(raw: str, flag_name: str = "--duration") -> int:
+    try:
+        return parse_wall_duration_ns(raw)
+    except InvalidExprError as exc:
+        raise CliError(
+            f"Invalid {flag_name} value {raw!r}: {exc}",
+            hint="Use positive wall-clock durations like '30m', '24h', '7d', or '1d12h'.",
+            exit_code=2,
+        ) from exc
+
+
+def _resolve_service_target_spec(target: str) -> str:
+    """Resolve file-based target specs to absolute paths so systemd ExecStart is CWD-safe."""
+    path_or_mod, attr_name = _split_target_spec(target)
+    candidate = Path(path_or_mod).expanduser()
+    is_path = (
+        candidate.is_file()
+        or path_or_mod.endswith(".py")
+        or "/" in path_or_mod
+        or "\\" in path_or_mod
+        or _has_drive_prefix(path_or_mod)
+    )
+    resolved_base = str(candidate.resolve()) if is_path else path_or_mod
+    return f"{resolved_base}:{attr_name}" if attr_name is not None else resolved_base
 
 
 def _sanitize_project_name(raw: str) -> str:
@@ -592,6 +647,17 @@ def _resolve_cli_data(raw_data: str | None, loaded: LoadedTarget) -> Any:
 
 def _cmd_backtest(args: argparse.Namespace) -> int:
     capital = _validate_positive_float(args.capital, "--capital")
+    if args.duration is not None:
+        if args.start is not None and args.end is not None:
+            raise CliError(
+                "Cannot combine --start, --end, and --duration; pass at most two.",
+                hint=(
+                    "Use --start + --end, --start + --duration, --end + --duration, "
+                    "or --duration alone."
+                ),
+                exit_code=2,
+            )
+        _parse_cli_duration_ns(args.duration, "--duration")
     loaded, timeframe, symbol, symbols = _load_command_target(args, fallback_timeframe="1h")
     res = nt.run(
         loaded.strategy,
@@ -601,6 +667,7 @@ def _cmd_backtest(args: argparse.Namespace) -> int:
         symbols=symbols,
         start=args.start,
         end=args.end,
+        duration=args.duration,
         capital=capital,
         venue=args.venue,
     )
@@ -800,17 +867,132 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
     )
     loaded, timeframe, symbol, symbols = _load_command_target(args, fallback_timeframe="1m")
 
+    if args.env_file is not None and not args.service:
+        raise CliError(
+            "--env-file can only be used together with --service.",
+            hint="Pass --service to install a systemd user unit with EnvironmentFile=.",
+            exit_code=2,
+        )
+
+    env_file_path: Path | None = None
+    if args.env_file is not None:
+        env_candidate = Path(args.env_file).expanduser()
+        if not env_candidate.is_file():
+            raise CliError(
+                f"Environment file not found: {env_candidate}",
+                hint="Pass an existing file path to --env-file (e.g. ~/.config/naughty/live.env).",
+                exit_code=2,
+            )
+        env_file_path = env_candidate.resolve()
+
+    try:
+        run_name = (
+            sanitize_run_name(args.name)
+            if args.name is not None
+            else default_run_name(loaded.strategy.name, args.mode)
+        )
+    except ValueError as exc:
+        raise CliError(str(exc), exit_code=2) from exc
+
+    resolved_state_dir: Path | None
+    if args.state_dir is not None:
+        resolved_state_dir = Path(args.state_dir).expanduser().resolve()
+    elif args.service or args.name is not None:
+        resolved_state_dir = default_runs_root() / run_name
+    else:
+        resolved_state_dir = None
+
+    manifest_symbols: tuple[str, ...] = tuple(
+        dict.fromkeys([*([] if symbol is None else [symbol]), *(symbols or ())])
+    )
+
+    if args.service:
+        assert resolved_state_dir is not None
+        service_target = _resolve_service_target_spec(args.target)
+        exec_start = build_service_exec_start(
+            mode=args.mode,
+            target=service_target,
+            state_dir=resolved_state_dir,
+            name=run_name,
+            timeframe=timeframe,
+            symbol=symbol,
+            symbols=symbols,
+            params=args.param,
+            capital=capital if not is_live else None,
+            max_seconds=max_seconds,
+            hydrate_warmup=bool(args.hydrate_warmup),
+            warmup_minutes=warmup_minutes if args.warmup_minutes != 90 else None,
+            warmup_bars=warmup_bars,
+            trader_id=args.trader_id,
+            no_settle_funding=bool(args.no_settle_funding),
+            account_address=getattr(args, "account_address", None),
+            vault_address=getattr(args, "vault_address", None),
+            confirm_live=bool(getattr(args, "confirm_live", False)),
+        )
+        install_res = install_and_start_service(
+            name=run_name,
+            mode=args.mode,
+            strategy_name=loaded.strategy.name,
+            target=service_target,
+            timeframe=timeframe,
+            symbols=manifest_symbols,
+            state_dir=resolved_state_dir,
+            exec_start=exec_start,
+            env_file=env_file_path,
+            command_runner=_SERVICE_COMMAND_RUNNER,
+        )
+        if args.json:
+            _print_json(
+                {
+                    "action": "service_started",
+                    "name": install_res.name,
+                    "mode": args.mode,
+                    "strategy": loaded.strategy.name,
+                    "unit_name": install_res.unit_name,
+                    "unit_path": str(install_res.unit_path),
+                    "state_dir": str(install_res.state_dir),
+                    "manifest_path": str(install_res.manifest_path),
+                    "env_file": str(install_res.env_file) if install_res.env_file else None,
+                }
+            )
+            return 0
+        if not args.quiet:
+            print(
+                f"{_style('Started service:', f'{_ANSI_BOLD}{_ANSI_GREEN}')} "
+                f"{install_res.unit_name}"
+            )
+            print(f"  name:      {install_res.name}")
+            print(f"  unit:      {install_res.unit_path}")
+            print(f"  state_dir: {install_res.state_dir}")
+            if install_res.env_file is not None:
+                print(f"  env_file:  {install_res.env_file}")
+            elif is_live:
+                note = _style("note:", f"{_ANSI_BOLD}{_ANSI_YELLOW}", stream=sys.stderr)
+                print(
+                    f"{note} Live credentials (HL_PRIVATE_KEY) are never written inline in "
+                    f"{install_res.unit_name}. Pass --env-file <path> or import them into your "
+                    "systemd user environment.",
+                    file=sys.stderr,
+                )
+            print(f"  report:    naughty report {install_res.name}")
+            print(f"  stop:      naughty stop {install_res.name}")
+        return 0
+
     common_kwargs: dict[str, Any] = {
         "timeframe": timeframe,
         "symbol": symbol,
         "symbols": symbols,
         "settle_funding": not bool(args.no_settle_funding),
-        "state_dir": args.state_dir,
+        "state_dir": resolved_state_dir,
         "max_seconds": max_seconds,
         "hydrate_warmup": bool(args.hydrate_warmup),
         "warmup_minutes": warmup_minutes,
         "warmup_bars": warmup_bars,
     }
+    if resolved_state_dir is not None:
+        common_kwargs["run_name"] = run_name
+        common_kwargs["_manifest_target"] = _resolve_service_target_spec(args.target)
+
     with _graceful_shutdown_guard() as stop_event:
         if is_live:
             live_res = nt.live(
@@ -837,6 +1019,93 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
         print(live_res.summary())
         if live_res.state_path is not None:
             print(f"State saved to {live_res.state_path}")
+    return 0
+
+
+def _cmd_stop(args: argparse.Namespace) -> int:
+    timeout = _validate_positive_float(args.timeout, "--timeout")
+    try:
+        state_dir = resolve_run_dir(args.target)
+    except FileNotFoundError as exc:
+        raise CliError(
+            str(exc),
+            hint="Pass a run name from `naughty run --name/--service` or a valid --state-dir path.",
+            exit_code=2,
+        ) from exc
+
+    res = stop_run(
+        state_dir,
+        timeout=timeout,
+        force=bool(args.force),
+        clean=bool(args.clean),
+        command_runner=_SERVICE_COMMAND_RUNNER,
+    )
+    if args.json:
+        _print_json(
+            {
+                "name": res.name,
+                "state_dir": str(res.state_dir),
+                "previous_status": res.previous_status.value,
+                "status": res.status.value,
+                "stopped_via": res.stopped_via,
+                "pid": res.pid,
+                "unit_name": res.unit_name,
+                "cleaned": res.cleaned,
+                "removed_unit_path": str(res.removed_unit_path) if res.removed_unit_path else None,
+            }
+        )
+        return 0
+    if args.quiet:
+        return 0
+
+    label = (
+        _style("Already stopped:", _ANSI_CYAN)
+        if res.stopped_via == "already_stopped"
+        else _style("Stopped:", f"{_ANSI_BOLD}{_ANSI_GREEN}")
+    )
+    print(f"{label} {res.name} (via {res.stopped_via})")
+    if res.removed_unit_path is not None:
+        print(f"  removed unit: {res.removed_unit_path}")
+    print(f"  state_dir:    {res.state_dir} (preserved for `naughty report`)")
+    return 0
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    limit = _validate_nonneg_int(args.limit, "--limit")
+    duration_ns = (
+        _parse_cli_duration_ns(args.duration, "--duration") if args.duration is not None else None
+    )
+    try:
+        state_dir = resolve_run_dir(args.target)
+    except FileNotFoundError as exc:
+        raise CliError(
+            str(exc),
+            hint="Pass a run name or a state_dir containing ledger.db.",
+            exit_code=2,
+        ) from exc
+
+    db_path = state_dir / LEDGER_FILENAME
+    if not db_path.is_file():
+        raise CliError(
+            f"No ledger database found at {db_path}.",
+            hint="Ensure the run was started with --state-dir, --name, or --service.",
+            exit_code=1,
+        )
+
+    section: ReportSection = args.section
+    data = build_run_report(
+        state_dir,
+        duration_spec=args.duration,
+        duration_ns=duration_ns,
+        export_csv_dir=args.export_csv,
+        command_runner=_SERVICE_COMMAND_RUNNER,
+    )
+    if args.json:
+        _print_json(report_to_json_payload(data, section=section, limit=limit))
+        return 0
+    if args.quiet:
+        return 0
+    print(format_run_report(data, section=section, limit=limit, stream=sys.stdout))
     return 0
 
 
@@ -890,8 +1159,22 @@ def _add_subparser(
 
 def _add_live_session_flags(parser: argparse.ArgumentParser, default_trader_id: str) -> None:
     parser.add_argument(
+        "--name",
+        help="Managed run slug (default: sanitized <strategy>-<mode>); implies default state dir.",
+    )
+    parser.add_argument(
         "--state-dir",
-        help="Directory for atomic state.json, strategy_state.json, and events.jsonl persistence.",
+        help="Directory for ledger.db, run.json, state.json, strategy_state.json, events.jsonl.",
+    )
+    parser.add_argument(
+        "--service",
+        action="store_true",
+        help="Install, enable, and start a systemd --user unit (naughty-<name>.service).",
+    )
+    parser.add_argument(
+        "--env-file",
+        metavar="PATH",
+        help="Optional EnvironmentFile= path for --service (recommended for live secrets).",
     )
     parser.add_argument(
         "--max-seconds", type=float, help="Optional session duration limit in seconds."
@@ -930,9 +1213,11 @@ def _build_parser() -> argparse.ArgumentParser:
             "  naughty init --skill-only\n"
             "  naughty backtest strategies/ema_cross.py\n"
             "  naughty backtest strategies/ema_cross.py --param fast=9 --param slow=21\n"
+            "  naughty backtest strategies/ema_cross.py --duration 7d\n"
             "  naughty run dry strategies/ema_cross.py --symbol BTC\n"
-            "  naughty run paper strategies/ema_cross.py --symbol BTC -t 1m --max-seconds 60\n"
-            "  naughty run live strategies/ema_cross.py --symbol BTC -t 1m --confirm-live\n"
+            "  naughty run paper strategies/ema_cross.py --symbol BTC -t 1m --service\n"
+            "  naughty report ema-cross-paper --duration 24h\n"
+            "  naughty stop ema-cross-paper --clean\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -991,6 +1276,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "  naughty backtest strategies/ema_cross.py\n"
             "  naughty backtest strategies/ema_cross.py --param fast=9 --param slow=21\n"
             "  naughty backtest strategies/ema_cross.py --data data/btc_1h.parquet --symbol BTC\n"
+            "  naughty backtest strategies/ema_cross.py --duration 7d\n"
             "  naughty backtest strategies/ema_cross.py --diagnose --json\n"
         ),
         handler=_cmd_backtest,
@@ -1001,6 +1287,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     bt_p.add_argument("--start", help="Backtest start ISO date/timestamp.")
     bt_p.add_argument("--end", help="Backtest end ISO date/timestamp.")
+    bt_p.add_argument(
+        "--duration",
+        help="Wall-clock backtest window duration (e.g. '24h', '7d', '1d12h').",
+    )
     bt_p.add_argument(
         "--capital",
         type=float,
@@ -1099,6 +1389,82 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Required explicit confirmation to route real orders.",
     )
+
+    stop_p = _add_subparser(
+        subparsers,
+        "stop",
+        help_text="Stop a running systemd service or PID-backed paper/live run.",
+        description=(
+            "Stop a managed run by name or state_dir path. Stops the systemd --user unit when "
+            "service-backed, or sends SIGTERM to the locked PID."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  naughty stop ema-cross-paper\n"
+            "  naughty stop ema-cross-paper --clean\n"
+            "  naughty stop /path/to/state_dir --timeout 10 --force\n"
+        ),
+        handler=_cmd_stop,
+    )
+    stop_p.add_argument("target", help="Run name (under runs root) or state_dir path.")
+    stop_p.add_argument(
+        "--timeout",
+        type=float,
+        default=15.0,
+        help="Seconds to wait for graceful SIGTERM shutdown (default: 15.0).",
+    )
+    stop_p.add_argument(
+        "--force",
+        action="store_true",
+        help="Send SIGKILL if the process does not exit within --timeout.",
+    )
+    stop_p.add_argument(
+        "--clean",
+        "--remove-service",
+        dest="clean",
+        action="store_true",
+        help="Disable and delete the systemd .service unit while preserving state_dir data.",
+    )
+
+    report_p = _add_subparser(
+        subparsers,
+        "report",
+        help_text="Display live/stopped PnL summary, open positions, and closed trades.",
+        description=(
+            "Read a run's SQLite WAL ledger (<state_dir>/ledger.db) concurrently without blocking "
+            "live execution and render summary, positions, and closed trades tables."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  naughty report ema-cross-paper\n"
+            "  naughty report ema-cross-paper --duration 24h\n"
+            "  naughty report /path/to/state_dir --section trades --limit 50\n"
+            "  naughty report ema-cross-paper --export-csv ./out_csv --json\n"
+        ),
+        handler=_cmd_report,
+    )
+    report_p.add_argument("target", help="Run name (under runs root) or state_dir path.")
+    report_p.add_argument(
+        "--duration",
+        help="Trailing wall-clock duration window (e.g. '1h', '24h', '7d', '1d12h').",
+    )
+    report_p.add_argument(
+        "--section",
+        choices=("all", "summary", "positions", "trades"),
+        default="all",
+        help="Output section to render (default: all).",
+    )
+    report_p.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Maximum closed trades to display (default: 20; 0 = all).",
+    )
+    report_p.add_argument(
+        "--export-csv",
+        metavar="DIR",
+        help="Export summary.csv, positions.csv, trades.csv, fills.csv, and equity.csv to DIR.",
+    )
     return parser
 
 
@@ -1117,6 +1483,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             traceback.print_exception(exc.__cause__)
         _print_error(str(exc), hint=exc.hint)
         return exc.exit_code
+    except ServiceError as exc:
+        if debug_enabled and exc.__cause__ is not None:
+            traceback.print_exception(exc.__cause__)
+        _print_error(str(exc), hint=exc.hint)
+        return 1
     except (NaughtyError, ValueError, RuntimeError) as exc:
         if debug_enabled:
             traceback.print_exception(exc)

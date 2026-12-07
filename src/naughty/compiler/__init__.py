@@ -20,7 +20,12 @@ from naughty.compiler.rebalancer import (
     RebalancerFSM,
     StopCooldownState,
 )
-from naughty.compiler.strategy import NaughtyStrategy, NaughtyStrategyConfig, compile_strategy
+from naughty.compiler.strategy import (
+    NaughtyStrategy,
+    NaughtyStrategyConfig,
+    StrategyLifecycleObserver,
+    compile_strategy,
+)
 from naughty.compiler.tape import BarFreshness, CompiledSubTape, CompiledTape
 
 __all__ = [
@@ -44,6 +49,7 @@ __all__ = [
     "RebalancerContext",
     "RebalancerFSM",
     "StopCooldownState",
+    "StrategyLifecycleObserver",
     "UnfilledTerminationOutcome",
     "compile_strategy",
 ]

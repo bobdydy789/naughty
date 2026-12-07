@@ -522,7 +522,7 @@ def test_next_flatten_ts_ns_exact_nanosecond_precision() -> None:
 
 def test_compiler_subpackage_exports_and_strenum() -> None:
     """P1/P2: Verify backward-compatible __all__ exports, _is_timeframe_boundary, and StrEnum."""
-    assert len(comp.__all__) == 22
+    assert len(comp.__all__) == 23
     assert callable(_is_timeframe_boundary)
     for enum_cls in (
         BarFreshness,

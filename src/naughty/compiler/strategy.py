@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from math import isfinite as _isfinite
 from math import nan as _NAN
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
 
 import numpy as np
 from nautilus_trader.model import (
@@ -92,6 +92,19 @@ if TYPE_CHECKING:
 
     import polars as pl
     from nautilus_trader.common import TimeEvent
+
+
+@runtime_checkable
+class StrategyLifecycleObserver(Protocol):
+    """Optional fill and position lifecycle hook attached to ``NaughtyStrategy`` in paper/live."""
+
+    def on_order_filled(self, event: OrderFilled, *, strategy: NaughtyStrategy) -> None: ...
+
+    def on_position_opened(self, event: PositionOpened, *, strategy: NaughtyStrategy) -> None: ...
+
+    def on_position_changed(self, event: PositionChanged, *, strategy: NaughtyStrategy) -> None: ...
+
+    def on_position_closed(self, event: PositionClosed, *, strategy: NaughtyStrategy) -> None: ...
 
 
 class NaughtyStrategyConfig(StrategyConfig):
@@ -303,6 +316,7 @@ class NaughtyStrategy(NautilusStrategy):
         self._last_model_bar_ts: int = -1
         self._last_model_bars: dict[str, BarSnapshot] = {}
         self._last_model_aux: dict[str, Mapping[str, float]] = {}
+        self._observer: StrategyLifecycleObserver | None = None
 
         self._valuation = _PortfolioValuation(
             inst_map=self._inst_map,
@@ -462,6 +476,10 @@ class NaughtyStrategy(NautilusStrategy):
     def naughty_set_has_ticks(self, has_ticks: bool) -> None:
         """Retained for runner protocol compatibility (Rust portfolio valuation is always exact)."""
         del has_ticks
+
+    def naughty_set_observer(self, observer: StrategyLifecycleObserver | None) -> None:
+        """Attach or clear an optional fill/position lifecycle observer (zero overhead if None)."""
+        self._observer = observer
 
     def naughty_set_subscribed_bar_types(self, bar_types: Sequence[BarType]) -> None:
         """Restrict live bar subscriptions and ``BarrierFSM`` expected feeds to ``bar_types``."""
@@ -1236,6 +1254,8 @@ class NaughtyStrategy(NautilusStrategy):
                 self._mode_b.on_order_filled(
                     event.client_order_id, precomp=self._precomp, is_live=self._barrier.is_live
                 )
+        if (obs := self._observer) is not None:
+            obs.on_order_filled(event, strategy=self)
 
     def _handle_terminal_nonfill_order(self, cid: ClientOrderId, inst_id: InstrumentId) -> None:
         match self._plan.mode:
@@ -1272,16 +1292,22 @@ class NaughtyStrategy(NautilusStrategy):
             and not _isfinite(self._rebalancer.ctx.legs[idx].rebalance_px)
         ):
             self._rebalancer.ctx.legs[idx].rebalance_px = float(event.avg_px_open)
+        if (obs := self._observer) is not None:
+            obs.on_position_opened(event, strategy=self)
 
     def on_position_changed(self, event: PositionChanged) -> None:
         idx = self._valuation.on_position_changed(event, self._inst_id_to_tradable_idx)
         if self._plan.mode is StrategyMode.MODE_A and idx is not None:
             self._lifecycles[idx].ctx.avg_entry_px = float(event.avg_px_open)
+        if (obs := self._observer) is not None:
+            obs.on_position_changed(event, strategy=self)
 
     def on_position_closed(self, event: PositionClosed) -> None:
         idx, is_flat = self._valuation.on_position_closed(
             event, portfolio=self.portfolio, inst_id_to_idx=self._inst_id_to_tradable_idx
         )
+        if (obs := self._observer) is not None:
+            obs.on_position_closed(event, strategy=self)
         if self._plan.mode is not StrategyMode.MODE_A or idx is None or not is_flat:
             return
         self._mode_a.cancel_lifecycle_orders(
