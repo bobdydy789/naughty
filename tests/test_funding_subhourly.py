@@ -253,3 +253,188 @@ def test_5m_continuous_funding_no_hour_boundary_and_explicit_settlement_override
     # 01:00 (-2.0) + 02:00 (-3.0) = -5.0; nt.funding stays 0.006 across all bars
     assert res_explicit.metrics["total_funding_pnl"] == pytest.approx(-5.0, abs=1e-6)
     assert res_explicit.watched()["fr"][29] == pytest.approx(0.006)
+
+
+def test_resolve_funding_settlement_rates_validation_and_immutability() -> None:
+    ts = np.array([_MIN_NS, 2 * _MIN_NS, 3 * _MIN_NS], dtype=np.int64)
+    rates = np.array([0.001, 0.001, 0.001], dtype=np.float64)
+
+    assert resolve_funding_settlement_rates(ts, None, timeframe_ns=_MIN_NS) is None
+
+    empty_ts = np.empty(0, dtype=np.int64)
+    empty_r = np.empty(0, dtype=np.float64)
+    resolved_empty = resolve_funding_settlement_rates(empty_ts, empty_r, timeframe_ns=_MIN_NS)
+    assert resolved_empty is not None and resolved_empty.size == 0
+
+    for bad_tf in (0, -_MIN_NS, True, False):
+        with pytest.raises(ValueError, match="timeframe_ns"):
+            resolve_funding_settlement_rates(ts, rates, timeframe_ns=bad_tf)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="1D"):
+        resolve_funding_settlement_rates(ts.reshape(1, 3), rates, timeframe_ns=_MIN_NS)
+
+    with pytest.raises(ValueError, match="funding_rates"):
+        resolve_funding_settlement_rates(ts, rates[:2], timeframe_ns=_MIN_NS)
+
+    with pytest.raises(ValueError, match="funding_rates"):
+        resolve_funding_settlement_rates(ts, rates[:2], timeframe_ns=_HOUR_NS)
+
+    # All-zero wrong-length explicit_settlement must raise ValueError, never pass silently
+    with pytest.raises(ValueError, match="explicit_settlement"):
+        resolve_funding_settlement_rates(
+            ts,
+            rates,
+            timeframe_ns=_MIN_NS,
+            explicit_settlement=np.zeros(2, dtype=np.float64),
+        )
+
+    # Returned arrays are fresh copies (mutating output never mutates caller arrays)
+    exp = np.array([0.0, 0.0, 0.005], dtype=np.float64)
+    out_exp = resolve_funding_settlement_rates(
+        ts, rates, timeframe_ns=_MIN_NS, explicit_settlement=exp
+    )
+    assert out_exp is not None
+    out_exp[2] = 999.0
+    assert exp[2] == pytest.approx(0.005)
+
+    rates_1h = np.array([0.01, 0.02, 0.03], dtype=np.float64)
+    out_1h = resolve_funding_settlement_rates(ts * 60, rates_1h, timeframe_ns=_HOUR_NS)
+    assert out_1h is not None
+    out_1h[0] = -1.0
+    assert rates_1h[0] == pytest.approx(0.01)
+
+    # Multi-hour (4h / 8h) per-bar rates preserved identically
+    ts_8h = np.array([8 * _HOUR_NS, 16 * _HOUR_NS, 24 * _HOUR_NS], dtype=np.int64)
+    rates_8h = np.array([0.001, -0.002, 0.003], dtype=np.float64)
+    out_8h = resolve_funding_settlement_rates(ts_8h, rates_8h, timeframe_ns=8 * _HOUR_NS)
+    assert out_8h is not None
+    assert out_8h.tolist() == pytest.approx([0.001, -0.002, 0.003])
+
+
+def test_subhourly_1bar_off_hour_missing_00_candle_45m_session_break_and_unsorted() -> None:
+    t0_ns = int(datetime(2026, 8, 1, 0, 0, tzinfo=UTC).timestamp() * 1_000_000_000)
+
+    # 1. Single-bar continuous 1m slice off :00 (00:15) MUST NOT settle; single-bar on :00 DOES
+    out_1bar_off = resolve_funding_settlement_rates(
+        np.array([t0_ns + 15 * _MIN_NS], dtype=np.int64),
+        np.array([0.01], dtype=np.float64),
+        timeframe_ns=_MIN_NS,
+    )
+    assert out_1bar_off is not None and out_1bar_off.tolist() == [0.0]
+
+    out_1bar_on = resolve_funding_settlement_rates(
+        np.array([t0_ns + 60 * _MIN_NS], dtype=np.int64),
+        np.array([0.01], dtype=np.float64),
+        timeframe_ns=_MIN_NS,
+    )
+    assert out_1bar_on is not None and out_1bar_on.tolist() == pytest.approx([0.01])
+
+    # 2. Missing :00 candle (01:00 and 03:00 present, 02:00 missing: 01:59 -> 02:01) settles 3x
+    all_mins = [m for m in range(1, 181) if m != 120]  # drop minute 120 (02:00 UTC)
+    ts_gap = np.array([t0_ns + m * _MIN_NS for m in all_mins], dtype=np.int64)
+    rates_gap = np.full(len(all_mins), 0.01, dtype=np.float64)
+    out_gap = resolve_funding_settlement_rates(ts_gap, rates_gap, timeframe_ns=_MIN_NS)
+    assert out_gap is not None
+    settled_mins = [all_mins[i] for i in np.flatnonzero(out_gap != 0.0).tolist()]
+    assert settled_mins == [60, 121, 180]  # 01:00, causal 02:01 fallback, 03:00
+
+    # End-to-end nt.run with missing 02:00 candle settles all 3 hours (-3.0, NOT -2.0!)
+    base_dt = datetime(2026, 8, 1, 0, 0, tzinfo=UTC)
+    df_gap = pl.DataFrame(
+        {
+            "timestamp": [base_dt + timedelta(minutes=m) for m in all_mins],
+            "open": [100.0] * len(all_mins),
+            "high": [101.0] * len(all_mins),
+            "low": [99.0] * len(all_mins),
+            "close": [100.0] * len(all_mins),
+            "volume": [10.0] * len(all_mins),
+            "funding": [0.01] * len(all_mins),
+        }
+    )
+    res_gap = nt.run(
+        nt.Strategy("hold_missing_0200").long(enter=nt.close > 0.0).size(qty=1.0),
+        data=df_gap,
+        timeframe="1m",
+        symbol="BTC",
+        venue="HYPERLIQUID_PERP",
+        capital=1_000.0,
+        fees=nt.Fees(0.0, 0.0),
+        settle_funding=True,
+    )
+    assert res_gap.metrics["total_funding_pnl"] == pytest.approx(-3.0, abs=1e-6)
+
+    # 3. Multi-hour session break (> 1h, e.g. 13:30 UTC -> 21:01 UTC) must NOT fire on 21:01 open
+    ts_sess = np.array(
+        [
+            t0_ns + (13 * 60 + 29) * _MIN_NS,
+            t0_ns + (13 * 60 + 30) * _MIN_NS,
+            t0_ns + (21 * 60 + 1) * _MIN_NS,
+            t0_ns + (21 * 60 + 2) * _MIN_NS,
+            t0_ns + (22 * 60) * _MIN_NS,
+        ],
+        dtype=np.int64,
+    )
+    out_sess = resolve_funding_settlement_rates(
+        ts_sess, np.full(5, 0.01, dtype=np.float64), timeframe_ns=_MIN_NS
+    )
+    assert out_sess is not None
+    assert np.flatnonzero(out_sess != 0.0).tolist() == [4]  # strictly 22:00 UTC only
+
+    # 4. Non-divisor 45m sub-hourly timeframe (both with and without :00 bar)
+    tf_45m = 45 * _MIN_NS
+    ts_45m_4 = np.array([t0_ns + (i + 1) * tf_45m for i in range(4)], dtype=np.int64)
+    # 00:45, 01:30 (crosses 01:00), 02:15 (crosses 02:00), 03:00 (hits 03:00) -> 3 settlements
+    out_45m_4 = resolve_funding_settlement_rates(
+        ts_45m_4, np.full(4, 0.01, dtype=np.float64), timeframe_ns=tf_45m
+    )
+    assert out_45m_4 is not None
+    assert np.flatnonzero(out_45m_4 != 0.0).tolist() == [1, 2, 3]
+
+    # Without 03:00 (00:45, 01:30, 02:15) -> 2 settlements at 01:30 and 02:15 (NOT 00:45!)
+    out_45m_3 = resolve_funding_settlement_rates(
+        ts_45m_4[:3], np.full(3, 0.01, dtype=np.float64), timeframe_ns=tf_45m
+    )
+    assert out_45m_3 is not None
+    assert np.flatnonzero(out_45m_3 != 0.0).tolist() == [1, 2]
+
+    # End-to-end nt.run on 15m bars with missing 01:00 boundary (00:45 -> 01:15) settles 2x
+    mins_15m = [15, 30, 45, 75, 90, 105, 120]  # 01:00 missing -> settles at 01:15 and 02:00
+    df_15m_gap = pl.DataFrame(
+        {
+            "timestamp": [base_dt + timedelta(minutes=m) for m in mins_15m],
+            "open": [100.0] * len(mins_15m),
+            "high": [101.0] * len(mins_15m),
+            "low": [99.0] * len(mins_15m),
+            "close": [100.0] * len(mins_15m),
+            "volume": [10.0] * len(mins_15m),
+            "funding": [0.01] * len(mins_15m),
+        }
+    )
+    res_15m_gap = nt.run(
+        nt.Strategy("hold_15m_gap").long(enter=nt.close > 0.0).size(qty=1.0),
+        data=df_15m_gap,
+        timeframe="15m",
+        symbol="BTC",
+        venue="HYPERLIQUID_PERP",
+        capital=1_000.0,
+        fees=nt.Fees(0.0, 0.0),
+        settle_funding=True,
+    )
+    assert res_15m_gap.metrics["total_funding_pnl"] == pytest.approx(-2.0, abs=1e-6)
+
+    # 5. Unsorted timestamps & multi-hour sparse off-:00 events preserved
+    perm = np.array([3, 1, 0, 2], dtype=np.intp)
+    out_unsorted = resolve_funding_settlement_rates(
+        ts_45m_4[perm], np.full(4, 0.01, dtype=np.float64), timeframe_ns=tf_45m
+    )
+    assert out_unsorted is not None
+    assert out_unsorted.tolist() == pytest.approx(out_45m_4[perm].tolist())
+
+    ts_2h = np.array([t0_ns + (i + 1) * _MIN_NS for i in range(120)], dtype=np.int64)
+    sparse_30 = np.zeros(120, dtype=np.float64)
+    sparse_30[29] = 0.002  # 00:30
+    sparse_30[89] = -0.003  # 01:30
+    out_sparse_30 = resolve_funding_settlement_rates(ts_2h, sparse_30, timeframe_ns=_MIN_NS)
+    assert out_sparse_30 is not None
+    assert np.flatnonzero(out_sparse_30 != 0.0).tolist() == [29, 89]
+    assert out_sparse_30[[29, 89]].tolist() == pytest.approx([0.002, -0.003])

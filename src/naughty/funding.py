@@ -86,35 +86,100 @@ def resolve_funding_settlement_rates(
 ) -> np.ndarray | None:
     """Resolve causal funding settlement rates for ``PerpFundingModule``.
 
-    - If ``explicit_settlement`` (e.g. ``aux["funding_settlement"]``) is provided, use it directly
-      so continuous ``aux["funding"]`` remains untouched for DSL guards.
-    - Otherwise, when ``timeframe_ns < _HOUR_NS`` (sub-hourly bars such as ``1m``/``5m``) and
-      ``funding_rates`` contains non-zero entries on non-``:00`` UTC bars, mask settlement
-      strictly to exact ``:00`` UTC hour boundaries (``(ts_event % _HOUR_NS) == 0``) whenever
-      ``:00`` boundaries exist or multiple non-zero bars occur within the same UTC hour
-      (preventing 60x/12x over-settlement on forward-filled sub-hourly funding while preserving
-      continuous ``nt.funding`` across ``:01..:59``).
+    - Validates ``timeframe_ns > 0`` and 1D array shape parity against ``ts_event``.
+    - If ``explicit_settlement`` (e.g. ``aux["funding_settlement"]``) is provided, uses a copy
+      directly so continuous ``aux["funding"]`` remains untouched for DSL guards.
+    - When ``timeframe_ns >= _HOUR_NS`` (hourly or multi-hour bars), preserves per-bar rates.
+    - When ``timeframe_ns < _HOUR_NS`` (sub-hourly bars such as ``1m``, ``5m``, ``15m``, ``45m``):
+      * Preserves pre-masked sparse event schedules (either all non-zero rates on exact ``:00``
+        UTC boundaries, or ``<= 1`` non-zero bar per closed UTC hour alongside explicit finite
+        ``0.0`` bars in each active hour).
+      * Masks continuous forward-filled rates to causal UTC hour-boundary crossings (exact ``:00``
+        bars, or the first bar within ``<= 1h`` after a missing ``:00`` bar / non-divisor step
+        such as ``45m``), preventing 60x/12x over-settlement while never firing spuriously on
+        1-bar off-``:00`` slices or ``> 1h`` session breaks.
     """
+    if (
+        isinstance(timeframe_ns, bool)
+        or not isinstance(timeframe_ns, int | np.integer)
+        or int(timeframe_ns) <= 0
+    ):
+        raise ValueError(f"timeframe_ns must be a positive integer, got {timeframe_ns!r}.")
+    tf_ns = int(timeframe_ns)
+
+    ts = np.asarray(ts_event, dtype=np.int64)
+    if ts.ndim != 1:
+        raise ValueError(f"ts_event must be a 1D array, got shape {ts.shape}.")
+
     if explicit_settlement is not None:
-        return np.asarray(explicit_settlement, dtype=np.float64)
+        exp = np.asarray(explicit_settlement, dtype=np.float64)
+        if exp.ndim != 1 or exp.shape[0] != ts.shape[0]:
+            raise ValueError(
+                "explicit_settlement must be a 1D array matching ts_event length: "
+                f"ts={ts.shape}, explicit_settlement={exp.shape}."
+            )
+        return exp.copy()
+
     if funding_rates is None:
         return None
+
     rates = np.asarray(funding_rates, dtype=np.float64)
-    if timeframe_ns >= _HOUR_NS or rates.size == 0:
-        return rates
+    if rates.ndim != 1 or rates.shape[0] != ts.shape[0]:
+        raise ValueError(
+            "funding_rates must be a 1D array matching ts_event length: "
+            f"ts={ts.shape}, funding_rates={rates.shape}."
+        )
+    if tf_ns >= _HOUR_NS or rates.size == 0:
+        return rates.copy()
+
     nz_mask = np.isfinite(rates) & (rates != 0.0)
     if not bool(nz_mask.any()):
-        return rates
-    ts = np.asarray(ts_event, dtype=np.int64)
-    hour_mask = (ts % _HOUR_NS) == 0
-    if not bool((nz_mask & ~hour_mask).any()):
-        return rates
-    if bool(hour_mask.any()):
-        return np.where(hour_mask, rates, 0.0)
-    nz_hours = ts[nz_mask] // _HOUR_NS
-    if np.unique(nz_hours).size < int(nz_hours.size):
         return np.zeros_like(rates)
-    return rates
+
+    order: np.ndarray | None = None
+    if ts.size > 1 and not bool(np.all(ts[1:] >= ts[:-1])):
+        order = np.argsort(ts, kind="mergesort")
+        ts_s = ts[order]
+        rates_s = rates[order]
+        nz_s = nz_mask[order]
+    else:
+        ts_s = ts
+        rates_s = rates
+        nz_s = nz_mask
+
+    def _unsort(arr: np.ndarray) -> np.ndarray:
+        if order is None:
+            return arr
+        out = np.empty_like(arr)
+        out[order] = arr
+        return out
+
+    hour_mask = (ts_s % _HOUR_NS) == 0
+    if not bool((nz_s & ~hour_mask).any()):
+        settle_exact = nz_s.copy()
+        if ts_s.size > 1:
+            settle_exact[1:] &= ts_s[1:] > ts_s[:-1]
+        return _unsort(np.where(settle_exact, rates_s, 0.0))
+
+    # Preserve genuine pre-masked sparse off-:00 settlement schedules (<= 1 non-zero event per
+    # closed UTC hour AND explicit finite 0.0 non-settlement bars present in every active hour).
+    zero_mask = np.isfinite(rates_s) & (rates_s == 0.0)
+    if bool(zero_mask.any()):
+        closed_hours = (ts_s - 1) // _HOUR_NS
+        nz_hours = closed_hours[nz_s]
+        if np.unique(nz_hours).size == int(nz_hours.size) and bool(
+            np.all(np.isin(nz_hours, closed_hours[zero_mask]))
+        ):
+            return _unsort(np.where(nz_s, rates_s, 0.0))
+
+    # Continuous sub-hourly rates: settle causally 1x per crossed UTC hour boundary.
+    prev_ts = np.empty_like(ts_s)
+    prev_ts[0] = ts_s[0] - tf_ns
+    if ts_s.size > 1:
+        gaps = ts_s[1:] - ts_s[:-1]
+        prev_ts[1:] = np.where((gaps >= 0) & (gaps <= _HOUR_NS), ts_s[:-1], ts_s[1:] - tf_ns)
+    settle_mask = ((ts_s // _HOUR_NS) > (prev_ts // _HOUR_NS)) & nz_s
+    return _unsort(np.where(settle_mask, rates_s, 0.0))
 
 
 # ---------------------------------------------------------------------------

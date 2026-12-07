@@ -226,7 +226,12 @@ class _ReusableBacktestSession:
         settle_funding: bool = True,
         cse_cache: dict[Any, Any] | None = None,
     ) -> None:
-        if isinstance(capital, bool) or not isinstance(capital, int | float) or capital <= 0.0:
+        if (
+            isinstance(capital, bool)
+            or not isinstance(capital, int | float)
+            or not math.isfinite(float(capital))
+            or capital <= 0.0
+        ):
             raise InvalidExprError(f"capital must be a positive number > 0, got {capital!r}.")
         if fee_model is not None and not isinstance(fee_model, FeeModel):
             raise InvalidExprError(
@@ -402,7 +407,8 @@ class _ReusableBacktestSession:
             engine.add_data(all_ticks, validate=False, sort=True)
             return
 
-        engine.add_data(all_bars, validate=False, sort=True)
+        if all_bars:
+            engine.add_data(all_bars, validate=False, sort=True)
         if self._funding_modules:
             all_bar_ts_parts = [
                 bar_s.ts_event
@@ -441,6 +447,8 @@ class _ReusableBacktestSession:
                     if abs(sqty) <= 1e-12:
                         continue
                     base_bars = dataset.bars_by_symbol_tf[alias][dataset.timeframe]
+                    if len(base_bars) == 0:
+                        continue
                     last_px = float(base_bars.close[-1])
                     if math.isfinite(last_px) and last_px > 0.0:
                         holdings_val += sqty * _instrument_unit_notional(inst, last_px)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import decimal
+import warnings
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -13,7 +15,16 @@ import naughty as nt
 from naughty.compiler.precompute import precompute_backtest_tape
 from naughty.compiler.tape import _compile_tape
 from naughty.cs import CsExpr, CsOp, eval_cs_op, eval_cs_op_2d
-from naughty.expr import ExprDType, InvalidExprError, ScopedExprKey, close, volume
+from naughty.expr import (
+    BinaryExpr,
+    BinaryOp,
+    ExprDType,
+    InvalidExprError,
+    ScopedExprKey,
+    as_expr,
+    close,
+    volume,
+)
 from naughty.live.parity import ParityReport, verify_parity
 from naughty.strategy import StrategyMode
 
@@ -74,20 +85,44 @@ def test_cs_sum_and_mean_ast_dtype_cse_and_chaining() -> None:
     assert s_expr.children() == (close,)
     assert m_expr.children() == (close,)
 
-    # CSE deduplication & structural distinction
+    # CSE deduplication, unused-parameter canonicalization & structural distinction
     s_dup = close.cs.sum()
     m_dup = close.cs.mean()
+    s_direct = CsExpr(CsOp.SUM, close, pct=False, p=0.1, k=9, gross=2.5, max_abs=0.4)
+    m_direct = CsExpr(CsOp.MEAN, close, pct=False, p=0.2, k=4, gross=3.0, max_abs=0.5)
     assert s_expr.structural_eq(s_dup)
+    assert s_expr.structural_eq(s_direct)
     assert m_expr.structural_eq(m_dup)
+    assert m_expr.structural_eq(m_direct)
     assert not s_expr.structural_eq(m_expr)
     assert not s_expr.structural_eq(close.cs.demean())
-    assert hash(s_expr) == hash(s_dup)
-    assert hash(m_expr) == hash(m_dup)
+    assert hash(s_expr) == hash(s_dup) == hash(s_direct)
+    assert hash(m_expr) == hash(m_dup) == hash(m_direct)
+    assert "CsOp.SUM" in repr(s_expr) or "'sum'" in repr(s_expr)
+    assert "CsOp.MEAN" in repr(m_expr) or "'mean'" in repr(m_expr)
+
+    # DSL == / != build BinaryExpr nodes and forbid truthiness coercion
+    eq_expr = s_expr == m_expr
+    ne_expr = s_expr != m_expr
+    assert isinstance(eq_expr, BinaryExpr) and eq_expr.op is BinaryOp.EQ
+    assert isinstance(ne_expr, BinaryExpr) and ne_expr.op is BinaryOp.NE
+    with pytest.raises(TypeError):
+        bool(eq_expr)
+
+    # Warmup & symbol rebinding
+    assert s_expr.intrinsic_warmup() == 0
+    assert m_expr.intrinsic_warmup() == 0
+    rebound = (close / close["BTCUSDT"]).cs.mean().on("ETHUSDT")
+    assert rebound.has_unbound_leaves() is False
+    assert rebound.referenced_symbols() == frozenset({"BTCUSDT", "ETHUSDT"})
+
     keys = {
         ScopedExprKey.of(s_expr),
         ScopedExprKey.of(s_dup),
+        ScopedExprKey.of(s_direct),
         ScopedExprKey.of(m_expr),
         ScopedExprKey.of(m_dup),
+        ScopedExprKey.of(m_direct),
         ScopedExprKey.of(s_expr, tf_scope="4h"),
     }
     assert len(keys) == 3
@@ -178,7 +213,8 @@ def test_cs_sum_and_mean_1d_edge_cases() -> None:
         equal_nan=True,
     )
     all_nonfinite = np.array([np.inf, -np.inf, np.nan], dtype=np.float64)
-    with np.errstate(invalid="ignore"):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
         assert np.all(np.isnan(eval_cs_op(sum_node, all_nonfinite)))
         assert np.all(np.isnan(eval_cs_op(mean_node, all_nonfinite)))
 
@@ -242,10 +278,11 @@ def test_cs_sum_and_mean_1d_vs_2d_exact_parity() -> None:
             out_1d = eval_cs_op(node, vals[r], mask[r])
             np.testing.assert_allclose(out_2d[r], out_1d, equal_nan=True, rtol=1e-13, atol=1e-13)
 
-        # Without universe mask (mask_2d=None)
-        out_2d_nomask = eval_cs_op_2d(node, vals, None)
-        assert out_2d_nomask.flags.writeable
-        with np.errstate(invalid="ignore"):
+        # Without universe mask (mask_2d=None), strictly zero RuntimeWarnings under -Werror
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            out_2d_nomask = eval_cs_op_2d(node, vals, None)
+            assert out_2d_nomask.flags.writeable
             for r in range(t_len):
                 out_1d_nomask = eval_cs_op(node, vals[r], None)
                 np.testing.assert_allclose(
@@ -671,3 +708,213 @@ def test_cs_sum_and_mean_live_streaming_parity_and_precompute_step_exactness() -
             # REF (price ~1_000_000) must never leak into tradable aggregates
             finite_s = step_sum[np.isfinite(step_sum)]
             assert np.all(finite_s < 10_000.0)
+
+
+def test_cs_sum_and_mean_nulls_overflow_views_and_validation() -> None:
+    sum_node = close.cs.sum()
+    mean_node = close.cs.mean()
+
+    # 1. Polars Series / DataFrames & Python sequences with nulls/None in values and masks
+    pl_vals_1d = pl.Series([10.0, None, 30.0])
+    pl_mask_1d = pl.Series([True, True, None])
+    np.testing.assert_allclose(
+        eval_cs_op(sum_node, cast("Any", pl_vals_1d), cast("Any", pl_mask_1d)),
+        [10.0, 10.0, np.nan],
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        eval_cs_op(mean_node, cast("Any", pl_vals_1d), cast("Any", pl_mask_1d)),
+        [10.0, 10.0, np.nan],
+        equal_nan=True,
+    )
+
+    # All-null Polars column in mask DataFrame exports float32 NaN -> must treat as False (masked)!
+    pl_vals_2d = pl.DataFrame({"a": [2.0, None], "b": [500.0, None], "c": [6.0, None]})
+    pl_mask_2d = pl.DataFrame({"a": [True, True], "b": [None, None], "c": [True, True]})
+    s_pl_2d = eval_cs_op_2d(sum_node, cast("Any", pl_vals_2d), cast("Any", pl_mask_2d))
+    m_pl_2d = eval_cs_op_2d(mean_node, cast("Any", pl_vals_2d), cast("Any", pl_mask_2d))
+    np.testing.assert_allclose(
+        s_pl_2d, [[8.0, np.nan, 8.0], [np.nan, np.nan, np.nan]], equal_nan=True
+    )
+    np.testing.assert_allclose(
+        m_pl_2d, [[4.0, np.nan, 4.0], [np.nan, np.nan, np.nan]], equal_nan=True
+    )
+
+    # Object-dtype masks containing float("nan"), np.nan, Decimal("NaN"), and None -> all False!
+    obj_mask_1d = np.array(
+        [True, float("nan"), np.float32("nan"), decimal.Decimal("NaN"), None, False],
+        dtype=object,
+    )
+    obj_vals_1d = np.array([12.0, 100.0, 200.0, 300.0, 400.0, 500.0], dtype=np.float64)
+    np.testing.assert_allclose(
+        eval_cs_op(sum_node, obj_vals_1d, obj_mask_1d),
+        [12.0, np.nan, np.nan, np.nan, np.nan, np.nan],
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        eval_cs_op_2d(sum_node, obj_vals_1d[None, :], obj_mask_1d[None, :]),
+        [[12.0, np.nan, np.nan, np.nan, np.nan, np.nan]],
+        equal_nan=True,
+    )
+    assert eval_cs_op(
+        sum_node, np.array([], dtype=np.float64), np.array([], dtype=object)
+    ).shape == (0,)
+
+    # 2. Extreme float64 overflow recovery & 1D/2D parity (zero RuntimeWarnings under -Werror!)
+    huge_same = np.array([[1e308, 1e308]], dtype=np.float64)
+    huge_opp = np.array([[1e308, -1e308]], dtype=np.float64)
+    huge_cancel = np.array([[1e308, 1e308, -1e308, 999.0]], dtype=np.float64)
+    huge_mask = np.array([[True, True, True, False]], dtype=np.bool_)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        # Mean of [1e308, 1e308] is finite 1e308; demean is exact 0.0 matching x - x.cs.mean()
+        np.testing.assert_array_equal(eval_cs_op(mean_node, huge_same[0]), [1e308, 1e308])
+        np.testing.assert_array_equal(eval_cs_op_2d(mean_node, huge_same), [[1e308, 1e308]])
+        np.testing.assert_array_equal(eval_cs_op(close.cs.demean(), huge_same[0]), [0.0, 0.0])
+        np.testing.assert_array_equal(eval_cs_op_2d(close.cs.demean(), huge_same), [[0.0, 0.0]])
+        np.testing.assert_array_equal(eval_cs_op(close.cs.zscore(), huge_opp[0]), [0.0, 0.0])
+        np.testing.assert_array_equal(eval_cs_op_2d(close.cs.zscore(), huge_opp), [[0.0, 0.0]])
+        np.testing.assert_array_equal(eval_cs_op(close.cs.scale(1.0), huge_same[0]), [0.0, 0.0])
+        np.testing.assert_array_equal(eval_cs_op_2d(close.cs.scale(1.0), huge_same), [[0.0, 0.0]])
+        # Genuine sum > DBL_MAX yields +inf in both 1D and 2D
+        np.testing.assert_array_equal(eval_cs_op(sum_node, huge_same[0]), [np.inf, np.inf])
+        np.testing.assert_array_equal(eval_cs_op_2d(sum_node, huge_same), [[np.inf, np.inf]])
+        # Order-only sum overflow [1e308, 1e308, -1e308] recovers finite 1e308 sum & 1e308/3 mean
+        s_hc_1d = eval_cs_op(sum_node, huge_cancel[0], huge_mask[0])
+        s_hc_2d = eval_cs_op_2d(sum_node, huge_cancel, huge_mask)[0]
+        m_hc_1d = eval_cs_op(mean_node, huge_cancel[0], huge_mask[0])
+        m_hc_2d = eval_cs_op_2d(mean_node, huge_cancel, huge_mask)[0]
+        np.testing.assert_allclose(s_hc_1d, [1e308, 1e308, 1e308, np.nan], equal_nan=True)
+        np.testing.assert_allclose(s_hc_2d, s_hc_1d, equal_nan=True)
+        np.testing.assert_allclose(
+            m_hc_1d, [1e308 / 3.0, 1e308 / 3.0, 1e308 / 3.0, np.nan], equal_nan=True
+        )
+        np.testing.assert_allclose(m_hc_2d, m_hc_1d, equal_nan=True)
+
+    # 3. Read-only, strided, and Fortran-contiguous views + caller input immutability
+    base_2d = np.asfortranarray(
+        np.array(
+            [[1.0, 99.0, 3.0, 88.0, 5.0], [np.nan, 0.0, np.nan, 0.0, np.nan]], dtype=np.float64
+        )
+    )
+    strided_2d = base_2d[:, ::2]
+    strided_2d.flags.writeable = False
+    strided_mask = np.array([[True, False, True], [True, True, True]], dtype=np.bool_)
+    strided_mask.flags.writeable = False
+    snap_vals = strided_2d.copy()
+    snap_mask = strided_mask.copy()
+
+    for node, exp_row0 in ((sum_node, [6.0, np.nan, 6.0]), (mean_node, [3.0, np.nan, 3.0])):
+        res_2d = eval_cs_op_2d(node, strided_2d, strided_mask)
+        res_1d_0 = eval_cs_op(node, strided_2d[0], strided_mask[0])
+        res_1d_1 = eval_cs_op(node, strided_2d[1], strided_mask[1])
+        assert res_2d.flags.writeable and res_1d_0.flags.writeable
+        np.testing.assert_allclose(res_2d[0], exp_row0, equal_nan=True)
+        np.testing.assert_allclose(res_1d_0, exp_row0, equal_nan=True)
+        assert np.all(np.isnan(res_2d[1])) and np.all(np.isnan(res_1d_1))
+
+    np.testing.assert_array_equal(strided_2d, snap_vals)
+    np.testing.assert_array_equal(strided_mask, snap_mask)
+
+    # 4. Shape and dimensionality validation
+    with pytest.raises(ValueError, match="1D"):
+        eval_cs_op(sum_node, np.ones((2, 2)))
+    with pytest.raises(ValueError, match="shape"):
+        eval_cs_op(mean_node, np.ones(3), np.ones(2, dtype=np.bool_))
+    with pytest.raises(ValueError, match="2D"):
+        eval_cs_op_2d(sum_node, np.ones(3))
+    with pytest.raises(ValueError, match="shape"):
+        eval_cs_op_2d(mean_node, np.empty((0, 4)), np.empty((0, 3), dtype=np.bool_))
+
+
+def test_cs_sum_and_mean_dsl_compositions_chaining_and_htf() -> None:
+    n_bars = 24
+    idx = np.arange(n_bars, dtype=np.float64)
+    # Bar 4 has identical prices across symbols -> centered signal == 0.0 -> abs().cs.sum() == 0.0
+    c_a = np.where(idx == 4, 100.0, 100.0 + 2.0 * idx)
+    c_b = np.where(idx == 4, 100.0, 90.0 + 1.0 * idx)
+    c_c = np.where(idx == 4, 100.0, 80.0 + 0.5 * idx)
+    vol_c = [10.0 if i in (8, 9) else 200.0 for i in range(n_bars)]
+
+    data = {
+        "AAA": _make_ohlcv_df(n_bars, close_vals=c_a, vol_vals=[300.0] * n_bars),
+        "BBB": _make_ohlcv_df(n_bars, close_vals=c_b, vol_vals=[250.0] * n_bars),
+        "CCC": _make_ohlcv_df(n_bars, close_vals=c_c, vol_vals=vol_c),
+    }
+
+    centered = close - close.cs.mean()
+    l1_weights = centered / centered.abs().cs.sum()
+    active_cnt = as_expr(1.0).cs.sum()
+    breadth = (close > close.sma(3)).as_float().cs.mean()
+    demean_sum = close.cs.demean().cs.sum()
+    sum_zscore = close.cs.sum().cs.zscore()
+    htf_cs_mean = close.tf("4h").cs.mean()
+    cs_sum_htf = close.cs.sum().tf("4h")
+
+    strat = (
+        nt.Strategy("cs_agg_compositions")
+        .universe(where=volume > 50.0)
+        .weights(nt.when(l1_weights.abs() >= 0.0, l1_weights).otherwise(0.0), drift=0.02)
+        .watch(
+            centered=centered,
+            demeaned=close.cs.demean(),
+            l1_w=l1_weights,
+            active_cnt=active_cnt,
+            breadth=breadth,
+            demean_sum=demean_sum,
+            sum_zscore=sum_zscore,
+            htf_cs_mean=htf_cs_mean,
+            cs_sum_htf=cs_sum_htf,
+        )
+    )
+
+    res = nt.run(strat, data=data, timeframe="1h", capital=100_000.0)
+    watched = res.watched().sort(["ts_event", "symbol"])
+    ts_list = sorted(watched["ts_event"].unique().to_list())
+    assert len(ts_list) == n_bars
+
+    for bar_i, ts in enumerate(ts_list):
+        sub = watched.filter(pl.col("ts_event") == ts)
+        rows = {r["symbol"]: r for r in sub.to_dicts()}
+
+        # `x - x.cs.mean()` matches `x.cs.demean()` across every bar and symbol
+        for sym in ("AAA", "BBB", "CCC"):
+            np.testing.assert_allclose(
+                rows[sym]["centered"], rows[sym]["demeaned"], equal_nan=True, rtol=1e-13, atol=1e-13
+            )
+
+        if bar_i in (8, 9):
+            # CCC masked out by universe(where=...) -> active_cnt == 2.0 on AAA/BBB, NaN on CCC
+            assert rows["AAA"]["active_cnt"] == pytest.approx(2.0)
+            assert rows["BBB"]["active_cnt"] == pytest.approx(2.0)
+            assert np.isnan(rows["CCC"]["active_cnt"])
+            assert np.isnan(rows["CCC"]["l1_w"])
+            assert abs(rows["AAA"]["l1_w"]) + abs(rows["BBB"]["l1_w"]) == pytest.approx(1.0)
+        elif bar_i == 4:
+            # Zero L1 denominator (`0.0 / 0.0`) safely yields NaN weights (never +/-inf)
+            for sym in ("AAA", "BBB", "CCC"):
+                assert rows[sym]["active_cnt"] == pytest.approx(3.0)
+                assert np.isnan(rows[sym]["l1_w"])
+        else:
+            w_l1 = sum(abs(rows[s]["l1_w"]) for s in ("AAA", "BBB", "CCC"))
+            w_net = sum(rows[s]["l1_w"] for s in ("AAA", "BBB", "CCC"))
+            assert w_l1 == pytest.approx(1.0)
+            assert w_net == pytest.approx(0.0, abs=1e-14)
+            for sym in ("AAA", "BBB", "CCC"):
+                assert rows[sym]["active_cnt"] == pytest.approx(3.0)
+                assert rows[sym]["demean_sum"] == pytest.approx(0.0, abs=1e-12)
+                assert rows[sym]["sum_zscore"] == pytest.approx(0.0, abs=1e-15)
+                if bar_i >= 2:
+                    assert 0.0 <= rows[sym]["breadth"] <= 1.0
+
+    # Verify 3-way batch / hydrated / restarted parity on the full composed DAG
+    report = verify_parity(
+        strat,
+        data=data,
+        timeframe="1h",
+        warmup_bars=6,
+        restart_bar=14,
+        capital=100_000.0,
+    )
+    assert report.passed is True, report.summary()
+    assert report.max_abs_diff <= 1e-12

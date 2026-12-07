@@ -60,6 +60,7 @@ from naughty.strategy.specs import (
     _parse_directional_price_rules,
     _parse_enum,
     _parse_opt_duration,
+    _validate_positive_risk_rule,
     _validate_strategy_name,
 )
 from naughty.streams import AdapterProtocol, ResolutionLiteral
@@ -133,6 +134,47 @@ class Strategy:
 
     def __post_init__(self) -> None:
         _validate_strategy_name(self.name)
+        if not isinstance(self.universe_spec, UniverseSpec):
+            raise InvalidExprError(
+                f"Strategy.universe_spec must be UniverseSpec, got {self.universe_spec!r}."
+            )
+        for attr, val, cls in (
+            ("long_rule", self.long_rule, SideRule),
+            ("short_rule", self.short_rule, SideRule),
+            ("size_spec", self.size_spec, SizeSpec),
+            ("weights_spec", self.weights_spec, WeightsSpec),
+            ("stop_loss_spec", self.stop_loss_spec, StopLossSpec),
+            ("long_stop_loss_spec", self.long_stop_loss_spec, StopLossSpec),
+            ("short_stop_loss_spec", self.short_stop_loss_spec, StopLossSpec),
+            ("take_profit_rule", self.take_profit_rule, PriceRule),
+            ("long_take_profit_rule", self.long_take_profit_rule, PriceRule),
+            ("short_take_profit_rule", self.short_take_profit_rule, PriceRule),
+            ("trailing_stop_rule", self.trailing_stop_rule, PriceRule),
+            ("max_hold_spec", self.max_hold_spec, DurationSpec),
+            ("long_max_hold_spec", self.long_max_hold_spec, DurationSpec),
+            ("short_max_hold_spec", self.short_max_hold_spec, DurationSpec),
+            ("session_flatten_spec", self.session_flatten_spec, SessionFlattenSpec),
+            ("scale_out_spec", self.scale_out_spec, ScaleOutSpec),
+        ):
+            if val is not None and not isinstance(val, cls):
+                raise InvalidExprError(
+                    f"Strategy.{attr} must be {cls.__name__} or None, got {val!r}."
+                )
+        if not isinstance(self.take_profit_dynamic, bool):
+            raise InvalidExprError(
+                f"Strategy.take_profit_dynamic must be a bool, got {self.take_profit_dynamic!r}."
+            )
+        for tp_rule in (
+            self.take_profit_rule,
+            self.long_take_profit_rule,
+            self.short_take_profit_rule,
+        ):
+            if tp_rule is not None:
+                _validate_positive_risk_rule(tp_rule, "take_profit")
+        if self.trailing_stop_rule is not None:
+            if self.trailing_stop_rule.kind is PriceRuleKind.AT:
+                raise InvalidExprError("trailing_stop only supports pct= or offset=, not at=.")
+            _validate_positive_risk_rule(self.trailing_stop_rule, "trailing_stop")
         if self.resolution_mode not in ("auto", "bar", "tick"):
             raise InvalidExprError(
                 f"resolution_mode must be 'auto', 'bar', or 'tick', got {self.resolution_mode!r}."

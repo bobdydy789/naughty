@@ -10,7 +10,10 @@ Design invariants:
 - Strictly causal:
   * L1 orderbook alignment enforces ``snap_ts_ms <= bar_close_ms``.
   * Trades filter ``crossed is True`` and deduplicate strictly on ``(trade_id, order_id)``.
-  * Derivatives endpoints are queried WITHOUT ``?interval=`` to preserve sub-minute snapshots.
+  * Raw ``/openinterest`` and ``/funding`` snapshot endpoints are queried WITHOUT ``?interval=``
+    to preserve sub-minute causal alignment; when L1 book sizes and aggressive taker split are
+    not requested, ``fetch_enriched_window`` auto-selects server-side ``?interval=1m`` endpoints
+    (``/candles``, ``/liquidations/{sym}/volume``, ``/orders/{sym}/flow``) over ``[start, end)``.
 - Safe secret handling: lazy-reads ``0XA_API_KEY`` / ``OXA_API_KEY`` / ``OXARCHIVE_API_KEY``
   from env or ``~/.env`` only when HTTP requests are executed; redacted ``__repr__``.
 """

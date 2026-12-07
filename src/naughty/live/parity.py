@@ -238,6 +238,8 @@ def _capture_step_snapshot(
         float_slots = (
             ("size", plan.size_slot),
             ("rank_by", plan.rank_by_slot),
+            ("long_order_price", plan.long_order_price_slot),
+            ("short_order_price", plan.short_order_price_slot),
             ("stop_loss", plan.stop_loss_slot),
             ("stop_loss_long", plan.stop_loss_long_slot),
             ("stop_loss_short", plan.stop_loss_short_slot),
@@ -245,6 +247,15 @@ def _capture_step_snapshot(
             ("take_profit_long", plan.take_profit_long_slot),
             ("take_profit_short", plan.take_profit_short_slot),
             ("trailing_stop", plan.trailing_stop_slot),
+            ("scale_out_target", plan.scale_out_target_slot),
+            ("scale_out_long_target", plan.scale_out_long_target_slot),
+            ("scale_out_short_target", plan.scale_out_short_target_slot),
+            ("scale_out_be_trigger", plan.scale_out_be_trigger_slot),
+            ("scale_out_long_be_trigger", plan.scale_out_long_be_trigger_slot),
+            ("scale_out_short_be_trigger", plan.scale_out_short_be_trigger_slot),
+            ("scale_out_runner_target", plan.scale_out_runner_target_slot),
+            ("scale_out_long_runner_target", plan.scale_out_long_runner_target_slot),
+            ("scale_out_short_runner_target", plan.scale_out_short_runner_target_slot),
         )
         for idx, sym in enumerate(tradable_syms):
             s_rec: dict[str, float | bool] = {
@@ -307,41 +318,67 @@ def _step_compiled_range(
     return snaps
 
 
+def _snapshot_mode_a_lifecycles(compiled: Any) -> dict[str, tuple[object, ...]]:
+    return {
+        sym: (
+            lfsm.ctx.state.value,
+            lfsm.ctx.side.name if lfsm.ctx.side is not None else None,
+            lfsm.ctx.lockout_side.name if lfsm.ctx.lockout_side is not None else None,
+            lfsm.ctx.hold_bars_elapsed,
+            lfsm.ctx.scale_out_done,
+            lfsm.ctx.be_moved,
+            lfsm.ctx.frozen_risk.sl_kind.value
+            if lfsm.ctx.frozen_risk.sl_kind is not None
+            else None,
+            lfsm.ctx.frozen_risk.tp_kind.value
+            if lfsm.ctx.frozen_risk.tp_kind is not None
+            else None,
+            lfsm.ctx.frozen_risk.trail_kind.value
+            if lfsm.ctx.frozen_risk.trail_kind is not None
+            else None,
+        )
+        for sym, lfsm in zip(compiled._tradable_symbols, compiled._lifecycles, strict=True)
+    }
+
+
 def _attach_lifecycle_recorder(
     compiled: Any,
     *,
     record_from_ts: int,
-) -> dict[int, dict[str, str]]:
-    """Wrap ``_finalize_base_step`` on ``compiled`` to record Mode A lifecycle states per step."""
-    recorded: dict[int, dict[str, str]] = {}
-    orig_finalize = getattr(compiled, "_finalize_base_step", None)
-    if callable(orig_finalize):
+) -> dict[int, dict[str, tuple[object, ...]]]:
+    """Wrap ``naughty_finalize_base_step`` on ``compiled`` to record Mode A lifecycles per step."""
+    recorded: dict[int, dict[str, tuple[object, ...]]] = {}
+    for finalize_attr in ("naughty_finalize_base_step", "_finalize_base_step"):
+        orig_finalize = getattr(compiled, finalize_attr, None)
+        if callable(orig_finalize):
 
-        def _wrapped_finalize(ts_event: int, *, allow_orders: bool) -> None:
-            orig_finalize(ts_event, allow_orders=allow_orders)
-            ts_int = int(ts_event)
-            if allow_orders and ts_int >= int(record_from_ts):
-                recorded[ts_int] = {
-                    sym: lfsm.ctx.state.value
-                    for sym, lfsm in zip(
-                        compiled._tradable_symbols, compiled._lifecycles, strict=True
-                    )
-                }
+            def _wrapped_finalize(
+                ts_event: int,
+                *,
+                allow_orders: bool,
+                _orig: Any = orig_finalize,
+            ) -> None:
+                _orig(ts_event, allow_orders=allow_orders)
+                ts_int = int(ts_event)
+                if allow_orders and ts_int >= int(record_from_ts):
+                    recorded[ts_int] = _snapshot_mode_a_lifecycles(compiled)
 
-        compiled._finalize_base_step = _wrapped_finalize
-        return recorded
+            setattr(compiled, finalize_attr, _wrapped_finalize)
+            return recorded
 
-    orig_process = compiled._process_flush_batch
+    process_attr = (
+        "naughty_process_flush_batch"
+        if callable(getattr(compiled, "naughty_process_flush_batch", None))
+        else "_process_flush_batch"
+    )
+    orig_process = getattr(compiled, process_attr)
 
     def _wrapped(batch: FlushBatch, *, allow_orders: bool) -> None:
         orig_process(batch, allow_orders=allow_orders)
         if allow_orders and int(batch.ts_event) >= int(record_from_ts):
-            recorded[int(batch.ts_event)] = {
-                sym: lfsm.ctx.state.value
-                for sym, lfsm in zip(compiled._tradable_symbols, compiled._lifecycles, strict=True)
-            }
+            recorded[int(batch.ts_event)] = _snapshot_mode_a_lifecycles(compiled)
 
-    compiled._process_flush_batch = _wrapped
+    setattr(compiled, process_attr, _wrapped)
     return recorded
 
 

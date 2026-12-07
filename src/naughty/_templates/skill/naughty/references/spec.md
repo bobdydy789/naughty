@@ -1,4 +1,4 @@
-# `naughty` — Unified DSL, Adapter & Live Runtime Specification (v0.2)
+# `naughty` — Unified DSL, Adapter & Live Runtime Specification (v0.3)
 
 > Complete technical specification for `naughty` (`src/naughty/`): declarative strictly causal AST, auxiliary stream registry, pluggable adapters (`Hyperliquid`, `OxArchive`, `ParquetTradFi` / `YahooTradFi`), Rust-backed `nautilus_trader.indicators` & `nautilus_trader.analysis` tearsheets, and NautilusTrader v2 `LiveNode` paper/live execution.
 

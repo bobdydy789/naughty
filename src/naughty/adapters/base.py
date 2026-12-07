@@ -55,7 +55,7 @@ NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
 MAX_ALLOWED_RPS: Final[float] = 42.0
 _FIXED_RAW_UNIT: Final[int] = int(Price(1.0, 0).raw)
 _FIXED_PRECISION: Final[int] = round(math.log10(_FIXED_RAW_UNIT))
-_FALLBACK_VERSION: Final[str] = "0.1.0"
+_FALLBACK_VERSION: Final[str] = "0.3.0"
 
 
 class AdapterError(NaughtyError):

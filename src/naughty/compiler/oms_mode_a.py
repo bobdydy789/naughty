@@ -101,10 +101,30 @@ class _ModeAExecutor:
         "_host",
         "_inst_id_to_tradable_idx",
         "_lifecycles",
+        "_long_sl_slot",
+        "_long_sl_spec",
+        "_long_tp_rule",
+        "_long_tp_slot",
         "_order_to_tradable_idx",
         "_plan",
+        "_scale_out_spec",
+        "_short_sl_slot",
+        "_short_sl_spec",
+        "_short_tp_rule",
+        "_short_tp_slot",
+        "_so_long_be_slot",
+        "_so_long_runner_rule",
+        "_so_long_runner_slot",
+        "_so_long_t1_rule",
+        "_so_long_t1_slot",
+        "_so_short_be_slot",
+        "_so_short_runner_rule",
+        "_so_short_runner_slot",
+        "_so_short_t1_rule",
+        "_so_short_t1_slot",
         "_spec",
         "_tape",
+        "_tp_dynamic",
         "_tradable_inst_id_strs",
         "_tradable_inst_ids",
         "_tradable_symbols",
@@ -139,32 +159,87 @@ class _ModeAExecutor:
         self._inst_id_to_tradable_idx = inst_id_to_tradable_idx
         self._order_to_tradable_idx = order_to_tradable_idx
         self._diagnostics = diagnostics
-        has_any_tp = (
-            spec.take_profit_rule is not None
-            or spec.long_take_profit_rule is not None
-            or spec.short_take_profit_rule is not None
+
+        shared_sl = spec.stop_loss_spec
+        self._long_sl_spec: StopLossSpec | None = (
+            shared_sl if shared_sl is not None else spec.long_stop_loss_spec
         )
-        self._has_dynamic_tp_or_scaleout = bool(
-            (spec.take_profit_dynamic and has_any_tp) or spec.scale_out_spec is not None
+        self._short_sl_spec: StopLossSpec | None = (
+            shared_sl if shared_sl is not None else spec.short_stop_loss_spec
+        )
+        self._long_sl_slot: int | None = (
+            plan.stop_loss_slot if shared_sl is not None else plan.stop_loss_long_slot
+        )
+        self._short_sl_slot: int | None = (
+            plan.stop_loss_slot if shared_sl is not None else plan.stop_loss_short_slot
         )
 
-    def _stop_loss_for_side(self, side: OrderSide) -> tuple[StopLossSpec | None, int | None]:
-        spec = self._spec
-        plan = self._plan
-        if spec.stop_loss_spec is not None:
-            return spec.stop_loss_spec, plan.stop_loss_slot
-        if side is OrderSide.BUY:
-            return spec.long_stop_loss_spec, plan.stop_loss_long_slot
-        return spec.short_stop_loss_spec, plan.stop_loss_short_slot
+        shared_tp = spec.take_profit_rule
+        self._tp_dynamic: bool = spec.take_profit_dynamic
+        self._long_tp_rule: PriceRule | None = (
+            shared_tp if shared_tp is not None else spec.long_take_profit_rule
+        )
+        self._short_tp_rule: PriceRule | None = (
+            shared_tp if shared_tp is not None else spec.short_take_profit_rule
+        )
+        self._long_tp_slot: int | None = (
+            plan.take_profit_slot if shared_tp is not None else plan.take_profit_long_slot
+        )
+        self._short_tp_slot: int | None = (
+            plan.take_profit_slot if shared_tp is not None else plan.take_profit_short_slot
+        )
 
-    def _take_profit_for_side(self, side: OrderSide) -> tuple[PriceRule | None, int | None]:
-        spec = self._spec
-        plan = self._plan
-        if spec.take_profit_rule is not None:
-            return spec.take_profit_rule, plan.take_profit_slot
-        if side is OrderSide.BUY:
-            return spec.long_take_profit_rule, plan.take_profit_long_slot
-        return spec.short_take_profit_rule, plan.take_profit_short_slot
+        so = spec.scale_out_spec
+        self._scale_out_spec: ScaleOutSpec | None = so
+        self._so_long_t1_rule: PriceRule | None = (
+            (so.target if so.target is not None else so.long_target) if so is not None else None
+        )
+        self._so_short_t1_rule: PriceRule | None = (
+            (so.target if so.target is not None else so.short_target) if so is not None else None
+        )
+        self._so_long_t1_slot: int | None = (
+            plan.scale_out_target_slot
+            if plan.scale_out_target_slot is not None
+            else plan.scale_out_long_target_slot
+        )
+        self._so_short_t1_slot: int | None = (
+            plan.scale_out_target_slot
+            if plan.scale_out_target_slot is not None
+            else plan.scale_out_short_target_slot
+        )
+        self._so_long_be_slot: int | None = (
+            plan.scale_out_be_trigger_slot
+            if plan.scale_out_be_trigger_slot is not None
+            else plan.scale_out_long_be_trigger_slot
+        )
+        self._so_short_be_slot: int | None = (
+            plan.scale_out_be_trigger_slot
+            if plan.scale_out_be_trigger_slot is not None
+            else plan.scale_out_short_be_trigger_slot
+        )
+        self._so_long_runner_rule: PriceRule | None = (
+            (so.runner_target if so.runner_target is not None else so.long_runner_target)
+            if so is not None
+            else None
+        )
+        self._so_short_runner_rule: PriceRule | None = (
+            (so.runner_target if so.runner_target is not None else so.short_runner_target)
+            if so is not None
+            else None
+        )
+        self._so_long_runner_slot: int | None = (
+            plan.scale_out_runner_target_slot
+            if plan.scale_out_runner_target_slot is not None
+            else plan.scale_out_long_runner_target_slot
+        )
+        self._so_short_runner_slot: int | None = (
+            plan.scale_out_runner_target_slot
+            if plan.scale_out_runner_target_slot is not None
+            else plan.scale_out_short_runner_target_slot
+        )
+
+        has_any_tp = self._long_tp_rule is not None or self._short_tp_rule is not None
+        self._has_dynamic_tp_or_scaleout = bool((self._tp_dynamic and has_any_tp) or so is not None)
 
     # --- Low-level Order Helpers ---
 
@@ -392,21 +467,35 @@ class _ModeAExecutor:
     def _try_single_asset_flat_entry(
         self,
         *,
-        uni_ok: bool,
         long_en: bool,
         short_en: bool,
-        rank_val: float,
         ts_event: int,
         precomp: PrecomputedTapeState,
+        use_precomp: bool,
+        prow: int,
         is_live: bool,
     ) -> None:
-        if not uni_ok or (not long_en and not short_en):
+        if not long_en and not short_en:
+            return
+        plan = self._plan
+        if use_precomp:
+            if precomp.sa_uni is not None and not precomp.sa_uni[prow]:
+                return
+        elif plan.universe_where_slot is not None and not self._read_bool(
+            precomp, plan.universe_where_slot, 0
+        ):
             return
         if long_en and short_en:
             self._diagnostics["conflict_skips"] += 1
             return
-        if self._plan.rank_by_slot is not None and not _isfinite(rank_val):
-            return
+        if plan.rank_by_slot is not None:
+            rank_val = (
+                precomp.flists[plan.rank_by_slot][0][prow]
+                if use_precomp
+                else self._read_float(precomp, plan.rank_by_slot, 0)
+            )
+            if not _isfinite(rank_val):
+                return
         size_spec = self._spec.size_spec
         assert size_spec is not None
         if size_spec.max_slots is not None and size_spec.max_slots <= 0:
@@ -438,64 +527,68 @@ class _ModeAExecutor:
                     return
                 long_en = precomp.sa_long_en[prow] if precomp.sa_long_en is not None else False
                 short_en = precomp.sa_short_en[prow] if precomp.sa_short_en is not None else False
-                if lfsm0.ctx.state is LifecycleState.FLAT_READY:
-                    uni_ok = precomp.sa_uni[prow] if precomp.sa_uni is not None else True
-                    r_val = (
-                        precomp.flists[plan.rank_by_slot][0][prow]
-                        if plan.rank_by_slot is not None
-                        else 0.0
-                    )
-                    self._try_single_asset_flat_entry(
-                        uni_ok=uni_ok,
-                        long_en=long_en,
-                        short_en=short_en,
-                        rank_val=r_val,
-                        ts_event=ts_event,
-                        precomp=precomp,
-                        is_live=is_live,
-                    )
-                    return
-                long_ex = precomp.sa_long_ex[prow] if precomp.sa_long_ex is not None else False
-                short_ex = precomp.sa_short_ex[prow] if precomp.sa_short_ex is not None else False
-                started_lockout = lfsm0.ctx.state is LifecycleState.FLAT_LOCKOUT
-                decision, conflict = lfsm0.on_step(
-                    ts_event=ts_event,
-                    long_enter=long_en,
-                    long_exit=long_ex,
-                    short_enter=short_en,
-                    short_exit=short_ex,
-                )
-                if not started_lockout:
-                    self._dispatch_step_decision(
-                        idx=0,
-                        lfsm=lfsm0,
-                        decision=decision,
-                        conflict=conflict,
-                        ts_event=ts_event,
-                        precomp=precomp,
-                        is_live=is_live,
-                    )
-                    return
             else:
                 if not self._tape.step_active[self._tape.base_tf_idx][0]:
                     return
-                if lfsm0.ctx.state is LifecycleState.FLAT_READY:
-                    uni_ok = uni_slot is None or self._read_bool(precomp, uni_slot, 0)
-                    r_val = (
-                        self._read_float(precomp, plan.rank_by_slot, 0)
-                        if plan.rank_by_slot is not None
-                        else 0.0
-                    )
-                    self._try_single_asset_flat_entry(
-                        uni_ok=uni_ok,
-                        long_en=self._read_bool(precomp, long_en_slot, 0),
-                        short_en=self._read_bool(precomp, short_en_slot, 0),
-                        rank_val=r_val,
-                        ts_event=ts_event,
-                        precomp=precomp,
-                        is_live=is_live,
-                    )
-                    return
+                long_en = self._read_bool(precomp, long_en_slot, 0)
+                short_en = self._read_bool(precomp, short_en_slot, 0)
+
+            st0 = lfsm0.ctx.state
+            if st0 is LifecycleState.FLAT_READY:
+                self._try_single_asset_flat_entry(
+                    long_en=long_en,
+                    short_en=short_en,
+                    ts_event=ts_event,
+                    precomp=precomp,
+                    use_precomp=use_precomp,
+                    prow=prow,
+                    is_live=is_live,
+                )
+                return
+
+            if use_precomp:
+                long_ex = precomp.sa_long_ex[prow] if precomp.sa_long_ex is not None else False
+                short_ex = precomp.sa_short_ex[prow] if precomp.sa_short_ex is not None else False
+            else:
+                long_ex = self._read_bool(precomp, long_ex_slot, 0)
+                short_ex = self._read_bool(precomp, short_ex_slot, 0)
+
+            decision, conflict = lfsm0.on_step(
+                ts_event=ts_event,
+                long_enter=long_en,
+                long_exit=long_ex,
+                short_enter=short_en,
+                short_exit=short_ex,
+            )
+            if st0 is LifecycleState.FLAT_LOCKOUT:
+                if lfsm0.ctx.state is LifecycleState.FLAT_LOCKOUT:
+                    if lfsm0.ctx.lockout_side is OrderSide.BUY:
+                        long_en = False
+                    elif lfsm0.ctx.lockout_side is OrderSide.SELL:
+                        short_en = False
+                    else:
+                        return
+                self._try_single_asset_flat_entry(
+                    long_en=long_en,
+                    short_en=short_en,
+                    ts_event=ts_event,
+                    precomp=precomp,
+                    use_precomp=use_precomp,
+                    prow=prow,
+                    is_live=is_live,
+                )
+                return
+
+            self._dispatch_step_decision(
+                idx=0,
+                lfsm=lfsm0,
+                decision=decision,
+                conflict=conflict,
+                ts_event=ts_event,
+                precomp=precomp,
+                is_live=is_live,
+            )
+            return
 
         if use_precomp:
             act_lists = precomp.active_lists
@@ -676,35 +769,28 @@ class _ModeAExecutor:
             return
         is_long = ctx.side is OrderSide.BUY
 
-        def _pick[T](shared: T | None, long_v: T | None, short_v: T | None) -> T | None:
-            return shared if shared is not None else (long_v if is_long else short_v)
-
         # 1. Dynamic take_profit(..., dynamic=True)
-        if self._spec.take_profit_dynamic:
-            tp_rule, tp_slot = self._take_profit_for_side(ctx.side)
+        if self._tp_dynamic:
+            tp_rule = self._long_tp_rule if is_long else self._short_tp_rule
             if tp_rule is not None:
-                hit_tp, tp_px = self._eval_target_hit(
-                    tp_rule,
-                    tp_slot,
-                    idx,
-                    ctx.side,
-                    ctx.avg_entry_px,
-                    close_px,
-                    precomp,
+                tp_slot = self._long_tp_slot if is_long else self._short_tp_slot
+                tp_raw = self._read_float(precomp, tp_slot, idx)
+                tp_px = _resolve_target_price_unrestricted(
+                    tp_rule.kind, tp_raw, ctx.side, ctx.avg_entry_px
                 )
-                if hit_tp:
-                    self._diagnostics["tp_hits"] += 1
-                    self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
-                    return
-                if (
-                    _isfinite(tp_px)
-                    and ctx.tp_order_id is not None
-                    and self._host.cache.is_order_open(ctx.tp_order_id)
-                ):
-                    self.safe_modify_order(ctx.tp_order_id, price=inst.make_price(tp_px))
+                if _isfinite(tp_px) and tp_px > 0.0:
+                    if (close_px >= tp_px) if is_long else (close_px <= tp_px):
+                        self._diagnostics["tp_hits"] += 1
+                        self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
+                        return
+                    ctx.frozen_risk.tp_val = tp_raw
+                    if ctx.tp_order_id is not None and self._host.cache.is_order_open(
+                        ctx.tp_order_id
+                    ):
+                        self.safe_modify_order(ctx.tp_order_id, price=inst.make_price(tp_px))
 
         # 2. Optional 2-leg scale_out
-        so: ScaleOutSpec | None = self._spec.scale_out_spec
+        so: ScaleOutSpec | None = self._scale_out_spec
         if so is None:
             return
 
@@ -714,12 +800,8 @@ class _ModeAExecutor:
         exit_side = OrderSide.SELL if is_long else OrderSide.BUY
 
         # Leg 1 partial scale-out
-        t1_rule = _pick(so.target, so.long_target, so.short_target)
-        t1_slot = _pick(
-            self._plan.scale_out_target_slot,
-            self._plan.scale_out_long_target_slot,
-            self._plan.scale_out_short_target_slot,
-        )
+        t1_rule = self._so_long_t1_rule if is_long else self._so_short_t1_rule
+        t1_slot = self._so_long_t1_slot if is_long else self._so_short_t1_slot
         if not ctx.scale_out_done and ctx.scale_out_order_id is None and t1_rule is not None:
             hit_t1, _ = self._eval_target_hit(
                 t1_rule, t1_slot, idx, ctx.side, ctx.avg_entry_px, close_px, precomp
@@ -750,11 +832,7 @@ class _ModeAExecutor:
 
         # Breakeven stop adjustment
         if not ctx.be_moved:
-            be_slot = _pick(
-                self._plan.scale_out_be_trigger_slot,
-                self._plan.scale_out_long_be_trigger_slot,
-                self._plan.scale_out_short_be_trigger_slot,
-            )
+            be_slot = self._so_long_be_slot if is_long else self._so_short_be_slot
             if be_slot is not None:
                 be_val = self._read_float(precomp, be_slot, idx)
                 be_triggered = (
@@ -801,12 +879,8 @@ class _ModeAExecutor:
                             self._host.submit_order(be_sl)
 
         # Leg 2 runner target
-        runner_rule = _pick(so.runner_target, so.long_runner_target, so.short_runner_target)
-        runner_slot = _pick(
-            self._plan.scale_out_runner_target_slot,
-            self._plan.scale_out_long_runner_target_slot,
-            self._plan.scale_out_short_runner_target_slot,
-        )
+        runner_rule = self._so_long_runner_rule if is_long else self._so_short_runner_rule
+        runner_slot = self._so_long_runner_slot if is_long else self._so_short_runner_slot
         if ctx.scale_out_done and runner_rule is not None:
             hit_runner, _ = self._eval_target_hit(
                 runner_rule, runner_slot, idx, ctx.side, ctx.avg_entry_px, close_px, precomp
@@ -850,9 +924,11 @@ class _ModeAExecutor:
     def _capture_frozen_risk(
         self, idx: int, side: OrderSide, precomp: PrecomputedTapeState
     ) -> FrozenRiskSpec:
-        plan = self._plan
-        sl_spec, sl_slot = self._stop_loss_for_side(side)
-        tp_rule, tp_slot = self._take_profit_for_side(side)
+        is_long = side is OrderSide.BUY
+        sl_spec = self._long_sl_spec if is_long else self._short_sl_spec
+        sl_slot = self._long_sl_slot if is_long else self._short_sl_slot
+        tp_rule = self._long_tp_rule if is_long else self._short_tp_rule
+        tp_slot = self._long_tp_slot if is_long else self._short_tp_slot
         tr_rule: PriceRule | None = self._spec.trailing_stop_rule
         return FrozenRiskSpec(
             sl_anchor=sl_spec.sl_anchor if sl_spec is not None else StopAnchor.FILL_PRICE,
@@ -862,7 +938,7 @@ class _ModeAExecutor:
             tp_val=self._read_float(precomp, tp_slot, idx) if tp_rule is not None else _NAN,
             trail_kind=tr_rule.kind if tr_rule is not None else None,
             trail_val=(
-                self._read_float(precomp, plan.trailing_stop_slot, idx)
+                self._read_float(precomp, self._plan.trailing_stop_slot, idx)
                 if tr_rule is not None
                 else _NAN
             ),
@@ -1306,7 +1382,13 @@ class _ModeAExecutor:
                 if _isfinite(sl_f):
                     sl_px = inst.make_price(sl_f)
             if frozen.tp_kind is not None:
-                tp_f = _compute_tp_price(frozen.tp_kind, frozen.tp_val, ctx.side, anchor_px)
+                tp_f = (
+                    _resolve_target_price_unrestricted(
+                        frozen.tp_kind, frozen.tp_val, ctx.side, anchor_px
+                    )
+                    if self._tp_dynamic
+                    else _compute_tp_price(frozen.tp_kind, frozen.tp_val, ctx.side, anchor_px)
+                )
                 if _isfinite(tp_f):
                     tp_px = inst.make_price(tp_f)
 

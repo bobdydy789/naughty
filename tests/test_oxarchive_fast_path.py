@@ -12,6 +12,7 @@ import polars as pl
 import pytest
 
 import naughty as nt
+from naughty.adapters import AdapterRequestError
 from naughty.adapters.base import resample_enriched_bars
 from naughty.adapters.oxarchive import OXARCHIVE_STREAMS, OxArchive, OxArchiveClient
 from naughty.expr import StreamField
@@ -516,3 +517,383 @@ def test_oxarchive_fast_path_e2e_backtest_with_force_cancels_and_hourly_funding(
     watched = res.watched()
     assert watched["fr"][29] == pytest.approx(0.01)
     assert watched["fc"][29] == pytest.approx(25.0)
+
+
+def test_oxarchive_fast_1m_short_keys_positivity_filtering_and_dedup() -> None:
+    t0_ms = int(datetime(2026, 8, 1, 5, 0, tzinfo=UTC).timestamp() * 1000)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if "/candles/" in path:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        # Zero and negative closes MUST be dropped (never pass as 0.0 bars)
+                        {"t": t0_ms, "o": 100.0, "h": 101.0, "l": 99.0, "c": 0.0, "v": 10.0},
+                        {"t": t0_ms, "o": 100.0, "h": 101.0, "l": 99.0, "c": -5.0, "v": 10.0},
+                        # Out-of-order bar 2 with short keys t/o/h/l/c/v and zero/negative o/h/l/v
+                        {
+                            "t": t0_ms + 120_000,
+                            "o": 0.0,
+                            "h": -1.0,
+                            "l": 0.0,
+                            "c": 105.0,
+                            "v": -9.0,
+                        },
+                        # Bar 1 duplicated across cursor overlap -> must NOT double-count volume!
+                        {
+                            "t": t0_ms + 60_000,
+                            "o": "101.0",
+                            "h": "104.0",
+                            "l": "100.0",
+                            "c": "103.0",
+                            "v": "20.0",
+                        },
+                        {
+                            "t": t0_ms + 60_000,
+                            "o": "101.0",
+                            "h": "104.0",
+                            "l": "100.0",
+                            "c": "103.0",
+                            "v": "20.0",
+                        },
+                    ]
+                },
+            )
+        if "/liquidations/" in path and path.endswith("/volume"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        # Negative values clamped to 0.0; duplicate timestamp not double-counted
+                        {"t": t0_ms + 60_000, "short_usd": 500.0, "long_usd": -25.0},
+                        {"t": t0_ms + 60_000, "short_usd": 500.0, "long_usd": -25.0},
+                        {"t": t0_ms + 120_000, "short_usd": -10.0, "long_usd": 800.0},
+                    ]
+                },
+            )
+        if "/orders/" in path and path.endswith("/flow"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"t": t0_ms + 60_000, "orders_force_canceled": 9},
+                        {"t": t0_ms + 60_000, "orders_force_canceled": 9},
+                        {"t": t0_ms + 120_000, "orders_force_canceled": -4},
+                    ]
+                },
+            )
+        if "/openinterest/" in path:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        # Missing impact bid/ask with negative fallback spread -> NaN on bar 1
+                        {"t": t0_ms + 60_000, "oi": 200.0, "spread": -1.5},
+                        # Valid fallback spread >= 0.0 inside bar 2 (after bar 1 close t0 + 120s)
+                        {"t": t0_ms + 150_000, "oi": 210.0, "spread": 0.25},
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"data": []})
+
+    req_streams = frozenset({"oi", "spread", "liq_buy_usd", "liq_sell_usd", "force_cancels"})
+    with OxArchiveClient(api_key="k", transport=httpx.MockTransport(_handler)) as client:
+        df = client.fetch_enriched_window(
+            "BTC", t0_ms, t0_ms + 180_000, required_streams=req_streams
+        )
+
+    # Minute 0 had close <= 0 -> filtered out; minutes 1 and 2 sorted monotonically
+    assert len(df) == 2
+    assert df["ts_event"].to_list() == [
+        (t0_ms + 120_000) * 1_000_000,
+        (t0_ms + 180_000) * 1_000_000,
+    ]
+    assert df["close"].to_list() == pytest.approx([103.0, 105.0])
+    # Minute 2 had o=0, h=-1, l=0, v=-9 -> falls back to close=105.0 (NOT low=0.0!) and volume=0.0
+    assert df["open"].to_list() == pytest.approx([101.0, 105.0])
+    assert df["high"].to_list() == pytest.approx([104.0, 105.0])
+    assert df["low"].to_list() == pytest.approx([100.0, 105.0])
+    assert df["volume"].to_list() == pytest.approx([20.0, 0.0])
+    assert df["liq_buy_usd"].to_list() == pytest.approx([500.0, 0.0])
+    assert df["liq_sell_usd"].to_list() == pytest.approx([0.0, 800.0])
+    assert df["force_cancels"].to_list() == pytest.approx([9.0, 0.0])
+    assert np.isnan(df["spread"][0])
+    assert df["spread"][1] == pytest.approx(0.25)
+
+
+def test_oxarchive_half_open_1m_bounds_pagination_termination_and_schema_parity() -> None:
+    t0_ms = int(datetime(2026, 8, 1, 6, 0, tzinfo=UTC).timestamp() * 1000)
+    n_minutes = 1000  # exact multiple of limit=1000
+    end_ms = t0_ms + n_minutes * 60_000
+    call_counts: dict[str, int] = {}
+    seen_ends: dict[str, int] = {}
+
+    def _bound_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        params = dict(request.url.params)
+        call_counts[path] = call_counts.get(path, 0) + 1
+        seen_ends[path] = int(params["end"])
+        if "/candles/" in path:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "timestamp": t0_ms + i * 60_000,
+                            "open": 100.0,
+                            "high": 101.0,
+                            "low": 99.0,
+                            "close": 100.0,
+                            "volume": 1.0,
+                        }
+                        for i in range(n_minutes)
+                    ],
+                    "meta": {"has_more": False},
+                },
+            )
+        return httpx.Response(200, json={"data": [], "meta": {"has_more": False}})
+
+    streams = frozenset({"oi", "spread", "funding", "liq_buy_usd", "force_cancels"})
+    with OxArchiveClient(api_key="k", transport=httpx.MockTransport(_bound_handler)) as client:
+        df_fast = client.fetch_enriched_window("BTC", t0_ms, end_ms, required_streams=streams)
+
+    assert len(df_fast) == n_minutes
+    # 1m bucket endpoints must query end_aligned - 1 and honor has_more=False (strictly 1 call!)
+    assert call_counts["/v1/hyperliquid/candles/BTC"] == 1
+    assert seen_ends["/v1/hyperliquid/candles/BTC"] == end_ms - 1
+    assert seen_ends["/v1/hyperliquid/liquidations/BTC/volume"] == end_ms - 1
+    assert seen_ends["/v1/hyperliquid/orders/BTC/flow"] == end_ms - 1
+
+    # Fallback path (when /candles is empty) and empty/inverted window share exact schema/dtypes
+    def _fallback_handler(request: httpx.Request) -> httpx.Response:
+        if "/orderbook/" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "timestamp": t0_ms + 59_000,
+                            "bids": [{"px": 100.0, "sz": 2.0}],
+                            "asks": [{"px": 101.0, "sz": 2.0}],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"data": []})
+
+    with OxArchiveClient(api_key="k", transport=httpx.MockTransport(_fallback_handler)) as client:
+        df_fallback = client.fetch_enriched_window(
+            "BTC", t0_ms, t0_ms + 60_000, required_streams=streams
+        )
+        df_empty = client.fetch_enriched_window("BTC", t0_ms, t0_ms, required_streams=streams)
+
+    assert df_fast.schema == df_fallback.schema
+    assert df_fast.schema == df_empty.schema
+    assert df_empty.is_empty()
+
+    # Malformed non-object JSON payload raises structured AdapterRequestError
+    bad_transport = httpx.MockTransport(lambda _r: httpx.Response(200, json=["not", "a", "dict"]))
+    with (
+        OxArchiveClient(api_key="k", retries=1, transport=bad_transport) as bad_client,
+        pytest.raises(AdapterRequestError, match="JSON object"),
+    ):
+        bad_client.get_json("/v1/test")
+
+
+def test_oxarchive_single_file_enriched_cache_collision_safety_and_dedup(tmp_path: Path) -> None:
+    base_ms = int(datetime(2026, 8, 1, 0, 0, tzinfo=UTC).timestamp() * 1000)
+
+    # 1. Flat single-file cache_dir/<SYM>_YYYYMMDD.parquet (deriv_dir=None) with force_cancels & oi
+    flat_cache = tmp_path / "flat_cache"
+    flat_cache.mkdir()
+    ts_day1 = [base_ms + (i + 1) * 60_000 for i in range(3)]
+    ts_day2 = [base_ms + (i + 3) * 60_000 for i in range(3)]  # overlaps minute 3 with day 1!
+    pl.DataFrame(
+        {
+            "ts_close_ms": ts_day1,
+            "open": [100.0, 100.0, 100.0],
+            "high": [101.0, 101.0, 101.0],
+            "low": [99.0, 99.0, 99.0],
+            "close": [100.0, 101.0, 102.0],
+            "volume": [10.0, 10.0, 10.0],
+            "orders_force_canceled": [2, 4, 6],
+            "open_interest": [500.0, 510.0, 520.0],
+        }
+    ).write_parquet(flat_cache / "BTC_20260801.parquet")
+    pl.DataFrame(
+        {
+            "ts_close_ms": ts_day2,
+            "open": [102.0, 103.0, 104.0],
+            "high": [103.0, 104.0, 105.0],
+            "low": [101.0, 102.0, 103.0],
+            "close": [102.5, 103.5, 104.5],
+            "volume": [10.0, 10.0, 10.0],
+            "force_cancels": [8.0, 10.0, 12.0],
+            "oi": [525.0, 530.0, 540.0],
+        }
+    ).write_parquet(flat_cache / "BTC_20260802.parquet")
+
+    # Confounding prefix-collision & invalid-date files that MUST NOT leak into BTC or crash!
+    pl.DataFrame(
+        {
+            "ts_close_ms": ts_day1,
+            "open": [9999.0] * 3,
+            "high": [9999.0] * 3,
+            "low": [9999.0] * 3,
+            "close": [9999.0] * 3,
+            "volume": [1.0] * 3,
+            "force_cancels": [999.0] * 3,
+        }
+    ).write_parquet(flat_cache / "BTC_USDT_20260801.parquet")
+    (flat_cache / "BTC_99999999.parquet").write_bytes(b"corrupt-non-date")
+    (flat_cache / ".BTC_20260801.parquet.tmp.1").write_bytes(b"atomic-tmp")
+
+    ox = OxArchive(cache_dir=flat_cache)
+    plan = SimpleNamespace(
+        traded_symbols=("BTC",),
+        required_streams=frozenset({"force_cancels", "oi"}),
+        min_resolution="bar",
+    )
+    bundle = ox.load_backtest(plan, timeframe="1m", symbols=["BTC"])
+    assert bundle is not None
+    df_btc = bundle.bars["BTC"]["1m"]
+    # 3 bars + 3 bars - 1 overlapping boundary timestamp = 5 strictly monotonic bars
+    assert len(df_btc) == 5
+    assert df_btc["close"].to_list() == pytest.approx([100.0, 101.0, 102.5, 103.5, 104.5])
+    assert df_btc["force_cancels"].to_list() == pytest.approx([2.0, 4.0, 8.0, 10.0, 12.0])
+    assert df_btc["oi"].to_list() == pytest.approx([500.0, 510.0, 525.0, 530.0, 540.0])
+
+    # Querying "XYZ" when only "XYZ_XYZ100_20260801.parquet" exists must return None (no collision)
+    (flat_cache / "BTC_USDT_20260801.parquet").rename(flat_cache / "XYZ_XYZ100_20260801.parquet")
+    assert ox._load_local_1m(symbol="XYZ", required_streams=frozenset({"force_cancels"})) is None
+
+
+def test_oxarchive_heterogeneous_extra_json_fields_and_bool_corrupt_cells() -> None:
+    """Heterogeneous nested metadata fields must never raise SchemaError or coerce bool to 0/1."""
+    t0_ms = int(datetime(2026, 8, 1, 8, 0, tzinfo=UTC).timestamp() * 1000)
+
+    def _corrupt_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if "/candles/" in path:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        # Row 0: extra key "x" is a dict; bools/containers in primary keys
+                        # must be ignored (falling through to valid secondary keys, NEVER 1.0/0.0!)
+                        {
+                            "timestamp": True,
+                            "t": t0_ms,
+                            "open": {"nested": 1},
+                            "o": 100.0,
+                            "high": [1, 2],
+                            "h": 102.0,
+                            "low": False,
+                            "l": 99.0,
+                            "close": True,
+                            "c": 101.0,
+                            "volume": True,
+                            "x": {"a": 1},
+                        },
+                        # Row 1: extra key "x" is a list[int] (incompatible Polars type with dict!);
+                        # mixed [True, float] across rows must NOT coerce True -> 1.0!
+                        {
+                            "t": t0_ms + 60_000,
+                            "open": 101.0,
+                            "high": 104.0,
+                            "low": 100.5,
+                            "close": 103.0,
+                            "volume": 25.0,
+                            "x": [1, 2],
+                        },
+                        # Row 2: bool close with no fallback -> skipped cleanly
+                        {
+                            "t": t0_ms + 120_000,
+                            "close": True,
+                            "x": "string_meta",
+                        },
+                    ]
+                },
+            )
+        if "/liquidations/" in path and path.endswith("/volume"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"t": t0_ms, "short_usd": True, "long_usd": {"bad": 1}, "x": {"a": 1}},
+                        {"t": t0_ms + 60_000, "short_usd": 400.0, "long_usd": False, "x": [1, 2]},
+                    ]
+                },
+            )
+        if "/orders/" in path and path.endswith("/flow"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"t": t0_ms, "orders_force_canceled": True, "x": {"k": "v"}},
+                        {"t": t0_ms + 60_000, "orders_force_canceled": 12.0, "x": [9, 8]},
+                    ]
+                },
+            )
+        if "/openinterest/" in path:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "timestamp": False,
+                            "t": t0_ms,
+                            "open_interest": True,
+                            "impact_bid_price": True,
+                            "impact_ask_price": 105.0,
+                            "spread": True,
+                            "x": {"nested": [1, 2]},
+                        },
+                        {
+                            "timestamp": t0_ms + 90_000,
+                            "open_interest": 750.0,
+                            "impact_bid_price": 102.5,
+                            "impact_ask_price": 103.0,
+                            "spread": 0.5,
+                            "x": [3, 4],
+                        },
+                    ]
+                },
+            )
+        if "/funding/" in path:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"t": t0_ms, "funding_rate": True, "premium": False, "x": {"m": 1}},
+                        {"t": t0_ms + 90_000, "funding_rate": 0.0002, "premium": -0.0001, "x": []},
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"data": []})
+
+    req = frozenset(
+        {"oi", "spread", "funding", "premium", "liq_buy_usd", "liq_sell_usd", "force_cancels"}
+    )
+    with OxArchiveClient(api_key="k", transport=httpx.MockTransport(_corrupt_handler)) as client:
+        df = client.fetch_enriched_window("BTC", t0_ms, t0_ms + 180_000, required_streams=req)
+
+    # Row 2 (bool close) dropped; rows 0 and 1 parsed without SchemaError or bool->1.0/0.0 pollution
+    assert len(df) == 2
+    assert df["open"].to_list() == pytest.approx([100.0, 101.0])
+    assert df["high"].to_list() == pytest.approx([102.0, 104.0])
+    assert df["low"].to_list() == pytest.approx([99.0, 100.5])
+    assert df["close"].to_list() == pytest.approx([101.0, 103.0])
+    # Row 0 volume was True (bool) -> must become 0.0, NEVER 1.0!
+    assert df["volume"].to_list() == pytest.approx([0.0, 25.0])
+    # Row 0 liq & force_cancels were True/dict -> 0.0 (NEVER 1.0); Row 1 -> 400.0 / 0.0 / 12.0
+    assert df["liq_buy_usd"].to_list() == pytest.approx([0.0, 400.0])
+    assert df["liq_sell_usd"].to_list() == pytest.approx([0.0, 0.0])
+    assert df["force_cancels"].to_list() == pytest.approx([0.0, 12.0])
+    # Bar 0 OI/spread/funding/premium had bools at t0_ms -> strictly NaN (NEVER 1.0 or 0.0!)
+    assert np.isnan(df["oi"][0]) and df["oi"][1] == pytest.approx(750.0)
+    assert np.isnan(df["spread"][0]) and df["spread"][1] == pytest.approx(0.5)
+    assert np.isnan(df["funding"][0]) and df["funding"][1] == pytest.approx(0.0002)
+    assert np.isnan(df["premium"][0]) and df["premium"][1] == pytest.approx(-0.0001)

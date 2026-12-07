@@ -30,7 +30,7 @@ To add `naughty` to a Python `>= 3.15` project managed by `uv`:
 ```toml
 [project]
 requires-python = ">=3.15"
-dependencies = ["naughty>=0.2.0"]
+dependencies = ["naughty>=0.3.0"]
 
 [tool.uv]
 prerelease = "allow"

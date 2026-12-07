@@ -94,6 +94,8 @@ def test_symbol_leaf_exprs_are_strictly_slotted() -> None:
         nt.close.on("BTC"),
         nt.oi,
         nt.funding.on("ETH"),
+        nt.force_cancels,
+        nt.force_cancels.on("BTC"),
         stream("custom_alpha"),
         stream("custom_alpha", "SOL"),
     ]

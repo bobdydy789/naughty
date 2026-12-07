@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import date
 from typing import TYPE_CHECKING, Final
@@ -41,12 +42,34 @@ _DERIV_COLUMN_SPECS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
 )
 
 
-def _extract_date_from_name(path: Path) -> date | None:
-    m = _DATE_RE.search(path.stem)
-    if not m:
+def _parse_ymd_token(token: str) -> date | None:
+    if len(token) != 8 or not token.isdigit():
         return None
-    s = m.group(1)
-    return date(int(s[:4]), int(s[4:6]), int(s[6:8]))
+    try:
+        return date(int(token[:4]), int(token[4:6]), int(token[6:8]))
+    except ValueError:
+        return None
+
+
+def _extract_date_from_name(path: Path) -> date | None:
+    if path.name.startswith("."):
+        return None
+    for token in reversed(_DATE_RE.findall(path.stem)):
+        parsed = _parse_ymd_token(token)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _is_prefix_dated_parquet(path: Path, prefix: str) -> bool:
+    """Return ``True`` iff ``path`` is ``<prefix>_YYYYMMDD.parquet`` (no prefix collisions)."""
+    if path.name.startswith("."):
+        return False
+    tag = f"{prefix}_"
+    stem = path.stem
+    if not stem.startswith(tag):
+        return False
+    return _parse_ymd_token(stem[len(tag) :]) is not None
 
 
 def _is_legacy_xyz100(symbol: str | None) -> bool:
@@ -66,25 +89,34 @@ def _symbol_file_prefixes(symbol: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(c for c in cands if c))
 
 
+def _has_prefix_dated_files(directory: Path, prefix: str) -> bool:
+    return any(_is_prefix_dated_parquet(p, prefix) for p in directory.glob(f"{prefix}_*.parquet"))
+
+
 def _match_symbol_glob(directory: Path, symbol: str | None) -> tuple[str, float] | None:
     """Resolve ``(glob_pattern, book_scale)`` strictly scoped to ``symbol``."""
     if not directory.is_dir():
         return None
     if symbol is not None:
         for prefix in _symbol_file_prefixes(symbol):
-            pat = f"{prefix}_*.parquet"
-            if any(directory.glob(pat)):
-                return pat, 1.0
-        if _is_legacy_xyz100(symbol) and any(directory.glob("NQ_*.parquet")):
+            if _has_prefix_dated_files(directory, prefix):
+                return f"{prefix}_*.parquet", 1.0
+        if _is_legacy_xyz100(symbol) and _has_prefix_dated_files(directory, "NQ"):
             return "NQ_*.parquet", LEGACY_BOOK_SCALE
         return None
 
     # Unscoped backward-compatible fallback (legacy single-symbol local cache).
-    if any(directory.glob("XYZ100_*.parquet")):
+    if _has_prefix_dated_files(directory, "XYZ100"):
         return "XYZ100_*.parquet", 1.0
-    if any(directory.glob("NQ_*.parquet")):
+    if _has_prefix_dated_files(directory, "NQ"):
         return "NQ_*.parquet", LEGACY_BOOK_SCALE
     return None
+
+
+def _has_visible_parquet(directory: Path) -> bool:
+    return directory.is_dir() and any(
+        not p.name.startswith(".") for p in directory.glob("*.parquet")
+    )
 
 
 def _resolve_symbol_subdir(
@@ -101,9 +133,9 @@ def _resolve_symbol_subdir(
         if not sym_dir.is_dir():
             continue
         bars_sub = sym_dir / "bars_1m"
-        if bars_sub.is_dir() and any(bars_sub.glob("*.parquet")):
+        if _has_visible_parquet(bars_sub):
             return bars_sub, deriv_dir or (sym_dir / "deriv"), "*.parquet", 1.0
-        if any(sym_dir.glob("*.parquet")):
+        if _has_visible_parquet(sym_dir):
             return sym_dir, deriv_dir, "*.parquet", 1.0
     return None
 
@@ -132,7 +164,9 @@ def _resolve_local_dirs(
         if not _is_legacy_xyz100(symbol):
             return None, deriv_dir, "", 1.0, False
         base = legacy_nq_dir
-        b_dir = base if any(base.glob("NQ_*.parquet")) else (base / "bars_hl_weeknight_full2026")
+        b_dir = (
+            base if _has_prefix_dated_files(base, "NQ") else (base / "bars_hl_weeknight_full2026")
+        )
         d_dir = deriv_dir
         if d_dir is None:
             cand = base / "hl_xyz100_deriv_full2026"
@@ -238,29 +272,19 @@ def _load_one_session_polars(
                         needed_bar_cols.append(cand)
                     break
 
-    bdf = pl.read_parquet(bar_path, columns=needed_bar_cols)
-    n = bdf.height
-    if n == 0:
-        return pl.DataFrame()
-
-    # Timestamps: prefer deriv close_ms when deriv is read, else bar ts_close_ms/ts_event/NY clock.
-    ts_expr: pl.Expr | None = None
-    ts_series: pl.Series | None = None
-    ddf_in: pl.DataFrame | None = None
+    bar_has_ts = "ts_close_ms" in bar_col_set or "ts_event" in bar_col_set
+    deriv_col_set: set[str] = set()
+    needed_deriv_cols: list[str] = []
     deriv_srcs: list[tuple[str, str]] = []
-
-    if (
-        deriv_path is not None
-        and deriv_path.is_file()
-        and (want_deriv or "ts_close_ms" not in bar_col_set)
-    ):
+    if deriv_path is not None and deriv_path.is_file() and (want_deriv or not bar_has_ts):
         deriv_schema = pl.read_parquet_schema(deriv_path)
         deriv_col_set = set(deriv_schema)
-        needed_deriv_cols: list[str] = []
         if "in_session" in deriv_col_set:
             needed_deriv_cols.append("in_session")
         if "close_ms" in deriv_col_set:
             needed_deriv_cols.append("close_ms")
+        elif "ts_event" in deriv_col_set:
+            needed_deriv_cols.append("ts_event")
         if want_deriv:
             for target_name, candidates in _DERIV_COLUMN_SPECS:
                 if _want(target_name):
@@ -270,17 +294,38 @@ def _load_one_session_polars(
                             if cand not in needed_deriv_cols:
                                 needed_deriv_cols.append(cand)
                             break
-        if needed_deriv_cols:
-            raw_d = pl.read_parquet(deriv_path, columns=needed_deriv_cols)
-            ddf_in = (
-                raw_d.filter(pl.col("in_session"))
-                if "in_session" in raw_d.columns
-                else raw_d.tail(n)
-            )
-            if ddf_in.height == n and "close_ms" in ddf_in.columns:
-                ts_series = (ddf_in.get_column("close_ms").cast(pl.Int64) * 1_000_000).alias(
-                    "ts_event"
-                )
+
+    # Single-file / hybrid enriched Parquet fallback: read any requested _DERIV_COLUMN_SPECS
+    # stream directly from bar_path whenever it is not supplied by deriv_path.
+    bar_deriv_srcs: list[tuple[str, str]] = []
+    if want_deriv:
+        covered_by_deriv = {target_name for target_name, _ in deriv_srcs}
+        for target_name, candidates in _DERIV_COLUMN_SPECS:
+            if target_name not in covered_by_deriv and _want(target_name):
+                for cand in candidates:
+                    if cand in bar_col_set:
+                        bar_deriv_srcs.append((target_name, cand))
+                        if cand not in needed_bar_cols:
+                            needed_bar_cols.append(cand)
+                        break
+
+    bdf = pl.read_parquet(bar_path, columns=needed_bar_cols)
+    n = bdf.height
+    if n == 0:
+        return pl.DataFrame()
+
+    # Timestamps: use bar ts_close_ms/ts_event when present, else deriv close_ms / NY clock.
+    ts_expr: pl.Expr | None = None
+    ts_series: pl.Series | None = None
+    ddf_in: pl.DataFrame | None = None
+
+    if needed_deriv_cols and deriv_path is not None:
+        raw_d = pl.read_parquet(deriv_path, columns=needed_deriv_cols)
+        ddf_in = (
+            raw_d.filter(pl.col("in_session")) if "in_session" in raw_d.columns else raw_d.tail(n)
+        )
+        if not bar_has_ts and ddf_in.height == n and "close_ms" in ddf_in.columns:
+            ts_series = (ddf_in.get_column("close_ms").cast(pl.Int64) * 1_000_000).alias("ts_event")
 
     if ts_series is None:
         if "ts_close_ms" in bar_col_set:
@@ -333,19 +378,52 @@ def _load_one_session_polars(
     for target, cand in flow_srcs:
         select_exprs.append(pl.col(cand).cast(pl.Float64).alias(target))
 
+    for target, cand in bar_deriv_srcs:
+        select_exprs.append(pl.col(cand).cast(pl.Float64).alias(target))
+
     out = bdf.select(select_exprs)
     if ts_series is not None:
         out = out.insert_column(0, ts_series)
 
-    # Derivatives streams (loaded ONLY if requested or when deriv file is available and requested).
-    if want_deriv and ddf_in is not None and ddf_in.height == n and deriv_srcs:
-        deriv_cols = [
-            ddf_in.get_column(cand).cast(pl.Float64).alias(target_name)
-            for target_name, cand in deriv_srcs
-        ]
-        out = out.with_columns(deriv_cols)
+    # Derivatives streams from separate deriv parquet (fast positional attach or causal ts join).
+    if want_deriv and ddf_in is not None and not ddf_in.is_empty() and deriv_srcs:
+        d_ts_series: pl.Series | None = None
+        if "close_ms" in ddf_in.columns:
+            d_ts_series = (ddf_in.get_column("close_ms").cast(pl.Int64) * 1_000_000).alias(
+                "ts_event"
+            )
+        elif "ts_event" in ddf_in.columns:
+            d_ts_series = ddf_in.get_column("ts_event").cast(pl.Int64).alias("ts_event")
 
-    return out
+        same_grid = ddf_in.height == n and (
+            d_ts_series is None
+            or bool(np.array_equal(d_ts_series.to_numpy(), out.get_column("ts_event").to_numpy()))
+        )
+        if same_grid:
+            deriv_cols = [
+                ddf_in.get_column(cand).cast(pl.Float64).fill_null(math.nan).alias(target_name)
+                for target_name, cand in deriv_srcs
+            ]
+            out = out.with_columns(deriv_cols)
+        elif d_ts_series is not None:
+            d_frame = (
+                pl.DataFrame(
+                    [
+                        d_ts_series,
+                        *(
+                            ddf_in.get_column(cand).cast(pl.Float64).alias(target_name)
+                            for target_name, cand in deriv_srcs
+                        ),
+                    ]
+                )
+                .sort("ts_event", maintain_order=True)
+                .unique(subset=["ts_event"], keep="last", maintain_order=True)
+            )
+            out = out.join(d_frame, on="ts_event", how="left").with_columns(
+                [pl.col(target_name).fill_null(math.nan) for target_name, _ in deriv_srcs]
+            )
+
+    return out.filter(pl.col("close").is_finite() & (pl.col("close") > 0.0))
 
 
 def load_local_1m_sessions(
@@ -370,12 +448,24 @@ def load_local_1m_sessions(
     if b_dir is None or not glob_pat or not b_dir.is_dir():
         return None
 
-    files = sorted(b_dir.glob(glob_pat))
+    prefix_guard = glob_pat[: -len("_*.parquet")] if glob_pat.endswith("_*.parquet") else None
+    raw_files = sorted(b_dir.glob(glob_pat))
+    files = [
+        p
+        for p in raw_files
+        if (
+            _is_prefix_dated_parquet(p, prefix_guard)
+            if prefix_guard is not None
+            else not p.name.startswith(".")
+        )
+    ]
     if not files:
         return None
 
     d_start = coerce_date(start) if start is not None else None
     d_end = coerce_date(end) if end is not None else None
+    if d_start is not None and d_end is not None and d_start > d_end:
+        return None
     want_deriv = bool(required_streams & _DERIV_STREAMS) or not required_streams
 
     frames: list[pl.DataFrame] = []
@@ -406,10 +496,19 @@ def load_local_1m_sessions(
 
     if not frames:
         return None
-    combined = pl.concat(frames, how="vertical_relaxed")
+    combined = frames[0] if len(frames) == 1 else pl.concat(frames, how="diagonal_relaxed")
+    float_cols = [col for col, dt in combined.schema.items() if dt.is_float()]
+    if float_cols:
+        combined = combined.with_columns([pl.col(col).fill_null(math.nan) for col in float_cols])
     ts_vals = combined.get_column("ts_event").to_numpy()
-    if ts_vals.size > 1 and not bool(np.all(ts_vals[1:] >= ts_vals[:-1])):
-        return combined.sort("ts_event")
+    if ts_vals.size > 1:
+        diffs = np.diff(ts_vals)
+        if bool(np.any(diffs < 0)):
+            combined = combined.sort("ts_event", maintain_order=True)
+            ts_vals = combined.get_column("ts_event").to_numpy()
+            diffs = np.diff(ts_vals)
+        if bool(np.any(diffs == 0)):
+            combined = combined.unique(subset=["ts_event"], keep="last", maintain_order=True)
     return combined
 
 

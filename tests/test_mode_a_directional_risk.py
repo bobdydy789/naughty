@@ -3,20 +3,28 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import Any, cast
 
 import numpy as np
 import pytest
-from nautilus_trader.model import ClientOrderId, OrderSide, OrderType, PositionSide
+from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide, OrderType, PositionSide
 
-from conftest import HOUR_NS, T0_NS, make_bars, make_linear_perp, run_engine
-from naughty.compiler import LifecycleFSM, LifecycleState, compile_strategy
+from conftest import HOUR_NS, T0_NS, make_bar_df, make_bars, make_linear_perp, run_engine
+from naughty.compiler import LifecycleFSM, LifecycleState, NaughtyStrategy, compile_strategy
 from naughty.compiler.lifecycle import FrozenRiskSpec, LifecycleActionKind
-from naughty.expr import ExprKey, InvalidExprError, as_expr, close, high, low, when
+from naughty.expr import ExprKey, InvalidExprError, as_expr, close, high, low, volume, when
+from naughty.live import verify_parity
+from naughty.live.parity import _attach_lifecycle_recorder
+from naughty.runner import PRESET_VENUES, build_synthetic_instrument
 from naughty.strategy import (
     Order,
     PriceRule,
     PriceRuleKind,
     StopAnchor,
+    StopLossSpec,
     Strategy,
     parse_duration,
 )
@@ -226,6 +234,96 @@ def test_strategy_plan_slots_cse_and_str_rendering() -> None:
     assert f"stop_loss.short=#{plan.stop_loss_short_slot}" in rendered
     assert f"take_profit.long=#{plan.take_profit_long_slot}" in rendered
     assert f"take_profit.short=#{plan.take_profit_short_slot}" in rendered
+
+
+def test_directional_risk_rejects_bool_zero_nonfinite_and_direct_dataclass_bypass() -> None:
+    """Verify bool, <= 0, NaN/Inf literals and direct Strategy/__post_init__ bypasses fail fast."""
+    base = _make_bi_base("strict_val")
+
+    # 1. bool disguised as int rejected everywhere
+    for bad_bool in (True, False):
+        with pytest.raises(InvalidExprError):
+            base.stop_loss(long_pct=cast("Any", bad_bool))
+        with pytest.raises(InvalidExprError):
+            base.stop_loss(short_offset=cast("Any", bad_bool))
+        with pytest.raises(InvalidExprError):
+            base.take_profit(long_at=cast("Any", bad_bool))
+        with pytest.raises(InvalidExprError):
+            base.max_hold(cast("Any", bad_bool))
+        with pytest.raises(InvalidExprError):
+            base.max_hold(long=cast("Any", bad_bool))
+
+    # 2. Zero / <= 0 literals rejected on stop_loss, take_profit, trailing_stop, StopLossSpec
+    for bad_sl_kw in (
+        {"pct": 0.0},
+        {"offset": 0},
+        {"at": 0.0},
+        {"at": -5.0},
+        {"long_pct": 0.0},
+        {"short_offset": 0.0},
+        {"long_at": 0.0},
+        {"short_at": -10.0},
+        {"long": PriceRule(PriceRuleKind.PCT, as_expr(0.0))},
+        {"short": PriceRule(PriceRuleKind.AT, as_expr(-1.0))},
+    ):
+        with pytest.raises(InvalidExprError):
+            base.stop_loss(**cast("Any", bad_sl_kw))
+
+    for bad_tp_kw in (
+        {"pct": 0.0},
+        {"offset": 0},
+        {"at": 0.0},
+        {"at": -5.0},
+        {"long_pct": 0.0},
+        {"short_offset": 0.0},
+        {"long_at": 0.0},
+        {"short_at": -10.0},
+        {"long": PriceRule(PriceRuleKind.OFFSET, as_expr(0.0))},
+    ):
+        with pytest.raises(InvalidExprError):
+            base.take_profit(**cast("Any", bad_tp_kw))
+
+    with pytest.raises(InvalidExprError):
+        base.trailing_stop(pct=0.0)
+    with pytest.raises(InvalidExprError):
+        base.trailing_stop(offset=0.0)
+    with pytest.raises(InvalidExprError):
+        StopLossSpec(rule=PriceRule(PriceRuleKind.PCT, as_expr(0.0)))
+
+    # 3. NaN / +-Inf rejected both as Python scalars and wrapped in as_expr(...)
+    for non_fin in (math.nan, math.inf, -math.inf):
+        with pytest.raises(InvalidExprError):
+            base.stop_loss(long_pct=non_fin)
+        with pytest.raises(InvalidExprError):
+            base.stop_loss(short_pct=as_expr(non_fin))
+        with pytest.raises(InvalidExprError):
+            base.take_profit(long_offset=non_fin)
+        with pytest.raises(InvalidExprError):
+            base.take_profit(short_at=as_expr(non_fin))
+
+    # 4. Direct Strategy(...) / replace(...) construction enforces runtime type & conflict guards
+    valid_sl = StopLossSpec(rule=PriceRule(PriceRuleKind.PCT, as_expr(0.02)))
+    valid_tp = PriceRule(PriceRuleKind.PCT, as_expr(0.04))
+    valid_mh = parse_duration("5b")
+
+    with pytest.raises(InvalidExprError, match="long_stop_loss_spec must be StopLossSpec"):
+        replace(base, long_stop_loss_spec=cast("Any", "0.02"))
+    with pytest.raises(InvalidExprError, match="short_stop_loss_spec must be StopLossSpec"):
+        replace(base, short_stop_loss_spec=cast("Any", valid_tp))
+    with pytest.raises(InvalidExprError, match="long_take_profit_rule must be PriceRule"):
+        replace(base, long_take_profit_rule=cast("Any", 0.04))
+    with pytest.raises(InvalidExprError, match="take_profit_dynamic must be a bool"):
+        replace(base, take_profit_dynamic=cast("Any", 1))
+    with pytest.raises(InvalidExprError, match="long_max_hold_spec must be DurationSpec"):
+        replace(base, long_max_hold_spec=cast("Any", "5b"))
+    with pytest.raises(InvalidExprError, match="short_max_hold_spec must be DurationSpec"):
+        replace(base, short_max_hold_spec=cast("Any", 5))
+    with pytest.raises(InvalidExprError, match="cannot combine shared stop_loss_spec"):
+        replace(base, stop_loss_spec=valid_sl, long_stop_loss_spec=valid_sl)
+    with pytest.raises(InvalidExprError, match="cannot combine shared take_profit_rule"):
+        replace(base, take_profit_rule=valid_tp, short_take_profit_rule=valid_tp)
+    with pytest.raises(InvalidExprError, match="cannot combine shared max_hold_spec"):
+        replace(base, max_hold_spec=valid_mh, long_max_hold_spec=valid_mh)
 
 
 # --- 2. BacktestEngine Execution Tests ---
@@ -700,3 +798,443 @@ def test_directional_max_hold_and_frozen_risk_persistence_round_trip() -> None:
         short_exit=False,
     )
     assert dec_b3.action is LifecycleActionKind.CLOSE_MAX_HOLD
+
+
+def test_direct_sign_flip_reverse_resets_directional_risk_and_hold_counter() -> None:
+    """Verify LONG <-> SHORT sign flip without intermediate flat bar resets risk & hold state."""
+    inst = make_linear_perp("SOLUSDT")
+    # Long: SL=4%, TP=15%, max_hold=3b. Short: SL=10%, TP=20%, max_hold=5b.
+    # Bar 1 (1h): close=102 (>101) -> opens LONG @ 102 (SL=97.92, qty sized on 4% SL ~ 245.1)
+    # Bar 2 (2h): close=100.5 -> LONG held 1 bar (< 3b), low=99.5 > 97.92
+    # Bar 3 (3h): close=98.5 (<99), low=98.3 > 97.92 -> REVERSE directly LONG -> SHORT @ 98.5!
+    #             Short SL = 98.5*1.10 = 108.35, qty sized on 10% SL (~100), hold_bars_elapsed = 0!
+    # Bars 4..7 (4h..7h): 4 bars held on SHORT (exceeds long='3b' limit, < short='5b' limit!),
+    #             with high=104.0 on Bar 5 (exceeds a 4% long-sized SL 102.44, < short SL 108.35!).
+    # Bar 8 (8h): 5th bar on SHORT -> hits short='5b' max_hold -> closes SHORT!
+    rows = [
+        (T0_NS + 1 * HOUR_NS, 100.0, 102.5, 100.0, 102.0, 2000.0),
+        (T0_NS + 2 * HOUR_NS, 102.0, 102.5, 99.5, 100.5, 2000.0),
+        (T0_NS + 3 * HOUR_NS, 100.5, 100.6, 98.3, 98.5, 2000.0),
+        (T0_NS + 4 * HOUR_NS, 98.5, 100.5, 98.5, 100.0, 2000.0),
+        (T0_NS + 5 * HOUR_NS, 100.0, 104.0, 99.8, 100.2, 2000.0),
+        (T0_NS + 6 * HOUR_NS, 100.2, 100.8, 99.5, 100.0, 2000.0),
+        (T0_NS + 7 * HOUR_NS, 100.0, 100.5, 99.5, 100.0, 2000.0),
+        (T0_NS + 8 * HOUR_NS, 100.0, 100.5, 99.5, 100.0, 2000.0),
+    ]
+    spec = (
+        Strategy("dir_sign_flip")
+        .long(
+            enter=close > 101.0,
+            exit=close < 1.0,
+            reenter="on_reset",
+            on_opposite="reverse",
+        )
+        .short(
+            enter=close < 99.0,
+            exit=close > 999.0,
+            reenter="on_reset",
+            on_opposite="reverse",
+        )
+        .size(risk_pct=0.01, max_gross=2.0)
+        .stop_loss(long_pct=0.04, short_pct=0.10)
+        .take_profit(long_pct=0.15, short_pct=0.20)
+        .max_hold(long="3b", short="5b")
+    )
+    compiled = compile_strategy(spec, instruments={"SOLUSDT": inst.id}, timeframe="1h")
+    res = run_engine(compiled, instruments=[inst], bars=make_bars(inst, rows), capital=100_000.0)
+
+    assert res["diagnostics"]["signal_exits"] == 1
+    assert res["diagnostics"]["stop_hits"] == 0
+    assert res["diagnostics"]["max_hold_exits"] == 1
+    assert len(res["positions"]) == 2
+
+    long_pos, short_pos = res["positions"][0], res["positions"][1]
+    assert long_pos.entry is OrderSide.BUY
+    assert short_pos.entry is OrderSide.SELL
+    assert int(long_pos.ts_closed) == int(short_pos.ts_opened) == T0_NS + 3 * HOUR_NS
+    assert float(short_pos.avg_px_open) == pytest.approx(98.5, abs=0.05)
+    assert int(short_pos.duration_ns) == 5 * HOUR_NS
+    assert float(short_pos.peak_qty.as_double()) < float(long_pos.peak_qty.as_double()) * 0.45
+
+
+def test_directional_max_hold_with_scale_out_runner_max_hold() -> None:
+    """Verify hold_bars_elapsed counts from opened_ts_event under None/wall max_hold + scale_out."""
+    inst = make_linear_perp("SOLUSDT")
+
+    # 1. One-sided max_hold(long='5b') (SHORT has None) + scale_out(runner_max_hold='6b'):
+    #    SHORT opens at Bar 1 (1h, close=94). Bars 2..3 (close=93): 2 bars elapsed before scale-out.
+    #    Bar 4 (4h, close=89.5 <= 90): 3rd bar elapsed + scale_out trims 50%!
+    #    Bars 5..6 (5h..6h): 4th & 5th bars elapsed.
+    #    Bar 7 (7h): 6th bar elapsed from opened_ts_event (1h -> 7h = 6h) -> CLOSE_MAX_HOLD!
+    rows_short = [
+        (T0_NS + 1 * HOUR_NS, 95.0, 95.5, 93.8, 94.0, 1000.0),
+        (T0_NS + 2 * HOUR_NS, 94.0, 94.2, 92.8, 93.0, 1000.0),
+        (T0_NS + 3 * HOUR_NS, 93.0, 93.2, 92.8, 93.0, 1000.0),
+        (T0_NS + 4 * HOUR_NS, 93.0, 93.2, 89.2, 89.5, 1000.0),
+        (T0_NS + 5 * HOUR_NS, 89.5, 91.2, 89.4, 91.0, 1000.0),
+        (T0_NS + 6 * HOUR_NS, 91.0, 91.2, 90.8, 91.0, 1000.0),
+        (T0_NS + 7 * HOUR_NS, 91.0, 91.2, 90.8, 91.0, 1000.0),
+        (T0_NS + 8 * HOUR_NS, 91.0, 91.2, 90.8, 91.0, 1000.0),
+    ]
+    spec_one_sided_so = (
+        Strategy("one_sided_mh_runner")
+        .long(enter=close > 105.0, exit=False, reenter="on_reset")
+        .short(enter=close < 94.5, exit=False, reenter="on_reset")
+        .size(qty=20.0)
+        .max_hold(long="5b")
+        .scale_out(
+            fraction=0.5,
+            long_target=112.0,
+            short_target=90.0,
+            runner_max_hold="6b",
+        )
+    )
+    res_short = run_engine(
+        compile_strategy(spec_one_sided_so, instruments={"SOLUSDT": inst.id}, timeframe="1h"),
+        instruments=[inst],
+        bars=make_bars(inst, rows_short),
+    )
+    assert res_short["diagnostics"]["scale_outs"] == 1
+    assert res_short["diagnostics"]["max_hold_exits"] == 1
+    assert len(res_short["positions"]) == 1
+    assert res_short["positions"][0].is_closed
+    assert int(res_short["positions"][0].duration_ns) == 6 * HOUR_NS
+
+    # 2. Wall-clock max_hold(long='4h', short='20b') + scale_out(runner_max_hold='5b') on 1h bars:
+    #    LONG opens at Bar 1 (1h, close=106). Bar 2 (2h, close=107): hold_bars_elapsed=1.
+    #    Bar 3 (3h, close=110.5 >= 110): hold_bars_elapsed=2 + scale_out switches to runner '5b'.
+    #    Bar 4 (4h) & Bar 5 (5h): hold_bars_elapsed=3, 4 (still open!).
+    #    Bar 6 (6h): hold_bars_elapsed=5 -> CLOSE_MAX_HOLD at exact 5h duration from open!
+    rows_long = [
+        (T0_NS + 1 * HOUR_NS, 105.0, 106.5, 104.8, 106.0, 1000.0),
+        (T0_NS + 2 * HOUR_NS, 106.0, 107.2, 105.8, 107.0, 1000.0),
+        (T0_NS + 3 * HOUR_NS, 107.0, 110.8, 106.8, 110.5, 1000.0),
+        (T0_NS + 4 * HOUR_NS, 110.5, 111.0, 109.0, 109.5, 1000.0),
+        (T0_NS + 5 * HOUR_NS, 109.5, 110.0, 109.0, 109.5, 1000.0),
+        (T0_NS + 6 * HOUR_NS, 109.5, 110.0, 109.0, 109.5, 1000.0),
+        (T0_NS + 7 * HOUR_NS, 109.5, 110.0, 109.0, 109.5, 1000.0),
+    ]
+    spec_wall_so = (
+        Strategy("wall_mh_runner")
+        .long(enter=close > 105.5, exit=False, reenter="on_reset")
+        .short(enter=close < 90.0, exit=False, reenter="on_reset")
+        .size(qty=20.0)
+        .max_hold(long="4h", short="20b")
+        .scale_out(
+            fraction=0.5,
+            long_target=110.0,
+            short_target=85.0,
+            runner_max_hold="5b",
+        )
+    )
+    res_long = run_engine(
+        compile_strategy(spec_wall_so, instruments={"SOLUSDT": inst.id}, timeframe="1h"),
+        instruments=[inst],
+        bars=make_bars(inst, rows_long),
+    )
+    assert res_long["diagnostics"]["scale_outs"] == 1
+    assert res_long["diagnostics"]["max_hold_exits"] == 1
+    assert len(res_long["positions"]) == 1
+    assert res_long["positions"][0].is_closed
+    assert int(res_long["positions"][0].duration_ns) == 5 * HOUR_NS
+
+
+def test_same_bar_intrabar_sl_vs_tp_oco_and_same_bar_reentry_lockout() -> None:
+    """Verify OCO tie-break when outside bar spans both SL & TP and blocks same-bar re-entry."""
+    inst = make_linear_perp("SOLUSDT")
+    # Bar 1: close=106 -> LONG enters @ 106 (SL=103.88, TP=110.24)
+    # Bar 2: outside bar [102, 112] spans BOTH SL & TP, and close=107 (>105 STILL True!):
+    #        OCO exits once cleanly and FLAT_LOCKOUT(BUY) prevents re-entering LONG on Bar 2!
+    # Bar 3: close=100 resets long_enter
+    # Bar 4: close=94 -> SHORT enters @ 94 (SL=96.82, TP=89.30)
+    # Bar 5: outside bar [88, 98] spans BOTH SL & TP, and close=93 (<95 STILL True!):
+    #        OCO exits once cleanly and FLAT_LOCKOUT(SELL) prevents re-entering SHORT on Bar 5!
+    rows = [
+        (T0_NS + 1 * HOUR_NS, 100.0, 107.0, 100.0, 106.0, 1000.0),
+        (T0_NS + 2 * HOUR_NS, 106.0, 112.0, 102.0, 107.0, 1000.0),
+        (T0_NS + 3 * HOUR_NS, 107.0, 107.0, 99.5, 100.0, 1000.0),
+        (T0_NS + 4 * HOUR_NS, 100.0, 100.0, 93.5, 94.0, 1000.0),
+        (T0_NS + 5 * HOUR_NS, 94.0, 98.0, 88.0, 93.0, 1000.0),
+    ]
+    spec = (
+        Strategy("outside_bar_oco")
+        .long(enter=close > 105.0, exit=False, reenter="on_reset")
+        .short(enter=close < 95.0, exit=False, reenter="on_reset")
+        .size(qty=10.0)
+        .stop_loss(long_pct=0.02, short_pct=0.03)
+        .take_profit(long_pct=0.04, short_pct=0.05)
+    )
+    compiled = compile_strategy(spec, instruments={"SOLUSDT": inst.id}, timeframe="1h")
+    res = run_engine(compiled, instruments=[inst], bars=make_bars(inst, rows))
+
+    assert len(res["positions"]) == 2
+    assert res["positions"][0].is_closed and res["positions"][1].is_closed
+    assert res["net_positions"]["SOLUSDT.BINANCE"] == 0.0
+    assert res["diagnostics"]["stop_hits"] + res["diagnostics"]["tp_hits"] == 2
+    assert compiled.lifecycle_fsms[0].ctx.state is LifecycleState.FLAT_LOCKOUT
+    assert compiled.lifecycle_fsms[0].ctx.lockout_side is OrderSide.SELL
+
+
+def test_verify_parity_directional_mode_a_three_way() -> None:
+    """Verify 3-way batch / hydrated / checkpoint parity across all directional Mode-A slots."""
+    start = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
+    # Warmup bars [0..7] stay near 100 (no entries); post-warmup opens LONG then SHORT trades.
+    prices = [
+        100.0,
+        100.2,
+        99.8,
+        100.1,
+        99.9,
+        100.0,
+        100.1,
+        100.0,
+        # Post-warmup: spike > 105 triggers LONG, held & closed via max_hold / dynamic TP / SL
+        106.0,
+        107.5,
+        108.5,
+        109.5,
+        100.0,
+        100.0,
+        # Drop < 95 triggers SHORT across checkpoint boundary (restart_bar=16)
+        94.0,
+        93.5,
+        92.5,
+        91.0,
+        91.5,
+        100.0,
+        100.0,
+        106.5,
+        104.0,
+        100.0,
+    ]
+    highs = [p + 1.0 for p in prices]
+    lows = [p - 1.0 for p in prices]
+    df = make_bar_df(start, len(prices), step_minutes=60, prices=prices, highs=highs, lows=lows)
+
+    atr4 = atr(4)
+    sma3 = sma(close, 3)
+    strat = (
+        Strategy("dir_parity_3way")
+        .long(enter=close > 105.0, exit=close < 97.0, reenter="on_reset")
+        .short(enter=close < 95.0, exit=close > 103.0, reenter="on_reset")
+        .size(risk_pct=0.01, max_gross=2.0)
+        .stop_loss(long_offset=atr4 * 2.0, short_offset=atr4 * 3.0)
+        .take_profit(long_offset=atr4 * 3.0, short_offset=atr4 * 4.5, dynamic=True)
+        .max_hold(long="3b", short="5b")
+        .scale_out(
+            fraction=0.5,
+            long_target=sma3 + 2.0,
+            short_target=sma3 - 2.0,
+            runner_max_hold="6b",
+        )
+        .watch(atr4=atr4, sma3=sma3)
+    )
+
+    report = verify_parity(
+        strat,
+        data={"SOLUSDT": df},
+        timeframe="1h",
+        warmup_bars=7,
+        restart_bar=16,
+        capital=100_000.0,
+    )
+    assert report.passed, report.summary()
+    assert report.mismatches == ()
+    assert report.trade_parity_checked is True
+    assert report.batch_trades == report.hydrated_trades >= 2
+
+    # Directly verify _attach_lifecycle_recorder captures non-empty post-warmup step snapshots
+    # across both precomputed and streaming BacktestEngine runs!
+    inst = make_linear_perp("SOLUSDT")
+    rows = [
+        (int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5]))
+        for r in df.select(["ts_event", "open", "high", "low", "close", "volume"]).iter_rows()
+    ]
+    ts_w = rows[7][0]
+    compiled_rec = compile_strategy(strat, instruments={"SOLUSDT": inst.id}, timeframe="1h")
+    recorded = _attach_lifecycle_recorder(compiled_rec, record_from_ts=ts_w)
+    run_engine(compiled_rec, instruments=[inst], bars=make_bars(inst, rows), capital=100_000.0)
+
+    assert len(recorded) == len(rows) - 7
+    seen_sides = {
+        snap["SOLUSDT"][1] for snap in recorded.values() if snap["SOLUSDT"][1] is not None
+    }
+    assert seen_sides == {"BUY", "SELL"}
+    assert any(int(cast("int", snap["SOLUSDT"][3])) >= 1 for snap in recorded.values())
+
+
+def test_dynamic_directional_tp_resize_preserves_updated_target_on_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify dynamic directional TP syncs frozen_risk.tp_val so resize never reverts target."""
+    strat = (
+        Strategy("dyn_tp_resize_sync")
+        .long(enter=close > 105.0, exit=False)
+        .short(enter=close < 95.0, exit=False)
+        .size(qty=20.0)
+        .stop_loss(long_offset=10.0, short_offset=15.0)
+        .take_profit(long_at=close + 8.0, short_at=close - 12.0, dynamic=True)
+    )
+    compiled = strat.compile(
+        instruments={"XYZ100": "XYZ100-USD-PERP.HYPERLIQUID"},
+        timeframe="3m",
+    )
+    iid = InstrumentId.from_str("XYZ100-USD-PERP.HYPERLIQUID")
+    inst = build_synthetic_instrument(
+        alias="XYZ100",
+        instrument_id=iid,
+        venue_spec=PRESET_VENUES["HYPERLIQUID_HIP3"],
+        price_precision=2,
+    )
+
+    # Step tape at close=104 -> short_at = 104 - 12 = 92.0 (moved from initial 85.0!)
+    base_idx = compiled._tape.base_tf_idx
+    compiled._tape.ohlcv[base_idx, 0, :4] = 104.0
+    compiled._tape.ohlcv[base_idx, 0, 4] = 100.0
+    compiled._tape.prev_close[base_idx, 0] = 104.0
+    compiled._tape.has_init_bar[base_idx, 0] = True
+    compiled._tape.step_active[base_idx, 0] = True
+    compiled._tape.sub_tapes[base_idx].step(
+        compiled._tape.fbuf,
+        compiled._tape.bbuf,
+        compiled._tape.ohlcv[base_idx],
+        compiled._tape.step_active[base_idx],
+    )
+
+    tp_cid = ClientOrderId("O-TP-SHORT-1")
+    entry_rem_cid = ClientOrderId("O-ENTRY-PARTIAL")
+    ctx = compiled.lifecycle_fsms[0].ctx
+    ctx.state = LifecycleState.OPEN_PROTECTED
+    ctx.side = OrderSide.SELL
+    ctx.avg_entry_px = 95.0
+    ctx.filled_qty = 12.0
+    ctx.protected_qty = 8.0
+    ctx.entry_order_id = entry_rem_cid
+    ctx.tp_order_id = tp_cid
+    ctx.frozen_risk = FrozenRiskSpec(
+        sl_anchor=StopAnchor.FILL_PRICE,
+        sl_kind=PriceRuleKind.OFFSET,
+        sl_val=15.0,
+        tp_kind=PriceRuleKind.AT,
+        tp_val=85.0,  # initial entry-bar TP before dynamic move to 92.0
+    )
+
+    open_orders: dict[ClientOrderId, Any] = {
+        tp_cid: SimpleNamespace(
+            quantity=inst.make_qty(8.0),
+            price=inst.make_price(85.0),
+            trigger_price=None,
+        )
+    }
+    modified: list[tuple[ClientOrderId, Any, Any]] = []
+
+    class _MockCache:
+        def instrument(self, q_iid: InstrumentId) -> Any:
+            return inst if q_iid == iid else None
+
+        def is_order_open(self, cid: ClientOrderId) -> bool:
+            return cid in open_orders
+
+        def order(self, cid: ClientOrderId) -> Any:
+            return open_orders.get(cid)
+
+    class _MockPortfolio:
+        def net_position(self, _iid: InstrumentId) -> float:
+            return -12.0
+
+    object.__setattr__(compiled, "_mock_cache", _MockCache())
+    object.__setattr__(compiled, "_mock_portfolio", _MockPortfolio())
+    compiled.__class__ = type(
+        "_DynTpResizeNaughtyStrategy",
+        (NaughtyStrategy,),
+        {
+            "cache": property(lambda self: self._mock_cache),
+            "portfolio": property(lambda self: self._mock_portfolio),
+        },
+    )
+
+    def _on_modify(
+        client_order_id: ClientOrderId,
+        quantity: Any = None,
+        price: Any = None,
+        trigger_price: Any = None,
+    ) -> None:
+        del trigger_price
+        if quantity is not None:
+            open_orders[client_order_id].quantity = quantity
+        if price is not None:
+            open_orders[client_order_id].price = price
+        modified.append((client_order_id, quantity, price))
+
+    monkeypatch.setattr(compiled, "modify_order", _on_modify)
+
+    # 1. Dynamic TP step moves TP price from 85.0 -> 92.0 and updates ctx.frozen_risk.tp_val
+    compiled._check_mode_a_dynamic_targets_and_scale_out(0, T0_NS + 2 * HOUR_NS)
+    assert math.isclose(ctx.frozen_risk.tp_val, 92.0)
+    assert open_orders[tp_cid].price == inst.make_price(92.0)
+
+    # 2. Partial entry remainder expires -> RESIZE_PARTIAL_PROTECTION resizes qty 8 -> 12
+    #    and MUST keep price == 92.0 (never reverting to initial 85.0!)
+    modified.clear()
+    compiled.on_order_expired(
+        cast("Any", SimpleNamespace(client_order_id=entry_rem_cid, instrument_id=iid))
+    )
+    assert open_orders[tp_cid].quantity == inst.make_qty(12.0)
+    assert open_orders[tp_cid].price == inst.make_price(92.0)
+
+
+def test_multi_asset_simultaneous_long_and_short_directional_risk() -> None:
+    """Verify multi-symbol Mode A applies independent directional SL/TP/max_hold concurrently."""
+    btc = make_linear_perp("BTCUSDT")
+    eth = make_linear_perp("ETHUSDT")
+
+    # Bar 1: BTC=106 -> LONG (SL=2% -> 103.88, max_hold=2b);
+    #        ETH=94 -> SHORT (SL=6% -> 99.64, max_hold=4b)
+    # Bar 2: BTC held 1b; ETH high=97.0 (exceeds 2% long SL, < 6% short SL 99.64 -> stays open!)
+    # Bar 3: BTC hits 2b max_hold & closes; ETH held 2b (stays open past long='2b' limit!)
+    # Bar 4: ETH held 3b (stays open)
+    # Bar 5: ETH hits 4b max_hold & closes!
+    btc_rows = [
+        (T0_NS + 1 * HOUR_NS, 100.0, 106.5, 100.0, 106.0, 5000.0),
+        (T0_NS + 2 * HOUR_NS, 106.0, 106.5, 105.0, 105.5, 5000.0),
+        (T0_NS + 3 * HOUR_NS, 105.5, 106.0, 104.8, 105.2, 5000.0),
+        (T0_NS + 4 * HOUR_NS, 105.2, 105.5, 99.5, 100.0, 5000.0),
+        (T0_NS + 5 * HOUR_NS, 100.0, 100.5, 99.5, 100.0, 5000.0),
+    ]
+    eth_rows = [
+        (T0_NS + 1 * HOUR_NS, 100.0, 100.0, 93.5, 94.0, 3000.0),
+        (T0_NS + 2 * HOUR_NS, 94.0, 97.0, 93.8, 96.0, 3000.0),
+        (T0_NS + 3 * HOUR_NS, 96.0, 96.5, 95.5, 96.0, 3000.0),
+        (T0_NS + 4 * HOUR_NS, 96.0, 96.5, 95.5, 96.0, 3000.0),
+        (T0_NS + 5 * HOUR_NS, 96.0, 96.5, 95.5, 96.0, 3000.0),
+    ]
+    spec = (
+        Strategy("multi_sym_dir_risk")
+        .long(enter=close > 105.0, exit=False, reenter="on_reset")
+        .short(enter=close < 95.0, exit=False, reenter="on_reset")
+        .size(risk_pct=0.01, max_slots=2, max_gross=2.0, rank_by=volume)
+        .stop_loss(long_pct=0.02, short_pct=0.06)
+        .take_profit(long_pct=0.10, short_pct=0.15)
+        .max_hold(long="2b", short="4b")
+    )
+    compiled = compile_strategy(
+        spec,
+        instruments={"BTCUSDT": btc.id, "ETHUSDT": eth.id},
+        timeframe="1h",
+    )
+    all_bars = sorted(
+        [*make_bars(btc, btc_rows), *make_bars(eth, eth_rows)],
+        key=lambda b: int(b.ts_event),
+    )
+    res = run_engine(compiled, instruments=[btc, eth], bars=all_bars, capital=100_000.0)
+
+    assert res["diagnostics"]["stop_hits"] == 0
+    assert res["diagnostics"]["max_hold_exits"] == 2
+    assert len(res["positions"]) == 2
+    by_sym = {str(p.instrument_id): p for p in res["positions"]}
+    btc_pos = by_sym["BTCUSDT.BINANCE"]
+    eth_pos = by_sym["ETHUSDT.BINANCE"]
+    assert btc_pos.entry is OrderSide.BUY
+    assert eth_pos.entry is OrderSide.SELL
+    assert int(btc_pos.duration_ns) == 2 * HOUR_NS
+    assert int(eth_pos.duration_ns) == 4 * HOUR_NS

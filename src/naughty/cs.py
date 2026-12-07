@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import lru_cache
-from typing import Any, Final, assert_never
+from typing import Any, Final, assert_never, cast
 
 import numpy as np
 
@@ -69,6 +69,20 @@ class CsExpr[T: (float, bool)](Expr[T]):
             object.__setattr__(
                 self, "max_abs", require_positive_finite_float(self.max_abs, "scale(max_abs)")
             )
+
+        # Canonicalize unused operator parameters so direct CsExpr(...) construction
+        # deduplicates identically to CrossSection fluent builders in CSE tables.
+        if self.op is not CsOp.RANK and self.pct is not True:
+            object.__setattr__(self, "pct", True)
+        if self.op is not CsOp.WINSORIZE and self.p != 0.0:
+            object.__setattr__(self, "p", 0.0)
+        if self.op not in (CsOp.TOP, CsOp.BOTTOM) and self.k != 1:
+            object.__setattr__(self, "k", 1)
+        if self.op is not CsOp.SCALE:
+            if self.gross != 1.0:
+                object.__setattr__(self, "gross", 1.0)
+            if self.max_abs is not None:
+                object.__setattr__(self, "max_abs", None)
 
     @property
     def dtype(self) -> ExprDType:
@@ -147,6 +161,7 @@ _add_reduce = np.add.reduce
 _max_reduce = np.maximum.reduce
 _and_reduce = np.logical_and.reduce
 _np_isfinite = np.isfinite
+_np_isnan = np.isnan
 _count_nonzero = np.count_nonzero
 
 
@@ -291,12 +306,30 @@ def _scale_waterfill_1d(active: np.ndarray, *, gross: float, max_abs: float | No
     return (active * cur_scale).clip(-cap, cap)
 
 
-def _zscore_1d(active: np.ndarray, *, pre_sum: float | None = None) -> np.ndarray:
+def _mean_finite_1d(active: np.ndarray) -> float:
+    """Compute arithmetic mean over non-empty finite 1D ``active`` without intermediate overflow."""
+    m = float(active.shape[0])
+    total = float(_add_reduce(active))
+    if _isfinite(total):
+        return total / m
+    return float(_add_reduce(active / m))
+
+
+def _sum_finite_1d(active: np.ndarray) -> float:
+    """Compute sum over non-empty finite 1D ``active``, recovering from order-only overflow."""
+    total = float(_add_reduce(active))
+    if _isfinite(total):
+        return total
+    m = float(active.shape[0])
+    return float(_add_reduce(active / m)) * m
+
+
+def _zscore_1d(active: np.ndarray) -> np.ndarray:
     """Compute sample z-score (``ddof=1``) over non-empty finite 1D ``active``."""
     m = active.shape[0]
     if m == 1 or (active[0] == active[1] and bool(_and_reduce(active == active[0]))):
         return _zeros(m, dtype=_f64)
-    mean = (pre_sum / float(m)) if pre_sum is not None else (float(_add_reduce(active)) / float(m))
+    mean = _mean_finite_1d(active)
     diff = active - mean
     ss = float(_dot(diff, diff))
     if not _isfinite(ss) or ss <= 0.0:
@@ -337,37 +370,97 @@ def _top_bottom_indices_1d(active: np.ndarray, take: int, *, is_top: bool) -> np
     return np.concatenate((strict, ties))
 
 
+def _obj_float_elem(val: object) -> float:
+    if val is None:
+        return _nan
+    try:
+        eq_self = val == val
+    except TypeError:
+        return _nan
+    if not isinstance(eq_self, bool | np.bool_) or not eq_self:
+        return _nan
+    return float(cast("Any", val))
+
+
+def _coerce_float64(raw_values: Any) -> np.ndarray:
+    """Coerce an array/sequence to ``float64``, mapping ``None``/``NaN``/``NA`` nulls to ``NaN``."""
+    if type(raw_values) is np.ndarray and raw_values.dtype == _f64:
+        return raw_values
+    try:
+        return np.asarray(raw_values, dtype=_f64)
+    except TypeError:
+        arr = np.asarray(raw_values, dtype=object)
+        if arr.size == 0:
+            return _empty(arr.shape, dtype=_f64)
+        return np.fromiter(
+            (_obj_float_elem(x) for x in arr.flat),
+            dtype=_f64,
+            count=arr.size,
+        ).reshape(arr.shape)
+
+
+def _obj_mask_elem(val: object) -> bool:
+    if val is None:
+        return False
+    if isinstance(val, bool | np.bool_):
+        return bool(val)
+    if isinstance(val, float | np.floating):
+        return (not math.isnan(float(val))) and val != 0.0
+    if isinstance(val, int | np.integer):
+        return val != 0
+    try:
+        eq_self = val == val
+        if not isinstance(eq_self, bool | np.bool_):
+            return False
+        return bool(eq_self) and bool(val)
+    except TypeError:
+        return False
+
+
+def _coerce_bool_mask(raw_mask: Any) -> np.ndarray:
+    """Coerce a mask array/sequence to ``bool_``, treating NaN/None/nulls as ``False``."""
+    if type(raw_mask) is np.ndarray and raw_mask.dtype == _bool:
+        return raw_mask
+    arr = np.asarray(raw_mask)
+    if arr.dtype == _bool:
+        return arr
+    if arr.dtype.kind in ("f", "c"):
+        return (~_np_isnan(arr)) & (arr != 0)
+    if arr.dtype.kind == "O":
+        if arr.size == 0:
+            return _empty(arr.shape, dtype=_bool)
+        return np.fromiter(
+            (_obj_mask_elem(x) for x in arr.flat),
+            dtype=_bool,
+            count=arr.size,
+        ).reshape(arr.shape)
+    return arr.astype(_bool)
+
+
 def _resolve_valid_1d(
     vals: np.ndarray,
     universe_mask: np.ndarray | None,
-) -> tuple[np.ndarray | None, int, float | None, np.ndarray | None]:
-    """Return ``(valid_or_None, n_valid, pre_sum, mask_or_None)`` for 1D ``vals``."""
+) -> tuple[np.ndarray | None, int, np.ndarray | None]:
+    """Return ``(valid_or_None_if_all_valid, n_valid, mask_or_None)`` for 1D ``vals``."""
     n_total = vals.shape[0]
     if universe_mask is None:
         if n_total == 0:
-            return None, 0, None, None
-        s_all = float(_add_reduce(vals))
-        if _isfinite(s_all):
-            return None, n_total, s_all, None
+            return None, 0, None
         valid = _np_isfinite(vals)
         n_valid = int(_count_nonzero(valid))
-        return (None if n_valid == n_total else valid), n_valid, None, None
+        return (None if n_valid == n_total else valid), n_valid, None
 
-    mask = (
-        universe_mask
-        if (type(universe_mask) is np.ndarray and universe_mask.dtype == _bool)
-        else np.asarray(universe_mask, dtype=_bool)
-    )
+    mask = _coerce_bool_mask(universe_mask)
     if mask.shape != vals.shape:
         raise ValueError(
             f"universe_mask shape {mask.shape} does not match values shape {vals.shape}."
         )
     if n_total == 0:
-        return None, 0, None, mask
+        return None, 0, mask
     valid = _np_isfinite(vals)
     valid &= mask
     n_valid = int(_count_nonzero(valid))
-    return (None if n_valid == n_total else valid), n_valid, None, mask
+    return (None if n_valid == n_total else valid), n_valid, mask
 
 
 def eval_cs_op(
@@ -387,16 +480,12 @@ def eval_cs_op(
       lanes (``universe_mask``, or all lanes when ``universe_mask is None``) and ``np.nan`` on
       masked-out lanes (``~universe_mask``).
     """
-    vals = (
-        values
-        if (type(values) is np.ndarray and values.dtype == _f64)
-        else np.asarray(values, dtype=_f64)
-    )
+    vals = _coerce_float64(values)
     if vals.ndim != 1:
         raise ValueError(f"eval_cs_op requires a 1D values array, got shape {vals.shape}.")
 
     n_total = vals.shape[0]
-    valid, n_valid, pre_sum, mask_arr = _resolve_valid_1d(vals, universe_mask)
+    valid, n_valid, mask_arr = _resolve_valid_1d(vals, universe_mask)
     op = node.op
 
     if op is CsOp.TOP or op is CsOp.BOTTOM:
@@ -418,56 +507,48 @@ def eval_cs_op(
             out_bool[valid_idx[sel]] = True
         return out_bool
 
-    if op is CsOp.SCALE:
-        if n_valid == 0:
-            return _zeros(n_total, dtype=_f64)
-        if valid is None:
-            return _scale_waterfill_1d(vals, gross=node.gross, max_abs=node.max_abs)
-        out_scale = _zeros(n_total, dtype=_f64)
-        out_scale[valid] = _scale_waterfill_1d(
-            vals[valid],
-            gross=node.gross,
-            max_abs=node.max_abs,
-        )
-        return out_scale
-
-    if n_valid == 0:
-        out_empty = _empty(n_total, dtype=_f64)
-        out_empty.fill(_nan)
-        return out_empty
-
-    if op is CsOp.SUM or op is CsOp.MEAN:
-        total = (
-            pre_sum
-            if pre_sum is not None
-            else float(_add_reduce(vals if valid is None else vals[valid]))
-        )
-        agg = total if op is CsOp.SUM else (total / float(n_valid))
-        out_agg = _empty(n_total, dtype=_f64)
-        if mask_arr is None or valid is None:
-            out_agg.fill(agg)
-        else:
-            out_agg.fill(_nan)
-            out_agg[mask_arr] = agg
-        return out_agg
-
-    active = vals if valid is None else vals[valid]
-    match op:
-        case CsOp.RANK:
-            res = _rank_average_ties_1d(active, pct=node.pct)
-        case CsOp.DEMEAN:
-            mean = (
-                (pre_sum / float(n_valid))
-                if pre_sum is not None
-                else (float(_add_reduce(active)) / float(n_valid))
+    with np.errstate(over="ignore", invalid="ignore"):
+        if op is CsOp.SCALE:
+            if n_valid == 0:
+                return _zeros(n_total, dtype=_f64)
+            if valid is None:
+                return _scale_waterfill_1d(vals, gross=node.gross, max_abs=node.max_abs)
+            out_scale = _zeros(n_total, dtype=_f64)
+            out_scale[valid] = _scale_waterfill_1d(
+                vals[valid],
+                gross=node.gross,
+                max_abs=node.max_abs,
             )
-            res = active - mean
-        case CsOp.ZSCORE:
-            res = _zscore_1d(active, pre_sum=pre_sum)
-        case CsOp.WINSORIZE:
-            res = _winsorize_1d(active, node.p)
-        case _ as unreachable:
-            assert_never(unreachable)
+            return out_scale
+
+        if n_valid == 0:
+            out_empty = _empty(n_total, dtype=_f64)
+            out_empty.fill(_nan)
+            return out_empty
+
+        active = vals if valid is None else vals[valid]
+
+        if op is CsOp.SUM or op is CsOp.MEAN:
+            agg = _sum_finite_1d(active) if op is CsOp.SUM else _mean_finite_1d(active)
+            out_agg = _empty(n_total, dtype=_f64)
+            if mask_arr is None or valid is None:
+                out_agg.fill(agg)
+            else:
+                out_agg.fill(_nan)
+                out_agg[mask_arr] = agg
+            return out_agg
+
+        match op:
+            case CsOp.RANK:
+                res = _rank_average_ties_1d(active, pct=node.pct)
+            case CsOp.DEMEAN:
+                res = active - _mean_finite_1d(active)
+            case CsOp.ZSCORE:
+                res = _zscore_1d(active)
+            case CsOp.WINSORIZE:
+                res = _winsorize_1d(active, node.p)
+            case _ as unreachable:
+                assert_never(unreachable)
 
     if valid is None:
         return res
@@ -562,20 +643,46 @@ def _scale_waterfill_2d(
     return out
 
 
-def _demean_2d(vals: np.ndarray, valid: np.ndarray) -> np.ndarray:
+def _row_totals_and_counts_2d(
+    vals: np.ndarray,
+    valid: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Return ``(source_or_clean, counts, totals, all_valid)`` along ``axis=1``."""
+    n_cols = vals.shape[1]
     counts = valid.sum(axis=1)
-    clean = np.where(valid, vals, 0.0)
+    all_valid = bool((counts == n_cols).all())
+    clean = vals if all_valid else np.where(valid, vals, 0.0)
+    totals = clean.sum(axis=1)
+    return clean, counts, totals, all_valid
+
+
+def _row_means_from_totals_2d(
+    clean: np.ndarray,
+    counts: np.ndarray,
+    totals: np.ndarray,
+) -> np.ndarray:
+    """Compute row-wise finite means from ``(clean, counts, totals)`` without sum overflow."""
     safe_cnt = np.where(counts > 0, counts, 1)
-    means = clean.sum(axis=1) / safe_cnt
-    return np.where(valid, vals - means[:, None], np.nan)
+    means = totals / safe_cnt
+    if not bool(_np_isfinite(totals).all()):
+        ov = (counts > 0) & (~_np_isfinite(totals))
+        if bool(ov.any()):
+            means[ov] = (clean[ov] / safe_cnt[ov, None]).sum(axis=1)
+    return means
+
+
+def _demean_2d(vals: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    clean, counts, totals, all_valid = _row_totals_and_counts_2d(vals, valid)
+    means = _row_means_from_totals_2d(clean, counts, totals)
+    if all_valid:
+        return vals - means[:, None]
+    return np.where(valid, vals - means[:, None], _nan)
 
 
 def _zscore_2d(vals: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    counts = valid.sum(axis=1)
+    clean, counts, totals, _ = _row_totals_and_counts_2d(vals, valid)
     has_2 = counts >= 2
-    clean = np.where(valid, vals, 0.0)
-    safe_cnt = np.where(counts > 0, counts, 1)
-    means = clean.sum(axis=1) / safe_cnt
+    means = _row_means_from_totals_2d(clean, counts, totals)
     diff = np.where(valid, vals - means[:, None], 0.0)
     ss = np.square(diff).sum(axis=1)
     row_min = np.where(valid, vals, np.inf).min(axis=1)
@@ -583,9 +690,9 @@ def _zscore_2d(vals: np.ndarray, valid: np.ndarray) -> np.ndarray:
     is_const = (counts == 1) | (row_min == row_max)
     denom = np.where(has_2, counts - 1, 1)
     std = np.sqrt(ss / denom)
-    good_std = has_2 & (~is_const) & np.isfinite(std) & (std > 0.0)
+    good_std = has_2 & (~is_const) & _np_isfinite(std) & (std > 0.0)
     safe_std = np.where(good_std, std, 1.0)
-    return np.where(valid, np.where(good_std[:, None], diff / safe_std[:, None], 0.0), np.nan)
+    return np.where(valid, np.where(good_std[:, None], diff / safe_std[:, None], 0.0), _nan)
 
 
 def _rank_2d(vals: np.ndarray, valid: np.ndarray, *, pct: bool) -> np.ndarray:
@@ -647,11 +754,10 @@ def _winsorize_2d(vals: np.ndarray, valid: np.ndarray, p: float) -> np.ndarray:
     nm1 = np.where(has_2, counts - 1, 0).astype(np.float64)
     rows = np.arange(t_len)
 
-    with np.errstate(invalid="ignore"):
-        lo = _interp_sorted_2d(s, rows, p * nm1)
-        hi = _interp_sorted_2d(s, rows, (1.0 - p) * nm1)
-        clipped = np.clip(vals, lo[:, None], hi[:, None])
-    return np.where(valid, np.where(has_2[:, None], clipped, vals), np.nan)
+    lo = _interp_sorted_2d(s, rows, p * nm1)
+    hi = _interp_sorted_2d(s, rows, (1.0 - p) * nm1)
+    clipped = np.clip(vals, lo[:, None], hi[:, None])
+    return np.where(valid, np.where(has_2[:, None], clipped, vals), _nan)
 
 
 def _aggregate_2d(
@@ -661,18 +767,23 @@ def _aggregate_2d(
     *,
     is_mean: bool,
 ) -> np.ndarray:
-    counts = valid.sum(axis=1)
+    n_cols = vals.shape[1]
+    clean, counts, totals, all_valid = _row_totals_and_counts_2d(vals, valid)
     has_valid = counts > 0
-    clean = np.where(valid, vals, 0.0)
-    totals = clean.sum(axis=1)
     if is_mean:
-        safe_cnt = np.where(has_valid, counts, 1)
-        row_agg = np.where(has_valid, totals / safe_cnt, np.nan)
+        means = _row_means_from_totals_2d(clean, counts, totals)
+        row_agg = means if all_valid else np.where(has_valid, means, _nan)
     else:
-        row_agg = np.where(has_valid, totals, np.nan)
-    if mask is None:
-        return np.broadcast_to(row_agg[:, None], vals.shape).copy()
-    return np.where(mask, row_agg[:, None], np.nan)
+        if not bool(_np_isfinite(totals).all()):
+            ov = has_valid & (~_np_isfinite(totals))
+            if bool(ov.any()):
+                cnt_ov = counts[ov].astype(_f64)
+                totals = totals.copy()
+                totals[ov] = (clean[ov] / cnt_ov[:, None]).sum(axis=1) * cnt_ov
+        row_agg = totals if all_valid else np.where(has_valid, totals, _nan)
+    if mask is None or all_valid:
+        return np.repeat(row_agg, n_cols).reshape(vals.shape)
+    return np.where(mask, row_agg[:, None], _nan)
 
 
 def eval_cs_op_2d(
@@ -685,11 +796,7 @@ def eval_cs_op_2d(
     Matches row-by-row ``eval_cs_op(node, values_2d[t], mask_2d[t])`` across all edge cases
     (NaN/inf exclusion, ``universe_mask``, tie-breaking, constant rows, water-fill caps).
     """
-    vals = (
-        values_2d
-        if (type(values_2d) is np.ndarray and values_2d.dtype == np.float64)
-        else np.asarray(values_2d, dtype=np.float64)
-    )
+    vals = _coerce_float64(values_2d)
     if vals.ndim != 2:
         raise ValueError(f"eval_cs_op_2d requires a 2D values array, got shape {vals.shape}.")
 
@@ -697,44 +804,42 @@ def eval_cs_op_2d(
     op = node.op
     if mask_2d is None:
         mask: np.ndarray | None = None
-        valid = np.isfinite(vals)
+        valid = _np_isfinite(vals)
     else:
-        mask = (
-            mask_2d
-            if (type(mask_2d) is np.ndarray and mask_2d.dtype == np.bool_)
-            else np.asarray(mask_2d, dtype=np.bool_)
-        )
+        mask = _coerce_bool_mask(mask_2d)
         if mask.shape != vals.shape:
             raise ValueError(
                 f"mask_2d shape {mask.shape} does not match values_2d shape {vals.shape}."
             )
-        valid = mask & np.isfinite(vals)
+        valid = _np_isfinite(vals)
+        valid &= mask
 
     if t_len == 0 or n_cols == 0:
-        dtype = np.bool_ if op in (CsOp.TOP, CsOp.BOTTOM) else np.float64
-        return np.empty((t_len, n_cols), dtype=dtype)
+        dtype = _bool if op in (CsOp.TOP, CsOp.BOTTOM) else _f64
+        return _empty((t_len, n_cols), dtype=dtype)
 
-    match op:
-        case CsOp.TOP:
-            return _top_bottom_2d(vals, valid, node.k, is_top=True)
-        case CsOp.BOTTOM:
-            return _top_bottom_2d(vals, valid, node.k, is_top=False)
-        case CsOp.SCALE:
-            return _scale_waterfill_2d(vals, valid, gross=node.gross, max_abs=node.max_abs)
-        case CsOp.DEMEAN:
-            return _demean_2d(vals, valid)
-        case CsOp.ZSCORE:
-            return _zscore_2d(vals, valid)
-        case CsOp.RANK:
-            return _rank_2d(vals, valid, pct=node.pct)
-        case CsOp.WINSORIZE:
-            return _winsorize_2d(vals, valid, node.p)
-        case CsOp.SUM:
-            return _aggregate_2d(vals, valid, mask, is_mean=False)
-        case CsOp.MEAN:
-            return _aggregate_2d(vals, valid, mask, is_mean=True)
-        case _ as unreachable:
-            assert_never(unreachable)
+    with np.errstate(over="ignore", invalid="ignore"):
+        match op:
+            case CsOp.TOP:
+                return _top_bottom_2d(vals, valid, node.k, is_top=True)
+            case CsOp.BOTTOM:
+                return _top_bottom_2d(vals, valid, node.k, is_top=False)
+            case CsOp.SCALE:
+                return _scale_waterfill_2d(vals, valid, gross=node.gross, max_abs=node.max_abs)
+            case CsOp.DEMEAN:
+                return _demean_2d(vals, valid)
+            case CsOp.ZSCORE:
+                return _zscore_2d(vals, valid)
+            case CsOp.RANK:
+                return _rank_2d(vals, valid, pct=node.pct)
+            case CsOp.WINSORIZE:
+                return _winsorize_2d(vals, valid, node.p)
+            case CsOp.SUM:
+                return _aggregate_2d(vals, valid, mask, is_mean=False)
+            case CsOp.MEAN:
+                return _aggregate_2d(vals, valid, mask, is_mean=True)
+            case _ as unreachable:
+                assert_never(unreachable)
 
 
 register_cs_factory(CrossSection)

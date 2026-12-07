@@ -294,8 +294,8 @@ class LifecycleFSM:
         self._long_rule = long_rule
         self._short_rule = short_rule
         self._max_hold = max_hold
-        self._long_max_hold = long_max_hold
-        self._short_max_hold = short_max_hold
+        self._long_max_hold = max_hold if max_hold is not None else long_max_hold
+        self._short_max_hold = max_hold if max_hold is not None else short_max_hold
         self._runner_max_hold = runner_max_hold
         self._session_flatten = session_flatten
         self.ctx = LifecycleContext()
@@ -328,8 +328,6 @@ class LifecycleFSM:
                 )
 
     def _max_hold_for_side(self, side: OrderSide | None) -> DurationSpec | None:
-        if self._max_hold is not None:
-            return self._max_hold
         if side is OrderSide.BUY:
             return self._long_max_hold
         if side is OrderSide.SELL:
@@ -337,18 +335,22 @@ class LifecycleFSM:
         return None
 
     def _max_hold_reached(self, ts_event: int) -> bool:
+        if ts_event > self.ctx.opened_ts_event:
+            self.ctx.hold_bars_elapsed += 1
         mh = (
             self._runner_max_hold
             if (self.ctx.scale_out_done and self._runner_max_hold is not None)
-            else self._max_hold_for_side(self.ctx.side)
+            else (
+                self._long_max_hold
+                if self.ctx.side is OrderSide.BUY
+                else (self._short_max_hold if self.ctx.side is OrderSide.SELL else None)
+            )
         )
         if mh is None:
             return False
         match mh.kind:
             case DurationKind.BARS:
                 assert mh.bars is not None
-                if ts_event > self.ctx.opened_ts_event:
-                    self.ctx.hold_bars_elapsed += 1
                 return self.ctx.hold_bars_elapsed >= mh.bars
             case DurationKind.WALL:
                 assert mh.nanoseconds is not None

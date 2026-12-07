@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -198,9 +199,13 @@ class PriceRule:
             raise InvalidExprError(f"Expected PriceRuleKind, got {self.kind!r}.")
         if not isinstance(self.expr, Expr) or self.expr.dtype is not ExprDType.FLOAT:
             raise InvalidExprError("PriceRule.expr must be an Expr[float].")
-        if self.kind in (PriceRuleKind.PCT, PriceRuleKind.OFFSET):
-            const_val = _extract_constant_float(self.expr)
-            if const_val is not None and const_val < 0.0:
+        const_val = _extract_constant_float(self.expr)
+        if const_val is not None:
+            if not math.isfinite(const_val):
+                raise InvalidExprError(
+                    f"Non-finite literal {self.kind.value}={const_val} is forbidden."
+                )
+            if self.kind in (PriceRuleKind.PCT, PriceRuleKind.OFFSET) and const_val < 0.0:
                 raise InvalidExprError(
                     f"Negative literal {self.kind.value}={const_val} is forbidden; "
                     "specify a non-negative distance."
@@ -233,6 +238,15 @@ class PriceRule:
         label, kind, raw_val = active[0]
         expr_val = _coerce_float_expr(raw_val, f"{context}({label}=...)")
         return cls(kind=kind, expr=expr_val)
+
+
+def _validate_positive_risk_rule(rule: PriceRule, context: str) -> None:
+    """Reject constant ``<= 0.0`` or non-finite literals on risk exit ``PriceRule`` specs."""
+    const_val = _extract_constant_float(rule.expr)
+    if const_val is not None and (not math.isfinite(const_val) or const_val <= 0.0):
+        raise InvalidExprError(
+            f"{context} literal {rule.kind.value}={const_val} must be finite and > 0.0."
+        )
 
 
 def _parse_side_price_rule(
@@ -458,6 +472,7 @@ class StopLossSpec:
     def __post_init__(self) -> None:
         if not isinstance(self.rule, PriceRule):
             raise InvalidExprError(f"Expected PriceRule, got {self.rule!r}.")
+        _validate_positive_risk_rule(self.rule, "stop_loss")
         if not isinstance(self.sl_anchor, StopAnchor):
             raise InvalidExprError(f"Expected StopAnchor, got {self.sl_anchor!r}.")
         if not isinstance(self.ref, StopRef):
@@ -492,7 +507,7 @@ class SizeSpec:
             if not isinstance(self.expr, Expr) or self.expr.dtype is not ExprDType.FLOAT:
                 raise InvalidExprError(f"SizeSpec ({self.kind.value}) requires an Expr[float].")
             const_val = _extract_constant_float(self.expr)
-            if const_val is not None and const_val <= 0.0:
+            if const_val is not None and (not math.isfinite(const_val) or const_val <= 0.0):
                 raise InvalidExprError(
                     f"SizeSpec {self.kind.value} literal must be > 0.0, got {const_val}."
                 )

@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 import threading
 import urllib.parse
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
@@ -14,12 +16,12 @@ import polars as pl
 from naughty.adapters._http import RetryPolicy, request_with_retry
 from naughty.adapters.base import (
     MAX_ALLOWED_RPS,
+    AdapterRequestError,
     LiquidationTick,
     TokenBucket,
     aggregate_liquidations_1m,
     aggregate_trades_to_1m,
     align_l1_orderbook_causal,
-    align_series_backward,
     filter_and_dedup_trades,
     load_env_secret,
     package_version,
@@ -29,7 +31,6 @@ from naughty.adapters.base import (
 from naughty.adapters.oxarchive.ws import OXARCHIVE_API_KEY_ENV_NAMES
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
 
 OXARCHIVE_BASE_URL: Final[str] = "https://api.0xarchive.io"
@@ -60,26 +61,204 @@ _RAW_TICK_L1_STREAMS: Final[frozenset[str]] = frozenset(
 _DEFAULT_RAW_WINDOW_STREAMS: Final[frozenset[str]] = OXARCHIVE_STREAMS - frozenset(
     {"force_cancels"}
 )
+_CANONICAL_AUX_ORDER: Final[tuple[str, ...]] = (
+    "spread",
+    "buy_vol",
+    "sell_vol",
+    "bid_sz",
+    "ask_sz",
+    "l1_depth_usd",
+    "oi",
+    "oracle_px",
+    "mark_px",
+    "premium",
+    "funding",
+    "liq_buy_usd",
+    "liq_sell_usd",
+    "force_cancels",
+)
+_ISO_TZ_SUFFIX_RE: Final[str] = r"(?:[Zz]|[+-]\d{2}:?\d{2})$"
+_INT64_BOUND: Final[int] = 1 << 63
+_TS_KEYS: Final[tuple[str, ...]] = ("timestamp", "timestamp_ms", "t")
+_CANDLE_1M_COLS: Final[tuple[str, ...]] = (
+    *_TS_KEYS,
+    "open",
+    "o",
+    "high",
+    "h",
+    "low",
+    "l",
+    "close",
+    "c",
+    "volume",
+    "v",
+)
+_LIQ_VOL_1M_COLS: Final[tuple[str, ...]] = (
+    *_TS_KEYS,
+    "short_usd",
+    "short_liq_usd",
+    "buy_usd",
+    "liq_buy_usd",
+    "long_usd",
+    "long_liq_usd",
+    "sell_usd",
+    "liq_sell_usd",
+)
+_ORDER_FLOW_1M_COLS: Final[tuple[str, ...]] = (
+    *_TS_KEYS,
+    "orders_force_canceled",
+    "force_cancels",
+)
+_OI_SPREAD_COLS: Final[tuple[str, ...]] = (
+    "impact_bid_price",
+    "impact_bid",
+    "bid_price",
+    "impact_ask_price",
+    "impact_ask",
+    "ask_price",
+    "spread",
+)
+
+
+def _sanitize_scalar_cell(val: Any) -> int | float | str | None:
+    """Coerce JSON scalar cells while mapping ``bool``, ``None``, and containers to ``None``."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if -_INT64_BOUND <= val < _INT64_BOUND else float(val)
+    if isinstance(val, float | str):
+        return val
+    if isinstance(val, np.integer):
+        iv = int(val)
+        return iv if -_INT64_BOUND <= iv < _INT64_BOUND else float(iv)
+    if isinstance(val, np.floating):
+        return float(val)
+    return None
 
 
 def _first_float(row: Mapping[str, Any], *keys: str) -> float:
     """Return the first present non-empty numeric value for ``keys``, preserving ``0.0``."""
     for key in keys:
-        val = row.get(key)
+        val = _sanitize_scalar_cell(row.get(key))
         if val is None or (isinstance(val, str) and not val.strip()):
             continue
-        return float(val)
+        try:
+            return float(val)
+        except ValueError:
+            continue
     return float(np.nan)
 
 
 def _row_ts_ms(row: Mapping[str, Any]) -> int | None:
-    """Extract UTC epoch milliseconds from a 0xArchive row (``timestamp`` or ``timestamp_ms``)."""
-    raw = row.get("timestamp")
-    if raw is None:
-        raw = row.get("timestamp_ms")
-    if raw is None:
+    """Extract UTC epoch ms from a 0xArchive row (``timestamp``, ``timestamp_ms``, ``t``)."""
+    for key in _TS_KEYS:
+        raw = _sanitize_scalar_cell(row.get(key))
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            continue
+        if isinstance(raw, float) and not math.isfinite(raw):
+            continue
+        try:
+            return parse_ts_ms(raw)
+        except TypeError, ValueError:
+            continue
+    return None
+
+
+def _rows_to_polars(
+    rows: Sequence[Any],
+    columns: Sequence[str],
+) -> pl.DataFrame:
+    """Project requested ``columns`` from JSON row mappings into a sanitized Polars DataFrame.
+
+    Skips unused/arbitrary JSON metadata fields (preventing ``SchemaError`` on heterogeneous
+    nested dicts/lists) and maps ``bool`` / nested container cells strictly to ``null``.
+    """
+    valid_rows = [r for r in rows if isinstance(r, Mapping)]
+    if not valid_rows:
+        return pl.DataFrame()
+
+    unique_cols = tuple(dict.fromkeys(columns))
+    series_list: list[pl.Series] = []
+    sanitize = _sanitize_scalar_cell
+    for col in unique_cols:
+        has_value = False
+        vals: list[int | float | str | None] = []
+        append = vals.append
+        for row in valid_rows:
+            cell = sanitize(row.get(col))
+            if cell is not None:
+                has_value = True
+            append(cell)
+        if has_value:
+            series_list.append(pl.Series(col, vals, strict=False))
+    return pl.DataFrame(series_list) if series_list else pl.DataFrame()
+
+
+def _pl_ts_ms_col(df: pl.DataFrame, col: str) -> pl.Expr | None:
+    dt = df.schema.get(col)
+    if dt is None or dt == pl.Null or dt == pl.Boolean:
         return None
-    return parse_ts_ms(raw)
+    if dt.is_integer():
+        return pl.col(col).cast(pl.Int64, strict=False)
+    if dt.is_float():
+        return (
+            pl.when(pl.col(col).is_finite())
+            .then(pl.col(col).cast(pl.Int64, strict=False))
+            .otherwise(None)
+        )
+    s = pl.col(col).cast(pl.String).str.strip_chars()
+    num_f = s.cast(pl.Float64, strict=False)
+    num_i = pl.when(num_f.is_finite()).then(num_f.cast(pl.Int64, strict=False)).otherwise(None)
+    with_tz = pl.when(s.str.contains(_ISO_TZ_SUFFIX_RE)).then(s).otherwise(s + "Z")
+    iso_us = with_tz.str.to_datetime(time_unit="us", time_zone="UTC", strict=False).dt.epoch("us")
+    iso_ms = (iso_us + pl.when(iso_us >= 0).then(500).otherwise(-500)) // 1000
+    return (
+        pl.when(s.str.len_bytes() > 0)
+        .then(pl.coalesce([s.cast(pl.Int64, strict=False), num_i, iso_ms]))
+        .otherwise(None)
+    )
+
+
+def _pl_ts_ms_expr(df: pl.DataFrame) -> pl.Expr:
+    exprs = [
+        e for key in ("timestamp", "timestamp_ms", "t") if (e := _pl_ts_ms_col(df, key)) is not None
+    ]
+    if not exprs:
+        return pl.lit(None, dtype=pl.Int64)
+    return pl.coalesce(exprs) if len(exprs) > 1 else exprs[0]
+
+
+def _pl_coalesce_float(df: pl.DataFrame, *keys: str) -> pl.Expr:
+    exprs: list[pl.Expr] = []
+    for key in keys:
+        dt = df.schema.get(key)
+        if dt is None or dt == pl.Null or dt == pl.Boolean:
+            continue
+        if dt.is_numeric():
+            exprs.append(pl.col(key).cast(pl.Float64, strict=False))
+        else:
+            s = pl.col(key).cast(pl.String).str.strip_chars()
+            exprs.append(
+                pl.when(s.str.len_bytes() > 0)
+                .then(s.cast(pl.Float64, strict=False))
+                .otherwise(None)
+            )
+    if not exprs:
+        return pl.lit(math.nan, dtype=pl.Float64)
+    merged = pl.coalesce(exprs) if len(exprs) > 1 else exprs[0]
+    return merged.fill_null(math.nan)
+
+
+def _pl_oi_spread_expr(df: pl.DataFrame) -> pl.Expr:
+    imp_bid = _pl_coalesce_float(df, "impact_bid_price", "impact_bid", "bid_price")
+    imp_ask = _pl_coalesce_float(df, "impact_ask_price", "impact_ask", "ask_price")
+    fb = _pl_coalesce_float(df, "spread")
+    valid_fb = pl.when(fb.is_finite() & (fb >= 0.0)).then(fb).otherwise(math.nan)
+    return (
+        pl.when(imp_bid.is_finite() & imp_ask.is_finite() & (imp_bid > 0.0) & (imp_ask >= imp_bid))
+        .then(imp_ask - imp_bid)
+        .otherwise(valid_fb)
+    )
 
 
 def _aggregate_candles_1m(
@@ -88,36 +267,78 @@ def _aggregate_candles_1m(
     n_minutes: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Bucket server-side 1m candle rows onto ``[start_aligned, start_aligned + n_minutes*60s)``."""
-    end_aligned = start_aligned + n_minutes * 60_000
     open_px = np.full(n_minutes, np.nan, dtype=np.float64)
     high = np.full(n_minutes, np.nan, dtype=np.float64)
     low = np.full(n_minutes, np.nan, dtype=np.float64)
     close = np.full(n_minutes, np.nan, dtype=np.float64)
     volume = np.zeros(n_minutes, dtype=np.float64)
+    if not candle_rows or n_minutes <= 0:
+        return open_px, high, low, close, volume
 
-    for row in candle_rows:
-        tms = _row_ts_ms(row)
-        if tms is None or not (start_aligned <= tms < end_aligned):
-            continue
-        c_val = _first_float(row, "close", "c")
-        if not math.isfinite(c_val):
-            continue
-        o_raw = _first_float(row, "open", "o")
-        o_val = o_raw if math.isfinite(o_raw) else c_val
-        h_raw = _first_float(row, "high", "h")
-        h_val = max(h_raw, o_val, c_val) if math.isfinite(h_raw) else max(o_val, c_val)
-        l_raw = _first_float(row, "low", "l")
-        l_val = min(l_raw, o_val, c_val) if math.isfinite(l_raw) else min(o_val, c_val)
-        v_raw = _first_float(row, "volume", "v")
-        v_val = v_raw if (math.isfinite(v_raw) and v_raw >= 0.0) else 0.0
+    end_aligned = start_aligned + n_minutes * 60_000
+    df = _rows_to_polars(candle_rows, _CANDLE_1M_COLS)
+    if df.is_empty():
+        return open_px, high, low, close, volume
+    parsed = df.select(
+        _pl_ts_ms_expr(df).alias("_tms"),
+        _pl_coalesce_float(df, "open", "o").alias("_o_raw"),
+        _pl_coalesce_float(df, "high", "h").alias("_h_raw"),
+        _pl_coalesce_float(df, "low", "l").alias("_l_raw"),
+        _pl_coalesce_float(df, "close", "c").alias("_c"),
+        _pl_coalesce_float(df, "volume", "v").alias("_v_raw"),
+    ).filter(
+        pl.col("_tms").is_not_null()
+        & (pl.col("_tms") >= start_aligned)
+        & (pl.col("_tms") < end_aligned)
+        & pl.col("_c").is_finite()
+        & (pl.col("_c") > 0.0)
+    )
+    if parsed.is_empty():
+        return open_px, high, low, close, volume
 
-        idx = (tms - start_aligned) // 60_000
-        open_px[idx] = o_val
-        high[idx] = h_val
-        low[idx] = l_val
-        close[idx] = c_val
-        volume[idx] = v_val
+    o_expr = (
+        pl.when(pl.col("_o_raw").is_finite() & (pl.col("_o_raw") > 0.0))
+        .then(pl.col("_o_raw"))
+        .otherwise(pl.col("_c"))
+    )
+    cleaned = (
+        parsed.with_columns(o_expr.alias("_o"))
+        .select(
+            pl.col("_tms"),
+            ((pl.col("_tms") - start_aligned) // 60_000).alias("_idx"),
+            pl.col("_o"),
+            pl.when(pl.col("_h_raw").is_finite() & (pl.col("_h_raw") > 0.0))
+            .then(pl.max_horizontal("_h_raw", "_o", "_c"))
+            .otherwise(pl.max_horizontal("_o", "_c"))
+            .alias("_h"),
+            pl.when(pl.col("_l_raw").is_finite() & (pl.col("_l_raw") > 0.0))
+            .then(pl.min_horizontal("_l_raw", "_o", "_c"))
+            .otherwise(pl.min_horizontal("_o", "_c"))
+            .alias("_l"),
+            pl.col("_c"),
+            pl.when(pl.col("_v_raw").is_finite() & (pl.col("_v_raw") >= 0.0))
+            .then(pl.col("_v_raw"))
+            .otherwise(0.0)
+            .alias("_v"),
+        )
+        .sort("_tms", maintain_order=True)
+        .unique(subset=["_tms"], keep="last", maintain_order=True)
+    )
+    if cleaned.get_column("_idx").n_unique() < cleaned.height:
+        cleaned = cleaned.group_by("_idx", maintain_order=True).agg(
+            pl.col("_o").first(),
+            pl.col("_h").max(),
+            pl.col("_l").min(),
+            pl.col("_c").last(),
+            pl.col("_v").sum(),
+        )
 
+    idx = cleaned.get_column("_idx").to_numpy().astype(np.intp, copy=False)
+    open_px[idx] = cleaned.get_column("_o").to_numpy()
+    high[idx] = cleaned.get_column("_h").to_numpy()
+    low[idx] = cleaned.get_column("_l").to_numpy()
+    close[idx] = cleaned.get_column("_c").to_numpy()
+    volume[idx] = cleaned.get_column("_v").to_numpy()
     return open_px, high, low, close, volume
 
 
@@ -127,20 +348,42 @@ def _aggregate_liq_volume_1m(
     n_minutes: int,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Bucket server-side 1m liquidation volume rows into ``(liq_buy_usd, liq_sell_usd)``."""
-    end_aligned = start_aligned + n_minutes * 60_000
     liq_buy = np.zeros(n_minutes, dtype=np.float64)
     liq_sell = np.zeros(n_minutes, dtype=np.float64)
+    if not rows or n_minutes <= 0:
+        return liq_buy, liq_sell
 
-    for row in rows:
-        tms = _row_ts_ms(row)
-        if tms is None or not (start_aligned <= tms < end_aligned):
-            continue
-        idx = (tms - start_aligned) // 60_000
-        b_val = _first_float(row, "short_usd", "short_liq_usd", "buy_usd", "liq_buy_usd")
-        s_val = _first_float(row, "long_usd", "long_liq_usd", "sell_usd", "liq_sell_usd")
-        liq_buy[idx] = b_val if math.isfinite(b_val) else 0.0
-        liq_sell[idx] = s_val if math.isfinite(s_val) else 0.0
-
+    end_aligned = start_aligned + n_minutes * 60_000
+    df = _rows_to_polars(rows, _LIQ_VOL_1M_COLS)
+    if df.is_empty():
+        return liq_buy, liq_sell
+    b_raw = _pl_coalesce_float(df, "short_usd", "short_liq_usd", "buy_usd", "liq_buy_usd")
+    s_raw = _pl_coalesce_float(df, "long_usd", "long_liq_usd", "sell_usd", "liq_sell_usd")
+    parsed = (
+        df.select(
+            _pl_ts_ms_expr(df).alias("_tms"),
+            pl.when(b_raw.is_finite() & (b_raw >= 0.0)).then(b_raw).otherwise(0.0).alias("_b"),
+            pl.when(s_raw.is_finite() & (s_raw >= 0.0)).then(s_raw).otherwise(0.0).alias("_s"),
+        )
+        .filter(
+            pl.col("_tms").is_not_null()
+            & (pl.col("_tms") >= start_aligned)
+            & (pl.col("_tms") < end_aligned)
+        )
+        .sort("_tms", maintain_order=True)
+        .unique(subset=["_tms"], keep="last", maintain_order=True)
+        .with_columns(((pl.col("_tms") - start_aligned) // 60_000).alias("_idx"))
+    )
+    if parsed.is_empty():
+        return liq_buy, liq_sell
+    if parsed.get_column("_idx").n_unique() < parsed.height:
+        parsed = parsed.group_by("_idx", maintain_order=True).agg(
+            pl.col("_b").sum(),
+            pl.col("_s").sum(),
+        )
+    idx = parsed.get_column("_idx").to_numpy().astype(np.intp, copy=False)
+    liq_buy[idx] = parsed.get_column("_b").to_numpy()
+    liq_sell[idx] = parsed.get_column("_s").to_numpy()
     return liq_buy, liq_sell
 
 
@@ -150,17 +393,35 @@ def _aggregate_order_flow_1m(
     n_minutes: int,
 ) -> np.ndarray:
     """Bucket server-side 1m order flow rows into ``force_cancels`` counts."""
-    end_aligned = start_aligned + n_minutes * 60_000
     force_cancels = np.zeros(n_minutes, dtype=np.float64)
+    if not rows or n_minutes <= 0:
+        return force_cancels
 
-    for row in rows:
-        tms = _row_ts_ms(row)
-        if tms is None or not (start_aligned <= tms < end_aligned):
-            continue
-        idx = (tms - start_aligned) // 60_000
-        val = _first_float(row, "orders_force_canceled", "force_cancels")
-        force_cancels[idx] = val if math.isfinite(val) else 0.0
-
+    end_aligned = start_aligned + n_minutes * 60_000
+    df = _rows_to_polars(rows, _ORDER_FLOW_1M_COLS)
+    if df.is_empty():
+        return force_cancels
+    fc_raw = _pl_coalesce_float(df, "orders_force_canceled", "force_cancels")
+    parsed = (
+        df.select(
+            _pl_ts_ms_expr(df).alias("_tms"),
+            pl.when(fc_raw.is_finite() & (fc_raw >= 0.0)).then(fc_raw).otherwise(0.0).alias("_fc"),
+        )
+        .filter(
+            pl.col("_tms").is_not_null()
+            & (pl.col("_tms") >= start_aligned)
+            & (pl.col("_tms") < end_aligned)
+        )
+        .sort("_tms", maintain_order=True)
+        .unique(subset=["_tms"], keep="last", maintain_order=True)
+        .with_columns(((pl.col("_tms") - start_aligned) // 60_000).alias("_idx"))
+    )
+    if parsed.is_empty():
+        return force_cancels
+    if parsed.get_column("_idx").n_unique() < parsed.height:
+        parsed = parsed.group_by("_idx", maintain_order=True).agg(pl.col("_fc").sum())
+    idx = parsed.get_column("_idx").to_numpy().astype(np.intp, copy=False)
+    force_cancels[idx] = parsed.get_column("_fc").to_numpy()
     return force_cancels
 
 
@@ -170,7 +431,28 @@ def _extract_oi_spread(row: Mapping[str, Any]) -> float:
     imp_ask = _first_float(row, "impact_ask_price", "impact_ask", "ask_price")
     if math.isfinite(imp_bid) and math.isfinite(imp_ask) and imp_bid > 0.0 and imp_ask >= imp_bid:
         return imp_ask - imp_bid
-    return _first_float(row, "spread")
+    sp = _first_float(row, "spread")
+    return sp if (math.isfinite(sp) and sp >= 0.0) else float(np.nan)
+
+
+def _empty_enriched_frame(required_streams: frozenset[str]) -> pl.DataFrame:
+    """Build an empty 0-row Polars DataFrame with canonical ``fetch_enriched_window`` schema."""
+    want_liq = "liq_buy_usd" in required_streams or "liq_sell_usd" in required_streams
+    schema: dict[str, pl.DataType] = {
+        "ts_event": pl.Int64(),
+        "open": pl.Float64(),
+        "high": pl.Float64(),
+        "low": pl.Float64(),
+        "close": pl.Float64(),
+        "volume": pl.Float64(),
+    }
+    for name in _CANONICAL_AUX_ORDER:
+        if name in ("liq_buy_usd", "liq_sell_usd"):
+            if want_liq:
+                schema[name] = pl.Float64()
+        elif name in required_streams:
+            schema[name] = pl.Float64()
+    return pl.DataFrame(schema=schema)
 
 
 class OxArchiveClient:
@@ -250,6 +532,12 @@ class OxArchiveClient:
     def close(self) -> None:
         self._client.close()
 
+    def __del__(self) -> None:
+        client = getattr(self, "_client", None)
+        if client is not None and not client.is_closed:
+            with suppress(Exception):
+                client.close()
+
     def __enter__(self) -> OxArchiveClient:
         return self
 
@@ -274,7 +562,21 @@ class OxArchiveClient:
             service_label="0xArchive",
             params=params,
         )
-        return dict(resp.json())
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise AdapterRequestError(
+                f"0xArchive returned malformed JSON on {path}: {resp.text[:200]}",
+                status_code=resp.status_code,
+                url=path,
+            ) from exc
+        if not isinstance(payload, Mapping):
+            raise AdapterRequestError(
+                f"0xArchive expected JSON object on {path}, got {type(payload).__name__}",
+                status_code=resp.status_code,
+                url=path,
+            )
+        return dict(payload)
 
     def fetch_paginated(
         self,
@@ -289,11 +591,12 @@ class OxArchiveClient:
         """Cursor-paginated range fetcher supporting optional query ``extra_params``."""
         out: list[dict[str, Any]] = []
         cur = int(start_ms)
+        hi = int(end_ms)
         cursor: str | None = None
         seen_cursors: set[str] = set()
 
-        while cur <= end_ms if inclusive_end else cur < end_ms:
-            params: dict[str, Any] = {"start": cur, "end": int(end_ms), "limit": limit}
+        while cur <= hi if inclusive_end else cur < hi:
+            params: dict[str, Any] = {"start": cur, "end": hi, "limit": limit}
             if extra_params is not None:
                 params.update(extra_params)
             if cursor is not None:
@@ -306,18 +609,26 @@ class OxArchiveClient:
 
             max_ts = cur
             for row in batch:
+                if not isinstance(row, Mapping):
+                    continue
                 tms = _row_ts_ms(row)
                 if tms is not None and tms > max_ts:
                     max_ts = tms
-                out.append(row)
+                out.append(dict(row) if not isinstance(row, dict) else row)
 
-            meta = res.get("meta") or {}
-            next_cursor = meta.get("next_cursor")
-            has_more = meta.get("has_more")
+            meta = res.get("meta")
+            meta_map = meta if isinstance(meta, Mapping) else {}
+            next_cursor = meta_map.get("next_cursor")
+            has_more = meta_map.get("has_more")
 
-            if next_cursor and (has_more is not False) and str(next_cursor) not in seen_cursors:
-                seen_cursors.add(str(next_cursor))
-                cursor = str(next_cursor)
+            if has_more is False:
+                break
+            if next_cursor:
+                cursor_str = str(next_cursor)
+                if cursor_str in seen_cursors:
+                    break
+                seen_cursors.add(cursor_str)
+                cursor = cursor_str
             elif len(batch) >= limit and max_ts > cur:
                 cur = max_ts + (1 if inclusive_end else 0)
                 cursor = None
@@ -351,13 +662,17 @@ class OxArchiveClient:
         pre_seed_ms: int = 600_000,
         slice_minutes: int = 150,
     ) -> list[dict[str, Any]]:
+        lo = int(start_ms)
+        hi = int(end_ms)
+        if lo > hi:
+            return []
         path = self._symbol_path("orderbook", symbol, "/history")
-        query_start = int(start_ms) - max(0, int(pre_seed_ms))
+        query_start = lo - max(0, int(pre_seed_ms))
         step_ms = max(1, int(slice_minutes)) * 60_000
         rows: list[dict[str, Any]] = []
         cur = query_start
-        while cur < end_ms:
-            nxt = min(cur + step_ms, end_ms)
+        while cur <= hi:
+            nxt = min(cur + step_ms, hi)
             rows.extend(
                 self.fetch_paginated(
                     path,
@@ -483,23 +798,30 @@ class OxArchiveClient:
         Otherwise preserves the full raw tick ``/trades`` + ``depth=1`` ``/orderbook/history``
         reconstruction path.
         """
-        start_aligned = (int(start_ms) // 60_000) * 60_000
-        n_minutes = max(1, (int(end_ms) - start_aligned) // 60_000)
+        lo_ms = int(start_ms)
+        hi_ms = int(end_ms)
+        if hi_ms <= lo_ms:
+            return _empty_enriched_frame(required_streams)
+
+        start_aligned = (lo_ms // 60_000) * 60_000
+        n_minutes = max(1, (hi_ms - start_aligned) // 60_000)
         end_aligned = start_aligned + n_minutes * 60_000
+        bucket_end_ms = end_aligned - 1
         boundaries_ms = start_aligned + (np.arange(1, n_minutes + 1, dtype=np.int64) * 60_000)
 
         needs_raw_tick_or_l1 = bool(required_streams & _RAW_TICK_L1_STREAMS)
         used_fast_1m = False
-        cols: dict[str, np.ndarray] = {}
+        base_cols: dict[str, np.ndarray] = {}
+        aux_cols: dict[str, np.ndarray] = {}
 
         if not needs_raw_tick_or_l1:
-            candle_rows = self.fetch_candles_1m(symbol, start_aligned, end_aligned)
+            candle_rows = self.fetch_candles_1m(symbol, start_aligned, bucket_end_ms)
             if candle_rows:
                 open_px, high, low, close, volume = _aggregate_candles_1m(
                     candle_rows, start_aligned, n_minutes
                 )
-                if bool(np.any(np.isfinite(close))):
-                    cols = {
+                if bool(np.any(np.isfinite(close) & (close > 0.0))):
+                    base_cols = {
                         "ts_event": boundaries_ms * 1_000_000,
                         "open": open_px,
                         "high": high,
@@ -527,57 +849,84 @@ class OxArchiveClient:
             if n_minutes > 1:
                 open_px[1:] = close[:-1]
 
-            cols = {
+            base_cols = {
                 "ts_event": boundaries_ms * 1_000_000,
                 "open": open_px,
                 "high": high,
                 "low": low,
                 "close": close,
                 "volume": volume,
-                "spread": spread,
-                "buy_vol": buy_vol,
-                "sell_vol": sell_vol,
-                "bid_sz": bid_sz,
-                "ask_sz": ask_sz,
-                "l1_depth_usd": (bid_sz + ask_sz) * close,
             }
+            if "spread" in required_streams:
+                aux_cols["spread"] = spread
+            if "buy_vol" in required_streams:
+                aux_cols["buy_vol"] = buy_vol
+            if "sell_vol" in required_streams:
+                aux_cols["sell_vol"] = sell_vol
+            if "bid_sz" in required_streams:
+                aux_cols["bid_sz"] = bid_sz
+            if "ask_sz" in required_streams:
+                aux_cols["ask_sz"] = ask_sz
+            if "l1_depth_usd" in required_streams:
+                aux_cols["l1_depth_usd"] = (bid_sz + ask_sz) * close
 
         def _populate_aligned(
             fetch_fn: Callable[[str, int, int], list[dict[str, Any]]],
             specs: Sequence[tuple[str, tuple[str, ...]]],
             *,
             pre_seed_ms: int = 600_000,
-            extra_extractors: Sequence[tuple[str, Callable[[Mapping[str, Any]], float]]] = (),
+            include_oi_spread: bool = False,
         ) -> None:
             active = [(name, keys) for name, keys in specs if name in required_streams]
-            active_extra = [(name, fn) for name, fn in extra_extractors if name in required_streams]
-            if not active and not active_extra:
+            want_oi_spread = include_oi_spread and ("spread" in required_streams)
+            if not active and not want_oi_spread:
                 return
+            target_names = [name for name, _ in active]
+            if want_oi_spread:
+                target_names.append("spread")
             rows = fetch_fn(symbol, start_aligned - pre_seed_ms, end_aligned)
             if not rows:
-                for name, _ in active:
-                    cols[name] = np.full(n_minutes, np.nan, dtype=np.float64)
-                for name, _ in active_extra:
-                    cols[name] = np.full(n_minutes, np.nan, dtype=np.float64)
+                for name in target_names:
+                    aux_cols[name] = np.full(n_minutes, np.nan, dtype=np.float64)
                 return
-            valid_pairs: list[tuple[int, Mapping[str, Any]]] = []
-            for r in rows:
-                tms = _row_ts_ms(r)
-                if tms is not None:
-                    valid_pairs.append((tms, r))
-            if not valid_pairs:
-                for name, _ in active:
-                    cols[name] = np.full(n_minutes, np.nan, dtype=np.float64)
-                for name, _ in active_extra:
-                    cols[name] = np.full(n_minutes, np.nan, dtype=np.float64)
+
+            proj_cols: list[str] = list(_TS_KEYS)
+            for _, keys in active:
+                proj_cols.extend(keys)
+            if want_oi_spread:
+                proj_cols.extend(_OI_SPREAD_COLS)
+            df = _rows_to_polars(rows, proj_cols)
+            if df.is_empty():
+                for name in target_names:
+                    aux_cols[name] = np.full(n_minutes, np.nan, dtype=np.float64)
                 return
-            ts = np.array([tms for tms, _ in valid_pairs], dtype=np.int64)
+            select_exprs: list[pl.Expr] = [_pl_ts_ms_expr(df).alias("_tms")]
             for name, keys in active:
-                vals = np.array([_first_float(r, *keys) for _, r in valid_pairs], dtype=np.float64)
-                cols[name] = align_series_backward(ts, vals, boundaries_ms)
-            for name, fn in active_extra:
-                vals = np.array([fn(r) for _, r in valid_pairs], dtype=np.float64)
-                cols[name] = align_series_backward(ts, vals, boundaries_ms)
+                select_exprs.append(_pl_coalesce_float(df, *keys).alias(name))
+            if want_oi_spread:
+                select_exprs.append(_pl_oi_spread_expr(df).alias("spread"))
+
+            parsed = (
+                df.select(select_exprs)
+                .filter(pl.col("_tms").is_not_null())
+                .sort("_tms", maintain_order=True)
+            )
+            if parsed.is_empty():
+                for name in target_names:
+                    aux_cols[name] = np.full(n_minutes, np.nan, dtype=np.float64)
+                return
+
+            ts_sorted = parsed.get_column("_tms").to_numpy().astype(np.int64, copy=False)
+            idx = np.searchsorted(ts_sorted, boundaries_ms, side="right") - 1
+            valid_mask = idx >= 0
+            has_valid = bool(np.any(valid_mask))
+            valid_idx = idx[valid_mask] if has_valid else None
+            for name in target_names:
+                out_arr = np.full(n_minutes, np.nan, dtype=np.float64)
+                if valid_idx is not None:
+                    vals = parsed.get_column(name).to_numpy().astype(np.float64, copy=False)
+                    out_arr[valid_mask] = vals[valid_idx]
+                aux_cols[name] = out_arr
 
         _populate_aligned(
             self.fetch_open_interest_raw,
@@ -586,7 +935,7 @@ class OxArchiveClient:
                 ("oracle_px", ("oracle_price", "oracle", "oracle_px")),
                 ("mark_px", ("mark_price", "mark", "mark_px")),
             ),
-            extra_extractors=(("spread", _extract_oi_spread),) if used_fast_1m else (),
+            include_oi_spread=used_fast_1m,
         )
         _populate_aligned(
             self.fetch_funding_raw,
@@ -599,19 +948,29 @@ class OxArchiveClient:
 
         if "liq_buy_usd" in required_streams or "liq_sell_usd" in required_streams:
             if used_fast_1m:
-                liq_vol_rows = self.fetch_liquidation_volume_1m(symbol, start_aligned, end_aligned)
+                liq_vol_rows = self.fetch_liquidation_volume_1m(
+                    symbol, start_aligned, bucket_end_ms
+                )
                 liq_buy, liq_sell = _aggregate_liq_volume_1m(liq_vol_rows, start_aligned, n_minutes)
             else:
-                liq_rows = self.fetch_liquidations_raw(symbol, start_aligned, end_aligned)
+                liq_rows = self.fetch_liquidations_raw(symbol, start_aligned, bucket_end_ms)
                 liq_buy, liq_sell = aggregate_liquidations_1m(liq_rows, start_aligned, n_minutes)
-            cols["liq_buy_usd"] = liq_buy
-            cols["liq_sell_usd"] = liq_sell
+            aux_cols["liq_buy_usd"] = liq_buy
+            aux_cols["liq_sell_usd"] = liq_sell
 
         if "force_cancels" in required_streams:
-            flow_rows = self.fetch_order_flow_1m(symbol, start_aligned, end_aligned)
-            cols["force_cancels"] = _aggregate_order_flow_1m(flow_rows, start_aligned, n_minutes)
+            flow_rows = self.fetch_order_flow_1m(symbol, start_aligned, bucket_end_ms)
+            aux_cols["force_cancels"] = _aggregate_order_flow_1m(
+                flow_rows, start_aligned, n_minutes
+            )
 
-        return pl.DataFrame(cols).filter(pl.col("close").is_finite())
+        ordered_cols: dict[str, np.ndarray] = dict(base_cols)
+        for name in _CANONICAL_AUX_ORDER:
+            if name in aux_cols:
+                ordered_cols[name] = aux_cols[name]
+        return pl.DataFrame(ordered_cols).filter(
+            pl.col("close").is_finite() & (pl.col("close") > 0.0)
+        )
 
 
 __all__ = [

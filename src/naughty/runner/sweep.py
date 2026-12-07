@@ -6,16 +6,21 @@ import atexit
 import logging
 import os
 import threading
+from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Final
 
-from naughty.expr import InvalidExprError
+import numpy as np
+import polars as pl
+
+from naughty.expr import InvalidExprError, parse_timeframe_ns
 from naughty.runner.data import (
     BarTimestampAlignment,
     DataInput,
     TimeBound,
+    _parse_window_bounds_ns,
     _prepare_execution_dataset,
     _PreparedDataset,
 )
@@ -44,6 +49,105 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _PARALLEL_BAR_WORK_THRESHOLD: Final[int] = 25_000
+_LOCK_TYPES: Final[tuple[type[Any], ...]] = (
+    type(threading.Lock()),
+    type(threading.RLock()),
+)
+_TRANSIENT_ADAPTER_ATTRS: Final[frozenset[str]] = frozenset(
+    {
+        "_client",
+        "_lock",
+        "_rate_limiter",
+        "_rlock",
+        "_session",
+        "client",
+        "lock",
+    }
+)
+
+
+def _freeze_structural_value(val: Any, _depth: int = 0) -> Any:
+    """Recursively freeze arbitrary adapter state into a deterministic hashable key."""
+    if _depth > 6:
+        return ("depth", type(val), id(val))
+    if val is None or isinstance(val, bool | int | float | str | bytes):
+        return (type(val), val)
+    if isinstance(val, _LOCK_TYPES):
+        return ("lock", type(val))
+    if isinstance(val, pl.DataFrame):
+        row_sig: Any = (
+            tuple(int(h) for h in val.hash_rows().to_list()) if val.height <= 4096 else id(val)
+        )
+        return (
+            "pl_df",
+            tuple((k, str(dt)) for k, dt in val.schema.items()),
+            val.height,
+            row_sig,
+        )
+    if isinstance(val, np.ndarray):
+        buf_sig: Any = val.tobytes() if val.nbytes <= 65_536 else id(val)
+        return ("np_arr", val.dtype.str, val.shape, buf_sig)
+    if isinstance(val, Mapping):
+        return (
+            "map",
+            tuple(
+                sorted((str(k), _freeze_structural_value(v, _depth + 1)) for k, v in val.items())
+            ),
+        )
+    if isinstance(val, set | frozenset):
+        return ("set", frozenset(_freeze_structural_value(v, _depth + 1) for v in val))
+    if isinstance(val, list | tuple):
+        return ("seq", tuple(_freeze_structural_value(v, _depth + 1) for v in val))
+    try:
+        hash(val)
+    except TypeError:
+        inst_dict = getattr(val, "__dict__", None)
+        if isinstance(inst_dict, dict):
+            return (
+                "obj",
+                type(val),
+                tuple(
+                    sorted(
+                        (k, _freeze_structural_value(v, _depth + 1))
+                        for k, v in inst_dict.items()
+                        if k not in _TRANSIENT_ADAPTER_ATTRS
+                    )
+                ),
+            )
+        return ("id", type(val), id(val))
+    return ("val", type(val), val)
+
+
+def _adapter_dedup_key(adapter: Any) -> Any:
+    """Build a structural deduplication key so per-trial ``.use(A())`` loads only once."""
+    cap = adapter.capabilities() if callable(getattr(adapter, "capabilities", None)) else None
+    inst_dict = getattr(adapter, "__dict__", None)
+    state_items: dict[str, Any] = (
+        {
+            k: v
+            for k, v in inst_dict.items()
+            if k not in _TRANSIENT_ADAPTER_ATTRS and not isinstance(v, _LOCK_TYPES)
+        }
+        if isinstance(inst_dict, dict)
+        else {}
+    )
+    for cls in type(adapter).__mro__:
+        slots = getattr(cls, "__slots__", ())
+        if isinstance(slots, str):
+            slots = (slots,)
+        for slot_name in slots:
+            if (
+                slot_name in ("__dict__", "__weakref__")
+                or slot_name in state_items
+                or slot_name in _TRANSIENT_ADAPTER_ATTRS
+            ):
+                continue
+            if hasattr(adapter, slot_name):
+                val = getattr(adapter, slot_name)
+                if not isinstance(val, _LOCK_TYPES):
+                    state_items[slot_name] = val
+    frozen_state = tuple((k, _freeze_structural_value(state_items[k])) for k in sorted(state_items))
+    return (type(adapter), _freeze_structural_value(cap), frozen_state)
 
 
 class _SweepPoolHolder:
@@ -201,6 +305,10 @@ def run(
             f"run() expects a Strategy instance, got {type(strategy).__name__!r}."
         )
 
+    if bar_timestamps not in ("close", "open"):
+        raise InvalidExprError(f"bar_timestamps must be 'close' or 'open', got {bar_timestamps!r}.")
+    parse_timeframe_ns(timeframe)
+    _parse_window_bounds_ns(start, end)
     pre_plan = strategy.inspect(timeframe=timeframe, symbol=symbol)
     dataset = _prepare_execution_dataset(
         data,
@@ -274,6 +382,10 @@ def sweep[**P](
         isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1
     ):
         raise InvalidExprError(f"max_workers must be an integer >= 1 or None, got {max_workers!r}.")
+    if bar_timestamps not in ("close", "open"):
+        raise InvalidExprError(f"bar_timestamps must be 'close' or 'open', got {bar_timestamps!r}.")
+    parse_timeframe_ns(timeframe)
+    _parse_window_bounds_ns(start, end)
 
     grid = template.expand_grid(where=where)
     if not grid:
@@ -282,10 +394,20 @@ def sweep[**P](
     union_tfs: list[str] = []
     union_syms: set[str] = set()
     union_streams: set[str] = set()
-    union_refs: set[str] = set()
+    union_refs: list[str] = []
+    union_refs_set: set[str] = set()
+    union_tradable: list[str] = []
+    union_tradable_set: set[str] = set()
+    union_adapters: list[Any] = []
+    seen_adapter_keys: set[Any] = set()
+    needs_tick = False
     first_plan: StrategyPlan | None = None
-    first_adapters = grid[0][1].adapters
     for _, strat in grid:
+        for ad in strat.adapters:
+            ad_key = _adapter_dedup_key(ad)
+            if ad_key not in seen_adapter_keys:
+                seen_adapter_keys.add(ad_key)
+                union_adapters.append(ad)
         plan = strat.inspect(timeframe=timeframe, symbol=symbol)
         if first_plan is None:
             first_plan = plan
@@ -294,7 +416,17 @@ def sweep[**P](
                 union_tfs.append(tf)
         union_syms.update(plan.referenced_symbols)
         union_streams.update(plan.required_streams)
-        union_refs.update(plan.reference_symbols)
+        for r_sym in plan.reference_symbols:
+            if r_sym not in union_refs_set:
+                union_refs_set.add(r_sym)
+                union_refs.append(r_sym)
+        if plan.tradable_symbols is not None:
+            for t_sym in plan.tradable_symbols:
+                if t_sym not in union_tradable_set:
+                    union_tradable_set.add(t_sym)
+                    union_tradable.append(t_sym)
+        if plan.min_resolution == "tick":
+            needs_tick = True
 
     assert first_plan is not None
     union_plan = replace(
@@ -302,15 +434,18 @@ def sweep[**P](
         timeframes=tuple(union_tfs),
         referenced_symbols=frozenset(union_syms),
         required_streams=frozenset(union_streams),
+        reference_only_symbols=tuple(union_refs),
+        tradable_symbols=(tuple(union_tradable) if union_tradable else first_plan.tradable_symbols),
+        min_resolution="tick" if needs_tick else "bar",
     )
     dataset = _prepare_execution_dataset(
         data,
-        adapters=first_adapters,
+        adapters=tuple(union_adapters),
         plan=union_plan,
         timeframe=timeframe,
         required_timeframes=union_tfs,
         referenced_symbols=frozenset(union_syms),
-        base_reference_symbols=frozenset(union_refs),
+        base_reference_symbols=frozenset(union_refs_set),
         symbol=symbol,
         symbols=symbols,
         instruments=instruments,
