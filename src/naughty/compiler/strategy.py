@@ -431,49 +431,14 @@ class NaughtyStrategy(NautilusStrategy):
     def _collect_needed_output_slots(self) -> tuple[set[int], set[int]]:
         """Return ``(float_slots, bool_slots)`` read directly during Mode A/B/watch execution."""
         plan = self._plan
-        fslots: set[int] = set()
-        bslots: set[int] = set()
-        for b_sid in (
-            plan.universe_where_slot,
-            plan.long_enter_slot,
-            plan.long_exit_slot,
-            plan.short_enter_slot,
-            plan.short_exit_slot,
-        ):
-            if b_sid is not None:
-                bslots.add(b_sid)
-        for f_sid in (
-            plan.size_slot,
-            plan.rank_by_slot,
-            plan.stop_loss_slot,
-            plan.stop_loss_long_slot,
-            plan.stop_loss_short_slot,
-            plan.take_profit_slot,
-            plan.take_profit_long_slot,
-            plan.take_profit_short_slot,
-            plan.trailing_stop_slot,
-            plan.long_order_price_slot,
-            plan.short_order_price_slot,
-            plan.weights_slot,
-            plan.scale_out_target_slot,
-            plan.scale_out_long_target_slot,
-            plan.scale_out_short_target_slot,
-            plan.scale_out_be_trigger_slot,
-            plan.scale_out_long_be_trigger_slot,
-            plan.scale_out_short_be_trigger_slot,
-            plan.scale_out_runner_target_slot,
-            plan.scale_out_long_runner_target_slot,
-            plan.scale_out_short_runner_target_slot,
-        ):
-            if f_sid is not None:
-                fslots.add(f_sid)
-        for sid in plan.leg_weight_slots.values():
-            fslots.add(sid)
+        bool_items, float_items = plan._active_mode_a_slots()
+        bslots: set[int] = {sid for _, sid in bool_items}
+        fslots: set[int] = {sid for _, sid in float_items}
+        if plan.weights_slot is not None:
+            fslots.add(plan.weights_slot)
+        fslots.update(plan.leg_weight_slots.values())
         for _, sid, is_bool in self._watch_items:
-            if is_bool:
-                bslots.add(sid)
-            else:
-                fslots.add(sid)
+            (bslots if is_bool else fslots).add(sid)
         return fslots, bslots
 
     def naughty_precompute_backtest_tape(
@@ -713,16 +678,6 @@ class NaughtyStrategy(NautilusStrategy):
                     prev_c_tf[sym_i] = c_v
                     init_tf[sym_i] = True
                 active_tf[sym_i] = True
-                if has_aux:
-                    populate_aux_for_step(
-                        tape=tape,
-                        aux_series=self._aux_series,
-                        live_aux_by_tf_sym=self._live_aux_by_tf_sym,
-                        tf_idx=tf_idx,
-                        sym_i=sym_i,
-                        ts_event=ts_ev,
-                        ohlcv_tf=ohlcv_tf,
-                    )
             elif init_tf[sym_i]:
                 next_streak = int(streak_tf[sym_i]) + 1
                 streak_tf[sym_i] = next_streak
@@ -732,25 +687,23 @@ class NaughtyStrategy(NautilusStrategy):
                     stale_tf[sym_i] = True
                     continue
                 c_prev = float(prev_c_tf[sym_i])
-                ohlcv_tf[sym_i, 0] = c_prev
-                ohlcv_tf[sym_i, 1] = c_prev
-                ohlcv_tf[sym_i, 2] = c_prev
-                ohlcv_tf[sym_i, 3] = c_prev
+                ohlcv_tf[sym_i, :4] = c_prev
                 ohlcv_tf[sym_i, 4] = 0.0
                 active_tf[sym_i] = True
                 ffilled_tf[sym_i] = True
-                if has_aux:
-                    populate_aux_for_step(
-                        tape=tape,
-                        aux_series=self._aux_series,
-                        live_aux_by_tf_sym=self._live_aux_by_tf_sym,
-                        tf_idx=tf_idx,
-                        sym_i=sym_i,
-                        ts_event=ts_ev,
-                        ohlcv_tf=ohlcv_tf,
-                    )
             else:
                 streak_tf[sym_i] = 0
+                continue
+            if has_aux:
+                populate_aux_for_step(
+                    tape=tape,
+                    aux_series=self._aux_series,
+                    live_aux_by_tf_sym=self._live_aux_by_tf_sym,
+                    tf_idx=tf_idx,
+                    sym_i=sym_i,
+                    ts_event=ts_ev,
+                    ohlcv_tf=ohlcv_tf,
+                )
 
         tape.sub_tapes[tf_idx].step(tape.fbuf, tape.bbuf, ohlcv_tf, active_tf)
 
@@ -873,12 +826,6 @@ class NaughtyStrategy(NautilusStrategy):
         ):
             row = precomp.row
             if row >= 0:
-                if self._watch_items:
-                    cols = self._watched_cols
-                    cols["ts_event"].append(ts_event)
-                    cols["symbol"].append(self._tradable_symbols[0])
-                    for dst_col, src_cols in precomp.watch_cols:
-                        dst_col.append(src_cols[0][row])
                 sa_long_en = precomp.sa_long_en
                 sa_short_en = precomp.sa_short_en
                 sa_uni = precomp.sa_uni
@@ -890,26 +837,15 @@ class NaughtyStrategy(NautilusStrategy):
                         and (sa_short_en is None or not sa_short_en[row])
                     )
                 ):
+                    if self._watch_items:
+                        cols = self._watched_cols
+                        cols["ts_event"].append(ts_event)
+                        cols["symbol"].append(self._tradable_symbols[0])
+                        for dst_col, src_cols in precomp.watch_cols:
+                            dst_col.append(src_cols[0][row])
                     self._equity_ts.append(ts_event)
                     self._equity_vals.append(val.flat_cash_total)
                     return
-                self._mode_a.evaluate(ts_event, precomp=precomp, is_live=self._barrier.is_live)
-                eq = (
-                    val.step_equity_val
-                    if val.step_equity_ts == ts_event
-                    else val.compute_portfolio_equity(
-                        portfolio=self.portfolio,
-                        cache=self.cache,
-                        tape=self._tape,
-                        precomp=precomp,
-                        is_live=self._barrier.is_live,
-                        cache_ts_event=ts_event,
-                        exact_unrealized=False,
-                    )
-                )
-                self._equity_ts.append(ts_event)
-                self._equity_vals.append(eq)
-                return
 
         if self._portfolio_model is not None:
             self.naughty_notify_portfolio_bar(ts_event)
@@ -950,34 +886,10 @@ class NaughtyStrategy(NautilusStrategy):
         self.naughty_step_timeframe(base_idx, batch)
         self.naughty_finalize_base_step(batch.ts_event, allow_orders=allow_orders)
 
-    # --- Backward-Compatible Private Delegators (for existing live.py & tests) ---
-
-    def _is_tf_coincident(self, tf_idx: int, batch: FlushBatch) -> bool:
-        return self.naughty_is_tf_coincident(tf_idx, batch)
+    # --- Backward-Compatible Private Delegators (for existing tests) ---
 
     def _step_timeframe_sub_tape(self, tf_idx: int, batch: FlushBatch) -> None:
         self.naughty_step_timeframe(tf_idx, batch)
-
-    def _notify_portfolio_model_bar(self, ts_event: int) -> None:
-        self.naughty_notify_portfolio_bar(ts_event)
-
-    def _build_portfolio_context(
-        self,
-        ts_event: int,
-        *,
-        equity: float,
-        signed_qtys: np.ndarray | None = None,
-        actual_weights: np.ndarray | None = None,
-    ) -> PortfolioContext:
-        return self.naughty_build_portfolio_context(
-            ts_event, equity=equity, signed_qtys=signed_qtys, actual_weights=actual_weights
-        )
-
-    def _finalize_base_step(self, ts_event: int, *, allow_orders: bool) -> None:
-        self.naughty_finalize_base_step(ts_event, allow_orders=allow_orders)
-
-    def _process_flush_batch(self, batch: FlushBatch, *, allow_orders: bool) -> None:
-        self.naughty_process_flush_batch(batch, allow_orders=allow_orders)
 
     def _classify_bar_freshness(
         self, *, has_bar: bool, has_init: bool, prev_streak: int

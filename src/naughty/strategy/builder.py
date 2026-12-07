@@ -60,6 +60,7 @@ from naughty.strategy.specs import (
     _parse_directional_price_rules,
     _parse_enum,
     _parse_opt_duration,
+    _resolve_directional_pair,
     _validate_positive_risk_rule,
     _validate_strategy_name,
 )
@@ -71,38 +72,6 @@ if TYPE_CHECKING:
     from naughty.compiler import NaughtyStrategy
 
 _UNBOUNDED_QTY_GROSS_CAP: Final[float] = 1e9
-
-
-@dataclass(frozen=True, slots=True)
-class _InternedRoots:
-    universe_where_slot: int | None
-    long_enter_slot: int | None
-    long_exit_slot: int | None
-    long_order_price_slot: int | None
-    short_enter_slot: int | None
-    short_exit_slot: int | None
-    short_order_price_slot: int | None
-    size_slot: int | None
-    rank_by_slot: int | None
-    weights_slot: int | None
-    leg_weight_slots: dict[str, int]
-    stop_loss_slot: int | None
-    stop_loss_long_slot: int | None
-    stop_loss_short_slot: int | None
-    take_profit_slot: int | None
-    take_profit_long_slot: int | None
-    take_profit_short_slot: int | None
-    trailing_stop_slot: int | None
-    scale_out_target_slot: int | None
-    scale_out_long_target_slot: int | None
-    scale_out_short_target_slot: int | None
-    scale_out_be_trigger_slot: int | None
-    scale_out_long_be_trigger_slot: int | None
-    scale_out_short_be_trigger_slot: int | None
-    scale_out_runner_target_slot: int | None
-    scale_out_long_runner_target_slot: int | None
-    scale_out_short_runner_target_slot: int | None
-    watch_slots: dict[str, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,27 +148,31 @@ class Strategy:
             raise InvalidExprError(
                 f"resolution_mode must be 'auto', 'bar', or 'tick', got {self.resolution_mode!r}."
             )
-        if self.stop_loss_spec is not None and (
-            self.long_stop_loss_spec is not None or self.short_stop_loss_spec is not None
+        for base_attr, shared_v, long_v, short_v in (
+            (
+                "stop_loss_spec",
+                self.stop_loss_spec,
+                self.long_stop_loss_spec,
+                self.short_stop_loss_spec,
+            ),
+            (
+                "take_profit_rule",
+                self.take_profit_rule,
+                self.long_take_profit_rule,
+                self.short_take_profit_rule,
+            ),
+            (
+                "max_hold_spec",
+                self.max_hold_spec,
+                self.long_max_hold_spec,
+                self.short_max_hold_spec,
+            ),
         ):
-            raise InvalidExprError(
-                "Strategy cannot combine shared stop_loss_spec with directional "
-                "long_stop_loss_spec/short_stop_loss_spec."
-            )
-        if self.take_profit_rule is not None and (
-            self.long_take_profit_rule is not None or self.short_take_profit_rule is not None
-        ):
-            raise InvalidExprError(
-                "Strategy cannot combine shared take_profit_rule with directional "
-                "long_take_profit_rule/short_take_profit_rule."
-            )
-        if self.max_hold_spec is not None and (
-            self.long_max_hold_spec is not None or self.short_max_hold_spec is not None
-        ):
-            raise InvalidExprError(
-                "Strategy cannot combine shared max_hold_spec with directional "
-                "long_max_hold_spec/short_max_hold_spec."
-            )
+            if shared_v is not None and (long_v is not None or short_v is not None):
+                raise InvalidExprError(
+                    f"Strategy cannot combine shared {base_attr} with directional "
+                    f"long_{base_attr}/short_{base_attr}."
+                )
 
     def named(self, name: str) -> Strategy:
         """Return a new ``Strategy`` with updated ``name``."""
@@ -484,7 +457,6 @@ class Strategy:
             short_offset=short_offset,
             long_at=long_at,
             short_at=short_at,
-            allow_at=True,
             context="stop_loss",
         )
         anchor_enum = _parse_enum(sl_anchor, StopAnchor, "sl_anchor")
@@ -492,13 +464,12 @@ class Strategy:
         cooldown_enum = _parse_enum(cooldown, StopCooldown, "cooldown")
 
         def _make_sl(rule: PriceRule | None) -> StopLossSpec | None:
-            if rule is None:
-                return None
-            return StopLossSpec(
-                rule=rule,
-                sl_anchor=anchor_enum,
-                ref=ref_enum,
-                cooldown=cooldown_enum,
+            return (
+                None
+                if rule is None
+                else StopLossSpec(
+                    rule=rule, sl_anchor=anchor_enum, ref=ref_enum, cooldown=cooldown_enum
+                )
             )
 
         return replace(
@@ -539,7 +510,6 @@ class Strategy:
             short_offset=short_offset,
             long_at=long_at,
             short_at=short_at,
-            allow_at=True,
             context="take_profit",
         )
         return replace(
@@ -574,28 +544,20 @@ class Strategy:
         short: str | DurationSpec | None = None,
     ) -> Strategy:
         """Return a new ``Strategy`` capping Mode A open position duration (shared or per side)."""
-        has_shared = duration is not None
         has_dir = long is not None or short is not None
-        if has_shared and has_dir:
+        if duration is not None and has_dir:
             raise InvalidExprError(
                 "max_hold() cannot combine positional duration with directional long= or short=."
             )
-        if not has_shared and not has_dir:
+        if duration is None and not has_dir:
             raise InvalidExprError(
                 "max_hold() requires either duration or at least one of long= or short=."
-            )
-        if has_dir:
-            return replace(
-                self,
-                max_hold_spec=None,
-                long_max_hold_spec=_parse_opt_duration(long),
-                short_max_hold_spec=_parse_opt_duration(short),
             )
         return replace(
             self,
             max_hold_spec=_parse_opt_duration(duration),
-            long_max_hold_spec=None,
-            short_max_hold_spec=None,
+            long_max_hold_spec=_parse_opt_duration(long),
+            short_max_hold_spec=_parse_opt_duration(short),
         )
 
     def session_flatten(self, time: str, *, tz: str = "America/New_York") -> Strategy:
@@ -706,7 +668,64 @@ class Strategy:
         )
 
         builder = _SlotBuilder(base_tf=timeframe)
-        roots = self._intern_all_slots(builder)
+
+        def _intern_side(side: SideRule | None) -> tuple[int | None, int | None, int | None]:
+            if side is None:
+                return None, None, None
+            return (
+                builder.intern_root(side.enter),
+                builder.intern_root(side.exit),
+                builder.intern_rule(side.order.price),
+            )
+
+        # Preserve strict topological interning order: universe_where MUST precede
+        # cross-sectional weights/signals so compiled tapes evaluate the universe mask first.
+        universe_where_slot = builder.intern_opt(self.universe_spec.where)
+        long_enter_slot, long_exit_slot, long_order_price_slot = _intern_side(self.long_rule)
+        short_enter_slot, short_exit_slot, short_order_price_slot = _intern_side(self.short_rule)
+        size_slot = builder.intern_opt(self.size_spec.expr) if self.size_spec else None
+        rank_by_slot = builder.intern_opt(self.size_spec.rank_by) if self.size_spec else None
+
+        weights_slot: int | None = None
+        leg_weight_slots: dict[str, int] = {}
+        if self.weights_spec is not None:
+            if self.weights_spec.expr is not None:
+                weights_slot = builder.intern_root(self.weights_spec.expr)
+            elif self.weights_spec.legs is not None:
+                for sym, leg_expr in self.weights_spec.legs:
+                    builder.add_explicit_symbol(sym)
+                    leg_weight_slots[sym] = builder.intern_root(leg_expr)
+
+        stop_loss_slot = builder.intern_rule(
+            self.stop_loss_spec.rule if self.stop_loss_spec is not None else None
+        )
+        stop_loss_long_slot = builder.intern_rule(
+            self.long_stop_loss_spec.rule if self.long_stop_loss_spec is not None else None
+        )
+        stop_loss_short_slot = builder.intern_rule(
+            self.short_stop_loss_spec.rule if self.short_stop_loss_spec is not None else None
+        )
+        take_profit_slot = builder.intern_rule(self.take_profit_rule)
+        take_profit_long_slot = builder.intern_rule(self.long_take_profit_rule)
+        take_profit_short_slot = builder.intern_rule(self.short_take_profit_rule)
+        trailing_stop_slot = builder.intern_rule(self.trailing_stop_rule)
+        so = self.scale_out_spec
+        scale_out_target_slot = builder.intern_rule(so.target if so else None)
+        scale_out_long_target_slot = builder.intern_rule(so.long_target if so else None)
+        scale_out_short_target_slot = builder.intern_rule(so.short_target if so else None)
+        scale_out_be_trigger_slot = builder.intern_opt(so.be_trigger if so else None)
+        scale_out_long_be_trigger_slot = builder.intern_opt(so.long_be_trigger if so else None)
+        scale_out_short_be_trigger_slot = builder.intern_opt(so.short_be_trigger if so else None)
+        scale_out_runner_target_slot = builder.intern_rule(so.runner_target if so else None)
+        scale_out_long_runner_target_slot = builder.intern_rule(
+            so.long_runner_target if so else None
+        )
+        scale_out_short_runner_target_slot = builder.intern_rule(
+            so.short_runner_target if so else None
+        )
+        watch_slots = {
+            watch_name: builder.intern_root(watch_expr) for watch_name, watch_expr in self.watched
+        }
 
         ref_symbols = builder.referenced_symbols
         required_streams = builder.required_streams
@@ -769,34 +788,34 @@ class Strategy:
             min_resolution=min_resolution,
             adapter_names=adapter_names,
             uses_portfolio_model=model_obj is not None,
-            universe_where_slot=roots.universe_where_slot,
-            long_enter_slot=roots.long_enter_slot,
-            long_exit_slot=roots.long_exit_slot,
-            long_order_price_slot=roots.long_order_price_slot,
-            short_enter_slot=roots.short_enter_slot,
-            short_exit_slot=roots.short_exit_slot,
-            short_order_price_slot=roots.short_order_price_slot,
-            size_slot=roots.size_slot,
-            rank_by_slot=roots.rank_by_slot,
-            weights_slot=roots.weights_slot,
-            leg_weight_slots=roots.leg_weight_slots,
-            stop_loss_slot=roots.stop_loss_slot,
-            stop_loss_long_slot=roots.stop_loss_long_slot,
-            stop_loss_short_slot=roots.stop_loss_short_slot,
-            take_profit_slot=roots.take_profit_slot,
-            take_profit_long_slot=roots.take_profit_long_slot,
-            take_profit_short_slot=roots.take_profit_short_slot,
-            trailing_stop_slot=roots.trailing_stop_slot,
-            scale_out_target_slot=roots.scale_out_target_slot,
-            scale_out_long_target_slot=roots.scale_out_long_target_slot,
-            scale_out_short_target_slot=roots.scale_out_short_target_slot,
-            scale_out_be_trigger_slot=roots.scale_out_be_trigger_slot,
-            scale_out_long_be_trigger_slot=roots.scale_out_long_be_trigger_slot,
-            scale_out_short_be_trigger_slot=roots.scale_out_short_be_trigger_slot,
-            scale_out_runner_target_slot=roots.scale_out_runner_target_slot,
-            scale_out_long_runner_target_slot=roots.scale_out_long_runner_target_slot,
-            scale_out_short_runner_target_slot=roots.scale_out_short_runner_target_slot,
-            watch_slots=roots.watch_slots,
+            universe_where_slot=universe_where_slot,
+            long_enter_slot=long_enter_slot,
+            long_exit_slot=long_exit_slot,
+            long_order_price_slot=long_order_price_slot,
+            short_enter_slot=short_enter_slot,
+            short_exit_slot=short_exit_slot,
+            short_order_price_slot=short_order_price_slot,
+            size_slot=size_slot,
+            rank_by_slot=rank_by_slot,
+            weights_slot=weights_slot,
+            leg_weight_slots=leg_weight_slots,
+            stop_loss_slot=stop_loss_slot,
+            stop_loss_long_slot=stop_loss_long_slot,
+            stop_loss_short_slot=stop_loss_short_slot,
+            take_profit_slot=take_profit_slot,
+            take_profit_long_slot=take_profit_long_slot,
+            take_profit_short_slot=take_profit_short_slot,
+            trailing_stop_slot=trailing_stop_slot,
+            scale_out_target_slot=scale_out_target_slot,
+            scale_out_long_target_slot=scale_out_long_target_slot,
+            scale_out_short_target_slot=scale_out_short_target_slot,
+            scale_out_be_trigger_slot=scale_out_be_trigger_slot,
+            scale_out_long_be_trigger_slot=scale_out_long_be_trigger_slot,
+            scale_out_short_be_trigger_slot=scale_out_short_be_trigger_slot,
+            scale_out_runner_target_slot=scale_out_runner_target_slot,
+            scale_out_long_runner_target_slot=scale_out_long_runner_target_slot,
+            scale_out_short_runner_target_slot=scale_out_short_runner_target_slot,
+            watch_slots=watch_slots,
         )
 
     def _validate_mode_and_specs(
@@ -831,96 +850,6 @@ class Strategy:
             raise InvalidExprError(f"Mode B strategy {self.name!r} requires .weights(...).")
         self._validate_mode_b(weights_spec, timeframe=timeframe, excluded_set=excluded_set)
         return StrategyMode.MODE_B
-
-    def _intern_all_slots(self, builder: _SlotBuilder) -> _InternedRoots:
-        def _intern_side(side: SideRule | None) -> tuple[int | None, int | None, int | None]:
-            if side is None:
-                return None, None, None
-            return (
-                builder.intern_root(side.enter),
-                builder.intern_root(side.exit),
-                builder.intern_rule(side.order.price),
-            )
-
-        # Preserve strict topological interning order: universe_where MUST precede
-        # cross-sectional weights/signals so compiled tapes evaluate the universe mask first.
-        universe_where_slot = builder.intern_opt(self.universe_spec.where)
-        long_enter_slot, long_exit_slot, long_order_price_slot = _intern_side(self.long_rule)
-        short_enter_slot, short_exit_slot, short_order_price_slot = _intern_side(self.short_rule)
-        size_slot = builder.intern_opt(self.size_spec.expr) if self.size_spec else None
-        rank_by_slot = builder.intern_opt(self.size_spec.rank_by) if self.size_spec else None
-
-        weights_slot: int | None = None
-        leg_weight_slots: dict[str, int] = {}
-        if self.weights_spec is not None:
-            if self.weights_spec.expr is not None:
-                weights_slot = builder.intern_root(self.weights_spec.expr)
-            elif self.weights_spec.legs is not None:
-                for sym, leg_expr in self.weights_spec.legs:
-                    builder.add_explicit_symbol(sym)
-                    leg_weight_slots[sym] = builder.intern_root(leg_expr)
-
-        stop_loss_slot = builder.intern_rule(
-            self.stop_loss_spec.rule if self.stop_loss_spec is not None else None
-        )
-        stop_loss_long_slot = builder.intern_rule(
-            self.long_stop_loss_spec.rule if self.long_stop_loss_spec is not None else None
-        )
-        stop_loss_short_slot = builder.intern_rule(
-            self.short_stop_loss_spec.rule if self.short_stop_loss_spec is not None else None
-        )
-        take_profit_slot = builder.intern_rule(self.take_profit_rule)
-        take_profit_long_slot = builder.intern_rule(self.long_take_profit_rule)
-        take_profit_short_slot = builder.intern_rule(self.short_take_profit_rule)
-        trailing_stop_slot = builder.intern_rule(self.trailing_stop_rule)
-        so = self.scale_out_spec
-        scale_out_target_slot = builder.intern_rule(so.target if so else None)
-        scale_out_long_target_slot = builder.intern_rule(so.long_target if so else None)
-        scale_out_short_target_slot = builder.intern_rule(so.short_target if so else None)
-        scale_out_be_trigger_slot = builder.intern_opt(so.be_trigger if so else None)
-        scale_out_long_be_trigger_slot = builder.intern_opt(so.long_be_trigger if so else None)
-        scale_out_short_be_trigger_slot = builder.intern_opt(so.short_be_trigger if so else None)
-        scale_out_runner_target_slot = builder.intern_rule(so.runner_target if so else None)
-        scale_out_long_runner_target_slot = builder.intern_rule(
-            so.long_runner_target if so else None
-        )
-        scale_out_short_runner_target_slot = builder.intern_rule(
-            so.short_runner_target if so else None
-        )
-        watch_slots = {
-            watch_name: builder.intern_root(watch_expr) for watch_name, watch_expr in self.watched
-        }
-
-        return _InternedRoots(
-            universe_where_slot=universe_where_slot,
-            long_enter_slot=long_enter_slot,
-            long_exit_slot=long_exit_slot,
-            long_order_price_slot=long_order_price_slot,
-            short_enter_slot=short_enter_slot,
-            short_exit_slot=short_exit_slot,
-            short_order_price_slot=short_order_price_slot,
-            size_slot=size_slot,
-            rank_by_slot=rank_by_slot,
-            weights_slot=weights_slot,
-            leg_weight_slots=leg_weight_slots,
-            stop_loss_slot=stop_loss_slot,
-            stop_loss_long_slot=stop_loss_long_slot,
-            stop_loss_short_slot=stop_loss_short_slot,
-            take_profit_slot=take_profit_slot,
-            take_profit_long_slot=take_profit_long_slot,
-            take_profit_short_slot=take_profit_short_slot,
-            trailing_stop_slot=trailing_stop_slot,
-            scale_out_target_slot=scale_out_target_slot,
-            scale_out_long_target_slot=scale_out_long_target_slot,
-            scale_out_short_target_slot=scale_out_short_target_slot,
-            scale_out_be_trigger_slot=scale_out_be_trigger_slot,
-            scale_out_long_be_trigger_slot=scale_out_long_be_trigger_slot,
-            scale_out_short_be_trigger_slot=scale_out_short_be_trigger_slot,
-            scale_out_runner_target_slot=scale_out_runner_target_slot,
-            scale_out_long_runner_target_slot=scale_out_long_runner_target_slot,
-            scale_out_short_runner_target_slot=scale_out_short_runner_target_slot,
-            watch_slots=watch_slots,
-        )
 
     def _resolve_min_resolution(self) -> ResolutionLiteral:
         if self.resolution_mode != "auto":
@@ -1058,24 +987,22 @@ class Strategy:
                 f"Mode A strategy {self.name!r} requires an explicit .size(...) policy."
             )
         all_sl_specs = (self.stop_loss_spec, self.long_stop_loss_spec, self.short_stop_loss_spec)
-        long_sl = self.stop_loss_spec or self.long_stop_loss_spec
-        short_sl = self.stop_loss_spec or self.short_stop_loss_spec
+        long_sl, short_sl = _resolve_directional_pair(
+            self.stop_loss_spec, self.long_stop_loss_spec, self.short_stop_loss_spec
+        )
+        sides = (("long", self.long_rule, long_sl), ("short", self.short_rule, short_sl))
         if self.size_spec.kind is SizeKind.RISK_PCT:
-            if not any(sl is not None for sl in all_sl_specs):
+            if not any(all_sl_specs):
                 raise InvalidExprError(
                     f"Mode A strategy {self.name!r} uses .size(risk_pct=...) without "
                     ".stop_loss(...)."
                 )
-            if self.long_rule is not None and long_sl is None:
-                raise InvalidExprError(
-                    f"Mode A strategy {self.name!r} uses .size(risk_pct=...) with .long(...) "
-                    "but has no long or shared .stop_loss(...)."
-                )
-            if self.short_rule is not None and short_sl is None:
-                raise InvalidExprError(
-                    f"Mode A strategy {self.name!r} uses .size(risk_pct=...) with .short(...) "
-                    "but has no short or shared .stop_loss(...)."
-                )
+            for side_label, side_rule, side_sl in sides:
+                if side_rule is not None and side_sl is None:
+                    raise InvalidExprError(
+                        f"Mode A strategy {self.name!r} uses .size(risk_pct=...) with "
+                        f".{side_label}(...) but has no {side_label} or shared .stop_loss(...)."
+                    )
         for sl_spec in all_sl_specs:
             if sl_spec is not None and (
                 sl_spec.ref is not StopRef.REBALANCE_PX
@@ -1084,13 +1011,11 @@ class Strategy:
                 raise InvalidExprError(
                     "stop_loss(ref=..., cooldown=...) options are only valid in Mode B (.weights)."
                 )
-        for side_label, side_rule, side_sl in (
-            ("long", self.long_rule, long_sl),
-            ("short", self.short_rule, short_sl),
-        ):
+        for side_label, side_rule, side_sl in sides:
+            if side_rule is None:
+                continue
             if (
-                side_rule is not None
-                and side_sl is not None
+                side_sl is not None
                 and side_sl.sl_anchor is StopAnchor.LIMIT_PRICE
                 and side_rule.order.kind is OrderKind.MARKET
             ):
@@ -1099,13 +1024,7 @@ class Strategy:
                     "uses Order.market(); use Order.limit()/Order.stop() or "
                     "sl_anchor='fill_price'."
                 )
-
-        for side_label, side_rule in (("long", self.long_rule), ("short", self.short_rule)):
-            if (
-                side_rule is not None
-                and isinstance(side_rule.enter, HoldExpr)
-                and side_rule.reenter is ReenterMode.ON_RESET
-            ):
+            if isinstance(side_rule.enter, HoldExpr) and side_rule.reenter is ReenterMode.ON_RESET:
                 warnings.append(
                     f"{side_label}.enter has HoldExpr (nt.hold) as root with reenter='on_reset'; "
                     "nt.hold does not auto-reset when a position closes via stop-loss or "

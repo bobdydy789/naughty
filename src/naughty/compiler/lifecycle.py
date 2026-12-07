@@ -28,6 +28,7 @@ from naughty.strategy import (
     SideRule,
     StopAnchor,
 )
+from naughty.strategy.specs import _resolve_directional_pair
 
 
 class LifecycleState(StrEnum):
@@ -217,8 +218,6 @@ class LifecycleContext:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> LifecycleContext:
-        dl = raw.get("entry_deadline_ns")
-        fdl = raw.get("flatten_deadline_ns")
         fr_raw = raw.get("frozen_risk")
         filled_raw = raw.get("filled_qty", 0.0)
         filled_f = float(filled_raw) if isinstance(filled_raw, int | float) else 0.0
@@ -228,6 +227,10 @@ class LifecycleContext:
         def _as_int(key: str, default: int = 0) -> int:
             v = raw.get(key, default)
             return int(v) if isinstance(v, int) and not isinstance(v, bool) else default
+
+        def _as_opt_int(key: str) -> int | None:
+            v = raw.get(key)
+            return int(v) if isinstance(v, int) and not isinstance(v, bool) else None
 
         return cls(
             state=LifecycleState(str(raw.get("state", LifecycleState.FLAT_READY.value))),
@@ -241,15 +244,13 @@ class LifecycleContext:
             exit_order_id=_parse_cid(raw.get("exit_order_id")),
             entry_submitted_ts=_as_int("entry_submitted_ts"),
             entry_bars_elapsed=_as_int("entry_bars_elapsed"),
-            entry_deadline_ns=int(dl) if isinstance(dl, int) and not isinstance(dl, bool) else None,
+            entry_deadline_ns=_as_opt_int("entry_deadline_ns"),
             opened_ts_event=_as_int("opened_ts_event"),
             hold_bars_elapsed=_as_int("hold_bars_elapsed"),
             filled_qty=filled_f,
             protected_qty=prot_f,
             avg_entry_px=_decode_opt_float(raw.get("avg_entry_px")),
-            flatten_deadline_ns=(
-                int(fdl) if isinstance(fdl, int) and not isinstance(fdl, bool) else None
-            ),
+            flatten_deadline_ns=_as_opt_int("flatten_deadline_ns"),
             scale_out_done=bool(raw.get("scale_out_done", False)),
             scale_out_order_id=_parse_cid(raw.get("scale_out_order_id")),
             scale_out_ts_event=_as_int("scale_out_ts_event"),
@@ -269,7 +270,6 @@ class LifecycleFSM:
     __slots__ = (
         "_long_max_hold",
         "_long_rule",
-        "_max_hold",
         "_runner_max_hold",
         "_session_flatten",
         "_short_max_hold",
@@ -293,9 +293,9 @@ class LifecycleFSM:
         self.symbol = symbol
         self._long_rule = long_rule
         self._short_rule = short_rule
-        self._max_hold = max_hold
-        self._long_max_hold = max_hold if max_hold is not None else long_max_hold
-        self._short_max_hold = max_hold if max_hold is not None else short_max_hold
+        self._long_max_hold, self._short_max_hold = _resolve_directional_pair(
+            max_hold, long_max_hold, short_max_hold
+        )
         self._runner_max_hold = runner_max_hold
         self._session_flatten = session_flatten
         self.ctx = LifecycleContext()
@@ -307,9 +307,7 @@ class LifecycleFSM:
     def _rule_for_side(self, side: OrderSide | None) -> SideRule | None:
         if side is OrderSide.BUY:
             return self._long_rule
-        if side is OrderSide.SELL:
-            return self._short_rule
-        return None
+        return self._short_rule if side is OrderSide.SELL else None
 
     def _entry_expired(self, ts_event: int, order_spec: OrderSpec) -> bool:
         exp = order_spec.expire
@@ -326,13 +324,6 @@ class LifecycleFSM:
                     self.ctx.entry_deadline_ns is not None
                     and ts_event >= self.ctx.entry_deadline_ns
                 )
-
-    def _max_hold_for_side(self, side: OrderSide | None) -> DurationSpec | None:
-        if side is OrderSide.BUY:
-            return self._long_max_hold
-        if side is OrderSide.SELL:
-            return self._short_max_hold
-        return None
 
     def _max_hold_reached(self, ts_event: int) -> bool:
         if ts_event > self.ctx.opened_ts_event:

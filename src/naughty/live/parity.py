@@ -228,42 +228,12 @@ def _capture_step_snapshot(
                 for idx, sym in enumerate(tradable_syms):
                     weights[sym] = float(fbuf[plan.weights_slot, idx])
     else:
-        bool_slots = (
-            ("universe_where", plan.universe_where_slot),
-            ("long_enter", plan.long_enter_slot),
-            ("long_exit", plan.long_exit_slot),
-            ("short_enter", plan.short_enter_slot),
-            ("short_exit", plan.short_exit_slot),
-        )
-        float_slots = (
-            ("size", plan.size_slot),
-            ("rank_by", plan.rank_by_slot),
-            ("long_order_price", plan.long_order_price_slot),
-            ("short_order_price", plan.short_order_price_slot),
-            ("stop_loss", plan.stop_loss_slot),
-            ("stop_loss_long", plan.stop_loss_long_slot),
-            ("stop_loss_short", plan.stop_loss_short_slot),
-            ("take_profit", plan.take_profit_slot),
-            ("take_profit_long", plan.take_profit_long_slot),
-            ("take_profit_short", plan.take_profit_short_slot),
-            ("trailing_stop", plan.trailing_stop_slot),
-            ("scale_out_target", plan.scale_out_target_slot),
-            ("scale_out_long_target", plan.scale_out_long_target_slot),
-            ("scale_out_short_target", plan.scale_out_short_target_slot),
-            ("scale_out_be_trigger", plan.scale_out_be_trigger_slot),
-            ("scale_out_long_be_trigger", plan.scale_out_long_be_trigger_slot),
-            ("scale_out_short_be_trigger", plan.scale_out_short_be_trigger_slot),
-            ("scale_out_runner_target", plan.scale_out_runner_target_slot),
-            ("scale_out_long_runner_target", plan.scale_out_long_runner_target_slot),
-            ("scale_out_short_runner_target", plan.scale_out_short_runner_target_slot),
-        )
+        bool_slots, float_slots = plan._active_mode_a_slots()
         for idx, sym in enumerate(tradable_syms):
             s_rec: dict[str, float | bool] = {
-                name: bool(bbuf[sid, idx]) for name, sid in bool_slots if sid is not None
+                name: bool(bbuf[sid, idx]) for name, sid in bool_slots
             }
-            s_rec.update(
-                {name: float(fbuf[sid, idx]) for name, sid in float_slots if sid is not None}
-            )
+            s_rec.update({name: float(fbuf[sid, idx]) for name, sid in float_slots})
             signals[sym] = s_rec
 
     return _StepSnapshot(
@@ -319,26 +289,22 @@ def _step_compiled_range(
 
 
 def _snapshot_mode_a_lifecycles(compiled: Any) -> dict[str, tuple[object, ...]]:
-    return {
-        sym: (
-            lfsm.ctx.state.value,
-            lfsm.ctx.side.name if lfsm.ctx.side is not None else None,
-            lfsm.ctx.lockout_side.name if lfsm.ctx.lockout_side is not None else None,
-            lfsm.ctx.hold_bars_elapsed,
-            lfsm.ctx.scale_out_done,
-            lfsm.ctx.be_moved,
-            lfsm.ctx.frozen_risk.sl_kind.value
-            if lfsm.ctx.frozen_risk.sl_kind is not None
-            else None,
-            lfsm.ctx.frozen_risk.tp_kind.value
-            if lfsm.ctx.frozen_risk.tp_kind is not None
-            else None,
-            lfsm.ctx.frozen_risk.trail_kind.value
-            if lfsm.ctx.frozen_risk.trail_kind is not None
-            else None,
+    out: dict[str, tuple[object, ...]] = {}
+    for sym, lfsm in zip(compiled._tradable_symbols, compiled._lifecycles, strict=True):
+        ctx = lfsm.ctx
+        fr = ctx.frozen_risk
+        out[sym] = (
+            ctx.state.value,
+            ctx.side.name if ctx.side is not None else None,
+            ctx.lockout_side.name if ctx.lockout_side is not None else None,
+            ctx.hold_bars_elapsed,
+            ctx.scale_out_done,
+            ctx.be_moved,
+            fr.sl_kind.value if fr.sl_kind is not None else None,
+            fr.tp_kind.value if fr.tp_kind is not None else None,
+            fr.trail_kind.value if fr.trail_kind is not None else None,
         )
-        for sym, lfsm in zip(compiled._tradable_symbols, compiled._lifecycles, strict=True)
-    }
+    return out
 
 
 def _attach_lifecycle_recorder(
@@ -348,37 +314,15 @@ def _attach_lifecycle_recorder(
 ) -> dict[int, dict[str, tuple[object, ...]]]:
     """Wrap ``naughty_finalize_base_step`` on ``compiled`` to record Mode A lifecycles per step."""
     recorded: dict[int, dict[str, tuple[object, ...]]] = {}
-    for finalize_attr in ("naughty_finalize_base_step", "_finalize_base_step"):
-        orig_finalize = getattr(compiled, finalize_attr, None)
-        if callable(orig_finalize):
+    orig_finalize = compiled.naughty_finalize_base_step
 
-            def _wrapped_finalize(
-                ts_event: int,
-                *,
-                allow_orders: bool,
-                _orig: Any = orig_finalize,
-            ) -> None:
-                _orig(ts_event, allow_orders=allow_orders)
-                ts_int = int(ts_event)
-                if allow_orders and ts_int >= int(record_from_ts):
-                    recorded[ts_int] = _snapshot_mode_a_lifecycles(compiled)
+    def _wrapped_finalize(ts_event: int, *, allow_orders: bool) -> None:
+        orig_finalize(ts_event, allow_orders=allow_orders)
+        ts_int = int(ts_event)
+        if allow_orders and ts_int >= int(record_from_ts):
+            recorded[ts_int] = _snapshot_mode_a_lifecycles(compiled)
 
-            setattr(compiled, finalize_attr, _wrapped_finalize)
-            return recorded
-
-    process_attr = (
-        "naughty_process_flush_batch"
-        if callable(getattr(compiled, "naughty_process_flush_batch", None))
-        else "_process_flush_batch"
-    )
-    orig_process = getattr(compiled, process_attr)
-
-    def _wrapped(batch: FlushBatch, *, allow_orders: bool) -> None:
-        orig_process(batch, allow_orders=allow_orders)
-        if allow_orders and int(batch.ts_event) >= int(record_from_ts):
-            recorded[int(batch.ts_event)] = _snapshot_mode_a_lifecycles(compiled)
-
-    setattr(compiled, process_attr, _wrapped)
+    compiled.naughty_finalize_base_step = _wrapped_finalize
     return recorded
 
 

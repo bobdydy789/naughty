@@ -66,6 +66,34 @@ _TRANSIENT_ADAPTER_ATTRS: Final[frozenset[str]] = frozenset(
 )
 
 
+def _extract_object_state(obj: Any) -> dict[str, Any] | None:
+    inst_dict = getattr(obj, "__dict__", None)
+    has_slots = any("__slots__" in cls.__dict__ for cls in type(obj).__mro__)
+    if not isinstance(inst_dict, dict) and not has_slots:
+        return None
+    state: dict[str, Any] = (
+        {
+            k: v
+            for k, v in inst_dict.items()
+            if k not in _TRANSIENT_ADAPTER_ATTRS and not isinstance(v, _LOCK_TYPES)
+        }
+        if isinstance(inst_dict, dict)
+        else {}
+    )
+    for cls in type(obj).__mro__:
+        slots = cls.__dict__.get("__slots__", ())
+        for slot_name in (slots,) if isinstance(slots, str) else slots:
+            if (
+                slot_name not in ("__dict__", "__weakref__")
+                and slot_name not in state
+                and slot_name not in _TRANSIENT_ADAPTER_ATTRS
+                and hasattr(obj, slot_name)
+                and not isinstance(val := getattr(obj, slot_name), _LOCK_TYPES)
+            ):
+                state[slot_name] = val
+    return state
+
+
 def _freeze_structural_value(val: Any, _depth: int = 0) -> Any:
     """Recursively freeze arbitrary adapter state into a deterministic hashable key."""
     if _depth > 6:
@@ -101,19 +129,9 @@ def _freeze_structural_value(val: Any, _depth: int = 0) -> Any:
     try:
         hash(val)
     except TypeError:
-        inst_dict = getattr(val, "__dict__", None)
-        if isinstance(inst_dict, dict):
-            return (
-                "obj",
-                type(val),
-                tuple(
-                    sorted(
-                        (k, _freeze_structural_value(v, _depth + 1))
-                        for k, v in inst_dict.items()
-                        if k not in _TRANSIENT_ADAPTER_ATTRS
-                    )
-                ),
-            )
+        state = _extract_object_state(val)
+        if state is not None:
+            return ("obj", type(val), _freeze_structural_value(state, _depth + 1))
         return ("id", type(val), id(val))
     return ("val", type(val), val)
 
@@ -121,33 +139,8 @@ def _freeze_structural_value(val: Any, _depth: int = 0) -> Any:
 def _adapter_dedup_key(adapter: Any) -> Any:
     """Build a structural deduplication key so per-trial ``.use(A())`` loads only once."""
     cap = adapter.capabilities() if callable(getattr(adapter, "capabilities", None)) else None
-    inst_dict = getattr(adapter, "__dict__", None)
-    state_items: dict[str, Any] = (
-        {
-            k: v
-            for k, v in inst_dict.items()
-            if k not in _TRANSIENT_ADAPTER_ATTRS and not isinstance(v, _LOCK_TYPES)
-        }
-        if isinstance(inst_dict, dict)
-        else {}
-    )
-    for cls in type(adapter).__mro__:
-        slots = getattr(cls, "__slots__", ())
-        if isinstance(slots, str):
-            slots = (slots,)
-        for slot_name in slots:
-            if (
-                slot_name in ("__dict__", "__weakref__")
-                or slot_name in state_items
-                or slot_name in _TRANSIENT_ADAPTER_ATTRS
-            ):
-                continue
-            if hasattr(adapter, slot_name):
-                val = getattr(adapter, slot_name)
-                if not isinstance(val, _LOCK_TYPES):
-                    state_items[slot_name] = val
-    frozen_state = tuple((k, _freeze_structural_value(state_items[k])) for k in sorted(state_items))
-    return (type(adapter), _freeze_structural_value(cap), frozen_state)
+    state = _extract_object_state(adapter) or {}
+    return (type(adapter), _freeze_structural_value(cap), _freeze_structural_value(state))
 
 
 class _SweepPoolHolder:
@@ -272,6 +265,18 @@ def _run_sweep_worker_chunk(
         session.dispose()
 
 
+def _validate_window_and_tf(
+    timeframe: str,
+    bar_timestamps: BarTimestampAlignment,
+    start: TimeBound | None,
+    end: TimeBound | None,
+) -> None:
+    if bar_timestamps not in ("close", "open"):
+        raise InvalidExprError(f"bar_timestamps must be 'close' or 'open', got {bar_timestamps!r}.")
+    parse_timeframe_ns(timeframe)
+    _parse_window_bounds_ns(start, end)
+
+
 def run(
     strategy: Strategy,
     *,
@@ -305,10 +310,7 @@ def run(
             f"run() expects a Strategy instance, got {type(strategy).__name__!r}."
         )
 
-    if bar_timestamps not in ("close", "open"):
-        raise InvalidExprError(f"bar_timestamps must be 'close' or 'open', got {bar_timestamps!r}.")
-    parse_timeframe_ns(timeframe)
-    _parse_window_bounds_ns(start, end)
+    _validate_window_and_tf(timeframe, bar_timestamps, start, end)
     pre_plan = strategy.inspect(timeframe=timeframe, symbol=symbol)
     dataset = _prepare_execution_dataset(
         data,
@@ -382,56 +384,39 @@ def sweep[**P](
         isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1
     ):
         raise InvalidExprError(f"max_workers must be an integer >= 1 or None, got {max_workers!r}.")
-    if bar_timestamps not in ("close", "open"):
-        raise InvalidExprError(f"bar_timestamps must be 'close' or 'open', got {bar_timestamps!r}.")
-    parse_timeframe_ns(timeframe)
-    _parse_window_bounds_ns(start, end)
+    _validate_window_and_tf(timeframe, bar_timestamps, start, end)
 
     grid = template.expand_grid(where=where)
     if not grid:
         return SweepResult(template_name=template.name, results=())
 
-    union_tfs: list[str] = []
+    union_tfs: dict[str, None] = {}
     union_syms: set[str] = set()
     union_streams: set[str] = set()
-    union_refs: list[str] = []
-    union_refs_set: set[str] = set()
-    union_tradable: list[str] = []
-    union_tradable_set: set[str] = set()
-    union_adapters: list[Any] = []
-    seen_adapter_keys: set[Any] = set()
+    union_refs: dict[str, None] = {}
+    union_tradable: dict[str, None] = {}
+    union_adapters: dict[Any, Any] = {}
     needs_tick = False
     first_plan: StrategyPlan | None = None
     for _, strat in grid:
         for ad in strat.adapters:
-            ad_key = _adapter_dedup_key(ad)
-            if ad_key not in seen_adapter_keys:
-                seen_adapter_keys.add(ad_key)
-                union_adapters.append(ad)
+            union_adapters.setdefault(_adapter_dedup_key(ad), ad)
         plan = strat.inspect(timeframe=timeframe, symbol=symbol)
         if first_plan is None:
             first_plan = plan
-        for tf in plan.timeframes:
-            if tf not in union_tfs:
-                union_tfs.append(tf)
+        union_tfs.update(dict.fromkeys(plan.timeframes))
         union_syms.update(plan.referenced_symbols)
         union_streams.update(plan.required_streams)
-        for r_sym in plan.reference_symbols:
-            if r_sym not in union_refs_set:
-                union_refs_set.add(r_sym)
-                union_refs.append(r_sym)
+        union_refs.update(dict.fromkeys(plan.reference_symbols))
         if plan.tradable_symbols is not None:
-            for t_sym in plan.tradable_symbols:
-                if t_sym not in union_tradable_set:
-                    union_tradable_set.add(t_sym)
-                    union_tradable.append(t_sym)
-        if plan.min_resolution == "tick":
-            needs_tick = True
+            union_tradable.update(dict.fromkeys(plan.tradable_symbols))
+        needs_tick = needs_tick or plan.min_resolution == "tick"
 
     assert first_plan is not None
+    tfs_tuple = tuple(union_tfs)
     union_plan = replace(
         first_plan,
-        timeframes=tuple(union_tfs),
+        timeframes=tfs_tuple,
         referenced_symbols=frozenset(union_syms),
         required_streams=frozenset(union_streams),
         reference_only_symbols=tuple(union_refs),
@@ -440,12 +425,12 @@ def sweep[**P](
     )
     dataset = _prepare_execution_dataset(
         data,
-        adapters=tuple(union_adapters),
+        adapters=tuple(union_adapters.values()),
         plan=union_plan,
         timeframe=timeframe,
-        required_timeframes=union_tfs,
+        required_timeframes=tfs_tuple,
         referenced_symbols=frozenset(union_syms),
-        base_reference_symbols=frozenset(union_refs_set),
+        base_reference_symbols=frozenset(union_refs),
         symbol=symbol,
         symbols=symbols,
         instruments=instruments,

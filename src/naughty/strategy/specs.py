@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Final, Literal, cast
@@ -240,6 +240,20 @@ class PriceRule:
         return cls(kind=kind, expr=expr_val)
 
 
+def _resolve_directional_pair[T](
+    shared: T | None, long_val: T | None, short_val: T | None
+) -> tuple[T | None, T | None]:
+    """Resolve effective ``(long, short)`` values with symmetric ``shared`` fallback."""
+    return (shared, shared) if shared is not None else (long_val, short_val)
+
+
+def _pick_directional[T](
+    shared: T | None, long_val: T | None, short_val: T | None, is_long: bool
+) -> T | None:
+    """Select active side value with symmetric ``shared`` fallback."""
+    return shared if shared is not None else (long_val if is_long else short_val)
+
+
 def _validate_positive_risk_rule(rule: PriceRule, context: str) -> None:
     """Reject constant ``<= 0.0`` or non-finite literals on risk exit ``PriceRule`` specs."""
     const_val = _extract_constant_float(rule.expr)
@@ -250,12 +264,12 @@ def _validate_positive_risk_rule(rule: PriceRule, context: str) -> None:
 
 
 def _parse_side_price_rule(
-    *,
     side: str,
     rule: PriceRule | None,
     pct: Expr[float] | float | int | None,
     offset: Expr[float] | float | int | None,
     at: Expr[float] | float | int | None,
+    *,
     allow_at: bool,
     context: str,
 ) -> PriceRule | None:
@@ -274,11 +288,7 @@ def _parse_side_price_rule(
     if not has_kw:
         return None
     return PriceRule.from_kwargs(
-        pct=pct,
-        offset=offset,
-        at=at,
-        allow_at=allow_at,
-        context=f"{context}({side})",
+        pct=pct, offset=offset, at=at, allow_at=allow_at, context=f"{context}({side})"
     )
 
 
@@ -295,23 +305,14 @@ def _parse_directional_price_rules(
     short_offset: Expr[float] | float | int | None,
     long_at: Expr[float] | float | int | None,
     short_at: Expr[float] | float | int | None,
-    allow_at: bool,
     context: str,
+    allow_at: bool = True,
 ) -> tuple[PriceRule | None, PriceRule | None, PriceRule | None]:
     """Parse shared ``(pct/offset/at)`` or directional ``(long_*/short_*)`` price rules."""
     has_shared = pct is not None or offset is not None or at is not None
     has_dir = any(
-        val is not None
-        for val in (
-            long,
-            short,
-            long_pct,
-            short_pct,
-            long_offset,
-            short_offset,
-            long_at,
-            short_at,
-        )
+        v is not None
+        for v in (long, short, long_pct, short_pct, long_offset, short_offset, long_at, short_at)
     )
     if has_shared and has_dir:
         raise InvalidExprError(
@@ -319,33 +320,26 @@ def _parse_directional_price_rules(
             "long=/short=/long_*/short_* arguments."
         )
     if has_dir:
-        long_rule = _parse_side_price_rule(
-            side="long",
-            rule=long,
-            pct=long_pct,
-            offset=long_offset,
-            at=long_at,
-            allow_at=allow_at,
-            context=context,
+        return (
+            None,
+            _parse_side_price_rule(
+                "long", long, long_pct, long_offset, long_at, allow_at=allow_at, context=context
+            ),
+            _parse_side_price_rule(
+                "short",
+                short,
+                short_pct,
+                short_offset,
+                short_at,
+                allow_at=allow_at,
+                context=context,
+            ),
         )
-        short_rule = _parse_side_price_rule(
-            side="short",
-            rule=short,
-            pct=short_pct,
-            offset=short_offset,
-            at=short_at,
-            allow_at=allow_at,
-            context=context,
-        )
-        return None, long_rule, short_rule
-    shared = PriceRule.from_kwargs(
-        pct=pct,
-        offset=offset,
-        at=at,
-        allow_at=allow_at,
-        context=context,
+    return (
+        PriceRule.from_kwargs(pct=pct, offset=offset, at=at, allow_at=allow_at, context=context),
+        None,
+        None,
     )
-    return shared, None, None
 
 
 class OrderKind(StrEnum):
@@ -414,9 +408,7 @@ class Order:
         expire: str | DurationSpec | None = None,
     ) -> OrderSpec:
         """Create a limit entry order requiring exactly one of ``pct``, ``offset``, or ``at``."""
-        rule = PriceRule.from_kwargs(
-            pct=pct, offset=offset, at=at, allow_at=True, context="Order.limit"
-        )
+        rule = PriceRule.from_kwargs(pct=pct, offset=offset, at=at, context="Order.limit")
         return OrderSpec(
             kind=OrderKind.LIMIT,
             price=rule,
@@ -433,9 +425,7 @@ class Order:
         expire: str | DurationSpec | None = None,
     ) -> OrderSpec:
         """Create a stop entry order requiring exactly one of ``pct``, ``offset``, or ``at``."""
-        rule = PriceRule.from_kwargs(
-            pct=pct, offset=offset, at=at, allow_at=True, context="Order.stop"
-        )
+        rule = PriceRule.from_kwargs(pct=pct, offset=offset, at=at, context="Order.stop")
         return OrderSpec(kind=OrderKind.STOP, price=rule, expire=_parse_opt_duration(expire))
 
 
@@ -552,8 +542,8 @@ def _check_scale_out_group(
     shared: Any,
     long_v: Any,
     short_v: Any,
-    validator: Callable[[str, Any], None],
     *,
+    is_rule: bool = True,
     required: bool = False,
 ) -> None:
     has_dir = long_v is not None or short_v is not None
@@ -566,23 +556,14 @@ def _check_scale_out_group(
             "scale_out() requires target= (or pct=/offset=/at=) or directional "
             "long_target=/short_target=."
         )
-    for label, val in (
-        (base, shared),
-        (f"long_{base}", long_v),
-        (f"short_{base}", short_v),
-    ):
-        if val is not None:
-            validator(label, val)
-
-
-def _check_scale_out_rule(label: str, val: Any) -> None:
-    if not isinstance(val, PriceRule):
-        raise InvalidExprError(f"scale_out.{label} must be a PriceRule, got {val!r}.")
-
-
-def _check_scale_out_float_expr(label: str, val: Any) -> None:
-    if not isinstance(val, Expr) or val.dtype is not ExprDType.FLOAT:
-        raise InvalidExprError(f"scale_out.{label} must be Expr[float] or None.")
+    for label, val in ((base, shared), (f"long_{base}", long_v), (f"short_{base}", short_v)):
+        if val is None:
+            continue
+        if is_rule:
+            if not isinstance(val, PriceRule):
+                raise InvalidExprError(f"scale_out.{label} must be a PriceRule, got {val!r}.")
+        elif not isinstance(val, Expr) or val.dtype is not ExprDType.FLOAT:
+            raise InvalidExprError(f"scale_out.{label} must be Expr[float] or None.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -611,19 +592,14 @@ class ScaleOutSpec:
         object.__setattr__(self, "fraction", frac)
 
         _check_scale_out_group(
-            "target",
-            self.target,
-            self.long_target,
-            self.short_target,
-            _check_scale_out_rule,
-            required=True,
+            "target", self.target, self.long_target, self.short_target, required=True
         )
         _check_scale_out_group(
             "be_trigger",
             self.be_trigger,
             self.long_be_trigger,
             self.short_be_trigger,
-            _check_scale_out_float_expr,
+            is_rule=False,
         )
         object.__setattr__(
             self,
@@ -631,11 +607,7 @@ class ScaleOutSpec:
             float(require_finite_number(self.be_offset, "scale_out(be_offset=...)")),
         )
         _check_scale_out_group(
-            "runner_target",
-            self.runner_target,
-            self.long_runner_target,
-            self.short_runner_target,
-            _check_scale_out_rule,
+            "runner_target", self.runner_target, self.long_runner_target, self.short_runner_target
         )
         if self.runner_max_hold is not None and not isinstance(self.runner_max_hold, DurationSpec):
             raise InvalidExprError(

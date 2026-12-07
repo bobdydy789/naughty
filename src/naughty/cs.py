@@ -6,22 +6,22 @@ import math
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import lru_cache
-from typing import Any, Final, assert_never, cast
+from typing import Any, Final, assert_never
 
 import numpy as np
 
-from naughty.expr import (
-    Expr,
-    ExprDType,
-    InvalidExprError,
-    register_cs_factory,
-)
+from naughty.expr import Expr, ExprDType, InvalidExprError, register_cs_factory
 from naughty.expr.ast import require_float_expr
 from naughty.expr.validation import (
     require_bool_flag,
     require_int_ge,
     require_positive_finite_float,
 )
+
+_RANK_CACHE_MAX_M: Final[int] = 4096
+_WATERFILL_EPS: Final[float] = 1e-15
+_SMALL_SORT_THRESHOLD: Final[int] = 64
+_SMALL_TOP_K_THRESHOLD: Final[int] = 24
 
 
 class CsOp(StrEnum):
@@ -59,30 +59,25 @@ class CsExpr[T: (float, bool)](Expr[T]):
         if isinstance(self.p, bool) or not isinstance(self.p, int | float):
             raise InvalidExprError(f"winsorize(p=...) requires a float, got {self.p!r}.")
         fp = float(self.p)
-        if not math.isfinite(fp) or fp < 0.0 or fp >= 0.5:
+        if not math.isfinite(fp) or not (0.0 <= fp < 0.5):
             raise InvalidExprError(f"winsorize(p) requires 0.0 <= p < 0.5, got {self.p!r}.")
-        object.__setattr__(self, "p", 0.0 if fp == 0.0 else fp)
 
         require_int_ge(self.k, f"{self.op.value}(k)", 1)
-        object.__setattr__(self, "gross", require_positive_finite_float(self.gross, "scale(gross)"))
-        if self.max_abs is not None:
-            object.__setattr__(
-                self, "max_abs", require_positive_finite_float(self.max_abs, "scale(max_abs)")
-            )
+        gross = require_positive_finite_float(self.gross, "scale(gross)")
+        max_abs = (
+            None
+            if self.max_abs is None
+            else require_positive_finite_float(self.max_abs, "scale(max_abs)")
+        )
 
-        # Canonicalize unused operator parameters so direct CsExpr(...) construction
-        # deduplicates identically to CrossSection fluent builders in CSE tables.
-        if self.op is not CsOp.RANK and self.pct is not True:
-            object.__setattr__(self, "pct", True)
-        if self.op is not CsOp.WINSORIZE and self.p != 0.0:
-            object.__setattr__(self, "p", 0.0)
-        if self.op not in (CsOp.TOP, CsOp.BOTTOM) and self.k != 1:
-            object.__setattr__(self, "k", 1)
-        if self.op is not CsOp.SCALE:
-            if self.gross != 1.0:
-                object.__setattr__(self, "gross", 1.0)
-            if self.max_abs is not None:
-                object.__setattr__(self, "max_abs", None)
+        # Canonicalize unused operator parameters for structural CSE equivalence.
+        object.__setattr__(self, "pct", self.pct if self.op is CsOp.RANK else True)
+        object.__setattr__(
+            self, "p", (0.0 if fp == 0.0 else fp) if self.op is CsOp.WINSORIZE else 0.0
+        )
+        object.__setattr__(self, "k", self.k if self.op in (CsOp.TOP, CsOp.BOTTOM) else 1)
+        object.__setattr__(self, "gross", gross if self.op is CsOp.SCALE else 1.0)
+        object.__setattr__(self, "max_abs", max_abs if self.op is CsOp.SCALE else None)
 
     @property
     def dtype(self) -> ExprDType:
@@ -102,8 +97,7 @@ class CrossSection:
     expr: Expr[float]
 
     def __post_init__(self) -> None:
-        if not isinstance(self.expr, Expr) or self.expr.dtype is not ExprDType.FLOAT:
-            raise InvalidExprError("CrossSection requires an Expr[float] operand.")
+        require_float_expr(self.expr, "CrossSection")
 
     def rank(self, pct: bool = True) -> CsExpr[float]:
         """Cross-sectional average-tie rank in ``[0.0, 1.0]`` (``pct=True``) or ``[1..N]``."""
@@ -142,66 +136,39 @@ class CrossSection:
         return CsExpr(CsOp.MEAN, self.expr)
 
 
-_RANK_CACHE_MAX_M: Final[int] = 4096
-_WATERFILL_EPS: Final[float] = 1e-15
-_SMALL_SORT_THRESHOLD: Final[int] = 64
-_SMALL_TOP_K_THRESHOLD: Final[int] = 24
-
-_isfinite = math.isfinite
-_sqrt = math.sqrt
-_floor = math.floor
-_ceil = math.ceil
-_nan = math.nan
-_f64 = np.float64
-_bool = np.bool_
-_empty = np.empty
-_zeros = np.zeros
-_dot = np.dot
-_add_reduce = np.add.reduce
-_max_reduce = np.maximum.reduce
-_and_reduce = np.logical_and.reduce
-_np_isfinite = np.isfinite
-_np_isnan = np.isnan
-_count_nonzero = np.count_nonzero
-
-
-def _build_rank_template(m: int, pct: bool) -> np.ndarray:
-    if pct:
-        return np.array([0.5], dtype=_f64) if m == 1 else (np.arange(m, dtype=_f64) / float(m - 1))
-    return np.arange(1.0, float(m + 1), dtype=_f64)
-
-
 @lru_cache(maxsize=256)
-def _get_rank_template_cached(m: int, pct: bool) -> np.ndarray:
-    tmpl = _build_rank_template(m, pct)
+def _rank_template_cached(m: int, pct: bool) -> np.ndarray:
+    tmpl = (
+        np.arange(m, dtype=np.float64) / float(m - 1)
+        if pct
+        else np.arange(1.0, float(m + 1), dtype=np.float64)
+    )
     tmpl.flags.writeable = False
     return tmpl
-
-
-def _get_rank_template(m: int, *, pct: bool) -> np.ndarray:
-    if m <= _RANK_CACHE_MAX_M:
-        return _get_rank_template_cached(m, pct)
-    return _build_rank_template(m, pct)
 
 
 def _rank_average_ties_1d(active: np.ndarray, *, pct: bool) -> np.ndarray:
     """Compute 1-based average-tie ranks over finite 1D ``active``, optionally scaled to [0, 1]."""
     m = active.shape[0]
     if m == 1:
-        return np.array([0.5 if pct else 1.0], dtype=_f64)
+        return np.array([0.5 if pct else 1.0], dtype=np.float64)
 
     order = active.argsort(kind="quicksort")
     sorted_vals = active[order]
     neq = sorted_vals[1:] != sorted_vals[:-1]
-    if bool(_and_reduce(neq)):
-        ranks = _empty(m, dtype=_f64)
-        ranks[order] = _get_rank_template(m, pct=pct)
+    if bool(np.logical_and.reduce(neq)):
+        ranks = np.empty(m, dtype=np.float64)
+        if m <= _RANK_CACHE_MAX_M:
+            ranks[order] = _rank_template_cached(m, pct)
+        elif pct:
+            ranks[order] = np.arange(m, dtype=np.float64) / float(m - 1)
+        else:
+            ranks[order] = np.arange(1.0, float(m + 1), dtype=np.float64)
         return ranks
 
-    diff = _empty(m, dtype=_bool)
+    diff = np.empty(m, dtype=np.bool_)
     diff[0] = True
     diff[1:] = neq
-
     starts = diff.nonzero()[0]
     ends = np.empty_like(starts)
     ends[:-1] = starts[1:] - 1
@@ -210,10 +177,8 @@ def _rank_average_ties_1d(active: np.ndarray, *, pct: bool) -> np.ndarray:
     group_ranks = 0.5 * (starts + ends) + 1.0
     if pct:
         group_ranks = (group_ranks - 1.0) / float(m - 1)
-    sorted_ranks = np.repeat(group_ranks, ends - starts + 1)
-
-    ranks = _empty(m, dtype=_f64)
-    ranks[order] = sorted_ranks
+    ranks = np.empty(m, dtype=np.float64)
+    ranks[order] = np.repeat(group_ranks, ends - starts + 1)
     return ranks
 
 
@@ -222,8 +187,7 @@ def _interp_sorted_1d(s: np.ndarray, i0: int, i1: int, frac: float) -> float:
     if i0 == i1:
         return a
     b = float(s[i1])
-    d = b - a
-    return (b - d * (1.0 - frac)) if frac >= 0.5 else (a + d * frac)
+    return (b - (b - a) * (1.0 - frac)) if frac >= 0.5 else (a + (b - a) * frac)
 
 
 def _winsorize_1d(active: np.ndarray, p: float) -> np.ndarray:
@@ -232,33 +196,29 @@ def _winsorize_1d(active: np.ndarray, p: float) -> np.ndarray:
     if p == 0.0 or m == 1:
         return active.copy()
 
-    nm1 = float(m - 1)
-    v_lo = p * nm1
-    i0, i1 = _floor(v_lo), _ceil(v_lo)
-    g_lo = v_lo - i0
-
-    v_hi = (1.0 - p) * nm1
-    j0, j1 = _floor(v_hi), _ceil(v_hi)
-    g_hi = v_hi - j0
+    v_lo = p * float(m - 1)
+    v_hi = (1.0 - p) * float(m - 1)
+    i0, i1 = math.floor(v_lo), math.ceil(v_lo)
+    j0, j1 = math.floor(v_hi), math.ceil(v_hi)
 
     s = active.copy()
     if m <= _SMALL_SORT_THRESHOLD:
         s.sort()
     else:
         s.partition(sorted({i0, i1, j0, j1}))
-
-    lo = _interp_sorted_1d(s, i0, i1, g_lo)
-    hi = _interp_sorted_1d(s, j0, j1, g_hi)
-    return active.clip(lo, hi)
+    return active.clip(
+        _interp_sorted_1d(s, i0, i1, v_lo - i0),
+        _interp_sorted_1d(s, j0, j1, v_hi - j0),
+    )
 
 
 def _scale_waterfill_1d(active: np.ndarray, *, gross: float, max_abs: float | None) -> np.ndarray:
     """Scale ``active`` to ``sum(|w|) == gross`` with iterative water-filling under ``max_abs``."""
     m = active.shape[0]
     abs_active = abs(active)
-    l1 = float(_add_reduce(abs_active))
-    if l1 == 0.0 or not _isfinite(l1):
-        return _zeros(m, dtype=_f64)
+    l1 = float(np.add.reduce(abs_active))
+    if l1 == 0.0 or not math.isfinite(l1):
+        return np.zeros(m, dtype=np.float64)
 
     scale = gross / l1
     if max_abs is None:
@@ -266,14 +226,12 @@ def _scale_waterfill_1d(active: np.ndarray, *, gross: float, max_abs: float | No
 
     cap = max_abs
     cap_tol = cap + _WATERFILL_EPS
-    max_w = float(_max_reduce(abs_active)) * scale
+    max_w = float(np.maximum.reduce(abs_active)) * scale
     if max_w <= cap_tol:
         w = active * scale
         return w if max_w <= cap else w.clip(-cap, cap)
 
-    s = abs_active.copy()
-    s.sort()
-    s_list = s.tolist()
+    s_list = np.sort(abs_active).tolist()
     k = m - 1
     pinned_cnt = 0
     cur_scale = scale
@@ -289,54 +247,36 @@ def _scale_waterfill_1d(active: np.ndarray, *, gross: float, max_abs: float | No
         pinned_thresh = v
         k = j
         rem_gross = gross - pinned_cnt * cap
-        if rem_gross <= 0.0 or k < 0:
-            cur_scale = 0.0
-            break
-        rem_l1 = sum(s_list[: k + 1])
+        rem_l1 = sum(s_list[: k + 1]) if rem_gross > 0.0 and k >= 0 else 0.0
         if rem_l1 <= 0.0:
             cur_scale = 0.0
             break
         cur_scale = rem_gross / rem_l1
 
     if cur_scale == 0.0:
-        w = _zeros(m, dtype=_f64)
-        pinned = abs_active >= pinned_thresh
-        w[pinned] = np.where(active[pinned] > 0.0, cap, -cap)
-        return w
+        return np.where(abs_active >= pinned_thresh, np.where(active > 0.0, cap, -cap), 0.0)
     return (active * cur_scale).clip(-cap, cap)
 
 
 def _mean_finite_1d(active: np.ndarray) -> float:
     """Compute arithmetic mean over non-empty finite 1D ``active`` without intermediate overflow."""
     m = float(active.shape[0])
-    total = float(_add_reduce(active))
-    if _isfinite(total):
-        return total / m
-    return float(_add_reduce(active / m))
-
-
-def _sum_finite_1d(active: np.ndarray) -> float:
-    """Compute sum over non-empty finite 1D ``active``, recovering from order-only overflow."""
-    total = float(_add_reduce(active))
-    if _isfinite(total):
-        return total
-    m = float(active.shape[0])
-    return float(_add_reduce(active / m)) * m
+    total = float(np.add.reduce(active))
+    return total / m if math.isfinite(total) else float(np.add.reduce(active / m))
 
 
 def _zscore_1d(active: np.ndarray) -> np.ndarray:
     """Compute sample z-score (``ddof=1``) over non-empty finite 1D ``active``."""
     m = active.shape[0]
-    if m == 1 or (active[0] == active[1] and bool(_and_reduce(active == active[0]))):
-        return _zeros(m, dtype=_f64)
-    mean = _mean_finite_1d(active)
-    diff = active - mean
-    ss = float(_dot(diff, diff))
-    if not _isfinite(ss) or ss <= 0.0:
-        return _zeros(m, dtype=_f64)
-    std = _sqrt(ss / float(m - 1))
-    if not _isfinite(std) or std == 0.0:
-        return _zeros(m, dtype=_f64)
+    if m == 1 or (active[0] == active[1] and bool(np.logical_and.reduce(active == active[0]))):
+        return np.zeros(m, dtype=np.float64)
+    diff = active - _mean_finite_1d(active)
+    ss = float(np.dot(diff, diff))
+    if not math.isfinite(ss) or ss <= 0.0:
+        return np.zeros(m, dtype=np.float64)
+    std = math.sqrt(ss / float(m - 1))
+    if not math.isfinite(std) or std == 0.0:
+        return np.zeros(m, dtype=np.float64)
     diff /= std
     return diff
 
@@ -345,122 +285,83 @@ def _top_bottom_indices_1d(active: np.ndarray, take: int, *, is_top: bool) -> np
     """Return indices of ``take`` top/bottom elements with stable lowest-index tie-breaking."""
     m = active.shape[0]
     if take == 1:
-        idx = int(active.argmax()) if is_top else int(active.argmin())
-        return np.array([idx], dtype=np.intp)
+        return np.array([int(active.argmax() if is_top else active.argmin())], dtype=np.intp)
     if m <= _SMALL_TOP_K_THRESHOLD:
-        order = (-active if is_top else active).argsort(kind="mergesort")
-        return order[:take]
+        return (-active if is_top else active).argsort(kind="mergesort")[:take]
     part = active.copy()
-    if is_top:
-        kth = m - take
-        part.partition(kth)
-        thresh = float(part[kth])
-        strict = (active > thresh).nonzero()[0]
-    else:
-        kth = take - 1
-        part.partition(kth)
-        thresh = float(part[kth])
-        strict = (active < thresh).nonzero()[0]
+    kth = (m - take) if is_top else (take - 1)
+    part.partition(kth)
+    thresh = float(part[kth])
+    strict = ((active > thresh) if is_top else (active < thresh)).nonzero()[0]
     rem = take - strict.shape[0]
     if rem <= 0:
         return strict
     ties = (active == thresh).nonzero()[0][:rem]
-    if strict.shape[0] == 0:
-        return ties
-    return np.concatenate((strict, ties))
+    return ties if strict.shape[0] == 0 else np.concatenate((strict, ties))
 
 
-def _obj_float_elem(val: object) -> float:
+def _is_valid_obj_scalar(val: object) -> bool:
     if val is None:
-        return _nan
+        return False
     try:
-        eq_self = val == val
-    except TypeError:
-        return _nan
-    if not isinstance(eq_self, bool | np.bool_) or not eq_self:
-        return _nan
-    return float(cast("Any", val))
+        eq = val == val
+    except TypeError, ArithmeticError:
+        return False
+    return isinstance(eq, bool | np.bool_) and bool(eq)
 
 
 def _coerce_float64(raw_values: Any) -> np.ndarray:
     """Coerce an array/sequence to ``float64``, mapping ``None``/``NaN``/``NA`` nulls to ``NaN``."""
-    if type(raw_values) is np.ndarray and raw_values.dtype == _f64:
+    if type(raw_values) is np.ndarray and raw_values.dtype == np.float64:
         return raw_values
     try:
-        return np.asarray(raw_values, dtype=_f64)
+        return np.asarray(raw_values, dtype=np.float64)
     except TypeError:
         arr = np.asarray(raw_values, dtype=object)
-        if arr.size == 0:
-            return _empty(arr.shape, dtype=_f64)
         return np.fromiter(
-            (_obj_float_elem(x) for x in arr.flat),
-            dtype=_f64,
+            (float(x) if _is_valid_obj_scalar(x) else math.nan for x in arr.flat),
+            dtype=np.float64,
             count=arr.size,
         ).reshape(arr.shape)
-
-
-def _obj_mask_elem(val: object) -> bool:
-    if val is None:
-        return False
-    if isinstance(val, bool | np.bool_):
-        return bool(val)
-    if isinstance(val, float | np.floating):
-        return (not math.isnan(float(val))) and val != 0.0
-    if isinstance(val, int | np.integer):
-        return val != 0
-    try:
-        eq_self = val == val
-        if not isinstance(eq_self, bool | np.bool_):
-            return False
-        return bool(eq_self) and bool(val)
-    except TypeError:
-        return False
 
 
 def _coerce_bool_mask(raw_mask: Any) -> np.ndarray:
     """Coerce a mask array/sequence to ``bool_``, treating NaN/None/nulls as ``False``."""
-    if type(raw_mask) is np.ndarray and raw_mask.dtype == _bool:
+    if type(raw_mask) is np.ndarray and raw_mask.dtype == np.bool_:
         return raw_mask
     arr = np.asarray(raw_mask)
-    if arr.dtype == _bool:
+    if arr.dtype == np.bool_:
         return arr
     if arr.dtype.kind in ("f", "c"):
-        return (~_np_isnan(arr)) & (arr != 0)
+        return (~np.isnan(arr)) & (arr != 0)
     if arr.dtype.kind == "O":
-        if arr.size == 0:
-            return _empty(arr.shape, dtype=_bool)
         return np.fromiter(
-            (_obj_mask_elem(x) for x in arr.flat),
-            dtype=_bool,
+            (_is_valid_obj_scalar(x) and bool(x) for x in arr.flat),
+            dtype=np.bool_,
             count=arr.size,
         ).reshape(arr.shape)
-    return arr.astype(_bool)
+    return arr.astype(np.bool_)
 
 
-def _resolve_valid_1d(
-    vals: np.ndarray,
-    universe_mask: np.ndarray | None,
-) -> tuple[np.ndarray | None, int, np.ndarray | None]:
-    """Return ``(valid_or_None_if_all_valid, n_valid, mask_or_None)`` for 1D ``vals``."""
-    n_total = vals.shape[0]
-    if universe_mask is None:
-        if n_total == 0:
-            return None, 0, None
-        valid = _np_isfinite(vals)
-        n_valid = int(_count_nonzero(valid))
-        return (None if n_valid == n_total else valid), n_valid, None
-
-    mask = _coerce_bool_mask(universe_mask)
+def _prepare_cs_inputs(
+    raw_values: Any,
+    raw_mask: Any,
+    *,
+    ndim: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Coerce and validate 1D/2D ``values`` and ``mask``, returning ``(vals, valid, mask)``."""
+    vals = _coerce_float64(raw_values)
+    if vals.ndim != ndim:
+        fn = "eval_cs_op" if ndim == 1 else "eval_cs_op_2d"
+        raise ValueError(f"{fn} requires a {ndim}D values array, got shape {vals.shape}.")
+    valid = np.isfinite(vals)
+    if raw_mask is None:
+        return vals, valid, None
+    mask = _coerce_bool_mask(raw_mask)
     if mask.shape != vals.shape:
-        raise ValueError(
-            f"universe_mask shape {mask.shape} does not match values shape {vals.shape}."
-        )
-    if n_total == 0:
-        return None, 0, mask
-    valid = _np_isfinite(vals)
+        raise ValueError(f"mask shape {mask.shape} does not match values shape {vals.shape}.")
     valid &= mask
-    n_valid = int(_count_nonzero(valid))
-    return (None if n_valid == n_total else valid), n_valid, mask
+    return vals, valid, mask
 
 
 def eval_cs_op(
@@ -480,62 +381,49 @@ def eval_cs_op(
       lanes (``universe_mask``, or all lanes when ``universe_mask is None``) and ``np.nan`` on
       masked-out lanes (``~universe_mask``).
     """
-    vals = _coerce_float64(values)
-    if vals.ndim != 1:
-        raise ValueError(f"eval_cs_op requires a 1D values array, got shape {vals.shape}.")
-
+    vals, valid_arr, mask_arr = _prepare_cs_inputs(values, universe_mask, ndim=1)
     n_total = vals.shape[0]
-    valid, n_valid, mask_arr = _resolve_valid_1d(vals, universe_mask)
+    n_valid = int(np.count_nonzero(valid_arr))
+    valid = None if n_valid == n_total else valid_arr
     op = node.op
 
-    if op is CsOp.TOP or op is CsOp.BOTTOM:
+    if op in (CsOp.TOP, CsOp.BOTTOM):
         if n_valid == 0:
-            return _zeros(n_total, dtype=_bool)
+            return np.zeros(n_total, dtype=np.bool_)
         if node.k >= n_valid:
-            if valid is None:
-                out_all = _empty(n_total, dtype=_bool)
-                out_all.fill(True)
-                return out_all
-            return valid.copy()
-        out_bool = _zeros(n_total, dtype=_bool)
-        is_top = op is CsOp.TOP
-        if valid is None:
-            out_bool[_top_bottom_indices_1d(vals, node.k, is_top=is_top)] = True
-        else:
-            valid_idx = valid.nonzero()[0]
-            sel = _top_bottom_indices_1d(vals[valid], node.k, is_top=is_top)
-            out_bool[valid_idx[sel]] = True
+            return np.ones(n_total, dtype=np.bool_) if valid is None else valid.copy()
+        out_bool = np.zeros(n_total, dtype=np.bool_)
+        active = vals if valid is None else vals[valid]
+        sel = _top_bottom_indices_1d(active, node.k, is_top=op is CsOp.TOP)
+        out_bool[sel if valid is None else valid.nonzero()[0][sel]] = True
         return out_bool
 
     with np.errstate(over="ignore", invalid="ignore"):
         if op is CsOp.SCALE:
             if n_valid == 0:
-                return _zeros(n_total, dtype=_f64)
+                return np.zeros(n_total, dtype=np.float64)
             if valid is None:
                 return _scale_waterfill_1d(vals, gross=node.gross, max_abs=node.max_abs)
-            out_scale = _zeros(n_total, dtype=_f64)
+            out_scale = np.zeros(n_total, dtype=np.float64)
             out_scale[valid] = _scale_waterfill_1d(
-                vals[valid],
-                gross=node.gross,
-                max_abs=node.max_abs,
+                vals[valid], gross=node.gross, max_abs=node.max_abs
             )
             return out_scale
 
         if n_valid == 0:
-            out_empty = _empty(n_total, dtype=_f64)
-            out_empty.fill(_nan)
-            return out_empty
+            return np.full(n_total, math.nan, dtype=np.float64)
 
         active = vals if valid is None else vals[valid]
-
-        if op is CsOp.SUM or op is CsOp.MEAN:
-            agg = _sum_finite_1d(active) if op is CsOp.SUM else _mean_finite_1d(active)
-            out_agg = _empty(n_total, dtype=_f64)
-            if mask_arr is None or valid is None:
-                out_agg.fill(agg)
+        if op in (CsOp.SUM, CsOp.MEAN):
+            if op is CsOp.MEAN:
+                agg = _mean_finite_1d(active)
             else:
-                out_agg.fill(_nan)
-                out_agg[mask_arr] = agg
+                total = float(np.add.reduce(active))
+                agg = total if math.isfinite(total) else _mean_finite_1d(active) * active.shape[0]
+            if mask_arr is None or valid is None:
+                return np.full(n_total, agg, dtype=np.float64)
+            out_agg = np.full(n_total, math.nan, dtype=np.float64)
+            out_agg[mask_arr] = agg
             return out_agg
 
         match op:
@@ -552,8 +440,7 @@ def eval_cs_op(
 
     if valid is None:
         return res
-    out = _empty(n_total, dtype=_f64)
-    out.fill(_nan)
+    out = np.full(n_total, math.nan, dtype=np.float64)
     out[valid] = res
     return out
 
@@ -570,10 +457,8 @@ def _top_bottom_2d(vals: np.ndarray, valid: np.ndarray, k: int, *, is_top: bool)
     if k >= n_cols:
         return valid.copy()
     work = np.where(valid, -vals if is_top else vals, np.inf)
-    order = np.argsort(work, axis=1, kind="mergesort")
-    k_cap = min(k, n_cols)
-    top_idx = order[:, :k_cap]
-    take_mask = np.arange(k_cap)[None, :] < counts[:, None]
+    top_idx = np.argsort(work, axis=1, kind="mergesort")[:, :k]
+    take_mask = np.arange(k)[None, :] < counts[:, None]
     rows = np.broadcast_to(np.arange(t_len)[:, None], top_idx.shape)
     out_bool[rows[take_mask], top_idx[take_mask]] = True
     return out_bool
@@ -592,51 +477,18 @@ def _scale_waterfill_2d(
     abs_c = np.abs(clean)
     l1 = abs_c.sum(axis=1)
     ok = (l1 > 0.0) & np.isfinite(l1)
-    safe_l1 = np.where(ok, l1, 1.0)
-    scale = np.where(ok, gross / safe_l1, 0.0)
+    scale = np.where(ok, gross / np.where(ok, l1, 1.0), 0.0)
     out = clean * scale[:, None]
     if max_abs is None or t_len == 0 or n_cols == 0:
         return out
 
     cap = max_abs
-    cap_tol = cap + _WATERFILL_EPS
     max_w = abs_c.max(axis=1) * scale
-    needs_wf = ok & (max_w > cap_tol)
+    needs_wf = ok & (max_w > cap + _WATERFILL_EPS)
     if bool(needs_wf.any()):
-        wf_idx = np.flatnonzero(needs_wf)
-        sub_a = clean[wf_idx]
-        sub_abs = abs_c[wf_idx]
-        sub_w = out[wf_idx]
-        sub_nz = sub_a != 0.0
-        n_wf = wf_idx.shape[0]
-        pinned = np.zeros((n_wf, n_cols), dtype=np.bool_)
-        active_rows = np.ones(n_wf, dtype=np.bool_)
-        for _ in range(n_cols):
-            over = (~pinned) & (np.abs(sub_w) > cap_tol)
-            row_has_over = over.any(axis=1) & active_rows
-            if not bool(row_has_over.any()):
-                break
-            over &= row_has_over[:, None]
-            sub_w = np.where(over, np.sign(sub_w) * cap, sub_w)
-            pinned |= over
-            pinned_sum = np.where(pinned, np.abs(sub_w), 0.0).sum(axis=1)
-            rem_gross = np.maximum(0.0, gross - pinned_sum)
-            free = (~pinned) & sub_nz
-            free_l1 = np.where(rem_gross > 0.0, np.where(free, sub_abs, 0.0).sum(axis=1), 0.0)
-            zero_free = row_has_over & (free_l1 == 0.0)
-            if bool(zero_free.any()):
-                sub_w = np.where(zero_free[:, None] & (~pinned), 0.0, sub_w)
-                active_rows &= ~zero_free
-            upd = row_has_over & (free_l1 > 0.0)
-            if bool(upd.any()):
-                safe_fl1 = np.where(upd, free_l1, 1.0)
-                sub_w = np.where(
-                    upd[:, None] & free,
-                    sub_a * (rem_gross / safe_fl1)[:, None],
-                    sub_w,
-                )
-        out[wf_idx] = np.clip(sub_w, -cap, cap)
-
+        for r in np.flatnonzero(needs_wf):
+            rv = valid[r]
+            out[r, rv] = _scale_waterfill_1d(vals[r, rv], gross=gross, max_abs=cap)
     needs_clip = ok & (~needs_wf) & (max_w > cap)
     if bool(needs_clip.any()):
         out[needs_clip] = np.clip(out[needs_clip], -cap, cap)
@@ -648,12 +500,10 @@ def _row_totals_and_counts_2d(
     valid: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
     """Return ``(source_or_clean, counts, totals, all_valid)`` along ``axis=1``."""
-    n_cols = vals.shape[1]
     counts = valid.sum(axis=1)
-    all_valid = bool((counts == n_cols).all())
+    all_valid = bool((counts == vals.shape[1]).all())
     clean = vals if all_valid else np.where(valid, vals, 0.0)
-    totals = clean.sum(axis=1)
-    return clean, counts, totals, all_valid
+    return clean, counts, clean.sum(axis=1), all_valid
 
 
 def _row_means_from_totals_2d(
@@ -664,8 +514,8 @@ def _row_means_from_totals_2d(
     """Compute row-wise finite means from ``(clean, counts, totals)`` without sum overflow."""
     safe_cnt = np.where(counts > 0, counts, 1)
     means = totals / safe_cnt
-    if not bool(_np_isfinite(totals).all()):
-        ov = (counts > 0) & (~_np_isfinite(totals))
+    if not bool(np.isfinite(totals).all()):
+        ov = (counts > 0) & (~np.isfinite(totals))
         if bool(ov.any()):
             means[ov] = (clean[ov] / safe_cnt[ov, None]).sum(axis=1)
     return means
@@ -673,10 +523,8 @@ def _row_means_from_totals_2d(
 
 def _demean_2d(vals: np.ndarray, valid: np.ndarray) -> np.ndarray:
     clean, counts, totals, all_valid = _row_totals_and_counts_2d(vals, valid)
-    means = _row_means_from_totals_2d(clean, counts, totals)
-    if all_valid:
-        return vals - means[:, None]
-    return np.where(valid, vals - means[:, None], _nan)
+    diff = vals - _row_means_from_totals_2d(clean, counts, totals)[:, None]
+    return diff if all_valid else np.where(valid, diff, math.nan)
 
 
 def _zscore_2d(vals: np.ndarray, valid: np.ndarray) -> np.ndarray:
@@ -685,14 +533,13 @@ def _zscore_2d(vals: np.ndarray, valid: np.ndarray) -> np.ndarray:
     means = _row_means_from_totals_2d(clean, counts, totals)
     diff = np.where(valid, vals - means[:, None], 0.0)
     ss = np.square(diff).sum(axis=1)
-    row_min = np.where(valid, vals, np.inf).min(axis=1)
-    row_max = np.where(valid, vals, -np.inf).max(axis=1)
-    is_const = (counts == 1) | (row_min == row_max)
-    denom = np.where(has_2, counts - 1, 1)
-    std = np.sqrt(ss / denom)
-    good_std = has_2 & (~is_const) & _np_isfinite(std) & (std > 0.0)
+    is_const = (counts == 1) | (
+        np.where(valid, vals, np.inf).min(axis=1) == np.where(valid, vals, -np.inf).max(axis=1)
+    )
+    std = np.sqrt(ss / np.where(has_2, counts - 1, 1))
+    good_std = has_2 & (~is_const) & np.isfinite(std) & (std > 0.0)
     safe_std = np.where(good_std, std, 1.0)
-    return np.where(valid, np.where(good_std[:, None], diff / safe_std[:, None], 0.0), _nan)
+    return np.where(valid, np.where(good_std[:, None], diff / safe_std[:, None], 0.0), math.nan)
 
 
 def _rank_2d(vals: np.ndarray, valid: np.ndarray, *, pct: bool) -> np.ndarray:
@@ -704,11 +551,11 @@ def _rank_2d(vals: np.ndarray, valid: np.ndarray, *, pct: bool) -> np.ndarray:
     work = np.where(valid, vals, np.inf)
     order = np.argsort(work, axis=1, kind="quicksort")
     sorted_vals = np.take_along_axis(work, order, axis=1)
-    if n_cols > 1:
-        eq_adj = (sorted_vals[:, 1:] == sorted_vals[:, :-1]) & np.isfinite(sorted_vals[:, :-1])
-        tie_rows = eq_adj.any(axis=1)
-    else:
-        tie_rows = np.zeros(t_len, dtype=np.bool_)
+    tie_rows = (
+        ((sorted_vals[:, 1:] == sorted_vals[:, :-1]) & np.isfinite(sorted_vals[:, :-1])).any(axis=1)
+        if n_cols > 1
+        else np.zeros(t_len, dtype=np.bool_)
+    )
 
     col_idx = np.arange(n_cols, dtype=np.float64)[None, :]
     if pct:
@@ -718,10 +565,7 @@ def _rank_2d(vals: np.ndarray, valid: np.ndarray, *, pct: bool) -> np.ndarray:
     else:
         sorted_ranks = col_idx + 1.0
 
-    valid_sorted = col_idx < counts[:, None]
-    sorted_ranks = np.where(valid_sorted, sorted_ranks, np.nan)
-    np.put_along_axis(out, order, sorted_ranks, axis=1)
-
+    np.put_along_axis(out, order, np.where(col_idx < counts[:, None], sorted_ranks, np.nan), axis=1)
     if bool(tie_rows.any()):
         for r in np.flatnonzero(tie_rows):
             rv = valid[r]
@@ -729,16 +573,11 @@ def _rank_2d(vals: np.ndarray, valid: np.ndarray, *, pct: bool) -> np.ndarray:
     return out
 
 
-def _interp_sorted_2d(
-    s: np.ndarray,
-    rows: np.ndarray,
-    pos: np.ndarray,
-) -> np.ndarray:
+def _interp_sorted_2d(s: np.ndarray, rows: np.ndarray, pos: np.ndarray) -> np.ndarray:
     i0 = np.floor(pos).astype(np.intp)
     i1 = np.ceil(pos).astype(np.intp)
     g = pos - i0
-    a = s[rows, i0]
-    b = s[rows, i1]
+    a, b = s[rows, i0], s[rows, i1]
     d = b - a
     return np.where(i0 == i1, a, np.where(g >= 0.5, b - d * (1.0 - g), a + d * g))
 
@@ -746,18 +585,15 @@ def _interp_sorted_2d(
 def _winsorize_2d(vals: np.ndarray, valid: np.ndarray, p: float) -> np.ndarray:
     if p == 0.0:
         return np.where(valid, vals, np.nan)
-    t_len = vals.shape[0]
     counts = valid.sum(axis=1)
-    work = np.where(valid, vals, np.inf)
-    s = np.sort(work, axis=1)
+    s = np.sort(np.where(valid, vals, np.inf), axis=1)
     has_2 = counts >= 2
     nm1 = np.where(has_2, counts - 1, 0).astype(np.float64)
-    rows = np.arange(t_len)
-
+    rows = np.arange(vals.shape[0])
     lo = _interp_sorted_2d(s, rows, p * nm1)
     hi = _interp_sorted_2d(s, rows, (1.0 - p) * nm1)
     clipped = np.clip(vals, lo[:, None], hi[:, None])
-    return np.where(valid, np.where(has_2[:, None], clipped, vals), _nan)
+    return np.where(valid, np.where(has_2[:, None], clipped, vals), math.nan)
 
 
 def _aggregate_2d(
@@ -767,23 +603,19 @@ def _aggregate_2d(
     *,
     is_mean: bool,
 ) -> np.ndarray:
-    n_cols = vals.shape[1]
     clean, counts, totals, all_valid = _row_totals_and_counts_2d(vals, valid)
     has_valid = counts > 0
     if is_mean:
-        means = _row_means_from_totals_2d(clean, counts, totals)
-        row_agg = means if all_valid else np.where(has_valid, means, _nan)
+        raw = _row_means_from_totals_2d(clean, counts, totals)
+    elif bool(np.isfinite(totals).all()):
+        raw = totals
     else:
-        if not bool(_np_isfinite(totals).all()):
-            ov = has_valid & (~_np_isfinite(totals))
-            if bool(ov.any()):
-                cnt_ov = counts[ov].astype(_f64)
-                totals = totals.copy()
-                totals[ov] = (clean[ov] / cnt_ov[:, None]).sum(axis=1) * cnt_ov
-        row_agg = totals if all_valid else np.where(has_valid, totals, _nan)
+        ov = has_valid & (~np.isfinite(totals))
+        raw = np.where(ov, _row_means_from_totals_2d(clean, counts, totals) * counts, totals)
+    row_agg = raw if all_valid else np.where(has_valid, raw, math.nan)
     if mask is None or all_valid:
-        return np.repeat(row_agg, n_cols).reshape(vals.shape)
-    return np.where(mask, row_agg[:, None], _nan)
+        return np.repeat(row_agg, vals.shape[1]).reshape(vals.shape)
+    return np.where(mask, row_agg[:, None], math.nan)
 
 
 def eval_cs_op_2d(
@@ -796,27 +628,12 @@ def eval_cs_op_2d(
     Matches row-by-row ``eval_cs_op(node, values_2d[t], mask_2d[t])`` across all edge cases
     (NaN/inf exclusion, ``universe_mask``, tie-breaking, constant rows, water-fill caps).
     """
-    vals = _coerce_float64(values_2d)
-    if vals.ndim != 2:
-        raise ValueError(f"eval_cs_op_2d requires a 2D values array, got shape {vals.shape}.")
-
+    vals, valid, mask = _prepare_cs_inputs(values_2d, mask_2d, ndim=2)
     t_len, n_cols = vals.shape
     op = node.op
-    if mask_2d is None:
-        mask: np.ndarray | None = None
-        valid = _np_isfinite(vals)
-    else:
-        mask = _coerce_bool_mask(mask_2d)
-        if mask.shape != vals.shape:
-            raise ValueError(
-                f"mask_2d shape {mask.shape} does not match values_2d shape {vals.shape}."
-            )
-        valid = _np_isfinite(vals)
-        valid &= mask
-
     if t_len == 0 or n_cols == 0:
-        dtype = _bool if op in (CsOp.TOP, CsOp.BOTTOM) else _f64
-        return _empty((t_len, n_cols), dtype=dtype)
+        dtype = np.bool_ if op in (CsOp.TOP, CsOp.BOTTOM) else np.float64
+        return np.empty((t_len, n_cols), dtype=dtype)
 
     with np.errstate(over="ignore", invalid="ignore"):
         match op:

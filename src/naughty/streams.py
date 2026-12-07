@@ -120,11 +120,7 @@ class AdapterProtocol(Protocol):
 
 @runtime_checkable
 class WarmupAdapterProtocol(Protocol):
-    """Optional bulk multi-symbol warmup hydration protocol for fast live/paper startup.
-
-    Adapters implementing this protocol (such as parquet/archive-backed adapters)
-    can hydrate hundreds of symbols in seconds instead of issuing per-symbol REST calls.
-    """
+    """Optional bulk multi-symbol warmup hydration protocol for fast live/paper startup."""
 
     def hydrate_warmup_bulk(
         self,

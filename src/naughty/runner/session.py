@@ -175,10 +175,11 @@ def _build_funding_series_by_venue(
         if rates is None or not bool(np.any(np.isfinite(rates) & (rates != 0.0))):
             continue
         raw_mark = base_s.aux.get("mark_px")
-        if raw_mark is not None:
-            marks = np.where(np.isfinite(raw_mark) & (raw_mark > 0.0), raw_mark, base_s.close)
-        else:
-            marks = base_s.close
+        marks = (
+            np.where(np.isfinite(raw_mark) & (raw_mark > 0.0), raw_mark, base_s.close)
+            if raw_mark is not None
+            else base_s.close
+        )
         iid = InstrumentId.from_str(iid_str)
         funding_series_by_venue.setdefault(iid.venue, {})[iid] = InstrumentFundingSeries(
             instrument_id=iid,
@@ -245,29 +246,14 @@ class _ReusableBacktestSession:
         self._ref_set = dataset.reference_symbols
 
         venue_spec = dataset.venue_spec
+        iids = {a: InstrumentId.from_str(s) for a, s in dataset.instrument_id_strs.items()}
         traded_venues = list(
-            dict.fromkeys(
-                InstrumentId.from_str(iid_str).venue
-                for alias, iid_str in dataset.instrument_id_strs.items()
-                if alias not in self._ref_set
-            )
-        )
-        if not traded_venues:
-            traded_venues = [Venue(venue_spec.name)]
+            dict.fromkeys(iid.venue for a, iid in iids.items() if a not in self._ref_set)
+        ) or [Venue(venue_spec.name)]
         self._traded_venues = traded_venues
-
-        all_venues = list(
-            dict.fromkeys(
-                [
-                    *traded_venues,
-                    *(
-                        InstrumentId.from_str(iid_str).venue
-                        for iid_str in dataset.instrument_id_strs.values()
-                    ),
-                ]
-            )
+        ref_only_venues = list(
+            dict.fromkeys(iid.venue for iid in iids.values() if iid.venue not in traded_venues)
         )
-        ref_only_venues = [v for v in all_venues if v not in traded_venues]
 
         self._base_ccy = Currency.from_str(venue_spec.base_currency)
         resolved_fee_model = _resolve_fee_model(dataset, fee_model)
@@ -289,7 +275,7 @@ class _ReusableBacktestSession:
                 fee_model=resolved_fee_model,
                 funding_series_by_venue=funding_series_by_venue,
             )
-            self._load_instruments_and_data()
+            self._load_instruments_and_data(iids)
         except BaseException:
             self._engine.dispose()
             raise
@@ -337,7 +323,7 @@ class _ReusableBacktestSession:
                 fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
             )
 
-    def _load_instruments_and_data(self) -> None:
+    def _load_instruments_and_data(self, iids: Mapping[str, InstrumentId]) -> None:
         dataset = self._dataset
         engine = self._engine
         ref_set = self._ref_set
@@ -349,8 +335,7 @@ class _ReusableBacktestSession:
         aux_payload: dict[tuple[str, str], tuple[np.ndarray, dict[str, np.ndarray]]] = {}
         quantized_ohlcv: dict[tuple[str, str], QuantizedOhlcv] = {}
 
-        for alias, iid_str in dataset.instrument_id_strs.items():
-            iid = InstrumentId.from_str(iid_str)
+        for alias, iid in iids.items():
             if alias in dataset.instrument_specs:
                 inst = dataset.instrument_specs[alias]
             else:
@@ -384,24 +369,17 @@ class _ReusableBacktestSession:
             all_bars = bar_groups[0][1]
         elif bar_groups:
             bar_groups.sort(key=lambda item: item[0])
-            all_bars = []
-            for _bt_key, chunk in bar_groups:
-                all_bars.extend(chunk)
+            all_bars = [b for _, chunk in bar_groups for b in chunk]
             all_bars.sort(key=attrgetter("ts_event"))
         else:
             all_bars = []
 
-        has_ticks = False
-        all_ticks: list[Any] = []
-        if dataset.ticks_by_symbol:
-            for tick_list in dataset.ticks_by_symbol.values():
-                all_ticks.extend(tick_list)
-            if all_ticks:
-                has_ticks = True
-                all_ticks.sort(key=attrgetter("ts_event"))
+        all_ticks = [t for ticks in dataset.ticks_by_symbol.values() for t in ticks]
+        if all_ticks:
+            all_ticks.sort(key=attrgetter("ts_event"))
 
-        self._has_ticks = has_ticks
-        if has_ticks:
+        self._has_ticks = bool(all_ticks)
+        if all_ticks:
             if all_bars:
                 engine.add_data(all_bars, validate=False, sort=False)
             engine.add_data(all_ticks, validate=False, sort=True)

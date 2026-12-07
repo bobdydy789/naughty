@@ -55,7 +55,7 @@ NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
 MAX_ALLOWED_RPS: Final[float] = 42.0
 _FIXED_RAW_UNIT: Final[int] = int(Price(1.0, 0).raw)
 _FIXED_PRECISION: Final[int] = round(math.log10(_FIXED_RAW_UNIT))
-_FALLBACK_VERSION: Final[str] = "0.3.0"
+_FALLBACK_VERSION: Final[str] = "0.3.1"
 
 
 class AdapterError(NaughtyError):
@@ -267,19 +267,17 @@ def parse_liquidation_row(
 
     direction = str(row.get("direction") or "").lower()
     pos_side = str(row.get("position_side") or "").lower()
-    side: LiquidationSide
+    raw_side = str(row.get("side") or "").strip().lower()
     if "long" in direction or pos_side == "long":
         side = LiquidationSide.LONG
     elif "short" in direction or pos_side == "short":
         side = LiquidationSide.SHORT
+    elif raw_side in ("a", "sell", "long"):
+        side = LiquidationSide.LONG
+    elif raw_side in ("b", "buy", "short"):
+        side = LiquidationSide.SHORT
     else:
-        raw_side = str(row.get("side") or "").strip().lower()
-        if raw_side in ("a", "sell", "long"):
-            side = LiquidationSide.LONG
-        elif raw_side in ("b", "buy", "short"):
-            side = LiquidationSide.SHORT
-        else:
-            return None
+        return None
 
     return LiquidationTick(ts_ms=ts_ms, coin=coin, side=side, usd=usd)
 
@@ -322,15 +320,11 @@ def align_series_backward(
 
     if ts_arr.size > 1 and not bool(np.all(ts_arr[1:] >= ts_arr[:-1])):
         order = np.argsort(ts_arr, kind="mergesort")
-        ts_sorted = ts_arr[order]
-        val_sorted = val_arr[order]
-    else:
-        ts_sorted = ts_arr
-        val_sorted = val_arr
+        ts_arr, val_arr = ts_arr[order], val_arr[order]
 
-    idx = np.searchsorted(ts_sorted, np.asarray(boundaries_ms, dtype=np.int64), side="right") - 1
+    idx = np.searchsorted(ts_arr, np.asarray(boundaries_ms, dtype=np.int64), side="right") - 1
     valid = idx >= 0
-    out[valid] = val_sorted[idx[valid]]
+    out[valid] = val_arr[idx[valid]]
     return out
 
 
@@ -433,17 +427,6 @@ def filter_and_dedup_trades(
         size_list.append(float(row["size"]))
         tid_list.append(f"{tid}-{oid}")
 
-    if not ts_list:
-        return pl.DataFrame(
-            schema={
-                "ts_ms": pl.Int64,
-                "side": pl.String,
-                "price": pl.Float64,
-                "size": pl.Float64,
-                "trade_id": pl.String,
-            }
-        )
-
     out_df = pl.DataFrame(
         {
             "ts_ms": ts_list,
@@ -451,7 +434,14 @@ def filter_and_dedup_trades(
             "price": price_list,
             "size": size_list,
             "trade_id": tid_list,
-        }
+        },
+        schema={
+            "ts_ms": pl.Int64,
+            "side": pl.String,
+            "price": pl.Float64,
+            "size": pl.Float64,
+            "trade_id": pl.String,
+        },
     )
     return out_df if is_sorted else out_df.sort("ts_ms", maintain_order=True)
 
@@ -564,33 +554,6 @@ def resample_enriched_bars(df_1m: pl.DataFrame, timeframe: str) -> pl.DataFrame:
     return work.group_by(bucket_col, maintain_order=True).agg(aggs).drop(bucket_col)
 
 
-def _iter_bar_tick_steps(
-    ts_close: int,
-    o_px: float,
-    h_px: float,
-    l_px: float,
-    c_px: float,
-) -> tuple[
-    tuple[int, float, AggressorSide],
-    tuple[int, float, AggressorSide],
-    tuple[int, float, AggressorSide],
-    tuple[int, float, AggressorSide],
-]:
-    """Return the 4 deterministic intrabar ``(ts_ns, price, aggressor)`` legs for one OHLC bar."""
-    aggr_buy = AggressorSide.BUY
-    aggr_sell = AggressorSide.SELL
-    if c_px >= o_px:
-        m1, a1, m2, a2, a_oc = l_px, aggr_sell, h_px, aggr_buy, aggr_buy
-    else:
-        m1, a1, m2, a2, a_oc = h_px, aggr_buy, l_px, aggr_sell, aggr_sell
-    return (
-        (ts_close - 3_000_000, o_px, a_oc),
-        (ts_close - 2_000_000, m1, a1),
-        (ts_close - 1_000_000, m2, a2),
-        (ts_close, c_px, a_oc),
-    )
-
-
 def synthesize_ticks_from_bars(
     df: pl.DataFrame,
     instrument_id: InstrumentId,
@@ -608,51 +571,42 @@ def synthesize_ticks_from_bars(
     if df.is_empty():
         return []
 
-    ts_arr = df["ts_event"].to_numpy().astype(np.int64, copy=False)
-    o_arr = df["open"].to_numpy().astype(np.float64, copy=False)
-    h_arr = df["high"].to_numpy().astype(np.float64, copy=False)
-    l_arr = df["low"].to_numpy().astype(np.float64, copy=False)
-    c_arr = df["close"].to_numpy().astype(np.float64, copy=False)
-    v_arr = df["volume"].to_numpy().astype(np.float64, copy=False)
-
-    def _opt_col(name: str, fill: float) -> np.ndarray:
+    def _col_f64(name: str, fill: float = 0.0) -> np.ndarray:
         if name in df.columns:
             return df[name].to_numpy().astype(np.float64, copy=False)
         return np.full(len(df), fill, dtype=np.float64)
 
-    spread_arr = _opt_col("spread", 0.0)
-    bid_sz_arr = _opt_col("bid_sz", 1.0)
-    ask_sz_arr = _opt_col("ask_sz", 1.0)
+    ts_list = df["ts_event"].to_numpy().astype(np.int64, copy=False).tolist()
+    o_list = _col_f64("open").tolist()
+    h_list = _col_f64("high").tolist()
+    l_list = _col_f64("low").tolist()
+    c_list = _col_f64("close").tolist()
+    v_arr = _col_f64("volume")
+    spread_arr = _col_f64("spread", 0.0)
+    bid_sz_arr = _col_f64("bid_sz", 1.0)
+    ask_sz_arr = _col_f64("ask_sz", 1.0)
 
     min_tick = 10.0 ** (-price_precision)
     min_qty = 10.0 ** (-size_precision)
-    half_min_tick = min_tick * 0.5
-
-    # Vectorize per-bar half-spread, bid/ask sizes, and trade leg sizes in NumPy
-    half_sp_arr = np.where(np.isfinite(spread_arr), spread_arr * 0.5, 0.0)
-    np.maximum(half_sp_arr, half_min_tick, out=half_sp_arr)
-    b_sz_arr = np.where(np.isfinite(bid_sz_arr) & (bid_sz_arr > 0.0), bid_sz_arr, 1.0)
-    np.maximum(b_sz_arr, min_qty, out=b_sz_arr)
-    a_sz_arr = np.where(np.isfinite(ask_sz_arr) & (ask_sz_arr > 0.0), ask_sz_arr, 1.0)
-    np.maximum(a_sz_arr, min_qty, out=a_sz_arr)
-    vol_arr = np.where(np.isfinite(v_arr) & (v_arr > 0.0), v_arr, min_qty)
-    leg_arr = np.maximum(vol_arr * 0.25, min_qty)
-
-    ts_list = ts_arr.tolist()
-    o_list = o_arr.tolist()
-    h_list = h_arr.tolist()
-    l_list = l_arr.tolist()
-    c_list = c_arr.tolist()
-    half_sp_list = half_sp_arr.tolist()
-    b_sz_list = b_sz_arr.tolist()
-    a_sz_list = a_sz_arr.tolist()
-    leg_list = leg_arr.tolist()
+    half_sp_list = np.maximum(
+        np.where(np.isfinite(spread_arr), spread_arr * 0.5, 0.0), min_tick * 0.5
+    ).tolist()
+    b_sz_list = np.maximum(
+        np.where(np.isfinite(bid_sz_arr) & (bid_sz_arr > 0.0), bid_sz_arr, 1.0), min_qty
+    ).tolist()
+    a_sz_list = np.maximum(
+        np.where(np.isfinite(ask_sz_arr) & (ask_sz_arr > 0.0), ask_sz_arr, 1.0), min_qty
+    ).tolist()
+    leg_list = np.maximum(
+        np.where(np.isfinite(v_arr) & (v_arr > 0.0), v_arr, min_qty) * 0.25, min_qty
+    ).tolist()
 
     out: list[QuoteTick | TradeTick] = []
     append = out.append
     isfinite = math.isfinite
     floor = math.floor
     trade_id_cls = TradeId
+    aggr_buy, aggr_sell = AggressorSide.BUY, AggressorSide.SELL
 
     use_from_raw = (
         0 <= price_precision <= _FIXED_PRECISION and 0 <= size_precision <= _FIXED_PRECISION
@@ -663,94 +617,22 @@ def synthesize_ticks_from_bars(
     s_raw_mult = 10 ** (_FIXED_PRECISION - size_precision) if use_from_raw else 0
     qt_from_raw = QuoteTick.from_raw
     tt_from_raw = TradeTick.from_raw
-    price_cls = Price
-    qty_cls = Quantity
-    qt_cls = QuoteTick
-    tt_cls = TradeTick
 
-    def _emit_step_raw(
-        t_ns: int,
-        px: float,
-        bid_val: float,
-        ask_val: float,
-        aggr: AggressorSide,
-        tid: TradeId,
-        b_raw: int,
-        a_raw: int,
-        leg_raw: int,
-    ) -> None:
-        bid_raw = int(floor(bid_val * p_scale + 0.5)) * p_raw_mult
-        ask_raw = int(floor(ask_val * p_scale + 0.5)) * p_raw_mult
-        px_raw = int(floor(px * p_scale + 0.5)) * p_raw_mult
-        append(
-            qt_from_raw(
-                instrument_id,
-                bid_raw,
-                ask_raw,
-                price_precision,
-                price_precision,
-                b_raw,
-                a_raw,
-                size_precision,
-                size_precision,
-                t_ns,
-                t_ns,
-            )
-        )
-        append(
-            tt_from_raw(
-                instrument_id,
-                px_raw,
-                price_precision,
-                leg_raw,
-                size_precision,
-                aggr,
-                tid,
-                t_ns,
-                t_ns,
-            )
-        )
-
-    def _emit_step_obj(
-        t_ns: int,
-        px: float,
-        bid_val: float,
-        ask_val: float,
-        aggr: AggressorSide,
-        tid: TradeId,
-        b_qty: Quantity,
-        a_qty: Quantity,
-        leg_qty: Quantity,
-    ) -> None:
-        append(
-            qt_cls(
-                instrument_id=instrument_id,
-                bid_price=price_cls(bid_val, price_precision),
-                ask_price=price_cls(ask_val, price_precision),
-                bid_size=b_qty,
-                ask_size=a_qty,
-                ts_event=t_ns,
-                ts_init=t_ns,
-            )
-        )
-        append(
-            tt_cls(
-                instrument_id=instrument_id,
-                price=price_cls(px, price_precision),
-                size=leg_qty,
-                aggressor_side=aggr,
-                trade_id=tid,
-                ts_event=t_ns,
-                ts_init=t_ns,
-            )
-        )
-
-    for i in range(len(ts_list)):
-        c_px = c_list[i]
+    for i, (ts_close, o_px, h_px, l_px, c_px, half_sp) in enumerate(
+        zip(ts_list, o_list, h_list, l_list, c_list, half_sp_list, strict=True)
+    ):
         if not (isfinite(c_px) and c_px > 0.0):
             continue
-        half_sp = half_sp_list[i]
-        steps = _iter_bar_tick_steps(ts_list[i], o_list[i], h_list[i], l_list[i], c_px)
+        if c_px >= o_px:
+            m1, a1, m2, a2, a_oc = l_px, aggr_sell, h_px, aggr_buy, aggr_buy
+        else:
+            m1, a1, m2, a2, a_oc = h_px, aggr_buy, l_px, aggr_sell, aggr_sell
+        steps = (
+            (ts_close - 3_000_000, o_px, a_oc),
+            (ts_close - 2_000_000, m1, a1),
+            (ts_close - 1_000_000, m2, a2),
+            (ts_close, c_px, a_oc),
+        )
 
         if use_from_raw:
             b_raw = int(floor(b_sz_list[i] * s_scale + 0.5)) * s_raw_mult
@@ -761,36 +643,66 @@ def synthesize_ticks_from_bars(
                     continue
                 bid_val = max(min_tick, px - half_sp)
                 ask_val = max(bid_val + min_tick, px + half_sp)
-                _emit_step_raw(
-                    t_ns,
-                    px,
-                    bid_val,
-                    ask_val,
-                    aggr,
-                    trade_id_cls(f"syn-{i}-{step_idx}"),
-                    b_raw,
-                    a_raw,
-                    leg_raw,
+                tid = trade_id_cls(f"syn-{i}-{step_idx}")
+                append(
+                    qt_from_raw(
+                        instrument_id,
+                        int(floor(bid_val * p_scale + 0.5)) * p_raw_mult,
+                        int(floor(ask_val * p_scale + 0.5)) * p_raw_mult,
+                        price_precision,
+                        price_precision,
+                        b_raw,
+                        a_raw,
+                        size_precision,
+                        size_precision,
+                        t_ns,
+                        t_ns,
+                    )
+                )
+                append(
+                    tt_from_raw(
+                        instrument_id,
+                        int(floor(px * p_scale + 0.5)) * p_raw_mult,
+                        price_precision,
+                        leg_raw,
+                        size_precision,
+                        aggr,
+                        tid,
+                        t_ns,
+                        t_ns,
+                    )
                 )
         else:
-            b_qty = qty_cls(b_sz_list[i], size_precision)
-            a_qty = qty_cls(a_sz_list[i], size_precision)
-            leg_qty = qty_cls(leg_list[i], size_precision)
+            b_qty = Quantity(b_sz_list[i], size_precision)
+            a_qty = Quantity(a_sz_list[i], size_precision)
+            leg_qty = Quantity(leg_list[i], size_precision)
             for step_idx, (t_ns, px, aggr) in enumerate(steps):
                 if not (isfinite(px) and px > 0.0):
                     continue
                 bid_val = max(min_tick, px - half_sp)
                 ask_val = max(bid_val + min_tick, px + half_sp)
-                _emit_step_obj(
-                    t_ns,
-                    px,
-                    bid_val,
-                    ask_val,
-                    aggr,
-                    trade_id_cls(f"syn-{i}-{step_idx}"),
-                    b_qty,
-                    a_qty,
-                    leg_qty,
+                tid = trade_id_cls(f"syn-{i}-{step_idx}")
+                append(
+                    QuoteTick(
+                        instrument_id=instrument_id,
+                        bid_price=Price(bid_val, price_precision),
+                        ask_price=Price(ask_val, price_precision),
+                        bid_size=b_qty,
+                        ask_size=a_qty,
+                        ts_event=t_ns,
+                        ts_init=t_ns,
+                    )
+                )
+                append(
+                    TradeTick(
+                        instrument_id=instrument_id,
+                        price=Price(px, price_precision),
+                        size=leg_qty,
+                        aggressor_side=aggr,
+                        trade_id=tid,
+                        ts_event=t_ns,
+                        ts_init=t_ns,
+                    )
                 )
 
     return out

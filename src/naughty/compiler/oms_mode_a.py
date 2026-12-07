@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from decimal import Decimal
 from math import isfinite as _isfinite
 from math import nan as _NAN
@@ -59,6 +60,7 @@ from naughty.strategy import (
     Strategy,
     StrategyPlan,
 )
+from naughty.strategy.specs import _pick_directional
 
 if TYPE_CHECKING:
     from naughty.compiler.precompute import PrecomputedTapeState
@@ -92,6 +94,65 @@ class _StrategyOmsHost(Protocol):
     ) -> None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class _SideRiskBindings:
+    sl_spec: StopLossSpec | None
+    sl_slot: int | None
+    tp_rule: PriceRule | None
+    tp_slot: int | None
+    so_t1_rule: PriceRule | None
+    so_t1_slot: int | None
+    so_be_slot: int | None
+    so_runner_rule: PriceRule | None
+    so_runner_slot: int | None
+
+
+def _build_side_risk(spec: Strategy, plan: StrategyPlan, *, is_long: bool) -> _SideRiskBindings:
+    so = spec.scale_out_spec
+    return _SideRiskBindings(
+        sl_spec=_pick_directional(
+            spec.stop_loss_spec, spec.long_stop_loss_spec, spec.short_stop_loss_spec, is_long
+        ),
+        sl_slot=_pick_directional(
+            plan.stop_loss_slot, plan.stop_loss_long_slot, plan.stop_loss_short_slot, is_long
+        ),
+        tp_rule=_pick_directional(
+            spec.take_profit_rule, spec.long_take_profit_rule, spec.short_take_profit_rule, is_long
+        ),
+        tp_slot=_pick_directional(
+            plan.take_profit_slot, plan.take_profit_long_slot, plan.take_profit_short_slot, is_long
+        ),
+        so_t1_rule=(
+            _pick_directional(so.target, so.long_target, so.short_target, is_long) if so else None
+        ),
+        so_t1_slot=_pick_directional(
+            plan.scale_out_target_slot,
+            plan.scale_out_long_target_slot,
+            plan.scale_out_short_target_slot,
+            is_long,
+        ),
+        so_be_slot=_pick_directional(
+            plan.scale_out_be_trigger_slot,
+            plan.scale_out_long_be_trigger_slot,
+            plan.scale_out_short_be_trigger_slot,
+            is_long,
+        ),
+        so_runner_rule=(
+            _pick_directional(
+                so.runner_target, so.long_runner_target, so.short_runner_target, is_long
+            )
+            if so
+            else None
+        ),
+        so_runner_slot=_pick_directional(
+            plan.scale_out_runner_target_slot,
+            plan.scale_out_long_runner_target_slot,
+            plan.scale_out_short_runner_target_slot,
+            is_long,
+        ),
+    )
+
+
 class _ModeAExecutor:
     """Executes Mode A entries, exits, dynamic targets, scale-out, and fill protection."""
 
@@ -101,27 +162,11 @@ class _ModeAExecutor:
         "_host",
         "_inst_id_to_tradable_idx",
         "_lifecycles",
-        "_long_sl_slot",
-        "_long_sl_spec",
-        "_long_tp_rule",
-        "_long_tp_slot",
+        "_long_risk",
         "_order_to_tradable_idx",
         "_plan",
         "_scale_out_spec",
-        "_short_sl_slot",
-        "_short_sl_spec",
-        "_short_tp_rule",
-        "_short_tp_slot",
-        "_so_long_be_slot",
-        "_so_long_runner_rule",
-        "_so_long_runner_slot",
-        "_so_long_t1_rule",
-        "_so_long_t1_slot",
-        "_so_short_be_slot",
-        "_so_short_runner_rule",
-        "_so_short_runner_slot",
-        "_so_short_t1_rule",
-        "_so_short_t1_slot",
+        "_short_risk",
         "_spec",
         "_tape",
         "_tp_dynamic",
@@ -159,87 +204,14 @@ class _ModeAExecutor:
         self._inst_id_to_tradable_idx = inst_id_to_tradable_idx
         self._order_to_tradable_idx = order_to_tradable_idx
         self._diagnostics = diagnostics
-
-        shared_sl = spec.stop_loss_spec
-        self._long_sl_spec: StopLossSpec | None = (
-            shared_sl if shared_sl is not None else spec.long_stop_loss_spec
-        )
-        self._short_sl_spec: StopLossSpec | None = (
-            shared_sl if shared_sl is not None else spec.short_stop_loss_spec
-        )
-        self._long_sl_slot: int | None = (
-            plan.stop_loss_slot if shared_sl is not None else plan.stop_loss_long_slot
-        )
-        self._short_sl_slot: int | None = (
-            plan.stop_loss_slot if shared_sl is not None else plan.stop_loss_short_slot
-        )
-
-        shared_tp = spec.take_profit_rule
+        self._long_risk = _build_side_risk(spec, plan, is_long=True)
+        self._short_risk = _build_side_risk(spec, plan, is_long=False)
         self._tp_dynamic: bool = spec.take_profit_dynamic
-        self._long_tp_rule: PriceRule | None = (
-            shared_tp if shared_tp is not None else spec.long_take_profit_rule
+        self._scale_out_spec: ScaleOutSpec | None = spec.scale_out_spec
+        has_any_tp = self._long_risk.tp_rule is not None or self._short_risk.tp_rule is not None
+        self._has_dynamic_tp_or_scaleout = bool(
+            (self._tp_dynamic and has_any_tp) or self._scale_out_spec is not None
         )
-        self._short_tp_rule: PriceRule | None = (
-            shared_tp if shared_tp is not None else spec.short_take_profit_rule
-        )
-        self._long_tp_slot: int | None = (
-            plan.take_profit_slot if shared_tp is not None else plan.take_profit_long_slot
-        )
-        self._short_tp_slot: int | None = (
-            plan.take_profit_slot if shared_tp is not None else plan.take_profit_short_slot
-        )
-
-        so = spec.scale_out_spec
-        self._scale_out_spec: ScaleOutSpec | None = so
-        self._so_long_t1_rule: PriceRule | None = (
-            (so.target if so.target is not None else so.long_target) if so is not None else None
-        )
-        self._so_short_t1_rule: PriceRule | None = (
-            (so.target if so.target is not None else so.short_target) if so is not None else None
-        )
-        self._so_long_t1_slot: int | None = (
-            plan.scale_out_target_slot
-            if plan.scale_out_target_slot is not None
-            else plan.scale_out_long_target_slot
-        )
-        self._so_short_t1_slot: int | None = (
-            plan.scale_out_target_slot
-            if plan.scale_out_target_slot is not None
-            else plan.scale_out_short_target_slot
-        )
-        self._so_long_be_slot: int | None = (
-            plan.scale_out_be_trigger_slot
-            if plan.scale_out_be_trigger_slot is not None
-            else plan.scale_out_long_be_trigger_slot
-        )
-        self._so_short_be_slot: int | None = (
-            plan.scale_out_be_trigger_slot
-            if plan.scale_out_be_trigger_slot is not None
-            else plan.scale_out_short_be_trigger_slot
-        )
-        self._so_long_runner_rule: PriceRule | None = (
-            (so.runner_target if so.runner_target is not None else so.long_runner_target)
-            if so is not None
-            else None
-        )
-        self._so_short_runner_rule: PriceRule | None = (
-            (so.runner_target if so.runner_target is not None else so.short_runner_target)
-            if so is not None
-            else None
-        )
-        self._so_long_runner_slot: int | None = (
-            plan.scale_out_runner_target_slot
-            if plan.scale_out_runner_target_slot is not None
-            else plan.scale_out_long_runner_target_slot
-        )
-        self._so_short_runner_slot: int | None = (
-            plan.scale_out_runner_target_slot
-            if plan.scale_out_runner_target_slot is not None
-            else plan.scale_out_short_runner_target_slot
-        )
-
-        has_any_tp = self._long_tp_rule is not None or self._short_tp_rule is not None
-        self._has_dynamic_tp_or_scaleout = bool((self._tp_dynamic and has_any_tp) or so is not None)
 
     # --- Low-level Order Helpers ---
 
@@ -449,20 +421,17 @@ class _ModeAExecutor:
                     )
             case LifecycleActionKind.CANCEL_EXPIRED_ENTRY:
                 self.safe_cancel_order(lfsm.ctx.entry_order_id)
-            case LifecycleActionKind.CLOSE_SIGNAL:
+            case LifecycleActionKind.CLOSE_SIGNAL | LifecycleActionKind.REVERSE_POSITION:
                 self._diagnostics["signal_exits"] += 1
-                self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
+                self.close_position(
+                    idx, reverse_to=decision.target_side, precomp=precomp, is_live=is_live
+                )
             case LifecycleActionKind.CLOSE_MAX_HOLD:
                 self._diagnostics["max_hold_exits"] += 1
                 self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
             case LifecycleActionKind.CLOSE_SESSION_FLATTEN:
                 self._diagnostics["session_flattens"] += 1
                 self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
-            case LifecycleActionKind.REVERSE_POSITION:
-                self._diagnostics["signal_exits"] += 1
-                self.close_position(
-                    idx, reverse_to=decision.target_side, precomp=precomp, is_live=is_live
-                )
 
     def _try_single_asset_flat_entry(
         self,
@@ -734,16 +703,15 @@ class _ModeAExecutor:
         avg_entry_px: float,
         close_px: float,
         precomp: PrecomputedTapeState,
-    ) -> tuple[bool, float]:
+    ) -> tuple[bool, float, float]:
         if rule is None:
-            return False, _NAN
-        px = _resolve_target_price_unrestricted(
-            rule.kind, self._read_float(precomp, slot, idx), side, avg_entry_px
-        )
+            return False, _NAN, _NAN
+        raw = self._read_float(precomp, slot, idx)
+        px = _resolve_target_price_unrestricted(rule.kind, raw, side, avg_entry_px)
         if not _isfinite(px) or px <= 0.0:
-            return False, _NAN
+            return False, _NAN, _NAN
         hit = (close_px >= px) if side is OrderSide.BUY else (close_px <= px)
-        return hit, px
+        return hit, px, raw
 
     def check_dynamic_targets_and_scale_out(
         self,
@@ -768,26 +736,21 @@ class _ModeAExecutor:
         if not _isfinite(close_px) or close_px <= 0.0:
             return
         is_long = ctx.side is OrderSide.BUY
+        risk = self._long_risk if is_long else self._short_risk
 
         # 1. Dynamic take_profit(..., dynamic=True)
-        if self._tp_dynamic:
-            tp_rule = self._long_tp_rule if is_long else self._short_tp_rule
-            if tp_rule is not None:
-                tp_slot = self._long_tp_slot if is_long else self._short_tp_slot
-                tp_raw = self._read_float(precomp, tp_slot, idx)
-                tp_px = _resolve_target_price_unrestricted(
-                    tp_rule.kind, tp_raw, ctx.side, ctx.avg_entry_px
-                )
-                if _isfinite(tp_px) and tp_px > 0.0:
-                    if (close_px >= tp_px) if is_long else (close_px <= tp_px):
-                        self._diagnostics["tp_hits"] += 1
-                        self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
-                        return
-                    ctx.frozen_risk.tp_val = tp_raw
-                    if ctx.tp_order_id is not None and self._host.cache.is_order_open(
-                        ctx.tp_order_id
-                    ):
-                        self.safe_modify_order(ctx.tp_order_id, price=inst.make_price(tp_px))
+        if self._tp_dynamic and risk.tp_rule is not None:
+            hit_tp, tp_px, tp_raw = self._eval_target_hit(
+                risk.tp_rule, risk.tp_slot, idx, ctx.side, ctx.avg_entry_px, close_px, precomp
+            )
+            if hit_tp:
+                self._diagnostics["tp_hits"] += 1
+                self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
+                return
+            if _isfinite(tp_px):
+                ctx.frozen_risk.tp_val = tp_raw
+                if ctx.tp_order_id is not None and self._host.cache.is_order_open(ctx.tp_order_id):
+                    self.safe_modify_order(ctx.tp_order_id, price=inst.make_price(tp_px))
 
         # 2. Optional 2-leg scale_out
         so: ScaleOutSpec | None = self._scale_out_spec
@@ -800,11 +763,19 @@ class _ModeAExecutor:
         exit_side = OrderSide.SELL if is_long else OrderSide.BUY
 
         # Leg 1 partial scale-out
-        t1_rule = self._so_long_t1_rule if is_long else self._so_short_t1_rule
-        t1_slot = self._so_long_t1_slot if is_long else self._so_short_t1_slot
-        if not ctx.scale_out_done and ctx.scale_out_order_id is None and t1_rule is not None:
-            hit_t1, _ = self._eval_target_hit(
-                t1_rule, t1_slot, idx, ctx.side, ctx.avg_entry_px, close_px, precomp
+        if (
+            not ctx.scale_out_done
+            and ctx.scale_out_order_id is None
+            and risk.so_t1_rule is not None
+        ):
+            hit_t1, _, _ = self._eval_target_hit(
+                risk.so_t1_rule,
+                risk.so_t1_slot,
+                idx,
+                ctx.side,
+                ctx.avg_entry_px,
+                close_px,
+                precomp,
             )
             if hit_t1:
                 trim_f, trim_obj = _quantize_qty_down(meta, net_qty * so.fraction)
@@ -832,9 +803,8 @@ class _ModeAExecutor:
 
         # Breakeven stop adjustment
         if not ctx.be_moved:
-            be_slot = self._so_long_be_slot if is_long else self._so_short_be_slot
-            if be_slot is not None:
-                be_val = self._read_float(precomp, be_slot, idx)
+            if risk.so_be_slot is not None:
+                be_val = self._read_float(precomp, risk.so_be_slot, idx)
                 be_triggered = (
                     _isfinite(be_val)
                     and be_val > 0.0
@@ -879,11 +849,15 @@ class _ModeAExecutor:
                             self._host.submit_order(be_sl)
 
         # Leg 2 runner target
-        runner_rule = self._so_long_runner_rule if is_long else self._so_short_runner_rule
-        runner_slot = self._so_long_runner_slot if is_long else self._so_short_runner_slot
-        if ctx.scale_out_done and runner_rule is not None:
-            hit_runner, _ = self._eval_target_hit(
-                runner_rule, runner_slot, idx, ctx.side, ctx.avg_entry_px, close_px, precomp
+        if ctx.scale_out_done and risk.so_runner_rule is not None:
+            hit_runner, _, _ = self._eval_target_hit(
+                risk.so_runner_rule,
+                risk.so_runner_slot,
+                idx,
+                ctx.side,
+                ctx.avg_entry_px,
+                close_px,
+                precomp,
             )
             if hit_runner:
                 self._diagnostics["tp_hits"] += 1
@@ -924,18 +898,16 @@ class _ModeAExecutor:
     def _capture_frozen_risk(
         self, idx: int, side: OrderSide, precomp: PrecomputedTapeState
     ) -> FrozenRiskSpec:
-        is_long = side is OrderSide.BUY
-        sl_spec = self._long_sl_spec if is_long else self._short_sl_spec
-        sl_slot = self._long_sl_slot if is_long else self._short_sl_slot
-        tp_rule = self._long_tp_rule if is_long else self._short_tp_rule
-        tp_slot = self._long_tp_slot if is_long else self._short_tp_slot
+        risk = self._long_risk if side is OrderSide.BUY else self._short_risk
+        sl_spec = risk.sl_spec
+        tp_rule = risk.tp_rule
         tr_rule: PriceRule | None = self._spec.trailing_stop_rule
         return FrozenRiskSpec(
             sl_anchor=sl_spec.sl_anchor if sl_spec is not None else StopAnchor.FILL_PRICE,
             sl_kind=sl_spec.rule.kind if sl_spec is not None else None,
-            sl_val=self._read_float(precomp, sl_slot, idx) if sl_spec is not None else _NAN,
+            sl_val=self._read_float(precomp, risk.sl_slot, idx) if sl_spec is not None else _NAN,
             tp_kind=tp_rule.kind if tp_rule is not None else None,
-            tp_val=self._read_float(precomp, tp_slot, idx) if tp_rule is not None else _NAN,
+            tp_val=self._read_float(precomp, risk.tp_slot, idx) if tp_rule is not None else _NAN,
             trail_kind=tr_rule.kind if tr_rule is not None else None,
             trail_val=(
                 self._read_float(precomp, self._plan.trailing_stop_slot, idx)
@@ -1317,7 +1289,7 @@ class _ModeAExecutor:
     def _effective_be_price(self, ctx: LifecycleContext) -> float:
         if _isfinite(ctx.be_price) and ctx.be_price > 0.0:
             return ctx.be_price
-        so = self._spec.scale_out_spec
+        so = self._scale_out_spec
         if so is not None and ctx.side is not None and _isfinite(ctx.avg_entry_px):
             be_px = (
                 ctx.avg_entry_px + so.be_offset
@@ -1327,6 +1299,25 @@ class _ModeAExecutor:
             if _isfinite(be_px) and be_px > 0.0:
                 return be_px
         return _NAN
+
+    def _resize_open_sl_tp(
+        self,
+        ctx: LifecycleContext,
+        qty_f: float,
+        qty_obj: Quantity,
+        *,
+        sl_px: Price | None = None,
+        tp_px: Price | None = None,
+    ) -> None:
+        resized = False
+        if ctx.sl_order_id is not None and self._host.cache.is_order_open(ctx.sl_order_id):
+            self.safe_modify_order(ctx.sl_order_id, quantity=qty_obj, trigger_price=sl_px)
+            resized = True
+        if ctx.tp_order_id is not None and self._host.cache.is_order_open(ctx.tp_order_id):
+            self.safe_modify_order(ctx.tp_order_id, quantity=qty_obj, price=tp_px)
+            resized = True
+        if resized:
+            ctx.protected_qty = qty_f
 
     def spawn_or_resize_fill_protection(self, idx: int, *, precomp: PrecomputedTapeState) -> None:
         """Spawn or resize OCO ``[sl, tp]`` and/or ``trailing_stop_market`` on fill/recovery."""
@@ -1358,17 +1349,9 @@ class _ModeAExecutor:
 
         # 1. SL / TP protection
         if frozen.sl_anchor is StopAnchor.LIMIT_PRICE:
-            resized_limit = False
             be_px_f = self._effective_be_price(ctx) if ctx.be_moved else _NAN
             be_px_obj = inst.make_price(be_px_f) if _isfinite(be_px_f) else None
-            if ctx.sl_order_id is not None and self._host.cache.is_order_open(ctx.sl_order_id):
-                self.safe_modify_order(ctx.sl_order_id, quantity=qty_obj, trigger_price=be_px_obj)
-                resized_limit = True
-            if ctx.tp_order_id is not None and self._host.cache.is_order_open(ctx.tp_order_id):
-                self.safe_modify_order(ctx.tp_order_id, quantity=qty_obj)
-                resized_limit = True
-            if resized_limit:
-                ctx.protected_qty = qty_f
+            self._resize_open_sl_tp(ctx, qty_f, qty_obj, sl_px=be_px_obj)
         else:
             # StopAnchor.FILL_PRICE
             sl_px: Price | None = None
@@ -1393,15 +1376,7 @@ class _ModeAExecutor:
                     tp_px = inst.make_price(tp_f)
 
             if ctx.sl_order_id is not None or ctx.tp_order_id is not None:
-                resized_any = False
-                if ctx.sl_order_id is not None and self._host.cache.is_order_open(ctx.sl_order_id):
-                    self.safe_modify_order(ctx.sl_order_id, quantity=qty_obj, trigger_price=sl_px)
-                    resized_any = True
-                if ctx.tp_order_id is not None and self._host.cache.is_order_open(ctx.tp_order_id):
-                    self.safe_modify_order(ctx.tp_order_id, quantity=qty_obj, price=tp_px)
-                    resized_any = True
-                if resized_any:
-                    ctx.protected_qty = qty_f
+                self._resize_open_sl_tp(ctx, qty_f, qty_obj, sl_px=sl_px, tp_px=tp_px)
             elif sl_px is not None and tp_px is not None:
                 factory = self._host.order_factory
                 sl_cid = factory.generate_client_order_id()

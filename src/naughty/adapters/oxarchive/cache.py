@@ -17,19 +17,11 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 LEGACY_BOOK_SCALE: Final[float] = 1000.0
-_DERIV_STREAMS: Final[frozenset[str]] = frozenset(
-    {
-        "oi",
-        "premium",
-        "funding",
-        "oracle_px",
-        "mark_px",
-        "liq_buy_usd",
-        "liq_sell_usd",
-        "force_cancels",
-    }
-)
 _DATE_RE: Final[re.Pattern[str]] = re.compile(r"(\d{8})")
+_FLOW_COLUMN_SPECS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
+    ("buy_vol", ("buy_vol", "buy")),
+    ("sell_vol", ("sell_vol", "sell")),
+)
 _DERIV_COLUMN_SPECS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
     ("oi", ("oi", "open_interest")),
     ("premium", ("premium",)),
@@ -40,6 +32,7 @@ _DERIV_COLUMN_SPECS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
     ("liq_sell_usd", ("liq_sell_usd",)),
     ("force_cancels", ("force_cancels", "orders_force_canceled")),
 )
+_DERIV_STREAMS: Final[frozenset[str]] = frozenset(name for name, _ in _DERIV_COLUMN_SPECS)
 
 
 def _parse_ymd_token(token: str) -> date | None:
@@ -55,21 +48,16 @@ def _extract_date_from_name(path: Path) -> date | None:
     if path.name.startswith("."):
         return None
     for token in reversed(_DATE_RE.findall(path.stem)):
-        parsed = _parse_ymd_token(token)
-        if parsed is not None:
+        if (parsed := _parse_ymd_token(token)) is not None:
             return parsed
     return None
 
 
 def _is_prefix_dated_parquet(path: Path, prefix: str) -> bool:
     """Return ``True`` iff ``path`` is ``<prefix>_YYYYMMDD.parquet`` (no prefix collisions)."""
-    if path.name.startswith("."):
+    if path.name.startswith(".") or not path.stem.startswith(tag := f"{prefix}_"):
         return False
-    tag = f"{prefix}_"
-    stem = path.stem
-    if not stem.startswith(tag):
-        return False
-    return _parse_ymd_token(stem[len(tag) :]) is not None
+    return _parse_ymd_token(path.stem[len(tag) :]) is not None
 
 
 def _is_legacy_xyz100(symbol: str | None) -> bool:
@@ -97,18 +85,11 @@ def _match_symbol_glob(directory: Path, symbol: str | None) -> tuple[str, float]
     """Resolve ``(glob_pattern, book_scale)`` strictly scoped to ``symbol``."""
     if not directory.is_dir():
         return None
-    if symbol is not None:
-        for prefix in _symbol_file_prefixes(symbol):
-            if _has_prefix_dated_files(directory, prefix):
-                return f"{prefix}_*.parquet", 1.0
-        if _is_legacy_xyz100(symbol) and _has_prefix_dated_files(directory, "NQ"):
-            return "NQ_*.parquet", LEGACY_BOOK_SCALE
-        return None
-
-    # Unscoped backward-compatible fallback (legacy single-symbol local cache).
-    if _has_prefix_dated_files(directory, "XYZ100"):
-        return "XYZ100_*.parquet", 1.0
-    if _has_prefix_dated_files(directory, "NQ"):
+    prefixes = _symbol_file_prefixes(symbol) if symbol is not None else ("XYZ100",)
+    for prefix in prefixes:
+        if _has_prefix_dated_files(directory, prefix):
+            return f"{prefix}_*.parquet", 1.0
+    if _is_legacy_xyz100(symbol) and _has_prefix_dated_files(directory, "NQ"):
         return "NQ_*.parquet", LEGACY_BOOK_SCALE
     return None
 
@@ -169,11 +150,10 @@ def _resolve_local_dirs(
         )
         d_dir = deriv_dir
         if d_dir is None:
-            cand = base / "hl_xyz100_deriv_full2026"
-            if cand.is_dir():
-                d_dir = cand
-            elif (base.parent / "hl_xyz100_deriv_full2026").is_dir():
-                d_dir = base.parent / "hl_xyz100_deriv_full2026"
+            for root_cand in (base, base.parent):
+                if (cand := root_cand / "hl_xyz100_deriv_full2026").is_dir():
+                    d_dir = cand
+                    break
         return b_dir, d_dir, "NQ_*.parquet", LEGACY_BOOK_SCALE, False
 
     if cache_dir is not None:
@@ -229,6 +209,27 @@ def _resolve_deriv_path(
     return generic if generic.is_file() else None
 
 
+def _pick_spec_cols(
+    specs: tuple[tuple[str, tuple[str, ...]], ...],
+    available: set[str],
+    needed: list[str],
+    *,
+    requested_streams: frozenset[str],
+    skip: set[str] | frozenset[str] = frozenset(),
+) -> list[tuple[str, str]]:
+    picked: list[tuple[str, str]] = []
+    for target, candidates in specs:
+        if target in skip or (requested_streams and target not in requested_streams):
+            continue
+        for cand in candidates:
+            if cand in available:
+                picked.append((target, cand))
+                if cand not in needed:
+                    needed.append(cand)
+                break
+    return picked
+
+
 def _load_one_session_polars(
     bar_path: Path,
     deriv_path: Path | None,
@@ -243,9 +244,7 @@ def _load_one_session_polars(
     def _want(stream: str) -> bool:
         return not requested_streams or stream in requested_streams
 
-    bar_schema = pl.read_parquet_schema(bar_path)
-    bar_col_set = set(bar_schema)
-
+    bar_col_set = set(pl.read_parquet_schema(bar_path))
     base_bar_candidates = (
         "ts_close_ms",
         "ts_event",
@@ -256,29 +255,21 @@ def _load_one_session_polars(
         "volume",
         "spread",
     )
-    needed_bar_cols = [base_c for base_c in base_bar_candidates if base_c in bar_col_set]
+    needed_bar_cols = [c for c in base_bar_candidates if c in bar_col_set]
     need_book = ("bid_sz" in bar_col_set and "ask_sz" in bar_col_set) and (
         _want("bid_sz") or _want("ask_sz") or _want("l1_depth_usd")
     )
     if need_book:
         needed_bar_cols.extend(("bid_sz", "ask_sz"))
-    flow_srcs: list[tuple[str, str]] = []
-    for target, fallback in (("buy_vol", "buy"), ("sell_vol", "sell")):
-        if _want(target):
-            for cand in (target, fallback):
-                if cand in bar_col_set:
-                    flow_srcs.append((target, cand))
-                    if cand not in needed_bar_cols:
-                        needed_bar_cols.append(cand)
-                    break
+    flow_srcs = _pick_spec_cols(
+        _FLOW_COLUMN_SPECS, bar_col_set, needed_bar_cols, requested_streams=requested_streams
+    )
 
     bar_has_ts = "ts_close_ms" in bar_col_set or "ts_event" in bar_col_set
-    deriv_col_set: set[str] = set()
     needed_deriv_cols: list[str] = []
     deriv_srcs: list[tuple[str, str]] = []
     if deriv_path is not None and deriv_path.is_file() and (want_deriv or not bar_has_ts):
-        deriv_schema = pl.read_parquet_schema(deriv_path)
-        deriv_col_set = set(deriv_schema)
+        deriv_col_set = set(pl.read_parquet_schema(deriv_path))
         if "in_session" in deriv_col_set:
             needed_deriv_cols.append("in_session")
         if "close_ms" in deriv_col_set:
@@ -286,46 +277,46 @@ def _load_one_session_polars(
         elif "ts_event" in deriv_col_set:
             needed_deriv_cols.append("ts_event")
         if want_deriv:
-            for target_name, candidates in _DERIV_COLUMN_SPECS:
-                if _want(target_name):
-                    for cand in candidates:
-                        if cand in deriv_col_set:
-                            deriv_srcs.append((target_name, cand))
-                            if cand not in needed_deriv_cols:
-                                needed_deriv_cols.append(cand)
-                            break
+            deriv_srcs = _pick_spec_cols(
+                _DERIV_COLUMN_SPECS,
+                deriv_col_set,
+                needed_deriv_cols,
+                requested_streams=requested_streams,
+            )
 
-    # Single-file / hybrid enriched Parquet fallback: read any requested _DERIV_COLUMN_SPECS
-    # stream directly from bar_path whenever it is not supplied by deriv_path.
-    bar_deriv_srcs: list[tuple[str, str]] = []
-    if want_deriv:
-        covered_by_deriv = {target_name for target_name, _ in deriv_srcs}
-        for target_name, candidates in _DERIV_COLUMN_SPECS:
-            if target_name not in covered_by_deriv and _want(target_name):
-                for cand in candidates:
-                    if cand in bar_col_set:
-                        bar_deriv_srcs.append((target_name, cand))
-                        if cand not in needed_bar_cols:
-                            needed_bar_cols.append(cand)
-                        break
+    bar_deriv_srcs = (
+        _pick_spec_cols(
+            _DERIV_COLUMN_SPECS,
+            bar_col_set,
+            needed_bar_cols,
+            requested_streams=requested_streams,
+            skip={target for target, _ in deriv_srcs},
+        )
+        if want_deriv
+        else []
+    )
 
     bdf = pl.read_parquet(bar_path, columns=needed_bar_cols)
     n = bdf.height
     if n == 0:
         return pl.DataFrame()
 
-    # Timestamps: use bar ts_close_ms/ts_event when present, else deriv close_ms / NY clock.
     ts_expr: pl.Expr | None = None
     ts_series: pl.Series | None = None
     ddf_in: pl.DataFrame | None = None
+    d_ts_series: pl.Series | None = None
 
     if needed_deriv_cols and deriv_path is not None:
         raw_d = pl.read_parquet(deriv_path, columns=needed_deriv_cols)
         ddf_in = (
             raw_d.filter(pl.col("in_session")) if "in_session" in raw_d.columns else raw_d.tail(n)
         )
+        if "close_ms" in ddf_in.columns:
+            d_ts_series = (ddf_in["close_ms"].cast(pl.Int64) * 1_000_000).alias("ts_event")
+        elif "ts_event" in ddf_in.columns:
+            d_ts_series = ddf_in["ts_event"].cast(pl.Int64).alias("ts_event")
         if not bar_has_ts and ddf_in.height == n and "close_ms" in ddf_in.columns:
-            ts_series = (ddf_in.get_column("close_ms").cast(pl.Int64) * 1_000_000).alias("ts_event")
+            ts_series = d_ts_series
 
     if ts_series is None:
         if "ts_close_ms" in bar_col_set:
@@ -346,9 +337,7 @@ def _load_one_session_polars(
         else close_expr.shift(1).fill_null(close_expr).alias("open")
     )
 
-    select_exprs: list[pl.Expr] = []
-    if ts_expr is not None:
-        select_exprs.append(ts_expr)
+    select_exprs: list[pl.Expr] = [*([ts_expr] if ts_expr is not None else [])]
     select_exprs.extend(
         (
             open_expr,
@@ -358,12 +347,9 @@ def _load_one_session_polars(
             pl.col("volume").cast(pl.Float64).alias("volume"),
         )
     )
-
-    # Include spread whenever available (needed for spread-aware fee models and tick synthesis).
     if "spread" in bar_col_set:
         select_exprs.append(pl.col("spread").cast(pl.Float64).alias("spread"))
 
-    # Orderflow & L1 book streams (scaled back to native unscaled coins if legacy NQ files).
     if need_book:
         inv_scale = 1.0 / book_scale
         bid_expr = pl.col("bid_sz").cast(pl.Float64) * inv_scale
@@ -375,43 +361,32 @@ def _load_one_session_polars(
         if _want("l1_depth_usd"):
             select_exprs.append(((bid_expr + ask_expr) * close_expr).alias("l1_depth_usd"))
 
-    for target, cand in flow_srcs:
-        select_exprs.append(pl.col(cand).cast(pl.Float64).alias(target))
-
-    for target, cand in bar_deriv_srcs:
+    for target, cand in (*flow_srcs, *bar_deriv_srcs):
         select_exprs.append(pl.col(cand).cast(pl.Float64).alias(target))
 
     out = bdf.select(select_exprs)
     if ts_series is not None:
         out = out.insert_column(0, ts_series)
 
-    # Derivatives streams from separate deriv parquet (fast positional attach or causal ts join).
     if want_deriv and ddf_in is not None and not ddf_in.is_empty() and deriv_srcs:
-        d_ts_series: pl.Series | None = None
-        if "close_ms" in ddf_in.columns:
-            d_ts_series = (ddf_in.get_column("close_ms").cast(pl.Int64) * 1_000_000).alias(
-                "ts_event"
-            )
-        elif "ts_event" in ddf_in.columns:
-            d_ts_series = ddf_in.get_column("ts_event").cast(pl.Int64).alias("ts_event")
-
         same_grid = ddf_in.height == n and (
             d_ts_series is None
-            or bool(np.array_equal(d_ts_series.to_numpy(), out.get_column("ts_event").to_numpy()))
+            or bool(np.array_equal(d_ts_series.to_numpy(), out["ts_event"].to_numpy()))
         )
         if same_grid:
-            deriv_cols = [
-                ddf_in.get_column(cand).cast(pl.Float64).fill_null(math.nan).alias(target_name)
-                for target_name, cand in deriv_srcs
-            ]
-            out = out.with_columns(deriv_cols)
+            out = out.with_columns(
+                [
+                    ddf_in[cand].cast(pl.Float64).fill_null(math.nan).alias(target_name)
+                    for target_name, cand in deriv_srcs
+                ]
+            )
         elif d_ts_series is not None:
             d_frame = (
                 pl.DataFrame(
                     [
                         d_ts_series,
                         *(
-                            ddf_in.get_column(cand).cast(pl.Float64).alias(target_name)
+                            ddf_in[cand].cast(pl.Float64).alias(target_name)
                             for target_name, cand in deriv_srcs
                         ),
                     ]
@@ -471,11 +446,7 @@ def load_local_1m_sessions(
     frames: list[pl.DataFrame] = []
     for bar_path in files:
         s_date = _extract_date_from_name(bar_path)
-        if s_date is None:
-            continue
-        if d_start is not None and s_date < d_start:
-            continue
-        if d_end is not None and s_date > d_end:
+        if s_date is None or (d_start and s_date < d_start) or (d_end and s_date > d_end):
             continue
         deriv_path = _resolve_deriv_path(
             d_dir,
@@ -500,14 +471,10 @@ def load_local_1m_sessions(
     float_cols = [col for col, dt in combined.schema.items() if dt.is_float()]
     if float_cols:
         combined = combined.with_columns([pl.col(col).fill_null(math.nan) for col in float_cols])
-    ts_vals = combined.get_column("ts_event").to_numpy()
-    if ts_vals.size > 1:
-        diffs = np.diff(ts_vals)
-        if bool(np.any(diffs < 0)):
+    if combined.height > 1:
+        if not combined["ts_event"].is_sorted():
             combined = combined.sort("ts_event", maintain_order=True)
-            ts_vals = combined.get_column("ts_event").to_numpy()
-            diffs = np.diff(ts_vals)
-        if bool(np.any(diffs == 0)):
+        if combined["ts_event"].n_unique() < combined.height:
             combined = combined.unique(subset=["ts_event"], keep="last", maintain_order=True)
     return combined
 

@@ -1,6 +1,6 @@
 [project]
 name = "naughty"
-version = "0.3.0"
+version = "0.3.1"
 description = "Declarative DSL and compiler for NautilusTrader"
 readme = "README.md"
 requires-python = ">=3.15"

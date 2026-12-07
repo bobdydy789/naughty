@@ -29,305 +29,214 @@ from naughty.live.parity import ParityReport, verify_parity
 from naughty.strategy import StrategyMode
 
 _START = datetime(2025, 1, 1, 0, 0, tzinfo=UTC)
+_SUM = close.cs.sum()
+_MEAN = close.cs.mean()
 
 
 def _make_ohlcv_df(
     n_bars: int,
-    *,
     close_vals: list[float] | np.ndarray,
     vol_vals: list[float] | np.ndarray | None = None,
-    liq_buy_vals: list[float] | np.ndarray | None = None,
-    oi_vals: list[float] | np.ndarray | None = None,
-    funding_vals: list[float] | np.ndarray | None = None,
-    step_hours: int = 1,
+    **aux_cols: list[float] | np.ndarray,
 ) -> pl.DataFrame:
-    ts = [_START + timedelta(hours=i * step_hours) for i in range(n_bars)]
     c = np.asarray(close_vals, dtype=np.float64)
     o = np.concatenate(([c[0]], c[:-1]))
-    h = np.maximum(o, c) + 0.5
-    lo = np.maximum(0.01, np.minimum(o, c) - 0.5)
-    v = (
-        np.full(n_bars, 1000.0, dtype=np.float64)
-        if vol_vals is None
-        else np.asarray(vol_vals, dtype=np.float64)
-    )
+    v = np.full(n_bars, 1000.0) if vol_vals is None else np.asarray(vol_vals, dtype=np.float64)
     cols: dict[str, Any] = {
-        "timestamp": ts,
+        "timestamp": [_START + timedelta(hours=i) for i in range(n_bars)],
         "open": o,
-        "high": h,
-        "low": lo,
+        "high": np.maximum(o, c) + 0.5,
+        "low": np.maximum(0.01, np.minimum(o, c) - 0.5),
         "close": c,
         "volume": v,
+        **{k: np.asarray(vals, dtype=np.float64) for k, vals in aux_cols.items()},
     }
-    if liq_buy_vals is not None:
-        cols["liq_buy_usd"] = np.asarray(liq_buy_vals, dtype=np.float64)
-    if oi_vals is not None:
-        cols["oi"] = np.asarray(oi_vals, dtype=np.float64)
-    if funding_vals is not None:
-        cols["funding"] = np.asarray(funding_vals, dtype=np.float64)
     return pl.DataFrame(cols)
 
 
+def _make_parity_dataset(n_bars: int = 40) -> dict[str, pl.DataFrame]:
+    idx = np.arange(n_bars, dtype=np.float64)
+    liq_a = [0.0 if (i % 10) < 6 else 400_000.0 for i in range(n_bars)]
+    liq_b = [0.0 if (i % 10) < 6 else 250_000.0 for i in range(n_bars)]
+    vol_c = [10.0 if (i % 7) == 0 else 500.0 for i in range(n_bars)]
+    specs = (
+        ("AAA", 100.0 + 2.0 * np.sin(idx / 4.0), [500.0] * n_bars, liq_a, 1e-4),
+        ("BBB", 80.0 + 1.5 * np.cos(idx / 5.0), [500.0] * n_bars, liq_b, 3e-4),
+        ("CCC", 60.0 + 1.0 * np.sin(idx / 3.0), vol_c, [0.0] * n_bars, 5e-4),
+    )
+    return {
+        sym: _make_ohlcv_df(
+            n_bars, c_vals, v_vals, liq_buy_usd=liq, oi=[100_000.0] * n_bars, funding=[fr] * n_bars
+        )
+        for sym, c_vals, v_vals, liq, fr in specs
+    }
+
+
 def test_cs_sum_and_mean_ast_dtype_cse_and_chaining() -> None:
-    s_expr = close.cs.sum()
-    m_expr = close.cs.mean()
+    assert CsOp.SUM == "sum" and CsOp.MEAN == "mean"
+    for op, node, dup in ((CsOp.SUM, _SUM, close.cs.sum()), (CsOp.MEAN, _MEAN, close.cs.mean())):
+        direct = CsExpr(op, close, pct=False, p=0.1, k=9, gross=2.5, max_abs=0.4)
+        assert isinstance(node, CsExpr) and node.op is op
+        assert node.dtype is ExprDType.FLOAT
+        assert node.is_cs_node() and node.has_cs_node()
+        assert node.children() == (close,) and node.intrinsic_warmup() == 0
+        assert node.structural_eq(dup) and node.structural_eq(direct)
+        assert hash(node) == hash(dup) == hash(direct)
+        assert f"CsOp.{op.name}" in repr(node) or f"{op.value!r}" in repr(node)
 
-    assert CsOp.SUM == "sum"
-    assert CsOp.MEAN == "mean"
-    assert isinstance(s_expr, CsExpr) and s_expr.op is CsOp.SUM
-    assert isinstance(m_expr, CsExpr) and m_expr.op is CsOp.MEAN
-    assert s_expr.dtype is ExprDType.FLOAT
-    assert m_expr.dtype is ExprDType.FLOAT
-    assert s_expr.is_cs_node() is True
-    assert m_expr.is_cs_node() is True
-    assert s_expr.has_cs_node() is True
-    assert m_expr.has_cs_node() is True
-    assert s_expr.children() == (close,)
-    assert m_expr.children() == (close,)
-
-    # CSE deduplication, unused-parameter canonicalization & structural distinction
-    s_dup = close.cs.sum()
-    m_dup = close.cs.mean()
-    s_direct = CsExpr(CsOp.SUM, close, pct=False, p=0.1, k=9, gross=2.5, max_abs=0.4)
-    m_direct = CsExpr(CsOp.MEAN, close, pct=False, p=0.2, k=4, gross=3.0, max_abs=0.5)
-    assert s_expr.structural_eq(s_dup)
-    assert s_expr.structural_eq(s_direct)
-    assert m_expr.structural_eq(m_dup)
-    assert m_expr.structural_eq(m_direct)
-    assert not s_expr.structural_eq(m_expr)
-    assert not s_expr.structural_eq(close.cs.demean())
-    assert hash(s_expr) == hash(s_dup) == hash(s_direct)
-    assert hash(m_expr) == hash(m_dup) == hash(m_direct)
-    assert "CsOp.SUM" in repr(s_expr) or "'sum'" in repr(s_expr)
-    assert "CsOp.MEAN" in repr(m_expr) or "'mean'" in repr(m_expr)
-
-    # DSL == / != build BinaryExpr nodes and forbid truthiness coercion
-    eq_expr = s_expr == m_expr
-    ne_expr = s_expr != m_expr
+    assert not _SUM.structural_eq(_MEAN) and not _SUM.structural_eq(close.cs.demean())
+    eq_expr, ne_expr = (_SUM == _MEAN), (_SUM != _MEAN)
     assert isinstance(eq_expr, BinaryExpr) and eq_expr.op is BinaryOp.EQ
     assert isinstance(ne_expr, BinaryExpr) and ne_expr.op is BinaryOp.NE
     with pytest.raises(TypeError):
         bool(eq_expr)
 
-    # Warmup & symbol rebinding
-    assert s_expr.intrinsic_warmup() == 0
-    assert m_expr.intrinsic_warmup() == 0
     rebound = (close / close["BTCUSDT"]).cs.mean().on("ETHUSDT")
-    assert rebound.has_unbound_leaves() is False
+    assert not rebound.has_unbound_leaves()
     assert rebound.referenced_symbols() == frozenset({"BTCUSDT", "ETHUSDT"})
 
+    s_direct = CsExpr(CsOp.SUM, close, pct=False, p=0.1, k=9, gross=2.5, max_abs=0.4)
+    m_direct = CsExpr(CsOp.MEAN, close, pct=False, p=0.2, k=4, gross=3.0, max_abs=0.5)
     keys = {
-        ScopedExprKey.of(s_expr),
-        ScopedExprKey.of(s_dup),
+        ScopedExprKey.of(_SUM),
+        ScopedExprKey.of(close.cs.sum()),
         ScopedExprKey.of(s_direct),
-        ScopedExprKey.of(m_expr),
-        ScopedExprKey.of(m_dup),
+        ScopedExprKey.of(_MEAN),
+        ScopedExprKey.of(close.cs.mean()),
         ScopedExprKey.of(m_direct),
-        ScopedExprKey.of(s_expr, tf_scope="4h"),
+        ScopedExprKey.of(_SUM, tf_scope="4h"),
     }
     assert len(keys) == 3
 
-    # Composing with streams, rolling ops, and comparisons
     ratio = nt.liq_buy_usd.sum(5).cs.sum() / (nt.oi * nt.close).cs.sum()
-    assert ratio.dtype is ExprDType.FLOAT
-    assert ratio.has_cs_node() is True
+    assert ratio.dtype is ExprDType.FLOAT and ratio.has_cs_node()
     assert (ratio > 0.01).dtype is ExprDType.BOOL
 
-    # Reject non-float operands
-    with pytest.raises(InvalidExprError):
-        _ = (close > 0).cs
-    with pytest.raises(InvalidExprError):
-        CsExpr(CsOp.SUM, cast("Any", close > 0))
-    with pytest.raises(InvalidExprError):
-        CsExpr(CsOp.MEAN, cast("Any", close > 0))
+    for bad in (
+        lambda: (close > 0).cs,
+        lambda: CsExpr(CsOp.SUM, cast("Any", close > 0)),
+        lambda: CsExpr(CsOp.MEAN, cast("Any", close > 0)),
+    ):
+        with pytest.raises(InvalidExprError):
+            bad()
 
 
-def test_cs_sum_and_mean_1d_edge_cases() -> None:
-    sum_node = close.cs.sum()
-    mean_node = close.cs.mean()
-
-    # Basic finite vector
-    vals = np.array([2.0, 4.0, 6.0], dtype=np.float64)
-    np.testing.assert_allclose(eval_cs_op(sum_node, vals), [12.0, 12.0, 12.0])
-    np.testing.assert_allclose(eval_cs_op(mean_node, vals), [4.0, 4.0, 4.0])
-
-    # Negative and zero values cancelling to exact 0.0 must emit 0.0 (NOT NaN)
-    cancel = np.array([-5.0, 5.0, 0.0], dtype=np.float64)
-    np.testing.assert_array_equal(eval_cs_op(sum_node, cancel), [0.0, 0.0, 0.0])
-    np.testing.assert_array_equal(eval_cs_op(mean_node, cancel), [0.0, 0.0, 0.0])
-
-    # All-NaN warmup MUST emit NaN (NEVER 0.0 -> prevents false `< threshold` triggers)
-    all_nan = np.array([np.nan, np.nan, np.nan], dtype=np.float64)
-    s_nan = eval_cs_op(sum_node, all_nan)
-    m_nan = eval_cs_op(mean_node, all_nan)
-    assert np.all(np.isnan(s_nan))
-    assert np.all(np.isnan(m_nan))
-    assert not np.any(s_nan < 2_000_000.0)
-    assert not np.any(m_nan < 2_000_000.0)
-
-    # All-masked-out or only-finite-lane-masked-out -> all NaN
-    assert np.all(np.isnan(eval_cs_op(sum_node, vals, np.array([False, False, False]))))
-    assert np.all(np.isnan(eval_cs_op(mean_node, vals, np.array([False, False, False]))))
-    only_masked = np.array([10.0, np.nan], dtype=np.float64)
-    only_masked_u = np.array([False, True], dtype=np.bool_)
-    assert np.all(np.isnan(eval_cs_op(sum_node, only_masked, only_masked_u)))
-    assert np.all(np.isnan(eval_cs_op(mean_node, only_masked, only_masked_u)))
-
-    # Partial NaN + masked-out lane:
-    # - Masked lane (index 4) does NOT contribute and receives NaN.
-    # - Active NaN lane (index 2) does not dilute mean and receives the universe aggregate.
-    partial = np.array([10.0, 20.0, np.nan, 30.0, 999.0], dtype=np.float64)
-    mask = np.array([True, True, True, True, False], dtype=np.bool_)
-    s_part = eval_cs_op(sum_node, partial, mask)
-    m_part = eval_cs_op(mean_node, partial, mask)
-    np.testing.assert_allclose(s_part[:4], [60.0, 60.0, 60.0, 60.0])
-    assert np.isnan(s_part[4])
-    np.testing.assert_allclose(m_part[:4], [20.0, 20.0, 20.0, 20.0])
-    assert np.isnan(m_part[4])
-
-    # Algebraic consistency: `x - x.cs.mean()` matches `x.cs.demean()` on finite/NaN/masked lanes.
-    dm = eval_cs_op(close.cs.demean(), partial, mask)
-    np.testing.assert_allclose(partial - m_part, dm, equal_nan=True)
-
-    # Single finite active symbol
-    single = np.array([42.0, np.nan, 100.0], dtype=np.float64)
-    single_mask = np.array([True, True, False], dtype=np.bool_)
-    np.testing.assert_allclose(
-        eval_cs_op(sum_node, single, single_mask), [42.0, 42.0, np.nan], equal_nan=True
-    )
-    np.testing.assert_allclose(
-        eval_cs_op(mean_node, single, single_mask), [42.0, 42.0, np.nan], equal_nan=True
-    )
-
-    # Non-finite (+/-inf) lanes are ignored in aggregation; all non-finite yields all NaN
-    with_inf = np.array([10.0, 20.0, np.inf, -np.inf, 999.0], dtype=np.float64)
-    inf_mask = np.array([True, True, True, True, False], dtype=np.bool_)
-    np.testing.assert_allclose(
-        eval_cs_op(sum_node, with_inf, inf_mask),
-        [30.0, 30.0, 30.0, 30.0, np.nan],
-        equal_nan=True,
-    )
-    np.testing.assert_allclose(
-        eval_cs_op(mean_node, with_inf, inf_mask),
-        [15.0, 15.0, 15.0, 15.0, np.nan],
-        equal_nan=True,
-    )
-    all_nonfinite = np.array([np.inf, -np.inf, np.nan], dtype=np.float64)
+@pytest.mark.parametrize(
+    ("vals", "mask", "exp_sum", "exp_mean"),
+    [
+        ([2.0, 4.0, 6.0], None, [12.0, 12.0, 12.0], [4.0, 4.0, 4.0]),
+        ([-5.0, 5.0, 0.0], None, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+        ([np.nan, np.nan, np.nan], None, [np.nan] * 3, [np.nan] * 3),
+        ([2.0, 4.0, 6.0], [False, False, False], [np.nan] * 3, [np.nan] * 3),
+        ([10.0, np.nan], [False, True], [np.nan, np.nan], [np.nan, np.nan]),
+        (
+            [10.0, 20.0, np.nan, 30.0, 999.0],
+            [True, True, True, True, False],
+            [60.0, 60.0, 60.0, 60.0, np.nan],
+            [20.0, 20.0, 20.0, 20.0, np.nan],
+        ),
+        ([42.0, np.nan, 100.0], [True, True, False], [42.0, 42.0, np.nan], [42.0, 42.0, np.nan]),
+        (
+            [10.0, 20.0, np.inf, -np.inf, 999.0],
+            [True, True, True, True, False],
+            [30.0, 30.0, 30.0, 30.0, np.nan],
+            [15.0, 15.0, 15.0, 15.0, np.nan],
+        ),
+        ([np.inf, -np.inf, np.nan], None, [np.nan] * 3, [np.nan] * 3),
+        ([1.0, 2.0, 3.0], [True, False, True], [4.0, np.nan, 4.0], [2.0, np.nan, 2.0]),
+    ],
+)
+def test_cs_sum_and_mean_1d_cases(
+    vals: list[float],
+    mask: list[bool] | None,
+    exp_sum: list[float],
+    exp_mean: list[float],
+) -> None:
+    arr = np.asarray(vals, dtype=np.float64)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        assert np.all(np.isnan(eval_cs_op(sum_node, all_nonfinite)))
-        assert np.all(np.isnan(eval_cs_op(mean_node, all_nonfinite)))
+        out_s = eval_cs_op(_SUM, arr, cast("Any", mask))
+        out_m = eval_cs_op(_MEAN, arr, cast("Any", mask))
+    np.testing.assert_allclose(out_s, exp_sum, equal_nan=True)
+    np.testing.assert_allclose(out_m, exp_mean, equal_nan=True)
+    if np.all(np.isnan(exp_sum)):
+        assert not np.any(out_s < 2_000_000.0) and not np.any(out_m < 2_000_000.0)
 
-    # Empty arrays (1D & 2D)
+
+def test_cs_sum_and_mean_demean_identity_and_empty_shapes() -> None:
+    partial = np.array([10.0, 20.0, np.nan, 30.0, 999.0], dtype=np.float64)
+    mask = np.array([True, True, True, True, False], dtype=np.bool_)
+    np.testing.assert_allclose(
+        partial - eval_cs_op(_MEAN, partial, mask),
+        eval_cs_op(close.cs.demean(), partial, mask),
+        equal_nan=True,
+    )
     empty_1d = np.array([], dtype=np.float64)
-    for node in (sum_node, mean_node):
+    for node in (_SUM, _MEAN):
         assert eval_cs_op(node, empty_1d).shape == (0,)
         assert eval_cs_op(node, empty_1d, np.array([], dtype=np.bool_)).shape == (0,)
+        assert eval_cs_op(node, empty_1d, np.array([], dtype=object)).shape == (0,)
         assert eval_cs_op_2d(node, np.empty((0, 4), dtype=np.float64)).shape == (0, 4)
         assert eval_cs_op_2d(node, np.empty((4, 0), dtype=np.float64)).shape == (4, 0)
 
-    # Non-ndarray bool mask sequence
-    np.testing.assert_allclose(
-        eval_cs_op(sum_node, np.array([1.0, 2.0, 3.0]), cast("Any", [True, False, True])),
-        [4.0, np.nan, 4.0],
-        equal_nan=True,
-    )
 
-
-def test_cs_sum_and_mean_1d_vs_2d_exact_parity() -> None:
+@pytest.mark.parametrize("node", [_SUM, _MEAN])
+@pytest.mark.parametrize("use_mask", [True, False])
+def test_cs_sum_and_mean_1d_vs_2d_exact_parity(node: CsExpr[float], use_mask: bool) -> None:
     rng = np.random.default_rng(2025)
     t_len, n_cols = 40, 10
     vals = rng.normal(loc=0.0, scale=25.0, size=(t_len, n_cols))
     mask = rng.random((t_len, n_cols)) > 0.2
 
-    # Inject adversarial edge-case rows
-    vals[0, :] = np.nan  # all-NaN warmup row
+    # Adversarial rows: all-NaN, all-inf/NaN, all-masked, single-finite, only-finite-masked,
+    # exact-zero cancellation with NaN/inf/masked, mixed NaN+inf, and all-negative.
+    vals[0, :] = np.nan
     vals[1, :] = [np.inf, -np.inf, np.nan, np.nan, np.inf, -np.inf, np.nan, np.nan, np.inf, -np.inf]
-    mask[2, :] = False  # all-masked-out row
+    mask[2, :] = False
     vals[3, :] = np.nan
     vals[3, 4] = 17.25
-    mask[3, :] = True  # single finite active lane
+    mask[3, :] = True
     vals[4, :] = np.nan
     vals[4, 2] = 99.0
     mask[4, :] = True
-    mask[4, 2] = False  # only finite value is masked out -> all NaN
+    mask[4, 2] = False
     vals[5, :] = [-5.0, 5.0, 0.0, 0.0, -3.0, 3.0, np.nan, np.inf, -np.inf, 100.0]
-    mask[5, :] = [
-        True,
-        True,
-        True,
-        True,
-        True,
-        True,
-        True,
-        True,
-        True,
-        False,
-    ]  # exact zero sum/mean
+    mask[5, :] = [True] * 9 + [False]
     vals[6, [1, 3, 7]] = np.nan
     vals[6, [2, 8]] = [np.inf, -np.inf]
-    vals[7, :] = -10.0  # all negative
+    vals[7, :] = -10.0
 
-    for node in (close.cs.sum(), close.cs.mean()):
-        # With dynamic universe mask
-        out_2d = eval_cs_op_2d(node, vals, mask)
-        assert out_2d.shape == (t_len, n_cols)
-        assert out_2d.dtype == np.float64
+    m_arg = mask if use_mask else None
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out_2d = eval_cs_op_2d(node, vals, m_arg)
+        assert out_2d.shape == (t_len, n_cols) and out_2d.dtype == np.float64
         assert out_2d.flags.writeable
         for r in range(t_len):
-            out_1d = eval_cs_op(node, vals[r], mask[r])
+            out_1d = eval_cs_op(node, vals[r], mask[r] if use_mask else None)
             np.testing.assert_allclose(out_2d[r], out_1d, equal_nan=True, rtol=1e-13, atol=1e-13)
-
-        # Without universe mask (mask_2d=None), strictly zero RuntimeWarnings under -Werror
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            out_2d_nomask = eval_cs_op_2d(node, vals, None)
-            assert out_2d_nomask.flags.writeable
-            for r in range(t_len):
-                out_1d_nomask = eval_cs_op(node, vals[r], None)
-                np.testing.assert_allclose(
-                    out_2d_nomask[r],
-                    out_1d_nomask,
-                    equal_nan=True,
-                    rtol=1e-13,
-                    atol=1e-13,
-                )
 
 
 def test_cs_sum_and_mean_universe_where_and_reference_only_exclusion() -> None:
     n_bars = 12
-    # AAA, BBB always pass `volume > 50` except bars 2..3 (all fail).
-    # CCC fails `volume > 50` on bars 0..5, passes on bars 6..11.
-    # REF has huge price 1_000_000.0 and is reference_only -> MUST NEVER leak into cs.sum/cs.mean!
-    vol_a = [100.0 if i not in (2, 3) else 10.0 for i in range(n_bars)]
-    vol_b = [100.0 if i not in (2, 3) else 10.0 for i in range(n_bars)]
+    vol_ab = [100.0 if i not in (2, 3) else 10.0 for i in range(n_bars)]
     vol_c = [10.0 if i < 6 else 100.0 for i in range(n_bars)]
-
     data = {
-        "AAA": _make_ohlcv_df(n_bars, close_vals=[10.0 + i for i in range(n_bars)], vol_vals=vol_a),
-        "BBB": _make_ohlcv_df(n_bars, close_vals=[20.0 + i for i in range(n_bars)], vol_vals=vol_b),
-        "CCC": _make_ohlcv_df(
-            n_bars, close_vals=[300.0 + i for i in range(n_bars)], vol_vals=vol_c
-        ),
-        "REF": _make_ohlcv_df(
-            n_bars, close_vals=[1_000_000.0] * n_bars, vol_vals=[10_000.0] * n_bars
-        ),
+        "AAA": _make_ohlcv_df(n_bars, [10.0 + i for i in range(n_bars)], vol_ab),
+        "BBB": _make_ohlcv_df(n_bars, [20.0 + i for i in range(n_bars)], vol_ab),
+        "CCC": _make_ohlcv_df(n_bars, [300.0 + i for i in range(n_bars)], vol_c),
+        "REF": _make_ohlcv_df(n_bars, [1_000_000.0] * n_bars, [10_000.0] * n_bars),
     }
-
     strat = (
         nt.Strategy("uni_and_ref_exclusion")
         .universe(exclude=("REF",), where=volume > 50.0)
         .weights(
-            nt.when(close["REF"] > 0.0, (close / close.cs.sum()).cs.scale(gross=0.5)).otherwise(
-                0.0
-            ),
+            nt.when(close["REF"] > 0.0, (close / _SUM).cs.scale(gross=0.5)).otherwise(0.0),
             drift=0.05,
         )
-        .watch(cs_sum=close.cs.sum(), cs_mean=close.cs.mean())
+        .watch(cs_sum=_SUM, cs_mean=_MEAN)
     )
-
-    res = nt.run(strat, data=data, timeframe="1h", capital=100_000.0)
-    watched = res.watched()
+    watched = nt.run(strat, data=data, timeframe="1h", capital=100_000.0).watched()
     ts_list = sorted(watched["ts_event"].unique().to_list())
     assert len(ts_list) == n_bars
 
@@ -337,50 +246,32 @@ def test_cs_sum_and_mean_universe_where_and_reference_only_exclusion() -> None:
             for r in watched.filter(pl.col("ts_event") == ts).to_dicts()
         }
         assert "REF" not in rows
-        a_px = 10.0 + bar_i
-        b_px = 20.0 + bar_i
-        c_px = 300.0 + bar_i
+        a_px, b_px, c_px = 10.0 + bar_i, 20.0 + bar_i, 300.0 + bar_i
         if bar_i in (2, 3):
-            # Zero active tradable symbols pass universe(where=...) -> all NaN (never 0.0)
-            for sym in ("AAA", "BBB", "CCC"):
-                assert np.isnan(rows[sym][0])
-                assert np.isnan(rows[sym][1])
+            assert all(np.isnan(rows[s][0]) and np.isnan(rows[s][1]) for s in ("AAA", "BBB", "CCC"))
         elif bar_i < 6:
-            # Only AAA & BBB active; CCC masked out -> NaN; REF excluded
             exp_sum = a_px + b_px
-            exp_mean = exp_sum / 2.0
             for sym in ("AAA", "BBB"):
-                assert rows[sym][0] == pytest.approx(exp_sum)
-                assert rows[sym][1] == pytest.approx(exp_mean)
-            assert np.isnan(rows["CCC"][0])
-            assert np.isnan(rows["CCC"][1])
+                assert rows[sym] == pytest.approx((exp_sum, exp_sum / 2.0))
+            assert np.isnan(rows["CCC"][0]) and np.isnan(rows["CCC"][1])
         else:
-            # AAA, BBB, CCC all active; REF still excluded
             exp_sum = a_px + b_px + c_px
-            exp_mean = exp_sum / 3.0
             for sym in ("AAA", "BBB", "CCC"):
-                assert rows[sym][0] == pytest.approx(exp_sum)
-                assert rows[sym][1] == pytest.approx(exp_mean)
+                assert rows[sym] == pytest.approx((exp_sum, exp_sum / 3.0))
 
 
 def test_cs_sum_and_mean_warmup_never_emits_zero_in_backtest() -> None:
     n_bars = 12
     data = {
         "BTC": _make_ohlcv_df(
-            n_bars,
-            close_vals=[100.0 + i for i in range(n_bars)],
-            liq_buy_vals=[1_000_000.0] * n_bars,
+            n_bars, [100.0 + i for i in range(n_bars)], liq_buy_usd=[1e6] * n_bars
         ),
         "ETH": _make_ohlcv_df(
-            n_bars,
-            close_vals=[50.0 + i for i in range(n_bars)],
-            liq_buy_vals=[1_000_000.0] * n_bars,
+            n_bars, [50.0 + i for i in range(n_bars)], liq_buy_usd=[1e6] * n_bars
         ),
     }
-
     liq_sum = nt.liq_buy_usd.sum(5).cs.sum()
     px_mean = nt.close.sma(5).cs.mean()
-    # Real rolling sum(5).cs.sum() is 10_000_000 >= 2_000_000; if warmup emitted 0.0 this fires!
     false_trigger = liq_sum < 2_000_000.0
 
     strat = (
@@ -389,58 +280,42 @@ def test_cs_sum_and_mean_warmup_never_emits_zero_in_backtest() -> None:
         .size(equal_weight=True, max_slots=2, max_gross=1.0, rank_by=nt.close)
         .watch(liq_sum=liq_sum, px_mean=px_mean, trig=false_trigger)
     )
-
     res = nt.run(strat, data=data, timeframe="1h", capital=100_000.0)
     assert res.diagnose()["trade_count"] == 0
 
     watched = res.watched().sort(["ts_event", "symbol"])
-    ts_list = sorted(watched["ts_event"].unique().to_list())
-    for bar_i, ts in enumerate(ts_list):
+    for bar_i, ts in enumerate(sorted(watched["ts_event"].unique().to_list())):
         sub = watched.filter(pl.col("ts_event") == ts)
+        assert all(v is False for v in sub["trig"].to_list())
         if bar_i < 4:
             assert all(np.isnan(v) for v in sub["liq_sum"].to_list())
             assert all(np.isnan(v) for v in sub["px_mean"].to_list())
-            assert all(v is False for v in sub["trig"].to_list())
         else:
             assert all(v == pytest.approx(10_000_000.0) for v in sub["liq_sum"].to_list())
-            assert all(v is False for v in sub["trig"].to_list())
 
 
 def test_e2e_mode_b_weights_with_cs_sum_and_mean() -> None:
     n_bars = 24
     idx = np.arange(n_bars, dtype=np.float64)
     data = {
-        "AAA": _make_ohlcv_df(n_bars, close_vals=100.0 + 1.5 * idx, vol_vals=500.0 + 20.0 * idx),
-        "BBB": _make_ohlcv_df(
-            n_bars, close_vals=80.0 + 0.5 * np.sin(idx), vol_vals=300.0 + 10.0 * idx
-        ),
-        "CCC": _make_ohlcv_df(
-            n_bars, close_vals=60.0 + 2.0 * np.cos(idx / 3.0), vol_vals=200.0 + 5.0 * idx
-        ),
+        "AAA": _make_ohlcv_df(n_bars, 100.0 + 1.5 * idx, 500.0 + 20.0 * idx),
+        "BBB": _make_ohlcv_df(n_bars, 80.0 + 0.5 * np.sin(idx), 300.0 + 10.0 * idx),
+        "CCC": _make_ohlcv_df(n_bars, 60.0 + 2.0 * np.cos(idx / 3.0), 200.0 + 5.0 * idx),
     }
-
-    vol_share = volume / volume.cs.sum()
-    above_mean = (close > close.cs.mean()).as_float()
-    raw_w = vol_share * (above_mean * 2.0 - 1.0)
-    weights = raw_w.cs.scale(gross=1.0, max_abs=0.6)
-
+    raw_w = (volume / volume.cs.sum()) * ((close > _MEAN).as_float() * 2.0 - 1.0)
     strat = (
         nt.Strategy("mode_b_cs_agg")
-        .weights(weights, drift=0.02)
-        .watch(vol_sum=volume.cs.sum(), px_mean=close.cs.mean())
+        .weights(raw_w.cs.scale(gross=1.0, max_abs=0.6), drift=0.02)
+        .watch(vol_sum=volume.cs.sum(), px_mean=_MEAN)
     )
-
     res = nt.run(strat, data=data, timeframe="1h", capital=100_000.0, venue="BINANCE_PERP")
     diag = res.diagnose()
     assert diag["strategy_name"] == "mode_b_cs_agg"
-    assert float(diag["final_equity"]) > 0.0
-    assert res.equity_curve().height == n_bars
-    assert float(diag["turnover"]) > 0.0
-    assert res.trades().height >= 3
+    assert float(diag["final_equity"]) > 0.0 and float(diag["turnover"]) > 0.0
+    assert res.equity_curve().height == n_bars and res.trades().height >= 3
 
     watched = res.watched()
-    ts0 = watched["ts_event"].min()
-    row0 = watched.filter(pl.col("ts_event") == ts0).to_dicts()
+    row0 = watched.filter(pl.col("ts_event") == watched["ts_event"].min()).to_dicts()
     assert len(row0) == 3
     for r in row0:
         assert r["vol_sum"] == pytest.approx(1000.0)
@@ -449,53 +324,25 @@ def test_e2e_mode_b_weights_with_cs_sum_and_mean() -> None:
 
 def test_e2e_mode_a_short_liq_oi_ratio_max_slots_and_rank_by() -> None:
     n_bars = 26
-    # Bars 0..3: warmup for rolling_sum(5) -> NaN -> no entry
-    # Bars 4..9: tiny liq -> ratio << 0.01 -> no entry
-    # Bars 10..14: liquidation cascade on AAA & BBB pushes ratio > 0.01 -> short top 2 (DDD, CCC)
-    # Bars 15..25: zero liq -> rolling_sum(5) drops to 0 by bar 19 -> ratio < 0.002 -> exit shorts
     liq_a = [0.0] * 10 + [500_000.0] * 5 + [0.0] * 11
     liq_b = [0.0] * 10 + [100_000.0] * 5 + [0.0] * 11
-    liq_c = [0.0] * n_bars
-    liq_d = [0.0] * n_bars
-
-    # Total OI USD across 4 symbols = 4 * (100_000 * 100) = 40_000_000
-    # At bar 10, 5-bar sum = 600_000 -> ratio = 600_000 / 40_000_000 = 0.015 > 0.01!
     close_curve = [100.0] * 11 + [100.0 - 0.5 * (i - 10) for i in range(11, n_bars)]
+    specs = (
+        ("AAA", liq_a, 1e-4),
+        ("BBB", liq_b, 2e-4),
+        ("CCC", [0.0] * n_bars, 3e-4),
+        ("DDD", [0.0] * n_bars, 4e-4),
+    )
     data = {
-        "AAA": _make_ohlcv_df(
-            n_bars,
-            close_vals=close_curve,
-            liq_buy_vals=liq_a,
-            oi_vals=[100_000.0] * n_bars,
-            funding_vals=[0.0001] * n_bars,
-        ),
-        "BBB": _make_ohlcv_df(
-            n_bars,
-            close_vals=close_curve,
-            liq_buy_vals=liq_b,
-            oi_vals=[100_000.0] * n_bars,
-            funding_vals=[0.0002] * n_bars,
-        ),
-        "CCC": _make_ohlcv_df(
-            n_bars,
-            close_vals=close_curve,
-            liq_buy_vals=liq_c,
-            oi_vals=[100_000.0] * n_bars,
-            funding_vals=[0.0003] * n_bars,
-        ),
-        "DDD": _make_ohlcv_df(
-            n_bars,
-            close_vals=close_curve,
-            liq_buy_vals=liq_d,
-            oi_vals=[100_000.0] * n_bars,
-            funding_vals=[0.0004] * n_bars,
-        ),
+        sym: _make_ohlcv_df(
+            n_bars, close_curve, liq_buy_usd=liq, oi=[100_000.0] * n_bars, funding=[fr] * n_bars
+        )
+        for sym, liq, fr in specs
     }
 
     mkt_liq = nt.liq_buy_usd.sum(5).cs.sum()
     mkt_oi_usd = (nt.oi * nt.close).cs.sum()
     ratio = mkt_liq / mkt_oi_usd
-
     strat = (
         nt.Strategy("liq_cascade_short")
         .short(enter=ratio > 0.01, exit=ratio < 0.002)
@@ -506,140 +353,82 @@ def test_e2e_mode_a_short_liq_oi_ratio_max_slots_and_rank_by() -> None:
     res = nt.run(strat, data=data, timeframe="1h", capital=100_000.0, venue="BINANCE_PERP")
     trades = res.trades()
     assert trades.height == 2
-    traded_syms = sorted(iid.split(".", 1)[0] for iid in trades["instrument_id"].to_list())
-    # Top 2 by funding are CCC (0.0003) and DDD (0.0004)
-    assert traded_syms == ["CCC-PERP", "DDD-PERP"]
+    assert sorted(iid.split(".", 1)[0] for iid in trades["instrument_id"].to_list()) == [
+        "CCC-PERP",
+        "DDD-PERP",
+    ]
     assert all(side == "SELL" for side in trades["side"].to_list())
-    # All trades entered at/after bar 10 (never during warmup bars 0..3)
     ts_bar10_ns = int((_START + timedelta(hours=10)).timestamp() * 1_000_000_000)
     assert all(ts >= ts_bar10_ns for ts in trades["ts_opened"].to_list())
 
-    # Verify watched market-wide aggregates on bar 10
     watched = res.watched()
-    ts_list = sorted(watched["ts_event"].unique().to_list())
-    bar10_rows = watched.filter(pl.col("ts_event") == ts_list[10]).to_dicts()
-    for r in bar10_rows:
+    ts_bar10 = sorted(watched["ts_event"].unique().to_list())[10]
+    for r in watched.filter(pl.col("ts_event") == ts_bar10).to_dicts():
         assert r["mkt_liq"] == pytest.approx(600_000.0)
         assert r["mkt_oi_usd"] == pytest.approx(40_000_000.0)
         assert r["ratio"] == pytest.approx(0.015)
 
 
-def test_cs_sum_and_mean_live_streaming_parity_and_precompute_step_exactness() -> None:
-    n_bars = 40
-    idx = np.arange(n_bars, dtype=np.float64)
-    liq_a = [0.0 if (i % 10) < 6 else 400_000.0 for i in range(n_bars)]
-    liq_b = [0.0 if (i % 10) < 6 else 250_000.0 for i in range(n_bars)]
-    liq_c = [0.0] * n_bars
-    vol_c = [10.0 if (i % 7) == 0 else 500.0 for i in range(n_bars)]
-
-    data = {
-        "AAA": _make_ohlcv_df(
-            n_bars,
-            close_vals=100.0 + 2.0 * np.sin(idx / 4.0),
-            vol_vals=[500.0] * n_bars,
-            liq_buy_vals=liq_a,
-            oi_vals=[100_000.0] * n_bars,
-            funding_vals=[0.0001] * n_bars,
-        ),
-        "BBB": _make_ohlcv_df(
-            n_bars,
-            close_vals=80.0 + 1.5 * np.cos(idx / 5.0),
-            vol_vals=[500.0] * n_bars,
-            liq_buy_vals=liq_b,
-            oi_vals=[100_000.0] * n_bars,
-            funding_vals=[0.0003] * n_bars,
-        ),
-        "CCC": _make_ohlcv_df(
-            n_bars,
-            close_vals=60.0 + 1.0 * np.sin(idx / 3.0),
-            vol_vals=vol_c,
-            liq_buy_vals=liq_c,
-            oi_vals=[100_000.0] * n_bars,
-            funding_vals=[0.0005] * n_bars,
-        ),
-    }
-
-    # 1. Mode A 3-way parity (batch backtest vs live-hydrated vs restarted)
-    mkt_liq = nt.liq_buy_usd.sum(5).cs.sum()
-    mkt_oi = (nt.oi * nt.close).cs.sum()
-    px_mean = nt.close.cs.mean()
-    ratio = mkt_liq / mkt_oi
-
-    strat_a = (
-        nt.Strategy("cs_agg_parity_mode_a")
-        .universe(where=volume > 50.0)
-        .short(enter=ratio > 0.01, exit=ratio < 0.005)
-        .size(equal_weight=True, max_slots=2, max_gross=1.0, rank_by=nt.funding)
-        .watch(mkt_liq=mkt_liq, mkt_oi=mkt_oi, px_mean=px_mean)
-    )
-
-    report_a = verify_parity(
-        strat_a,
-        data=data,
-        timeframe="1h",
-        warmup_bars=8,
-        restart_bar=22,
-        capital=100_000.0,
-    )
-    assert isinstance(report_a, ParityReport)
-    assert report_a.passed is True, report_a.summary()
-    assert report_a.mode is StrategyMode.MODE_A
-    assert report_a.max_abs_diff <= 1e-12
-    assert report_a.mismatches == ()
-    assert report_a.batch_trades == report_a.hydrated_trades
-    assert report_a.batch_trades >= 1
-
-    # 2. Mode B 3-way parity
-    strat_b = (
-        nt.Strategy("cs_agg_parity_mode_b")
-        .universe(where=volume > 50.0)
-        .weights(
-            ((close - close.cs.mean()) / close.cs.sum()).cs.scale(gross=1.0, max_abs=0.6),
-            drift=0.05,
+@pytest.mark.parametrize("mode", [StrategyMode.MODE_A, StrategyMode.MODE_B])
+def test_cs_sum_and_mean_live_streaming_3way_parity(mode: StrategyMode) -> None:
+    data = _make_parity_dataset(40)
+    if mode is StrategyMode.MODE_A:
+        mkt_liq = nt.liq_buy_usd.sum(5).cs.sum()
+        mkt_oi = (nt.oi * nt.close).cs.sum()
+        ratio = mkt_liq / mkt_oi
+        strat = (
+            nt.Strategy("cs_agg_parity_mode_a")
+            .universe(where=volume > 50.0)
+            .short(enter=ratio > 0.01, exit=ratio < 0.005)
+            .size(equal_weight=True, max_slots=2, max_gross=1.0, rank_by=nt.funding)
+            .watch(mkt_liq=mkt_liq, mkt_oi=mkt_oi, px_mean=_MEAN)
         )
-        .watch(cs_sum=close.cs.sum(), cs_mean=close.cs.mean())
-    )
-    report_b = verify_parity(
-        strat_b,
+        warmup, restart = 8, 22
+    else:
+        strat = (
+            nt.Strategy("cs_agg_parity_mode_b")
+            .universe(where=volume > 50.0)
+            .weights(((close - _MEAN) / _SUM).cs.scale(gross=1.0, max_abs=0.6), drift=0.05)
+            .watch(cs_sum=_SUM, cs_mean=_MEAN)
+        )
+        warmup, restart = 6, 20
+
+    report = verify_parity(
+        strat,
         data=data,
         timeframe="1h",
-        warmup_bars=6,
-        restart_bar=20,
+        warmup_bars=warmup,
+        restart_bar=restart,
         capital=100_000.0,
     )
-    assert report_b.passed is True, report_b.summary()
-    assert report_b.mode is StrategyMode.MODE_B
-    assert report_b.max_abs_diff <= 1e-12
-    assert report_b.mismatches == ()
+    assert isinstance(report, ParityReport) and report.passed is True, report.summary()
+    assert report.mode is mode
+    assert report.max_abs_diff <= 1e-12 and report.mismatches == ()
+    if mode is StrategyMode.MODE_A:
+        assert report.batch_trades == report.hydrated_trades >= 1
 
-    # 3. Direct 2D precompute vs 1D step-by-step parity with dynamic mask & reference_only
+
+def test_cs_sum_and_mean_precompute_vs_step_exactness_with_ref_and_mask() -> None:
+    n_bars = 40
     strat_ref = (
         nt.Strategy("cs_agg_tape_parity")
         .universe(exclude=("REF",), where=volume > 50.0)
         .weights(
-            nt.when(
-                close["REF"] > 0.0,
-                ((close - close.cs.mean()) / close.cs.sum()).cs.scale(gross=1.0),
-            ).otherwise(0.0),
+            nt.when(close["REF"] > 0.0, ((close - _MEAN) / _SUM).cs.scale(gross=1.0)).otherwise(
+                0.0
+            ),
             drift=0.05,
         )
-        .watch(cs_sum=close.cs.sum(), cs_mean=close.cs.mean())
+        .watch(cs_sum=_SUM, cs_mean=_MEAN)
     )
     plan = strat_ref.inspect(
-        instruments={
-            "AAA": "AAA.BINANCE",
-            "BBB": "BBB.BINANCE",
-            "CCC": "CCC.BINANCE",
-            "REF": "REF.BINANCE",
-        },
+        instruments={s: f"{s}.BINANCE" for s in ("AAA", "BBB", "CCC", "REF")},
         timeframe="1h",
     )
-    tape_pre = _compile_tape(plan)
-    tape_step = _compile_tape(plan)
+    tape_pre, tape_step = _compile_tape(plan), _compile_tape(plan)
     tape_step.reset()
 
-    n_all = len(tape_pre.all_symbols)
-    n_trad = tape_pre.num_tradable
+    n_all, n_trad = len(tape_pre.all_symbols), tape_pre.num_tradable
     assert n_trad == 3 and n_all == 4
     ts_ns = np.array(
         [int((_START + timedelta(hours=i)).timestamp() * 1_000_000_000) for i in range(n_bars)],
@@ -658,21 +447,13 @@ def test_cs_sum_and_mean_live_streaming_parity_and_precompute_step_exactness() -
             ],
             dtype=np.float64,
         )
-        o_arr = c_arr.copy()
-        h_arr = c_arr + 1.0
-        l_arr = c_arr - 1.0
-        # Bar 0: all tradable lanes fail universe(where) -> NaN
         if sym != "REF":
-            v_arr[0] = 10.0
-        ohlcv_all[:, s_idx, 0] = o_arr
-        ohlcv_all[:, s_idx, 1] = h_arr
-        ohlcv_all[:, s_idx, 2] = l_arr
-        ohlcv_all[:, s_idx, 3] = c_arr
-        ohlcv_all[:, s_idx, 4] = v_arr
+            v_arr[0] = 10.0  # Bar 0: all tradable lanes fail universe(where) -> NaN
+        o_arr, h_arr, l_arr = c_arr.copy(), c_arr + 1.0, c_arr - 1.0
+        ohlcv_all[:, s_idx, :] = np.column_stack((o_arr, h_arr, l_arr, c_arr, v_arr))
         quantized[(sym, "1h")] = (ts_ns, o_arr, h_arr, l_arr, c_arr, v_arr, {})
 
-    sum_slot = plan.watch_slots["cs_sum"]
-    mean_slot = plan.watch_slots["cs_mean"]
+    sum_slot, mean_slot = plan.watch_slots["cs_sum"], plan.watch_slots["cs_mean"]
     pre_res = precompute_backtest_tape(
         plan=plan,
         tape=tape_pre,
@@ -688,8 +469,6 @@ def test_cs_sum_and_mean_live_streaming_parity_and_precompute_step_exactness() -
     )
     assert pre_res is not None
     pre_state, _ = pre_res
-    pre_sum = pre_state.fslots[sum_slot]
-    pre_mean = pre_state.fslots[mean_slot]
 
     assert tape_step.fbuf.shape[1] == n_trad
     sub_base = tape_step.sub_tapes[tape_step.base_tf_idx]
@@ -699,112 +478,80 @@ def test_cs_sum_and_mean_live_streaming_parity_and_precompute_step_exactness() -
         sub_base.step(tape_step.fbuf, tape_step.bbuf, ohlcv_all[t], active_all)
         step_sum = tape_step.fbuf[sum_slot, :n_trad]
         step_mean = tape_step.fbuf[mean_slot, :n_trad]
-        np.testing.assert_allclose(pre_sum[t], step_sum, equal_nan=True, rtol=1e-13, atol=1e-13)
-        np.testing.assert_allclose(pre_mean[t], step_mean, equal_nan=True, rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(
+            pre_state.fslots[sum_slot][t], step_sum, equal_nan=True, rtol=1e-13, atol=1e-13
+        )
+        np.testing.assert_allclose(
+            pre_state.fslots[mean_slot][t], step_mean, equal_nan=True, rtol=1e-13, atol=1e-13
+        )
         if t == 0:
-            assert np.all(np.isnan(step_sum))
-            assert np.all(np.isnan(step_mean))
+            assert np.all(np.isnan(step_sum)) and np.all(np.isnan(step_mean))
         else:
-            # REF (price ~1_000_000) must never leak into tradable aggregates
-            finite_s = step_sum[np.isfinite(step_sum)]
-            assert np.all(finite_s < 10_000.0)
+            assert np.all(step_sum[np.isfinite(step_sum)] < 10_000.0)
 
 
-def test_cs_sum_and_mean_nulls_overflow_views_and_validation() -> None:
-    sum_node = close.cs.sum()
-    mean_node = close.cs.mean()
+def test_cs_sum_and_mean_nulls_overflow_and_views() -> None:
+    # 1. Polars 1D/2D & object-dtype masks containing nulls, None, float/np/Decimal NaN
+    pl_vals_1d, pl_mask_1d = pl.Series([10.0, None, 30.0]), pl.Series([True, True, None])
+    for node in (_SUM, _MEAN):
+        np.testing.assert_allclose(
+            eval_cs_op(node, cast("Any", pl_vals_1d), cast("Any", pl_mask_1d)),
+            [10.0, 10.0, np.nan],
+            equal_nan=True,
+        )
 
-    # 1. Polars Series / DataFrames & Python sequences with nulls/None in values and masks
-    pl_vals_1d = pl.Series([10.0, None, 30.0])
-    pl_mask_1d = pl.Series([True, True, None])
-    np.testing.assert_allclose(
-        eval_cs_op(sum_node, cast("Any", pl_vals_1d), cast("Any", pl_mask_1d)),
-        [10.0, 10.0, np.nan],
-        equal_nan=True,
-    )
-    np.testing.assert_allclose(
-        eval_cs_op(mean_node, cast("Any", pl_vals_1d), cast("Any", pl_mask_1d)),
-        [10.0, 10.0, np.nan],
-        equal_nan=True,
-    )
-
-    # All-null Polars column in mask DataFrame exports float32 NaN -> must treat as False (masked)!
     pl_vals_2d = pl.DataFrame({"a": [2.0, None], "b": [500.0, None], "c": [6.0, None]})
     pl_mask_2d = pl.DataFrame({"a": [True, True], "b": [None, None], "c": [True, True]})
-    s_pl_2d = eval_cs_op_2d(sum_node, cast("Any", pl_vals_2d), cast("Any", pl_mask_2d))
-    m_pl_2d = eval_cs_op_2d(mean_node, cast("Any", pl_vals_2d), cast("Any", pl_mask_2d))
-    np.testing.assert_allclose(
-        s_pl_2d, [[8.0, np.nan, 8.0], [np.nan, np.nan, np.nan]], equal_nan=True
+    for node, v in ((_SUM, 8.0), (_MEAN, 4.0)):
+        np.testing.assert_allclose(
+            eval_cs_op_2d(node, cast("Any", pl_vals_2d), cast("Any", pl_mask_2d)),
+            [[v, np.nan, v], [np.nan, np.nan, np.nan]],
+            equal_nan=True,
+        )
+
+    obj_mask = np.array(
+        [True, float("nan"), np.float32("nan"), decimal.Decimal("NaN"), None, False], dtype=object
     )
+    obj_vals = np.array([12.0, 100.0, 200.0, 300.0, 400.0, 500.0], dtype=np.float64)
+    exp_obj = [12.0, np.nan, np.nan, np.nan, np.nan, np.nan]
+    np.testing.assert_allclose(eval_cs_op(_SUM, obj_vals, obj_mask), exp_obj, equal_nan=True)
     np.testing.assert_allclose(
-        m_pl_2d, [[4.0, np.nan, 4.0], [np.nan, np.nan, np.nan]], equal_nan=True
+        eval_cs_op_2d(_SUM, obj_vals[None, :], obj_mask[None, :]), [exp_obj], equal_nan=True
     )
 
-    # Object-dtype masks containing float("nan"), np.nan, Decimal("NaN"), and None -> all False!
-    obj_mask_1d = np.array(
-        [True, float("nan"), np.float32("nan"), decimal.Decimal("NaN"), None, False],
-        dtype=object,
-    )
-    obj_vals_1d = np.array([12.0, 100.0, 200.0, 300.0, 400.0, 500.0], dtype=np.float64)
-    np.testing.assert_allclose(
-        eval_cs_op(sum_node, obj_vals_1d, obj_mask_1d),
-        [12.0, np.nan, np.nan, np.nan, np.nan, np.nan],
-        equal_nan=True,
-    )
-    np.testing.assert_allclose(
-        eval_cs_op_2d(sum_node, obj_vals_1d[None, :], obj_mask_1d[None, :]),
-        [[12.0, np.nan, np.nan, np.nan, np.nan, np.nan]],
-        equal_nan=True,
-    )
-    assert eval_cs_op(
-        sum_node, np.array([], dtype=np.float64), np.array([], dtype=object)
-    ).shape == (0,)
-
-    # 2. Extreme float64 overflow recovery & 1D/2D parity (zero RuntimeWarnings under -Werror!)
+    # 2. Extreme float64 overflow recovery & 1D/2D parity with zero RuntimeWarnings under -Werror
     huge_same = np.array([[1e308, 1e308]], dtype=np.float64)
     huge_opp = np.array([[1e308, -1e308]], dtype=np.float64)
     huge_cancel = np.array([[1e308, 1e308, -1e308, 999.0]], dtype=np.float64)
     huge_mask = np.array([[True, True, True, False]], dtype=np.bool_)
+    overflow_cases: tuple[tuple[CsExpr[float], np.ndarray, np.ndarray | None, list[float]], ...] = (
+        (_MEAN, huge_same, None, [1e308, 1e308]),
+        (close.cs.demean(), huge_same, None, [0.0, 0.0]),
+        (close.cs.zscore(), huge_opp, None, [0.0, 0.0]),
+        (close.cs.scale(1.0), huge_same, None, [0.0, 0.0]),
+        (_SUM, huge_same, None, [np.inf, np.inf]),
+        (_SUM, huge_cancel, huge_mask, [1e308, 1e308, 1e308, np.nan]),
+        (_MEAN, huge_cancel, huge_mask, [1e308 / 3.0, 1e308 / 3.0, 1e308 / 3.0, np.nan]),
+    )
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        # Mean of [1e308, 1e308] is finite 1e308; demean is exact 0.0 matching x - x.cs.mean()
-        np.testing.assert_array_equal(eval_cs_op(mean_node, huge_same[0]), [1e308, 1e308])
-        np.testing.assert_array_equal(eval_cs_op_2d(mean_node, huge_same), [[1e308, 1e308]])
-        np.testing.assert_array_equal(eval_cs_op(close.cs.demean(), huge_same[0]), [0.0, 0.0])
-        np.testing.assert_array_equal(eval_cs_op_2d(close.cs.demean(), huge_same), [[0.0, 0.0]])
-        np.testing.assert_array_equal(eval_cs_op(close.cs.zscore(), huge_opp[0]), [0.0, 0.0])
-        np.testing.assert_array_equal(eval_cs_op_2d(close.cs.zscore(), huge_opp), [[0.0, 0.0]])
-        np.testing.assert_array_equal(eval_cs_op(close.cs.scale(1.0), huge_same[0]), [0.0, 0.0])
-        np.testing.assert_array_equal(eval_cs_op_2d(close.cs.scale(1.0), huge_same), [[0.0, 0.0]])
-        # Genuine sum > DBL_MAX yields +inf in both 1D and 2D
-        np.testing.assert_array_equal(eval_cs_op(sum_node, huge_same[0]), [np.inf, np.inf])
-        np.testing.assert_array_equal(eval_cs_op_2d(sum_node, huge_same), [[np.inf, np.inf]])
-        # Order-only sum overflow [1e308, 1e308, -1e308] recovers finite 1e308 sum & 1e308/3 mean
-        s_hc_1d = eval_cs_op(sum_node, huge_cancel[0], huge_mask[0])
-        s_hc_2d = eval_cs_op_2d(sum_node, huge_cancel, huge_mask)[0]
-        m_hc_1d = eval_cs_op(mean_node, huge_cancel[0], huge_mask[0])
-        m_hc_2d = eval_cs_op_2d(mean_node, huge_cancel, huge_mask)[0]
-        np.testing.assert_allclose(s_hc_1d, [1e308, 1e308, 1e308, np.nan], equal_nan=True)
-        np.testing.assert_allclose(s_hc_2d, s_hc_1d, equal_nan=True)
-        np.testing.assert_allclose(
-            m_hc_1d, [1e308 / 3.0, 1e308 / 3.0, 1e308 / 3.0, np.nan], equal_nan=True
-        )
-        np.testing.assert_allclose(m_hc_2d, m_hc_1d, equal_nan=True)
+        for node, mat, m_2d, exp in overflow_cases:
+            r_1d = eval_cs_op(node, mat[0], None if m_2d is None else m_2d[0])
+            r_2d = eval_cs_op_2d(node, mat, m_2d)
+            np.testing.assert_allclose(r_1d, exp, equal_nan=True)
+            np.testing.assert_allclose(r_2d, [exp], equal_nan=True)
 
-    # 3. Read-only, strided, and Fortran-contiguous views + caller input immutability
+    # 3. Read-only strided Fortran-contiguous views + caller input immutability
     base_2d = np.asfortranarray(
-        np.array(
-            [[1.0, 99.0, 3.0, 88.0, 5.0], [np.nan, 0.0, np.nan, 0.0, np.nan]], dtype=np.float64
-        )
+        np.array([[1.0, 99.0, 3.0, 88.0, 5.0], [np.nan, 0.0, np.nan, 0.0, np.nan]])
     )
     strided_2d = base_2d[:, ::2]
-    strided_2d.flags.writeable = False
     strided_mask = np.array([[True, False, True], [True, True, True]], dtype=np.bool_)
+    strided_2d.flags.writeable = False
     strided_mask.flags.writeable = False
-    snap_vals = strided_2d.copy()
-    snap_mask = strided_mask.copy()
+    snap_vals, snap_mask = strided_2d.copy(), strided_mask.copy()
 
-    for node, exp_row0 in ((sum_node, [6.0, np.nan, 6.0]), (mean_node, [3.0, np.nan, 3.0])):
+    for node, exp_row0 in ((_SUM, [6.0, np.nan, 6.0]), (_MEAN, [3.0, np.nan, 3.0])):
         res_2d = eval_cs_op_2d(node, strided_2d, strided_mask)
         res_1d_0 = eval_cs_op(node, strided_2d[0], strided_mask[0])
         res_1d_1 = eval_cs_op(node, strided_2d[1], strided_mask[1])
@@ -816,41 +563,47 @@ def test_cs_sum_and_mean_nulls_overflow_views_and_validation() -> None:
     np.testing.assert_array_equal(strided_2d, snap_vals)
     np.testing.assert_array_equal(strided_mask, snap_mask)
 
-    # 4. Shape and dimensionality validation
-    with pytest.raises(ValueError, match="1D"):
-        eval_cs_op(sum_node, np.ones((2, 2)))
-    with pytest.raises(ValueError, match="shape"):
-        eval_cs_op(mean_node, np.ones(3), np.ones(2, dtype=np.bool_))
-    with pytest.raises(ValueError, match="2D"):
-        eval_cs_op_2d(sum_node, np.ones(3))
-    with pytest.raises(ValueError, match="shape"):
-        eval_cs_op_2d(mean_node, np.empty((0, 4)), np.empty((0, 3), dtype=np.bool_))
+
+@pytest.mark.parametrize(
+    ("fn", "node", "vals", "mask", "match"),
+    [
+        (eval_cs_op, _SUM, np.ones((2, 2)), None, "1D"),
+        (eval_cs_op, _MEAN, np.ones(3), np.ones(2, dtype=np.bool_), "shape"),
+        (eval_cs_op_2d, _SUM, np.ones(3), None, "2D"),
+        (eval_cs_op_2d, _MEAN, np.empty((0, 4)), np.empty((0, 3), dtype=np.bool_), "shape"),
+    ],
+)
+def test_cs_sum_and_mean_shape_validation(
+    fn: Any,
+    node: CsExpr[float],
+    vals: np.ndarray,
+    mask: np.ndarray | None,
+    match: str,
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        fn(node, vals, mask)
 
 
 def test_cs_sum_and_mean_dsl_compositions_chaining_and_htf() -> None:
     n_bars = 24
     idx = np.arange(n_bars, dtype=np.float64)
-    # Bar 4 has identical prices across symbols -> centered signal == 0.0 -> abs().cs.sum() == 0.0
-    c_a = np.where(idx == 4, 100.0, 100.0 + 2.0 * idx)
-    c_b = np.where(idx == 4, 100.0, 90.0 + 1.0 * idx)
-    c_c = np.where(idx == 4, 100.0, 80.0 + 0.5 * idx)
-    vol_c = [10.0 if i in (8, 9) else 200.0 for i in range(n_bars)]
-
+    # Bar 4 has identical prices across symbols -> centered == 0.0 -> abs().cs.sum() == 0.0
     data = {
-        "AAA": _make_ohlcv_df(n_bars, close_vals=c_a, vol_vals=[300.0] * n_bars),
-        "BBB": _make_ohlcv_df(n_bars, close_vals=c_b, vol_vals=[250.0] * n_bars),
-        "CCC": _make_ohlcv_df(n_bars, close_vals=c_c, vol_vals=vol_c),
+        "AAA": _make_ohlcv_df(
+            n_bars, np.where(idx == 4, 100.0, 100.0 + 2.0 * idx), [300.0] * n_bars
+        ),
+        "BBB": _make_ohlcv_df(
+            n_bars, np.where(idx == 4, 100.0, 90.0 + 1.0 * idx), [250.0] * n_bars
+        ),
+        "CCC": _make_ohlcv_df(
+            n_bars,
+            np.where(idx == 4, 100.0, 80.0 + 0.5 * idx),
+            [10.0 if i in (8, 9) else 200.0 for i in range(n_bars)],
+        ),
     }
 
-    centered = close - close.cs.mean()
+    centered = close - _MEAN
     l1_weights = centered / centered.abs().cs.sum()
-    active_cnt = as_expr(1.0).cs.sum()
-    breadth = (close > close.sma(3)).as_float().cs.mean()
-    demean_sum = close.cs.demean().cs.sum()
-    sum_zscore = close.cs.sum().cs.zscore()
-    htf_cs_mean = close.tf("4h").cs.mean()
-    cs_sum_htf = close.cs.sum().tf("4h")
-
     strat = (
         nt.Strategy("cs_agg_compositions")
         .universe(where=volume > 50.0)
@@ -859,47 +612,39 @@ def test_cs_sum_and_mean_dsl_compositions_chaining_and_htf() -> None:
             centered=centered,
             demeaned=close.cs.demean(),
             l1_w=l1_weights,
-            active_cnt=active_cnt,
-            breadth=breadth,
-            demean_sum=demean_sum,
-            sum_zscore=sum_zscore,
-            htf_cs_mean=htf_cs_mean,
-            cs_sum_htf=cs_sum_htf,
+            active_cnt=as_expr(1.0).cs.sum(),
+            breadth=(close > close.sma(3)).as_float().cs.mean(),
+            demean_sum=close.cs.demean().cs.sum(),
+            sum_zscore=_SUM.cs.zscore(),
+            htf_cs_mean=close.tf("4h").cs.mean(),
+            cs_sum_htf=_SUM.tf("4h"),
         )
     )
 
-    res = nt.run(strat, data=data, timeframe="1h", capital=100_000.0)
-    watched = res.watched().sort(["ts_event", "symbol"])
+    watched = nt.run(strat, data=data, timeframe="1h", capital=100_000.0).watched()
     ts_list = sorted(watched["ts_event"].unique().to_list())
     assert len(ts_list) == n_bars
 
     for bar_i, ts in enumerate(ts_list):
-        sub = watched.filter(pl.col("ts_event") == ts)
-        rows = {r["symbol"]: r for r in sub.to_dicts()}
-
-        # `x - x.cs.mean()` matches `x.cs.demean()` across every bar and symbol
+        rows = {r["symbol"]: r for r in watched.filter(pl.col("ts_event") == ts).to_dicts()}
         for sym in ("AAA", "BBB", "CCC"):
             np.testing.assert_allclose(
                 rows[sym]["centered"], rows[sym]["demeaned"], equal_nan=True, rtol=1e-13, atol=1e-13
             )
-
         if bar_i in (8, 9):
-            # CCC masked out by universe(where=...) -> active_cnt == 2.0 on AAA/BBB, NaN on CCC
             assert rows["AAA"]["active_cnt"] == pytest.approx(2.0)
             assert rows["BBB"]["active_cnt"] == pytest.approx(2.0)
-            assert np.isnan(rows["CCC"]["active_cnt"])
-            assert np.isnan(rows["CCC"]["l1_w"])
+            assert np.isnan(rows["CCC"]["active_cnt"]) and np.isnan(rows["CCC"]["l1_w"])
             assert abs(rows["AAA"]["l1_w"]) + abs(rows["BBB"]["l1_w"]) == pytest.approx(1.0)
         elif bar_i == 4:
-            # Zero L1 denominator (`0.0 / 0.0`) safely yields NaN weights (never +/-inf)
             for sym in ("AAA", "BBB", "CCC"):
                 assert rows[sym]["active_cnt"] == pytest.approx(3.0)
                 assert np.isnan(rows[sym]["l1_w"])
         else:
-            w_l1 = sum(abs(rows[s]["l1_w"]) for s in ("AAA", "BBB", "CCC"))
-            w_net = sum(rows[s]["l1_w"] for s in ("AAA", "BBB", "CCC"))
-            assert w_l1 == pytest.approx(1.0)
-            assert w_net == pytest.approx(0.0, abs=1e-14)
+            assert sum(abs(rows[s]["l1_w"]) for s in ("AAA", "BBB", "CCC")) == pytest.approx(1.0)
+            assert sum(rows[s]["l1_w"] for s in ("AAA", "BBB", "CCC")) == pytest.approx(
+                0.0, abs=1e-14
+            )
             for sym in ("AAA", "BBB", "CCC"):
                 assert rows[sym]["active_cnt"] == pytest.approx(3.0)
                 assert rows[sym]["demean_sum"] == pytest.approx(0.0, abs=1e-12)
@@ -907,14 +652,8 @@ def test_cs_sum_and_mean_dsl_compositions_chaining_and_htf() -> None:
                 if bar_i >= 2:
                     assert 0.0 <= rows[sym]["breadth"] <= 1.0
 
-    # Verify 3-way batch / hydrated / restarted parity on the full composed DAG
     report = verify_parity(
-        strat,
-        data=data,
-        timeframe="1h",
-        warmup_bars=6,
-        restart_bar=14,
-        capital=100_000.0,
+        strat, data=data, timeframe="1h", warmup_bars=6, restart_bar=14, capital=100_000.0
     )
     assert report.passed is True, report.summary()
     assert report.max_abs_diff <= 1e-12

@@ -77,6 +77,16 @@ def floor_hour_ns(ts_ns: int) -> int:
     return (int(ts_ns) // _HOUR_NS) * _HOUR_NS
 
 
+def _as_1d_f64_matching(raw: np.ndarray, name: str, ts_shape: tuple[int, ...]) -> np.ndarray:
+    arr = np.asarray(raw, dtype=np.float64)
+    if arr.ndim != 1 or arr.shape[0] != ts_shape[0]:
+        raise ValueError(
+            f"{name} must be a 1D array matching ts_event length: "
+            f"ts={ts_shape}, {name}={arr.shape}."
+        )
+    return arr
+
+
 def resolve_funding_settlement_rates(
     ts_event: np.ndarray,
     funding_rates: np.ndarray | None,
@@ -112,23 +122,11 @@ def resolve_funding_settlement_rates(
         raise ValueError(f"ts_event must be a 1D array, got shape {ts.shape}.")
 
     if explicit_settlement is not None:
-        exp = np.asarray(explicit_settlement, dtype=np.float64)
-        if exp.ndim != 1 or exp.shape[0] != ts.shape[0]:
-            raise ValueError(
-                "explicit_settlement must be a 1D array matching ts_event length: "
-                f"ts={ts.shape}, explicit_settlement={exp.shape}."
-            )
-        return exp.copy()
-
+        return _as_1d_f64_matching(explicit_settlement, "explicit_settlement", ts.shape).copy()
     if funding_rates is None:
         return None
 
-    rates = np.asarray(funding_rates, dtype=np.float64)
-    if rates.ndim != 1 or rates.shape[0] != ts.shape[0]:
-        raise ValueError(
-            "funding_rates must be a 1D array matching ts_event length: "
-            f"ts={ts.shape}, funding_rates={rates.shape}."
-        )
+    rates = _as_1d_f64_matching(funding_rates, "funding_rates", ts.shape)
     if tf_ns >= _HOUR_NS or rates.size == 0:
         return rates.copy()
 
@@ -136,50 +134,47 @@ def resolve_funding_settlement_rates(
     if not bool(nz_mask.any()):
         return np.zeros_like(rates)
 
-    order: np.ndarray | None = None
-    if ts.size > 1 and not bool(np.all(ts[1:] >= ts[:-1])):
-        order = np.argsort(ts, kind="mergesort")
-        ts_s = ts[order]
-        rates_s = rates[order]
-        nz_s = nz_mask[order]
-    else:
-        ts_s = ts
-        rates_s = rates
-        nz_s = nz_mask
+    order = (
+        np.argsort(ts, kind="mergesort")
+        if ts.size > 1 and not bool(np.all(ts[1:] >= ts[:-1]))
+        else None
+    )
+    ts_s = ts if order is None else ts[order]
+    rates_s = rates if order is None else rates[order]
+    nz_s = nz_mask if order is None else nz_mask[order]
 
-    def _unsort(arr: np.ndarray) -> np.ndarray:
-        if order is None:
-            return arr
-        out = np.empty_like(arr)
-        out[order] = arr
-        return out
-
-    hour_mask = (ts_s % _HOUR_NS) == 0
-    if not bool((nz_s & ~hour_mask).any()):
-        settle_exact = nz_s.copy()
+    settle_mask: np.ndarray | None = None
+    if not bool((nz_s & ((ts_s % _HOUR_NS) != 0)).any()):
+        settle_mask = nz_s.copy()
         if ts_s.size > 1:
-            settle_exact[1:] &= ts_s[1:] > ts_s[:-1]
-        return _unsort(np.where(settle_exact, rates_s, 0.0))
+            settle_mask[1:] &= ts_s[1:] > ts_s[:-1]
+    else:
+        # Preserve genuine pre-masked sparse off-:00 settlement schedules (<= 1 non-zero event per
+        # closed UTC hour AND explicit finite 0.0 non-settlement bars present in every active hour).
+        zero_mask = np.isfinite(rates_s) & (rates_s == 0.0)
+        if bool(zero_mask.any()):
+            closed_hours = (ts_s - 1) // _HOUR_NS
+            nz_hours = closed_hours[nz_s]
+            if np.unique(nz_hours).size == int(nz_hours.size) and bool(
+                np.all(np.isin(nz_hours, closed_hours[zero_mask]))
+            ):
+                settle_mask = nz_s
 
-    # Preserve genuine pre-masked sparse off-:00 settlement schedules (<= 1 non-zero event per
-    # closed UTC hour AND explicit finite 0.0 non-settlement bars present in every active hour).
-    zero_mask = np.isfinite(rates_s) & (rates_s == 0.0)
-    if bool(zero_mask.any()):
-        closed_hours = (ts_s - 1) // _HOUR_NS
-        nz_hours = closed_hours[nz_s]
-        if np.unique(nz_hours).size == int(nz_hours.size) and bool(
-            np.all(np.isin(nz_hours, closed_hours[zero_mask]))
-        ):
-            return _unsort(np.where(nz_s, rates_s, 0.0))
+    if settle_mask is None:
+        # Continuous sub-hourly rates: settle causally 1x per crossed UTC hour boundary.
+        prev_ts = np.empty_like(ts_s)
+        prev_ts[0] = ts_s[0] - tf_ns
+        if ts_s.size > 1:
+            gaps = ts_s[1:] - ts_s[:-1]
+            prev_ts[1:] = np.where((gaps >= 0) & (gaps <= _HOUR_NS), ts_s[:-1], ts_s[1:] - tf_ns)
+        settle_mask = ((ts_s // _HOUR_NS) > (prev_ts // _HOUR_NS)) & nz_s
 
-    # Continuous sub-hourly rates: settle causally 1x per crossed UTC hour boundary.
-    prev_ts = np.empty_like(ts_s)
-    prev_ts[0] = ts_s[0] - tf_ns
-    if ts_s.size > 1:
-        gaps = ts_s[1:] - ts_s[:-1]
-        prev_ts[1:] = np.where((gaps >= 0) & (gaps <= _HOUR_NS), ts_s[:-1], ts_s[1:] - tf_ns)
-    settle_mask = ((ts_s // _HOUR_NS) > (prev_ts // _HOUR_NS)) & nz_s
-    return _unsort(np.where(settle_mask, rates_s, 0.0))
+    settled = np.where(settle_mask, rates_s, 0.0)
+    if order is None:
+        return settled
+    out = np.empty_like(settled)
+    out[order] = settled
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -268,16 +263,6 @@ def _build_funding_schedule(
         has_dups = nz_ts.size > 1 and bool(np.any(nz_ts[1:] == nz_ts[:-1]))
         parsed_entries.append((iid, nz_ts, nz_rates, nz_marks, has_dups))
 
-    if len(parsed_entries) == 1 and not parsed_entries[0][4]:
-        iid, nz_ts, nz_rates, nz_marks, _ = parsed_entries[0]
-        schedule: _FundingSchedule = tuple(
-            (ts_i, {iid: (rate_f, mark_f)})
-            for ts_i, rate_f, mark_f in zip(
-                nz_ts.tolist(), nz_rates.tolist(), nz_marks.tolist(), strict=True
-            )
-        )
-        return schedule, needs_bar_fallback
-
     buckets: dict[int, dict[InstrumentId, tuple[float, float]]] = {}
     isfinite = math.isfinite
     for iid, nz_ts, nz_rates, nz_marks, has_dups in parsed_entries:
@@ -287,16 +272,11 @@ def _build_funding_schedule(
             slot = buckets.get(ts_i)
             if slot is None:
                 buckets[ts_i] = {iid: (rate_f, mark_f)}
-            elif not has_dups:
+            elif not has_dups or (prev := slot.get(iid)) is None:
                 slot[iid] = (rate_f, mark_f)
             else:
-                prev = slot.get(iid)
-                if prev is None:
-                    slot[iid] = (rate_f, mark_f)
-                else:
-                    # Sum coincident duplicate rates for the same instrument/timestamp.
-                    merged_mark = mark_f if isfinite(mark_f) else prev[1]
-                    slot[iid] = (prev[0] + rate_f, merged_mark)
+                # Sum coincident duplicate rates for the same instrument/timestamp.
+                slot[iid] = (prev[0] + rate_f, mark_f if isfinite(mark_f) else prev[1])
     return tuple(sorted(buckets.items(), key=lambda item: item[0])), needs_bar_fallback
 
 
@@ -431,18 +411,7 @@ class PerpFundingModule(SimulationModule):
         self._sync_next_thresholds()
 
     def reset(self) -> None:
-        self._schedule_idx = 0
-        self._sync_next_thresholds()
-        self._carried_qty.clear()
-        self._last_bar_close.clear()
-        self._inst_meta.clear()
-        self._pending.clear()
-        self._total_funding_pnl = 0.0
-        self._funding_by_instrument.clear()
-        self._settlement_count = 0
-        self._failed_adjustments = 0
-        self._last_settled_ts_ns = -1
-        self._last_batch_funding_pnl = 0.0
+        self._init_runtime_state()
 
     def clone(self) -> PerpFundingModule:
         """Create a fresh ``PerpFundingModule`` sharing this instance's immutable schedule."""
@@ -500,19 +469,11 @@ class PerpFundingModule(SimulationModule):
         return out
 
     def _refresh_carried_qty(self, context: SimulationModuleContext) -> None:
-        carried = self._carried_qty
-        positions = context.positions
-        if not positions:
-            if carried:
-                carried.clear()
+        if not context.positions:
+            if self._carried_qty:
+                self._carried_qty.clear()
             return
-        carried.clear()
-        isfinite = math.isfinite
-        for pos in positions:
-            if pos.is_open:
-                sq = float(pos.signed_qty)
-                if isfinite(sq) and sq != 0.0:
-                    carried[pos.instrument_id] = sq
+        self._carried_qty = self._snapshot_open_positions(context)
 
     def process(
         self,
