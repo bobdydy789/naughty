@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -24,6 +25,8 @@ from nautilus_trader.adapters.hyperliquid import (
 )
 from nautilus_trader.common import DataActor, DataActorConfig
 from nautilus_trader.execution import FeeModel
+from nautilus_trader.infrastructure import RedisCacheConfig
+from nautilus_trader.live import LiveExecutionEngineConfig
 from nautilus_trader.model import (
     Currency,
     CustomData,
@@ -1314,6 +1317,9 @@ def test_live_node_clock_max_seconds_pure_hl_warmup_and_builder_knobs(
         def add_exec_client(self, _name: Any, _factory: Any, cfg: Any) -> None:
             builder_calls.append(("exec_cfg", cfg))
 
+        def with_exec_engine_config(self, cfg: Any) -> None:
+            builder_calls.append(("exec_engine_config", cfg))
+
         def with_reconciliation(self, v: bool) -> None:
             builder_calls.append(("reconciliation", v))
 
@@ -1348,7 +1354,8 @@ def test_live_node_clock_max_seconds_pure_hl_warmup_and_builder_knobs(
     )
 
     state_dir = tmp_path / "pure_hl_live"
-    fake_db = object()
+    cache_db = RedisCacheConfig()
+    exec_cfg = LiveExecutionEngineConfig(reconciliation=False)
     strat = nt.Strategy("pure_hl").use(Hyperliquid(hip3=False)).weights(nt.close * 0.0)
     res = nt.live(
         strat,
@@ -1364,7 +1371,8 @@ def test_live_node_clock_max_seconds_pure_hl_warmup_and_builder_knobs(
         max_retries=7,
         reconciliation=True,
         reconciliation_lookback_mins=15,
-        cache_database_config=fake_db,
+        cache_database_config=cache_db,
+        exec_engine_config=exec_cfg,
     )
     assert res.warmup_bars_loaded == 0
     events = [
@@ -1374,13 +1382,37 @@ def test_live_node_clock_max_seconds_pure_hl_warmup_and_builder_knobs(
     assert "warmup_native_request_bars" in events
 
     by_key = dict(builder_calls)
+    call_names = [k for k, _ in builder_calls]
     assert by_key["data_cfg"].stale_stream_recovery_enabled is True
     assert by_key["exec_cfg"].max_retries == 7
     assert by_key["reconciliation"] is True
     assert by_key["reconciliation_lookback_mins"] == 15
-    assert by_key["cache_db"] is fake_db
+    assert by_key["cache_db"] is cache_db
+    assert by_key["exec_engine_config"] is exec_cfg
     assert by_key["load_state"] is True
     assert by_key["save_state"] is True
+    # Explicit reconciliation overrides must apply AFTER exec_engine_config
+    assert call_names.index("exec_engine_config") < call_names.index("reconciliation")
+    assert call_names.index("exec_engine_config") < call_names.index("reconciliation_lookback_mins")
+
+    # Input validation for max_seconds, reconciliation_lookback_mins, and timeout_connection_secs
+    for bad_secs in (0.0, -1.0, math.nan, math.inf, True):
+        with pytest.raises(ValueError, match="max_seconds"):
+            nt.paper(strat, timeframe="1m", symbol="BTC", max_seconds=cast("Any", bad_secs))
+    for bad_lb in (-1, True):
+        with pytest.raises(ValueError, match="reconciliation_lookback_mins"):
+            nt.live(
+                strat,
+                timeframe="1m",
+                symbol="BTC",
+                confirm_live=True,
+                reconciliation_lookback_mins=cast("Any", bad_lb),
+            )
+    for bad_to in (0, -5, True):
+        with pytest.raises(ValueError, match="timeout_connection_secs"):
+            nt.paper(
+                strat, timeframe="1m", symbol="BTC", timeout_connection_secs=cast("Any", bad_to)
+            )
 
     # Verify Clock.set_time_alert_ns triggers stop_callback cleanly on _LiveAuxBridgeActor
     class _ClockBridge(_LiveAuxBridgeStrategy):
@@ -1418,3 +1450,168 @@ def test_live_node_clock_max_seconds_pure_hl_warmup_and_builder_knobs(
     assert alerts[0][1] == 1_780_000_000_000_000_000 + 2_500_000_000
     alerts[0][2](None)
     assert stopped["called"] is True
+
+
+def test_bridge_premium_preservation_dex_filtering_dispatch_order_and_timer_cleanup() -> None:
+    btc_iid = InstrumentId.from_str("BTC-USD-PERP.HYPERLIQUID")
+    xyz_iid = InstrumentId.from_str("xyz:XYZ100-USD-PERP.HYPERLIQUID")
+    order_log: list[str] = []
+    canceled_timers: list[str] = []
+    stop_calls = 0
+
+    class _OrderClock:
+        def timestamp_ns(self) -> int:
+            return 1_780_000_000_000_000_000
+
+        def set_time_alert_ns(self, *, name: str, alert_time_ns: int, callback: Any) -> None:
+            del name, alert_time_ns, callback
+
+        def cancel_timer(self, name: str) -> None:
+            canceled_timers.append(name)
+
+    class _DispatchSpyBridge(_LiveAuxBridgeStrategy):
+        def is_running(self) -> bool:
+            return True
+
+        @property
+        def cache(self) -> Any:  # type: ignore[override]
+            return SimpleNamespace(instrument=lambda _iid: object())
+
+        @property
+        def clock(self) -> Any:  # type: ignore[override]
+            return _OrderClock()
+
+        def subscribe_funding_rates(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def publish_data(self, data_type: Any, data: Any) -> None:
+            del data_type, data
+            order_log.append("publish_data")
+
+    def _spy_set_aux(
+        symbol: str,
+        values: Mapping[str, float],
+        *,
+        timeframe: str | None = None,
+        ts_event: int | None = None,
+    ) -> None:
+        del symbol, values, timeframe, ts_event
+        order_log.append("naughty_set_aux")
+
+    def _on_stop() -> None:
+        nonlocal stop_calls
+        stop_calls += 1
+
+    bridge = _DispatchSpyBridge(DataActorConfig())
+
+    # configure() rejects non-positive / non-finite / bool max_seconds directly
+    for bad in (0.0, -2.0, math.nan, math.inf, True):
+        with pytest.raises(ValueError, match="max_seconds"):
+            bridge.configure(
+                compiled_strategy=SimpleNamespace(naughty_set_aux=_spy_set_aux),
+                symbol_by_inst_id={btc_iid: "BTC"},
+                hl_adapter=Hyperliquid(hip3=False),
+                tradfi_adapters=(),
+                event_logger=_JsonlEventLogger(None),
+                mode="paper",
+                strategy_name="bad_max_secs",
+                trader_id="ORD-1",
+                timeframe="1m",
+                traded_symbols=("BTC",),
+                reference_symbols=(),
+                max_seconds=cast("Any", bad),
+                stop_callback=_on_stop,
+            )
+
+    bridge.configure(
+        compiled_strategy=SimpleNamespace(naughty_set_aux=_spy_set_aux),
+        symbol_by_inst_id={btc_iid: "BTC", xyz_iid: "xyz:XYZ100"},
+        hl_adapter=Hyperliquid(hip3=True),
+        tradfi_adapters=(),
+        event_logger=_JsonlEventLogger(None),
+        mode="paper",
+        strategy_name="aux_order",
+        trader_id="ORD-1",
+        timeframe="1m",
+        traded_symbols=("BTC", "xyz:XYZ100"),
+        reference_symbols=(),
+        subscription_plan=LiveSubscriptionPlan(funding_rates=True),
+        max_seconds=5.0,
+        stop_callback=_on_stop,
+    )
+    bridge.on_start()
+
+    # 1. Authoritative exchange premium (0.0025) must NOT be clobbered by unrelated OI/quote ticks
+    ws_all = HyperliquidAllDexsAssetCtxs.from_json(
+        {
+            "entries": [
+                {
+                    "dex": "",
+                    "instrument_id": "BTC-USD-PERP.HYPERLIQUID",
+                    "mark_price": "60120.0",
+                    "oracle_price": "60000.0",
+                    "prev_day_price": "59000.0",
+                    "funding_rate": "0.00015",
+                    "open_interest": "1000.0",
+                    "premium": "0.0025",
+                    "day_ntl_volume": "1000000",
+                    "day_base_volume": "16",
+                },
+                {
+                    "dex": "xyz",
+                    "instrument_id": "xyz:XYZ100-USD-PERP.HYPERLIQUID",
+                    "mark_price": "20100.0",
+                    "oracle_price": "20000.0",
+                    "prev_day_price": "19900.0",
+                    "funding_rate": "0.0001",
+                    "open_interest": "500.0",
+                    "premium": "0.005",
+                    "day_ntl_volume": "500000",
+                    "day_base_volume": "25",
+                },
+                # Mismatched DEX ("xyz" claiming non-prefixed BTC) must be ignored!
+                {
+                    "dex": "xyz",
+                    "instrument_id": "BTC-USD-PERP.HYPERLIQUID",
+                    "mark_price": "1.0",
+                    "oracle_price": "1.0",
+                    "prev_day_price": "1.0",
+                    "funding_rate": "0.99",
+                    "open_interest": "999999.0",
+                    "premium": "0.99",
+                    "day_ntl_volume": "1",
+                    "day_base_volume": "1",
+                },
+            ],
+            "ts_event": 1_780_000_000_000_000_000,
+            "ts_init": 1_780_000_000_000_000_000,
+        }
+    )
+    bridge.on_data(CustomData(DataType(HyperliquidAllDexsAssetCtxs.__name__), ws_all))
+    assert bridge.last_aux["BTC"]["premium"] == pytest.approx(0.0025)
+    assert bridge.last_aux["BTC"]["oi"] == pytest.approx(1000.0)
+    assert bridge.last_aux["xyz:XYZ100"]["oi"] == pytest.approx(500.0)
+
+    # Dispatch ordering: compiled.naughty_set_aux runs BEFORE MessageBus publish_data
+    assert order_log[:2] == ["naughty_set_aux", "publish_data"]
+
+    # Subsequent unrelated OI update (via CustomData) must preserve authoritative premium=0.0025
+    ws_oi = HyperliquidOpenInterest(
+        btc_iid,
+        Decimal("2222.5"),
+        1_780_000_001_000_000_000,
+        1_780_000_001_000_000_000,
+    )
+    bridge.on_data(CustomData(DataType(HyperliquidOpenInterest.__name__), ws_oi))
+    assert bridge.last_aux["BTC"]["oi"] == pytest.approx(2222.5)
+    assert bridge.last_aux["BTC"]["premium"] == pytest.approx(0.0025)
+
+    # Updating mark_px explicitly DOES recompute synthesized premium from mark & oracle
+    bridge._emit_aux("BTC", {"mark_px": 60300.0}, ts_event=1_780_000_002_000_000_000)
+    assert bridge.last_aux["BTC"]["premium"] == pytest.approx((60300.0 - 60000.0) / 60000.0)
+
+    # shutdown() cancels the max_seconds timer, and a late alert firing afterwards is a no-op
+    bridge.shutdown(reason="normal")
+    assert canceled_timers == ["naughty-max-seconds-ORD-1"]
+    bridge._on_max_seconds_alert(None)
+    assert stop_calls == 0

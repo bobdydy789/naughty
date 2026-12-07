@@ -895,7 +895,7 @@ def _series_to_bars_and_quantized(
     bars, hi_arr, lo_arr, use_direct_ctor, p_prec, s_prec = _build_bars_from_series(
         series, instrument=instrument, timeframe=timeframe
     )
-    if use_direct_ctor and 0 <= p_prec <= _FIXED_PRECISION and 0 <= s_prec <= _FIXED_PRECISION:
+    if use_direct_ctor:
         q_ohlcv = QuantizedOhlcv(
             series.ts_event,
             _quantize_fixed_f64(series.open, p_prec),
@@ -1080,17 +1080,13 @@ def _validate_grouped_base_tf(
     allow_empty_window: bool,
 ) -> dict[str, dict[str, BarArraySeries]]:
     for alias, tf_dict in series_map.items():
-        if alias not in reference_symbols and timeframe not in tf_dict:
+        if (alias not in reference_symbols and timeframe not in tf_dict) or not tf_dict:
             if allow_empty_window:
                 tf_dict[timeframe] = _empty_bar_series()
             else:
                 raise CompilationError(
                     f"{source_label} has no base timeframe ({timeframe!r}) bars for {alias!r}."
                 )
-        elif not tf_dict and not allow_empty_window:
-            raise CompilationError(
-                f"{source_label} has no base timeframe ({timeframe!r}) bars for {alias!r}."
-            )
     return series_map
 
 
@@ -1139,6 +1135,7 @@ def _ingest_catalog(
     catalog: ParquetDataCatalog,
     *,
     timeframe: str,
+    required_timeframes: Sequence[str] = (),
     instruments: InstrumentsInput | None,
     bar_timestamps: BarTimestampAlignment = "close",
     reference_symbols: frozenset[str] = frozenset(),
@@ -1164,7 +1161,8 @@ def _ingest_catalog(
     identifiers = [str(iid) for iid in inst_map.values()]
     query_start_ns = start_ns
     if start_ns is not None and bar_timestamps == "open":
-        pad_ns = max(parse_timeframe_ns(timeframe), 7 * _DAY_NS)
+        max_tf_ns = max(parse_timeframe_ns(tf) for tf in (timeframe, *required_timeframes))
+        pad_ns = max(max_tf_ns, 7 * _DAY_NS)
         query_start_ns = max(0, start_ns - pad_ns)
     has_window = start_ns is not None or end_ns is not None
 
@@ -1186,19 +1184,22 @@ def _ingest_catalog(
         id_to_alias = {iid: alias for alias, iid in inst_map.items()}
         series_map: dict[str, dict[str, BarArraySeries]] = {alias: {} for alias in inst_map}
         if arrow_df.height > 0:
+            frames_by_alias_tf: dict[tuple[str, str], list[pl.DataFrame]] = {}
             for key_tuple, sub_df in arrow_df.partition_by(
                 "bar_type", as_dict=True, maintain_order=True
             ).items():
                 bt = BarType.from_str(str(key_tuple[0]))
                 alias = id_to_alias.get(bt.instrument_id)
                 if alias is not None and (tf := _bar_type_to_tf_str(bt)) is not None:
-                    series_map[alias][tf] = _normalize_ohlcv_frame_window(
-                        sub_df,
-                        timeframe=tf,
-                        bar_timestamps=bar_timestamps,
-                        start_ns=start_ns,
-                        end_ns=end_ns,
-                    )
+                    frames_by_alias_tf.setdefault((alias, tf), []).append(sub_df)
+            for (alias, tf), frames in frames_by_alias_tf.items():
+                series_map[alias][tf] = _normalize_ohlcv_frame_window(
+                    frames[0] if len(frames) == 1 else pl.concat(frames),
+                    timeframe=tf,
+                    bar_timestamps=bar_timestamps,
+                    start_ns=start_ns,
+                    end_ns=end_ns,
+                )
         _validate_grouped_base_tf(
             series_map,
             timeframe=timeframe,
@@ -1514,6 +1515,7 @@ def _ingest_user_data(
     data: DataInput,
     *,
     timeframe: str,
+    required_timeframes: Sequence[str] = (),
     venue_spec: VenueSpec,
     instruments: InstrumentsInput | None,
     symbol: str | None,
@@ -1557,6 +1559,7 @@ def _ingest_user_data(
         cat_series, cat_insts, cat_precs, avail = _ingest_catalog(
             data,
             timeframe=timeframe,
+            required_timeframes=required_timeframes,
             instruments=instruments,
             bar_timestamps=bar_timestamps,
             reference_symbols=reference_symbols,
@@ -1813,6 +1816,7 @@ def _prepare_dataset(
         ) = _ingest_user_data(
             data,
             timeframe=timeframe,
+            required_timeframes=required_timeframes,
             venue_spec=venue_spec,
             instruments=instruments,
             symbol=symbol,

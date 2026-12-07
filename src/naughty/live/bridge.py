@@ -113,7 +113,7 @@ class _PollPayloadKind(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class _PollQueueItem:
-    """Typed queue message bridging background REST pollers to ``_LiveAuxBridgeStrategy``."""
+    """Typed queue message bridging background REST pollers to ``_LiveAuxBridgeActor``."""
 
     kind: _PollPayloadKind
     symbol: str
@@ -308,6 +308,12 @@ class _LiveAuxBridgeActor(DataActor):
         }
         self._funding_ledger = funding_ledger
         self._on_bar_step = on_bar_step
+        if max_seconds is not None and (
+            isinstance(max_seconds, bool)
+            or not math.isfinite(float(max_seconds))
+            or float(max_seconds) <= 0.0
+        ):
+            raise ValueError(f"max_seconds must be a positive finite float, got {max_seconds!r}")
         self._max_seconds = float(max_seconds) if max_seconds is not None else None
         self._stop_callback = stop_callback
         self._max_seconds_alert_name = None
@@ -374,6 +380,14 @@ class _LiveAuxBridgeActor(DataActor):
         except Exception as exc:
             self._logger.log("checkpoint_warning", reason=reason, error=str(exc))
 
+    def _resolve_dispatch_ts_ns(self, ts_event: int | None) -> int:
+        if ts_event is not None:
+            return int(ts_event)
+        with contextlib.suppress(RuntimeError):
+            if (clock_ts := int(self.clock.timestamp_ns())) > 0:
+                return clock_ts
+        return time.time_ns()
+
     def _dispatch_aux(
         self,
         symbol: str,
@@ -382,18 +396,28 @@ class _LiveAuxBridgeActor(DataActor):
         timeframe: str | None = None,
         ts_event: int | None = None,
     ) -> None:
-        if self.is_running():
-            eff_ts = int(ts_event) if ts_event is not None else time.time_ns()
-            update = AuxStreamUpdate(
-                symbol=symbol, ts_event=eff_ts, values=dict(values), timeframe=timeframe
-            )
-            with contextlib.suppress(RuntimeError):
-                self.publish_data(AUX_STREAM_DATA_TYPE, CustomData(AUX_STREAM_DATA_TYPE, update))
+        """Deliver aux values to the compiled strategy and broadcast over Nautilus MessageBus.
+
+        Single-writer / ordering contract:
+        - ``NaughtyStrategy`` does not subscribe to ``AUX_STREAM_DATA_TYPE`` by default, so we
+          update it synchronously first via ``naughty_set_aux`` before broadcasting.
+        - ``publish_data`` then emits ``CustomData(AUX_STREAM_DATA_TYPE, AuxStreamUpdate)``
+          synchronously to any external actors or ``ParquetDataCatalog`` recorders on the same
+          single-threaded event loop (and if a strategy subclass also subscribes,
+          ``naughty_set_aux`` is idempotent within the same turn).
+        """
         if self._set_aux_fn is not None:
             if timeframe is not None:
                 self._set_aux_fn(symbol, values, timeframe=timeframe, ts_event=ts_event)
             else:
                 self._set_aux_fn(symbol, values, ts_event=ts_event)
+        if self.is_running():
+            eff_ts = self._resolve_dispatch_ts_ns(ts_event)
+            update = AuxStreamUpdate(
+                symbol=symbol, ts_event=eff_ts, values=dict(values), timeframe=timeframe
+            )
+            with contextlib.suppress(RuntimeError):
+                self.publish_data(AUX_STREAM_DATA_TYPE, CustomData(AUX_STREAM_DATA_TYPE, update))
         self.aux_updates += 1
 
     def _emit_aux(
@@ -404,17 +428,31 @@ class _LiveAuxBridgeActor(DataActor):
         ts_event: int | None = None,
         timeframe: str | None = None,
     ) -> None:
-        clean = {k: fv for k, v in values.items() if math.isfinite(fv := float(v))}
+        clean: dict[str, float] = {}
+        for k, v in values.items():
+            if isinstance(v, bool):
+                continue
+            try:
+                fv = float(v)
+            except TypeError, ValueError:
+                continue
+            if math.isfinite(fv):
+                clean[k] = fv
         if not clean:
             return
         bucket = self.last_aux.setdefault(symbol, {})
         bucket.update(clean)
+        # Synthesize premium only when mark_px or oracle_px actually updated in this event,
+        # avoiding overwriting an authoritative exchange premium on unrelated quote/trade ticks.
         if (
             "premium" not in clean
+            and ("mark_px" in clean or "oracle_px" in clean)
             and "mark_px" in bucket
             and (oracle := bucket.get("oracle_px", 0.0)) > 0.0
         ):
-            clean["premium"] = bucket["premium"] = (bucket["mark_px"] - oracle) / oracle
+            prem = (bucket["mark_px"] - oracle) / oracle
+            if math.isfinite(prem):
+                clean["premium"] = bucket["premium"] = prem
         self._dispatch_aux(symbol, clean, timeframe=timeframe, ts_event=ts_event)
 
     def _drain_poll_queue(self) -> None:
@@ -551,18 +589,18 @@ class _LiveAuxBridgeActor(DataActor):
         for bt in self._subscribe_bar_types:
             self.subscribe_bars(bt)
 
-        if self._max_seconds is not None and self._stop_callback is not None:
-            alert_name = f"naughty-max-seconds-{self._trader_id}"
-            with contextlib.suppress(RuntimeError):
-                self.clock.set_time_alert_ns(
-                    name=alert_name,
-                    alert_time_ns=int(self.clock.timestamp_ns())
-                    + max(1, round(self._max_seconds * 1_000_000_000)),
-                    callback=self._on_max_seconds_alert,
-                )
-                self._max_seconds_alert_name = alert_name
-
         try:
+            if self._max_seconds is not None and self._stop_callback is not None:
+                alert_name = f"naughty-max-seconds-{self._trader_id}"
+                with contextlib.suppress(RuntimeError):
+                    self.clock.set_time_alert_ns(
+                        name=alert_name,
+                        alert_time_ns=int(self.clock.timestamp_ns())
+                        + max(1, round(self._max_seconds * 1_000_000_000)),
+                        callback=self._on_max_seconds_alert,
+                    )
+                    self._max_seconds_alert_name = alert_name
+
             if self._sub_plan.needs_poller_thread:
                 self._stop_event.clear()
                 self._poller_thread = threading.Thread(
@@ -586,31 +624,56 @@ class _LiveAuxBridgeActor(DataActor):
 
     def _on_max_seconds_alert(self, _event: Any) -> None:
         self._max_seconds_alert_name = None
-        if self._stop_callback is not None:
+        if not self._shutdown_done and self._stop_callback is not None:
             self._stop_callback()
 
     def on_data(self, data: Any) -> None:
         """Handle native Rust HL WS custom data (``AllDexsAssetCtxs`` / ``OpenInterest``)."""
+        if self._poll_queue.has_pending():
+            self._drain_poll_queue()
         payload = data.data if isinstance(data, CustomData) else data
         if isinstance(payload, HyperliquidOpenInterest):
-            if (sym := self._symbol_by_inst_id.get(payload.instrument_id)) is not None:
-                self._emit_aux(
-                    sym, {"oi": float(payload.open_interest)}, ts_event=int(payload.ts_event)
-                )
+            sym = self._symbol_by_inst_id.get(payload.instrument_id)
+            if sym is None:
+                sym = self._symbol_by_inst_id_str.get(str(payload.instrument_id))
+            if sym is None:
+                return
+            try:
+                oi_val = float(payload.open_interest)
+            except TypeError, ValueError:
+                return
+            self._emit_aux(sym, {"oi": oi_val}, ts_event=int(payload.ts_event))
             return
         if not isinstance(payload, HyperliquidAllDexsAssetCtxs):
             return
+        entries = payload.entries
+        if not entries:
+            return
         ts_ns = int(payload.ts_event)
-        for entry in payload.entries:
-            if (
-                isinstance(entry, Mapping)
-                and (raw_iid := entry.get("instrument_id")) is not None
-                and (sym := self._symbol_by_inst_id_str.get(str(raw_iid))) is not None
-                and (vals := parse_all_dex_asset_ctx_entry(entry))
-            ):
-                self._emit_aux(sym, vals, ts_event=ts_ns)
-                self._aux_poll_events += 1
-                self._log_sampled(self._aux_poll_events, "aux_ws", symbol=sym, values=vals)
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                continue
+            raw_iid = entry.get("instrument_id")
+            if raw_iid is None:
+                continue
+            iid_str = str(raw_iid)
+            sym = self._symbol_by_inst_id_str.get(iid_str)
+            if sym is None:
+                continue
+            entry_dex = entry.get("dex")
+            if isinstance(entry_dex, str):
+                coin_from_iid = canonical_hl_coin(iid_str)
+                if entry_dex:
+                    if not coin_from_iid.startswith(f"{entry_dex}:"):
+                        continue
+                elif ":" in coin_from_iid:
+                    continue
+            vals = parse_all_dex_asset_ctx_entry(entry)
+            if not vals:
+                continue
+            self._emit_aux(sym, vals, ts_event=ts_ns)
+            self._aux_poll_events += 1
+            self._log_sampled(self._aux_poll_events, "aux_ws", symbol=sym, values=vals)
 
     def _record_multi_tf_flow(
         self,

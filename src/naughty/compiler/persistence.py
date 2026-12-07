@@ -164,6 +164,7 @@ def reconcile_open_state(
     protect_position_cb: Callable[[int], None] | None = None,
 ) -> None:
     """Reconcile persisted/fresh OMS FSM state against live venue open positions and orders."""
+    del loaded_from_state
     if mode is StrategyMode.MODE_B:
         ctx = rebalancer.ctx
         if ctx.phase is not RebalancePhase.IDLE:
@@ -275,10 +276,9 @@ def reconcile_open_state(
                             cancel_order_cb(stale_cid)
                 lctx.clear_position_fields()
                 lctx.state = LifecycleState.FLAT_READY
-        elif (
-            not loaded_from_state
-            and not open_orders
-            and lctx.state not in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT)
-        ):
-            lctx.clear_position_fields()
-            lctx.state = LifecycleState.FLAT_READY
+        elif lctx.state not in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT):
+            if cancel_order_cb is not None:
+                for stale_cid in lctx.tracked_order_ids():
+                    if stale_cid in open_by_cid:
+                        cancel_order_cb(stale_cid)
+            lfsm.on_position_flat()

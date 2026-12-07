@@ -591,3 +591,53 @@ def test_parity_lifecycle_snapshot_includes_oco_and_truncated_checkpoint_works()
     report = verify_parity(strat, data={"ES": df}, timeframe="1m", warmup_bars=40, restart_bar=120)
     assert report.passed, report.summary()
     assert report.max_abs_diff == 0.0
+
+
+@pytest.mark.parametrize(
+    ("saved_state", "reenter", "expected_state"),
+    [
+        (LifecycleState.OPEN_PROTECTED, "immediate", LifecycleState.FLAT_READY),
+        (LifecycleState.OPEN_PROTECTED, "on_reset", LifecycleState.FLAT_LOCKOUT),
+        (LifecycleState.EXITING, "immediate", LifecycleState.FLAT_READY),
+        (LifecycleState.REVERSING, "on_reset", LifecycleState.FLAT_READY),
+    ],
+)
+def test_reconcile_open_state_offline_position_closed_cancels_stale_and_resets(
+    saved_state: LifecycleState,
+    reenter: str,
+    expected_state: LifecycleState,
+) -> None:
+    """Loaded OPEN/EXITING/REVERSING state reconciles cleanly when position closed offline."""
+    inst = make_linear_perp("BTCUSDT")
+    strat = (
+        Strategy("reconcile_offline_close")
+        .long(enter=close > 100.0, exit=close < 90.0, reenter=cast("Any", reenter))
+        .size(qty=1.0)
+        .stop_loss(pct=0.05)
+    )
+    compiled = compile_strategy(strat, instruments={"BTCUSDT": inst.id}, timeframe="1h")
+    sl_cid = ClientOrderId("O-STALE-SL")
+    lctx = compiled.lifecycle_fsms[0].ctx
+    lctx.state = saved_state
+    lctx.side = OrderSide.BUY
+    lctx.filled_qty = 1.0
+    lctx.avg_entry_px = 100.0
+    lctx.sl_order_id = sl_cid
+    if saved_state is LifecycleState.REVERSING:
+        lctx.pending_reverse_side = OrderSide.SELL
+
+    reloaded = compile_strategy(strat, instruments={"BTCUSDT": inst.id}, timeframe="1h")
+    reloaded.on_load(compiled.on_save())
+
+    canceled: list[ClientOrderId | None] = []
+    _reconcile(
+        reloaded,
+        open_orders=[_mock_order(sl_cid, inst, 1.0)],
+        net_pos=0.0,
+        cancel_cb=canceled.append,
+    )
+    rctx = reloaded.lifecycle_fsms[0].ctx
+    assert rctx.state is expected_state
+    assert rctx.sl_order_id is None
+    assert rctx.filled_qty == 0.0
+    assert canceled == [sl_cid]

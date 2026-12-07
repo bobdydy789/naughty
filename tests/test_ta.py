@@ -17,6 +17,8 @@ from naughty.compiler._primitives import (
     _extract_multi_output_values,
     _make_multi_output_spec,
 )
+from naughty.compiler.precompute import precompute_backtest_tape
+from naughty.compiler.tape import _compile_tape
 from naughty.expr import (
     BarField,
     BinaryExpr,
@@ -1319,3 +1321,153 @@ def test_bbands_pct_b_tf_and_on_numerical_evaluation() -> None:
     np.testing.assert_allclose(
         got_tf_on[finite_eth_1h], exp_eth_1h[finite_eth_1h], rtol=1e-12, atol=1e-12
     )
+
+
+def test_streaming_rolling_stats_edge_cases_reset_and_log_ratio_guard() -> None:
+    # Extreme positive ratios whose quotient underflows to 0.0 or overflows to inf must emit NaN
+    # without raising ValueError: math domain error.
+    for is_rv in (False, True):
+        st = (
+            StreamingRollingStats(StreamingStatOp.RET_VOL, 2, log=True)
+            if is_rv
+            else StreamingRollingStats(StreamingStatOp.RET, 1, log=True)
+        )
+        assert math.isnan(st.update(1e300))
+        assert math.isnan(st.update(1e-300))
+        assert math.isnan(st.update(1e300))
+
+    # ddof=1 requires window >= 2; ddof=0 allows window=1 (std == 0.0, zscore == NaN)
+    for bad_op in (StreamingStatOp.STD, StreamingStatOp.ZSCORE, StreamingStatOp.RET_VOL):
+        with pytest.raises(InvalidExprError):
+            StreamingRollingStats(bad_op, 1, ddof=1)
+
+    st_std_w1 = StreamingRollingStats(StreamingStatOp.STD, 1, ddof=0)
+    st_z_w1 = StreamingRollingStats(StreamingStatOp.ZSCORE, 1, ddof=0)
+    assert st_std_w1.update(42.0) == 0.0 and st_std_w1.initialized
+    assert math.isnan(st_z_w1.update(42.0)) and st_z_w1.initialized
+
+    st_std_w2 = StreamingRollingStats(StreamingStatOp.STD, 2, ddof=1)
+    st_z_w2 = StreamingRollingStats(StreamingStatOp.ZSCORE, 2, ddof=1)
+    assert math.isnan(st_std_w2.update(10.0)) and math.isnan(st_z_w2.update(10.0))
+    assert st_std_w2.update(12.0) == pytest.approx(math.sqrt(2.0), rel=1e-14)
+    assert st_z_w2.update(12.0) == pytest.approx(1.0 / math.sqrt(2.0), rel=1e-14)
+
+    # Flat non-dyadic plateaus after a large spike must return exact 0.0 std and NaN zscore
+    for val in (0.1, 100.1):
+        st_s = StreamingRollingStats(StreamingStatOp.STD, 5, ddof=1)
+        st_z = StreamingRollingStats(StreamingStatOp.ZSCORE, 5, ddof=1)
+        st_s.update(1e12)
+        st_z.update(1e12)
+        for _ in range(7):
+            sv = st_s.update(val)
+            zv = st_z.update(val)
+        assert sv == 0.0 and math.isnan(zv)
+
+    # Full reset() bit-for-bit replay + NaN/±inf gating across all 8 StreamingStatOp ops
+    seq = [10.0, math.nan, 11.5, math.inf, 9.25, -math.inf, 12.0, 11.0, 13.5, 12.5, 14.0]
+    for op in StreamingStatOp:
+        st = StreamingRollingStats(op, 3, ddof=1)
+        first_run = [st.update(x) for x in seq]
+        st.reset()
+        assert not st.initialized and math.isnan(st.value)
+        second_run = [st.update(x) for x in seq]
+        np.testing.assert_array_equal(
+            np.asarray(first_run, dtype=np.float64),
+            np.asarray(second_run, dtype=np.float64),
+        )
+
+
+def test_keltner_and_bbands_streaming_vs_precompute_exact_parity() -> None:
+    n_bars = 60
+    ts = np.arange(1, n_bars + 1, dtype=np.int64) * 60_000_000_000
+
+    def _ohlcv(seed: int, *, zero_mid: bool = False) -> tuple[Any, ...]:
+        rng = np.random.default_rng(seed)
+        c = 100.0 + np.cumsum(rng.normal(0.0, 1.2, n_bars))
+        if zero_mid:
+            c[20:26] = 0.0
+        h = c + rng.uniform(0.1, 1.5, n_bars)
+        l_ = c - rng.uniform(0.1, 1.5, n_bars)
+        o = c + rng.normal(0.0, 0.2, n_bars)
+        v = rng.uniform(10.0, 500.0, n_bars)
+        return (ts, o, h, l_, c, v, {})
+
+    data = {("BTC", "1m"): _ohlcv(11, zero_mid=True), ("ETH", "1m"): _ohlcv(22)}
+    inst_map = {"BTC": "BTCUSDT.BINANCE", "ETH": "ETHUSDT.BINANCE"}
+
+    bb_s0 = bbands(close, 5, 2.0, ddof=0, ma="sma")
+    bb_s1 = bbands(close, 5, 2.0, ddof=1, ma="sma")
+    bb_e0 = bbands(close, 5, 1.5, ddof=0, ma="ema")
+    bb_e1 = bbands(close, 5, 1.5, ddof=1, ma="ema")
+    bb_p1 = bbands(close, 1, 2.0, ddof=1, ma="sma")
+    kc_def = keltner(10, 2.0)
+    kc_sh = keltner(10, 1.5, atr_period=5)
+    kc_lg = keltner(5, 1.5, atr_period=10)
+    kc_p1 = keltner(1, 2.0)
+
+    watches = {
+        "bb_s0_u": bb_s0.upper,
+        "bb_s0_m": bb_s0.mid,
+        "bb_s0_l": bb_s0.lower,
+        "bb_s0_w": bb_s0.width,
+        "bb_s1_u": bb_s1.upper,
+        "bb_s1_w": bb_s1.width,
+        "bb_e0_u": bb_e0.upper,
+        "bb_e1_u": bb_e1.upper,
+        "bb_e1_w": bb_e1.width,
+        "bb_p1_u": bb_p1.upper,
+        "bb_p1_w": bb_p1.width,
+        "kc_def_m": kc_def.middle,
+        "kc_def_u": kc_def.upper,
+        "kc_sh_u": kc_sh.upper,
+        "kc_sh_l": kc_sh.lower,
+        "kc_lg_m": kc_lg.middle,
+        "kc_lg_u": kc_lg.upper,
+        "kc_p1_u": kc_p1.upper,
+        "adx1": adx(1),
+        "adx5": adx(5),
+    }
+
+    for syms in (("BTC",), ("BTC", "ETH")):
+        strat = Strategy("parity_ta").long(enter=close > 0.0).size(pct_equity=0.5).watch(**watches)
+        plan = strat.inspect(timeframe="1m", instruments={s: inst_map[s] for s in syms})
+        tape = _compile_tape(plan)
+        needed_f = {
+            sid for sid in plan.watch_slots.values() if plan.slots[sid].dtype is ExprDType.FLOAT
+        }
+        needed_b = {s.slot_id for s in plan.slots if s.dtype is ExprDType.BOOL}
+        watch_items = tuple(
+            (k, sid, plan.slots[sid].dtype is ExprDType.BOOL) for k, sid in plan.watch_slots.items()
+        )
+        res = precompute_backtest_tape(
+            plan=plan,
+            tape=tape,
+            quantized_ohlcv_by_sym_tf={k: v for k, v in data.items() if k[0] in syms},
+            missing_bar="ffill",
+            ffill_limit=None,
+            is_live=False,
+            needed_f=needed_f,
+            needed_b=needed_b,
+            watch_items=watch_items,
+            watched_cols={k: [] for k in plan.watch_slots},
+            has_portfolio_model=False,
+        )
+        assert res is not None
+        pstate, _ = res
+
+        tape.reset()
+        sub = tape.sub_tapes[tape.base_tf_idx]
+        for t in range(n_bars):
+            tape.ts_box[0] = int(ts[t])
+            for sym_i, sym in enumerate(syms):
+                _, o, h, l_, c, v, _ = data[(sym, "1m")]
+                tape.ohlcv[0, sym_i, :5] = (o[t], h[t], l_[t], c[t], v[t])
+                tape.step_active[0, sym_i] = True
+            sub.step(tape.fbuf, tape.bbuf, tape.ohlcv[0], tape.step_active[0])
+            for sid in plan.watch_slots.values():
+                for sym_i in range(len(syms)):
+                    s_val = float(tape.fbuf[sid, sym_i])
+                    b_val = float(pstate.flists[sid][sym_i][t])
+                    assert math.isnan(s_val) == math.isnan(b_val)
+                    if not math.isnan(s_val):
+                        assert s_val == b_val

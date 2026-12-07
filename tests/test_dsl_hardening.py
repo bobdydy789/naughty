@@ -7,7 +7,7 @@ import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, get_overloads
+from typing import Any, cast, get_overloads
 
 import numpy as np
 import pytest
@@ -15,9 +15,15 @@ import pytest
 import naughty as nt
 from naughty import cs, expr, streams, ta
 from naughty.compiler._primitives import (
+    _clip_arr,
+    _eval_binary_arr,
+    _eval_unary_arr,
     _extract_multi_output_values,
     _make_multi_output_spec,
+    _safe_scalar_pow,
 )
+from naughty.compiler.precompute import precompute_backtest_tape
+from naughty.compiler.tape import _compile_tape, _safe_scalar_div, _safe_scalar_ne
 from naughty.expr import (
     BinaryExpr,
     BinaryOp,
@@ -30,6 +36,8 @@ from naughty.expr import (
     in_session,
     stream,
 )
+from naughty.expr.ast import _rebind_projected_fields
+from naughty.expr.session import SessionRangeNode, session_range
 from naughty.strategy import (
     DriftMode,
     DurationKind,
@@ -315,3 +323,110 @@ def test_require_bool_expr_export_and_validation() -> None:
     for bad in (close, True, 1, "x"):
         with pytest.raises(InvalidExprError, match="Expr\\[bool\\]"):
             expr.require_bool_expr(bad, "test")
+
+
+def test_eval_binary_unary_clip_scalar_vs_vectorized_parity() -> None:
+    vals = (-2.0, -0.5, 0.0, 0.5, 1.0, 2.0, math.nan, math.inf, -math.inf)
+    la = np.array([a for a in vals for _ in vals], dtype=np.float64)
+    ra = np.array([b for _ in vals for b in vals], dtype=np.float64)
+
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        v_div = _eval_binary_arr(BinaryOp.DIV, False, la, ra)
+        v_pow = _eval_binary_arr(BinaryOp.POW, False, la, ra)
+        v_ne = _eval_binary_arr(BinaryOp.NE, False, la, ra)
+        v_log = _eval_unary_arr(UnaryOp.LOG, np.asarray(vals, dtype=np.float64))
+
+    for i in range(len(la)):
+        a, b = float(la[i]), float(ra[i])
+        sd, vd = _safe_scalar_div(a, b), float(v_div[i])
+        assert math.isnan(sd) == math.isnan(vd) and (math.isnan(sd) or sd == vd)
+        sp, vp = _safe_scalar_pow(a, b), float(v_pow[i])
+        assert math.isnan(sp) == math.isnan(vp) and (math.isnan(sp) or sp == vp)
+        assert _safe_scalar_ne(a, b) is bool(v_ne[i])
+
+    for x, lv in zip(vals, v_log.tolist(), strict=True):
+        exp = math.log(x) if (math.isfinite(x) and x > 0.0) else math.nan
+        assert math.isnan(exp) == math.isnan(lv) and (math.isnan(exp) or exp == lv)
+
+    # Empty array & all-NaN & ±inf clip edge cases
+    empty_f = np.empty((0, 2), dtype=np.float64)
+    assert _clip_arr(empty_f, 0.0, 1.0).shape == (0, 2)
+    assert _clip_arr(empty_f, None, None).shape == (0, 2)
+    all_nan = np.full(4, np.nan, dtype=np.float64)
+    assert np.all(np.isnan(_clip_arr(all_nan, -1.0, 1.0)))
+    inf_arr = np.array([-math.inf, -3.0, 0.0, 3.0, math.inf, math.nan], dtype=np.float64)
+    np.testing.assert_array_equal(
+        _clip_arr(inf_arr, -1.0, 1.0),
+        np.array([-1.0, -1.0, 0.0, 1.0, 1.0, math.nan], dtype=np.float64),
+    )
+
+    # Warmup NaN in POW (NaN ** 0.0 and 1.0 ** NaN) must stay NaN in both streaming and precompute
+    ts = np.arange(1, 11, dtype=np.int64) * 60_000_000_000
+    arr = np.linspace(100.0, 110.0, 10, dtype=np.float64)
+    strat = (
+        Strategy("pow_nan_parity")
+        .long(enter=close > 0.0)
+        .size(pct_equity=0.5)
+        .watch(p_base=close.sma(5) ** 0.0, p_exp=1.0 ** close.sma(5))
+    )
+    for syms in (("BTC",), ("BTC", "ETH")):
+        inst_map = {s: f"{s}USDT.BINANCE" for s in syms}
+        plan = strat.inspect(timeframe="1m", instruments=inst_map)
+        tape = _compile_tape(plan)
+        data = {(s, "1m"): (ts, arr, arr, arr, arr, arr, {}) for s in syms}
+        res = precompute_backtest_tape(
+            plan=plan,
+            tape=tape,
+            quantized_ohlcv_by_sym_tf=data,
+            missing_bar="ffill",
+            ffill_limit=None,
+            is_live=False,
+            needed_f=set(plan.watch_slots.values()),
+            needed_b={s.slot_id for s in plan.slots if s.dtype is ExprDType.BOOL},
+            watch_items=tuple((k, sid, False) for k, sid in plan.watch_slots.items()),
+            watched_cols={k: [] for k in plan.watch_slots},
+            has_portfolio_model=False,
+        )
+        assert res is not None
+        pstate, _ = res
+        tape.reset()
+        sub = tape.sub_tapes[tape.base_tf_idx]
+        for t in range(10):
+            tape.ts_box[0] = int(ts[t])
+            for sym_i in range(len(syms)):
+                tape.ohlcv[0, sym_i, :5] = (arr[t], arr[t], arr[t], arr[t], arr[t])
+                tape.step_active[0, sym_i] = True
+            sub.step(tape.fbuf, tape.bbuf, tape.ohlcv[0], tape.step_active[0])
+            for sid in plan.watch_slots.values():
+                for sym_i in range(len(syms)):
+                    s_v = float(tape.fbuf[sid, sym_i])
+                    b_v = float(pstate.flists[sid][sym_i][t])
+                    if t < 4:
+                        assert math.isnan(s_v) and math.isnan(b_v)
+                    else:
+                        assert s_v == 1.0 and b_v == 1.0
+
+
+def test_in_session_and_session_range_normalization_and_error_context() -> None:
+    clk = in_session(
+        tz="UTC",
+        start="09:00",
+        end="17:00",
+        exclude_month_days=[(12, 25), "01-01"],
+        weekdays=[4, 0, 2],
+    )
+    assert clk.exclude_month_days == ((1, 1), (12, 25))
+    assert clk.weekdays == (0, 2, 4)
+
+    sr = session_range("UTC", "09:00", "17:00", weekdays=[4, 0])
+    sr_root = sr.high.children()[0]
+    assert isinstance(sr_root, SessionRangeNode) and sr_root.weekdays == (0, 4)
+
+    with pytest.raises(InvalidExprError, match=r"in_session\(weekdays=\.\.\.\)"):
+        in_session(tz="UTC", start="09:00", end="17:00", weekdays=cast("Any", "012"))
+    with pytest.raises(InvalidExprError, match=r"in_session\(exclude_month_days=\.\.\.\)"):
+        in_session(tz="UTC", start="09:00", end="17:00", exclude_month_days=cast("Any", "01-01"))
+    with pytest.raises(InvalidExprError, match=r"session_range\(weekdays=\.\.\.\)"):
+        session_range("UTC", "09:00", "17:00", weekdays=cast("Any", "012"))
+
+    assert _rebind_projected_fields((), OutputFieldExpr, "BTC") == ()

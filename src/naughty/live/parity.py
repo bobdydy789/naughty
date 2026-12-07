@@ -150,7 +150,7 @@ def _slice_prepared_dataset(
 
 
 def _index_dataset_bars_by_ts(
-    compiled: Any,
+    compiled: NaughtyStrategy,
     dataset: _PreparedDataset,
 ) -> dict[int, dict[tuple[int, int], tuple[float, float, float, float, float]]]:
     tape = compiled._tape
@@ -293,7 +293,7 @@ def _risk_kinds(fr: Any) -> tuple[str | None, str | None, str | None]:
     )
 
 
-def _snapshot_mode_a_lifecycles(compiled: Any) -> dict[str, tuple[object, ...]]:
+def _snapshot_mode_a_lifecycles(compiled: NaughtyStrategy) -> dict[str, tuple[object, ...]]:
     out: dict[str, tuple[object, ...]] = {}
     for sym, lfsm in zip(compiled._tradable_symbols, compiled._lifecycles, strict=True):
         ctx = lfsm.ctx

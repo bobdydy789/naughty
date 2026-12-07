@@ -590,36 +590,57 @@ def _eval_multi_output_batch(
     for idx in range(lanes):
         ind_m: Any = factory()
         upd = ind_m.update_raw
-        v_lists = [a[:, idx].tolist() for a in in_arrs]
         ts = all_ts if all_act else np.flatnonzero(l_act[:, idx]).tolist()
         outs = [[_NAN] * t_tf for _ in range(n_f)]
         vc = 0
-        for t in ts:
-            if n_in == 1:
-                v0 = v_lists[0][t]
+        if n_in == 1:
+            v0_l = in_arrs[0][:, idx].tolist()
+            for t in ts:
+                v0 = v0_l[t]
                 if not _isfinite(v0):
                     continue
                 upd(v0)
-            elif n_in == 2:
-                v0, v1 = v_lists[0][t], v_lists[1][t]
+                vc += 1
+                if vc >= min_v and ind_m.initialized:
+                    for f_i, val in enumerate(_extract_multi_output_values(mkind, ind_m)):
+                        outs[f_i][t] = val
+        elif n_in == 2:
+            v0_l, v1_l = in_arrs[0][:, idx].tolist(), in_arrs[1][:, idx].tolist()
+            for t in ts:
+                v0, v1 = v0_l[t], v1_l[t]
                 if not (_isfinite(v0) and _isfinite(v1)):
                     continue
                 upd(v0, v1)
-            elif n_in == 3:
-                v0, v1, v2 = v_lists[0][t], v_lists[1][t], v_lists[2][t]
+                vc += 1
+                if vc >= min_v and ind_m.initialized:
+                    for f_i, val in enumerate(_extract_multi_output_values(mkind, ind_m)):
+                        outs[f_i][t] = val
+        elif n_in == 3:
+            v0_l, v1_l, v2_l = (
+                in_arrs[0][:, idx].tolist(),
+                in_arrs[1][:, idx].tolist(),
+                in_arrs[2][:, idx].tolist(),
+            )
+            for t in ts:
+                v0, v1, v2 = v0_l[t], v1_l[t], v2_l[t]
                 if not (_isfinite(v0) and _isfinite(v1) and _isfinite(v2)):
                     continue
                 upd(v0, v1, v2)
-            else:
+                vc += 1
+                if vc >= min_v and ind_m.initialized:
+                    for f_i, val in enumerate(_extract_multi_output_values(mkind, ind_m)):
+                        outs[f_i][t] = val
+        else:
+            v_lists = [a[:, idx].tolist() for a in in_arrs]
+            for t in ts:
                 vals = tuple(vl[t] for vl in v_lists)
                 if not all(_isfinite(v) for v in vals):
                     continue
                 upd(*vals)
-            vc += 1
-            if vc < min_v or not ind_m.initialized:
-                continue
-            for f_i, val in enumerate(_extract_multi_output_values(mkind, ind_m)):
-                outs[f_i][t] = val
+                vc += 1
+                if vc >= min_v and ind_m.initialized:
+                    for f_i, val in enumerate(_extract_multi_output_values(mkind, ind_m)):
+                        outs[f_i][t] = val
         for f_i in range(n_f):
             m_arr[f_i, :, idx] = outs[f_i]
     return m_arr

@@ -64,14 +64,28 @@ class RetryPolicy:
     max_delay: float = 10.0
 
     def __post_init__(self) -> None:
-        if self.retries < 1:
-            raise ValueError(f"retries must be >= 1, got {self.retries!r}")
-        if self.min_delay < 0.0 or self.max_delay < self.min_delay:
+        if isinstance(self.retries, bool) or self.retries < 1:
+            raise ValueError(f"retries must be an integer >= 1, got {self.retries!r}")
+        if (
+            not math.isfinite(self.min_delay)
+            or not math.isfinite(self.max_delay)
+            or self.min_delay < 0.0
+            or self.max_delay < self.min_delay
+        ):
             raise ValueError(
                 f"Invalid delay bounds: min_delay={self.min_delay!r}, max_delay={self.max_delay!r}"
             )
-        if self.jitter < 0.0:
-            raise ValueError(f"jitter must be >= 0, got {self.jitter!r}")
+        if not math.isfinite(self.jitter) or self.jitter < 0.0:
+            raise ValueError(f"jitter must be finite and >= 0, got {self.jitter!r}")
+        if not math.isfinite(self.status_backoff_factor) or self.status_backoff_factor < 0.0:
+            raise ValueError(
+                f"status_backoff_factor must be finite and >= 0, got {self.status_backoff_factor!r}"
+            )
+        if not math.isfinite(self.transport_backoff_factor) or self.transport_backoff_factor < 0.0:
+            raise ValueError(
+                "transport_backoff_factor must be finite and >= 0, "
+                f"got {self.transport_backoff_factor!r}"
+            )
 
 
 def compute_retry_delay(
@@ -220,9 +234,14 @@ def atomic_write_file(path: Path, writer: Callable[[Path], None]) -> None:
         raise
 
 
-def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+def atomic_write_json(
+    path: Path,
+    payload: Mapping[str, Any],
+    *,
+    default: Callable[[Any], Any] | None = str,
+) -> None:
     """Atomically write a JSON mapping via temp sibling + ``fsync`` + ``Path.replace()``."""
-    data = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    data = json.dumps(payload, indent=2, sort_keys=True, default=default) + "\n"
 
     def _write(tmp: Path) -> None:
         with tmp.open("w", encoding="utf-8") as fh:

@@ -134,9 +134,10 @@ def load_strategy_state(
     path: Path,
 ) -> tuple[dict[str, bytes] | None, FundingLedgerFSM | None]:
     """Load ``(strategy_state_bytes, FundingLedgerFSM)`` from ``strategy_state.json`` if present."""
-    if not path.is_file() or not isinstance(
-        payload := json.loads(path.read_text(encoding="utf-8")), Mapping
-    ):
+    if not path.is_file():
+        return None, None
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, Mapping):
         return None, None
     raw_b64 = payload.get("strategy_state_b64")
     strategy_state = (

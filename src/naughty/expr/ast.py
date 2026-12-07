@@ -146,6 +146,8 @@ def _rebind_projected_fields(
     symbol: str,
 ) -> tuple[Expr[float], ...]:
     """Rebind projected multi-output struct fields to ``symbol`` while keeping shared CSE root."""
+    if not exprs:
+        return ()
     tf_name: str | None = None
     inner = exprs
     if all(isinstance(e, TimeframeExpr) for e in exprs):

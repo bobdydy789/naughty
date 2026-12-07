@@ -814,7 +814,7 @@ class NaughtyStrategy(NautilusStrategy):
                 cache=self.cache,
                 is_live=self._barrier.is_live,
                 cache_ts_event=ts_event,
-                exact_unrealized=False,
+                allow_flat_cache=True,
             )
         )
         self._equity_ts.append(ts_event)
@@ -911,6 +911,8 @@ class NaughtyStrategy(NautilusStrategy):
             return
         sub = self._tape.sub_tapes[feed[0]]
         warmup = int(self._plan.warmup_by_tf.get(sub.timeframe, 0))
+        if sub.tf_idx == self._tape.base_tf_idx:
+            warmup = max(warmup, self._model_history_window)
         limit = max(warmup + max(5, warmup // 10), 10)
         now_ns = self._resolve_live_now_ns()
         start_ns = max(0, now_ns - limit * sub.tf_ns)
@@ -1231,11 +1233,9 @@ class NaughtyStrategy(NautilusStrategy):
                     event, precomp=self._precomp, is_live=self._barrier.is_live
                 )
             case StrategyMode.MODE_B:
-                cid = event.client_order_id
-                if self._mode_a.is_order_fully_filled(cid):
-                    self._mode_b.on_order_terminal(
-                        cid, precomp=self._precomp, is_live=self._barrier.is_live
-                    )
+                self._mode_b.on_order_filled(
+                    event.client_order_id, precomp=self._precomp, is_live=self._barrier.is_live
+                )
 
     def _handle_terminal_nonfill_order(self, cid: ClientOrderId, inst_id: InstrumentId) -> None:
         match self._plan.mode:
@@ -1284,7 +1284,9 @@ class NaughtyStrategy(NautilusStrategy):
         )
         if self._plan.mode is not StrategyMode.MODE_A or idx is None or not is_flat:
             return
-        self._mode_a.cancel_lifecycle_orders(self._lifecycles[idx].ctx)
+        self._mode_a.cancel_lifecycle_orders(
+            self._lifecycles[idx].ctx, track_canceling_entry_idx=idx
+        )
         self._mode_a.handle_position_flat(
             idx, int(event.ts_event), self._precomp, self._barrier.is_live
         )

@@ -29,6 +29,7 @@ from naughty.runner.data import (
 from naughty.runner.results import BacktestResult, SweepResult
 from naughty.runner.session import (
     _ReusableBacktestSession,
+    _validate_capital,
     execute_nautilus_backtest,
 )
 from naughty.strategy import (
@@ -400,6 +401,7 @@ def sweep[**P](
         isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1
     ):
         raise InvalidExprError(f"max_workers must be an integer >= 1 or None, got {max_workers!r}.")
+    validated_capital = _validate_capital(capital)
     _validate_window_and_tf(timeframe, bar_timestamps, start, end)
 
     grid = template.expand_grid(where=where)
@@ -477,7 +479,7 @@ def sweep[**P](
 
     shared_cfg = _SweepSharedConfig(
         dataset=dataset,
-        capital=float(capital),
+        capital=validated_capital,
         missing_bar=missing_bar,
         ffill_limit=ffill_limit,
         sync_grace_ms=sync_grace_ms,
@@ -502,11 +504,18 @@ def sweep[**P](
         cpu_cnt = os.cpu_count() or 1
         eff_workers = min(max_workers if max_workers is not None else cpu_cnt, n_tasks)
 
-    if eff_workers > 1 and (not _is_picklable(fill_model) or not _is_picklable(fee_model)):
-        logger.warning(
-            "Sweep fill_model/fee_model is not picklable; falling back to serial execution."
-        )
-        eff_workers = 1
+    if eff_workers > 1:
+        unpicklable = [
+            f"{label} ({type(obj).__name__})"
+            for label, obj in (("fill_model", fill_model), ("fee_model", fee_model))
+            if not _is_picklable(obj)
+        ]
+        if unpicklable:
+            logger.warning(
+                "Sweep %s is not picklable; falling back to serial execution.",
+                " and ".join(unpicklable),
+            )
+            eff_workers = 1
 
     if eff_workers <= 1:
         paired = _run_sweep_worker_chunk((shared_cfg, indexed_items))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkable
 
@@ -11,7 +12,7 @@ from nautilus_trader.model import DataType, register_custom_data_class
 from naughty.expr import StreamField, stream
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
     import polars as pl
 
@@ -91,7 +92,10 @@ class AuxStreamUpdate:
         return {
             "type": self.__class__.__name__,
             "symbol": self.symbol,
-            "values": json.dumps(dict(self.values), sort_keys=True),
+            "values": json.dumps(
+                {str(k): float(v) for k, v in self.values.items()},
+                sort_keys=True,
+            ),
             "timeframe": self.timeframe,
             "ts_event": int(self.ts_event),
             "ts_init": int(self.ts_event if self.ts_init is None else self.ts_init),
@@ -99,8 +103,14 @@ class AuxStreamUpdate:
 
     @classmethod
     def from_dict(cls, values: Mapping[str, Any]) -> AuxStreamUpdate:
-        raw_vals = values["values"]
-        parsed_vals = json.loads(raw_vals) if isinstance(raw_vals, str) else dict(raw_vals)
+        raw_vals = values.get("values")
+        if raw_vals is None:
+            parsed_vals: Mapping[str, Any] = {}
+        elif isinstance(raw_vals, str):
+            loaded = json.loads(raw_vals)
+            parsed_vals = loaded if isinstance(loaded, Mapping) else {}
+        else:
+            parsed_vals = dict(raw_vals)
         ts_ev = int(values["ts_event"])
         raw_init = values.get("ts_init")
         return cls(
@@ -133,12 +143,13 @@ class AuxStreamUpdate:
             ]
         )
 
-    def encode_record_batch_py(self, items: Sequence[AuxStreamUpdate]) -> Any:
+    @classmethod
+    def encode_record_batch_py(cls, items: Sequence[AuxStreamUpdate]) -> Any:
         import pyarrow as pa  # noqa: PLC0415
 
         return pa.RecordBatch.from_pylist(
             [item.to_dict() for item in items],
-            schema=self.__class__.arrow_schema_py(),
+            schema=cls.arrow_schema_py(),
         )
 
     @classmethod

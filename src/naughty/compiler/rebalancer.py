@@ -63,8 +63,12 @@ class LegStopContext:
         return cls(
             state=StopCooldownState(str(raw.get("state", StopCooldownState.ACTIVE.value))),
             rebalance_px=_decode_opt_float(raw.get("rebalance_px")),
-            cooldown_from_sign=int(sign_raw) if isinstance(sign_raw, int) else 0,
-            cooldown_ts_event=int(ts_raw) if isinstance(ts_raw, int) else -1,
+            cooldown_from_sign=(
+                int(sign_raw) if isinstance(sign_raw, int) and not isinstance(sign_raw, bool) else 0
+            ),
+            cooldown_ts_event=(
+                int(ts_raw) if isinstance(ts_raw, int) and not isinstance(ts_raw, bool) else -1
+            ),
             stop_close_order_id=_parse_cid(raw.get("stop_close_order_id")),
         )
 

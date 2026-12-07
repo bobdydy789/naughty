@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
@@ -19,8 +20,10 @@ from nautilus_trader.model import (
     AccountType,
     Bar,
     BarType,
+    ClientOrderId,
     CryptoPerpetual,
     Currency,
+    InstrumentId,
     Money,
     OmsType,
     Price,
@@ -41,6 +44,7 @@ from naughty import (
     close,
     compile_strategy,
 )
+from naughty.compiler import RebalancePhase
 from naughty.expr import CompilationError, InvalidExprError
 from naughty.strategy import DriftMode, StrategyMode
 from naughty.streams import AdapterCapabilities, AdapterDataBundle
@@ -729,3 +733,88 @@ def test_basket_drift_modes_rel_drift_and_always_close_zero() -> None:
         assert strat.naughty_diagnostics()["rebalances"] == 2
         assert abs(float(eng.portfolio.net_position(btc.id))) <= 1e-12
         assert abs(float(eng.portfolio.net_position(eth.id))) <= 1e-12
+
+
+def test_mode_b_session_flatten_resets_inflight_phase1_without_triggering_phase2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Session flatten cancels in-flight Phase 1 cleanly without firing Phase 2 increases."""
+    btc = _make_perp("BTCUSDT")
+    eth = _make_perp("ETHUSDT")
+    strat = compile_strategy(
+        Strategy("mb_sf_phase1_guard")
+        .weights({"BTCUSDT": 0.5, "ETHUSDT": 0.5})
+        .session_flatten("02:00", tz="UTC"),
+        instruments=[btc.id, eth.id],
+        timeframe="1h",
+    )
+    # Prime next_flatten_ns at 01:00 UTC -> deadline is 02:00 UTC
+    t1 = _T0_NS + 1 * _HOUR_NS
+    t2 = _T0_NS + 2 * _HOUR_NS
+    strat._mode_b.next_flatten_ns = t2
+
+    p1_cid = ClientOrderId("O-P1-INFLIGHT")
+    strat.rebalancer_fsm.start_phase1(
+        ts_event=t1,
+        p1_ids={p1_cid},
+        p2_targets=[(1, 0.5)],
+        alert_name="naughty_rebal_timeout_1",
+    )
+
+    canceled_orders: list[ClientOrderId] = []
+    canceled_all: list[InstrumentId] = []
+    closed_positions: list[tuple[InstrumentId, bool | None]] = []
+    phase2_called: list[bool] = []
+
+    class _MockCache:
+        def is_order_open(self, cid: ClientOrderId) -> bool:
+            return cid == p1_cid
+
+        def is_order_pending_cancel_local(self, _cid: ClientOrderId) -> bool:
+            return False
+
+    class _MockClock:
+        def timer_names(self) -> list[str]:
+            return ["naughty_rebal_timeout_1"]
+
+        def cancel_timer(self, _name: str) -> None:
+            pass
+
+    class _MockPortfolio:
+        def net_position(self, iid: InstrumentId) -> float:
+            return 1.0 if iid == btc.id else 0.0
+
+    # Simulate synchronous cancel -> on_order_terminal callback firing during cancel_order!
+    def _mock_cancel_order(cid: ClientOrderId) -> None:
+        canceled_orders.append(cid)
+        strat._mode_b.on_order_terminal(cid, precomp=strat._precomp, is_live=False)
+
+    mock_host: Any = SimpleNamespace(
+        strategy_id=strat.strategy_id,
+        clock=_MockClock(),
+        cache=_MockCache(),
+        portfolio=_MockPortfolio(),
+        order_factory=None,
+        submit_order=lambda _o: None,
+        cancel_order=_mock_cancel_order,
+        cancel_all_orders=canceled_all.append,
+        close_all_positions=lambda iid, *, reduce_only=None: closed_positions.append(
+            (iid, reduce_only)
+        ),
+    )
+    strat._mode_b._host = mock_host
+    monkeypatch.setattr(
+        type(strat._mode_b),
+        "execute_phase2_increases",
+        lambda _self, **_kw: phase2_called.append(True) or False,
+    )
+
+    strat._mode_b.evaluate(t2, precomp=strat._precomp, is_live=False)
+
+    assert strat.rebalancer_fsm.ctx.phase is RebalancePhase.IDLE
+    assert strat.rebalancer_fsm.ctx.pending_p2_targets == []
+    assert canceled_orders == [p1_cid]
+    assert phase2_called == []
+    assert canceled_all == [btc.id]
+    assert closed_positions == [(btc.id, True)]
+    assert strat.naughty_diagnostics()["session_flattens"] == 1

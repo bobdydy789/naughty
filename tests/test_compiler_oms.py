@@ -2132,3 +2132,188 @@ def test_mode_b_session_flatten_delegates_to_close_all_positions() -> None:
     assert res_mb["diagnostics"]["session_flattens"] == 1
     assert res_mb["net_positions"]["BTCUSDT.BINANCE"] == pytest.approx(0.0)
     assert any(o.is_reduce_only and o.side is OrderSide.SELL for o in res_mb["orders"])
+
+
+def test_inverse_perp_valuation_multi_currency_margin_uses_settlement_currency() -> None:
+    """Inverse perp under base_currency=None resolves BTC settlement currency, not USD quote."""
+    inv = CryptoPerpetual(
+        instrument_id=InstrumentId.from_str("BTCUSD-PERP.BITMEX"),
+        raw_symbol=Symbol("BTCUSD-PERP"),
+        base_currency=Currency.from_str("BTC"),
+        quote_currency=Currency.from_str("USD"),
+        settlement_currency=Currency.from_str("BTC"),
+        is_inverse=True,
+        price_precision=1,
+        size_precision=0,
+        price_increment=Price.from_str("0.5"),
+        size_increment=Quantity.from_str("1"),
+        multiplier=Quantity.from_str("1"),
+        ts_event=0,
+        ts_init=0,
+    )
+    strat = compile_strategy(
+        Strategy("inv_multi_ccy")
+        .long(enter=close == 10_000.0, exit=close < 0.0)
+        .size(pct_equity=0.5),
+        instruments={"BTCUSD": inv.id},
+        timeframe="1h",
+    )
+    bars = _make_bars(
+        inv,
+        [
+            (_T0_NS + 1 * _HOUR_NS, 10_000.0, 10_000.0, 10_000.0, 10_000.0, 100_000.0),
+            (_T0_NS + 2 * _HOUR_NS, 10_000.0, 20_000.0, 10_000.0, 20_000.0, 100_000.0),
+        ],
+    )
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_venue(
+            venue=Venue("BITMEX"),
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            starting_balances=[Money(10.0, Currency.from_str("BTC"))],
+            base_currency=None,
+            fill_model=DefaultFillModel(1.0, 0.0),
+            fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
+        )
+        engine.add_instrument(inv)
+        engine.add_data(bars)
+        engine.add_strategy(strat)
+        engine.run()
+        eq_pts = strat.naughty_equity_points()
+        assert eq_pts[0][1] == pytest.approx(10.0)
+        assert eq_pts[1][1] == pytest.approx(12.5, abs=1e-3)
+        assert float(engine.portfolio.net_position(inv.id)) == pytest.approx(50_000.0)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("support_co", [True, False])
+def test_limit_price_bracket_fallback_partial_fill_race_and_ouo_scaleout(
+    support_co: bool,
+) -> None:
+    """Verify LIMIT_PRICE fallback without native OTO, partial-fill race flattening, & OUO BE."""
+    # 1. LIMIT_PRICE bracket on venue with/without native contingent orders -> TP closes cleanly
+    btc1 = _make_linear_perp("BTCUSDT")
+    strat1 = compile_strategy(
+        Strategy("lp_bracket_fallback")
+        .long(enter=close == 100.0, exit=close < 0.0, order=Order.limit(at=99.0))
+        .size(pct_equity=0.5)
+        .stop_loss(pct=0.05, sl_anchor=StopAnchor.LIMIT_PRICE)
+        .take_profit(pct=0.10),
+        instruments={"BTCUSDT": btc1.id},
+        timeframe="1h",
+    )
+    bars1 = _make_bars(
+        btc1,
+        [
+            (_T0_NS + 1 * _HOUR_NS, 100.0, 100.0, 100.0, 100.0, 10_000.0),
+            (_T0_NS + 2 * _HOUR_NS, 100.0, 100.0, 98.5, 99.5, 10_000.0),
+            (_T0_NS + 3 * _HOUR_NS, 99.5, 110.0, 99.0, 109.5, 10_000.0),
+        ],
+    )
+    eng1 = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        eng1.add_venue(
+            venue=Venue("BINANCE"),
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            starting_balances=[Money(100_000.0, Currency.from_str("USDT"))],
+            fill_model=DefaultFillModel(1.0, 0.0),
+            fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
+            support_contingent_orders=support_co,
+        )
+        eng1.add_instrument(btc1)
+        eng1.add_data(bars1)
+        eng1.add_strategy(strat1)
+        eng1.run()
+        assert strat1.naughty_diagnostics()["tp_hits"] == 1
+        assert float(eng1.portfolio.net_position(btc1.id)) == pytest.approx(0.0)
+        assert strat1.lifecycle_fsms[0].ctx.state is LifecycleState.FLAT_READY
+    finally:
+        eng1.dispose()
+
+    # 2. Partial entry fill whose TP closes before entry cancel settles -> late fill flattened
+    btc2 = _make_linear_perp("BTCUSDT")
+    strat2 = compile_strategy(
+        Strategy("partial_entry_race")
+        .long(enter=close == 100.0, exit=close < 0.0, order=Order.limit(at=99.0))
+        .size(pct_equity=0.5)
+        .stop_loss(pct=0.05, sl_anchor=StopAnchor.LIMIT_PRICE)
+        .take_profit(pct=0.10),
+        instruments={"BTCUSDT": btc2.id},
+        timeframe="1h",
+    )
+    bars2 = _make_bars(
+        btc2,
+        [
+            (_T0_NS + 1 * _HOUR_NS, 100.0, 100.0, 100.0, 100.0, 1_000.0),
+            (_T0_NS + 2 * _HOUR_NS, 100.0, 100.0, 98.5, 99.5, 1_000.0),
+            (_T0_NS + 3 * _HOUR_NS, 99.5, 110.0, 99.0, 109.5, 1_000.0),
+        ],
+    )
+    eng2 = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        eng2.add_venue(
+            venue=Venue("BINANCE"),
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            starting_balances=[Money(100_000.0, Currency.from_str("USDT"))],
+            fill_model=DefaultFillModel(1.0, 0.0),
+            fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
+            support_contingent_orders=support_co,
+        )
+        eng2.add_instrument(btc2)
+        eng2.add_data(bars2)
+        eng2.add_strategy(strat2)
+        eng2.run()
+        assert strat2.naughty_diagnostics()["tp_hits"] == 1
+        assert float(eng2.portfolio.net_position(btc2.id)) == pytest.approx(0.0)
+        assert strat2.lifecycle_fsms[0].ctx.state is LifecycleState.FLAT_READY
+    finally:
+        eng2.dispose()
+
+    # 3. OUO SL+TP scale-out + same-bar BE issues single SL modify and delegates TP qty via OUO
+    btc3 = _make_linear_perp("BTCUSDT")
+    strat3 = compile_strategy(
+        Strategy("ouo_scaleout_single_mod")
+        .long(enter=close == 100.0, exit=close < 0.0)
+        .size(pct_equity=0.5)
+        .stop_loss(pct=0.05)
+        .take_profit(pct=0.20)
+        .scale_out(pct=0.10, fraction=0.5),
+        instruments={"BTCUSDT": btc3.id},
+        timeframe="1h",
+    )
+    bars3 = _make_bars(
+        btc3,
+        [
+            (_T0_NS + 1 * _HOUR_NS, 100.0, 100.0, 100.0, 100.0, 10_000.0),
+            (_T0_NS + 2 * _HOUR_NS, 100.0, 111.0, 100.0, 111.0, 10_000.0),
+            (_T0_NS + 3 * _HOUR_NS, 111.0, 121.0, 110.0, 121.0, 10_000.0),
+        ],
+    )
+    eng3 = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        eng3.add_venue(
+            venue=Venue("BINANCE"),
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            starting_balances=[Money(100_000.0, Currency.from_str("USDT"))],
+            fill_model=DefaultFillModel(1.0, 0.0),
+            fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
+            support_contingent_orders=support_co,
+        )
+        eng3.add_instrument(btc3)
+        eng3.add_data(bars3)
+        eng3.add_strategy(strat3)
+        eng3.run()
+        assert strat3.naughty_diagnostics()["scale_outs"] == 1
+        assert strat3.naughty_diagnostics()["tp_hits"] == 1
+        assert float(eng3.portfolio.net_position(btc3.id)) == pytest.approx(0.0)
+        sl_ord = next(o for o in eng3.cache.orders() if o.order_type is OrderType.STOP_MARKET)
+        tp_ord = next(o for o in eng3.cache.orders() if o.order_type is OrderType.LIMIT)
+        assert sum(type(e).__name__ == "OrderPendingUpdate" for e in sl_ord.events()) == 1
+        assert sum(type(e).__name__ == "OrderPendingUpdate" for e in tp_ord.events()) == 1
+    finally:
+        eng3.dispose()

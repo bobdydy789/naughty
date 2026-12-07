@@ -47,6 +47,7 @@ from naughty.streams import WarmupAdapterProtocol
 
 if TYPE_CHECKING:
     from nautilus_trader.execution import FeeModel
+    from nautilus_trader.infrastructure import PostgresCacheConfig, RedisCacheConfig
 
     from naughty.compiler import NaughtyStrategy
     from naughty.runner.venues import Fees
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 type LiveModeLiteral = Literal["paper", "live"]
+type CacheDatabaseConfig = PostgresCacheConfig | RedisCacheConfig
 
 _STOP_WATCHER_POLL_SECS: Final[float] = 0.05
 
@@ -342,14 +344,29 @@ def _run_node(
     max_retries: int | None = None,
     reconciliation: bool | None = None,
     reconciliation_lookback_mins: int | None = None,
-    cache_database_config: Any | None = None,
+    cache_database_config: CacheDatabaseConfig | None = None,
     data_engine_config: LiveDataEngineConfig | None = None,
     exec_engine_config: LiveExecutionEngineConfig | None = None,
 ) -> LiveResult:
-    if max_seconds is not None and max_seconds <= 0:
-        raise ValueError(f"max_seconds must be positive, got {max_seconds}")
+    if max_seconds is not None and (
+        isinstance(max_seconds, bool)
+        or not math.isfinite(float(max_seconds))
+        or float(max_seconds) <= 0.0
+    ):
+        raise ValueError(f"max_seconds must be a positive finite float, got {max_seconds!r}")
     if warmup_bars is not None and (isinstance(warmup_bars, bool) or int(warmup_bars) <= 0):
         raise ValueError(f"warmup_bars must be a positive integer or None, got {warmup_bars!r}")
+    if reconciliation_lookback_mins is not None and (
+        isinstance(reconciliation_lookback_mins, bool) or int(reconciliation_lookback_mins) < 0
+    ):
+        raise ValueError(
+            "reconciliation_lookback_mins must be a non-negative integer or None, "
+            f"got {reconciliation_lookback_mins!r}"
+        )
+    if isinstance(timeout_connection_secs, bool) or int(timeout_connection_secs) <= 0:
+        raise ValueError(
+            f"timeout_connection_secs must be a positive integer, got {timeout_connection_secs!r}"
+        )
 
     hl_adapter, ox_adapter, tradfi_adapters, warmup_adapters, raw_adapters = _extract_adapters(
         strategy
@@ -482,10 +499,6 @@ def _run_node(
                     max_retries=max_retries,
                 ),
             )
-        if reconciliation is not None:
-            builder.with_reconciliation(bool(reconciliation))
-        if reconciliation_lookback_mins is not None:
-            builder.with_reconciliation_lookback_mins(int(reconciliation_lookback_mins))
         if cache_database_config is not None:
             builder.with_cache_database_factory(cache_database_config)
             builder.with_load_state(True)
@@ -494,6 +507,10 @@ def _run_node(
             builder.with_data_engine_config(data_engine_config)
         if exec_engine_config is not None:
             builder.with_exec_engine_config(exec_engine_config)
+        if reconciliation is not None:
+            builder.with_reconciliation(bool(reconciliation))
+        if reconciliation_lookback_mins is not None:
+            builder.with_reconciliation_lookback_mins(int(reconciliation_lookback_mins))
         builder.with_timeout_connection_secs(int(timeout_connection_secs))
         builder.with_timeout_disconnection_secs(2)
         builder.with_delay_post_stop_secs(1)
@@ -628,7 +645,7 @@ def paper(
     stop_event: threading.Event | None = None,
     on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
     stale_stream_recovery: bool | None = None,
-    cache_database_config: Any | None = None,
+    cache_database_config: CacheDatabaseConfig | None = None,
     data_engine_config: LiveDataEngineConfig | None = None,
     exec_engine_config: LiveExecutionEngineConfig | None = None,
 ) -> LiveResult:
@@ -693,7 +710,7 @@ def live(
     max_retries: int | None = None,
     reconciliation: bool | None = None,
     reconciliation_lookback_mins: int | None = None,
-    cache_database_config: Any | None = None,
+    cache_database_config: CacheDatabaseConfig | None = None,
     data_engine_config: LiveDataEngineConfig | None = None,
     exec_engine_config: LiveExecutionEngineConfig | None = None,
 ) -> LiveResult:
@@ -738,6 +755,7 @@ def live(
 
 
 __all__ = [
+    "CacheDatabaseConfig",
     "LiveModeLiteral",
     "LiveResult",
     "_build_live_instrument_map",

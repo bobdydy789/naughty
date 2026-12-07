@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Final
 
 import numpy as np
 
@@ -441,10 +441,12 @@ def in_session(
         exclude_dates=_normalize_exclude_dates(
             exclude_dates, allow_tuple=False, context="in_session(exclude_dates=...)"
         ),
-        exclude_month_days=cast("Any", exclude_month_days),
+        exclude_month_days=_normalize_exclude_month_days(
+            exclude_month_days, context="in_session(exclude_month_days=...)"
+        ),
         sunday_start=sunday_start,
         skip_half_hour=skip_half_hour,
-        weekdays=cast("Any", weekdays),
+        weekdays=_normalize_weekdays(weekdays, context="in_session(weekdays=...)"),
     )
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 
 import numpy as np
 
@@ -255,7 +255,7 @@ def session_range(
         tz=tz,
         start=start,
         end=end,
-        weekdays=cast("tuple[int, ...] | None", weekdays),
+        weekdays=_normalize_weekdays(weekdays, context="session_range(weekdays=...)"),
         high_expr=high if high_expr is None else high_expr,
         low_expr=low if low_expr is None else low_expr,
     )

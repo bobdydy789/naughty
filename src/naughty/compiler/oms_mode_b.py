@@ -193,6 +193,13 @@ class _ModeBExecutor:
             ctx.pending_p1_ids.clear()
             self.execute_phase2_increases(precomp=precomp, is_live=is_live)
 
+    def on_order_filled(
+        self, cid: ClientOrderId, *, precomp: PrecomputedTapeState, is_live: bool
+    ) -> None:
+        ord_obj = self._host.cache.order(cid)
+        if ord_obj is None or float(ord_obj.leaves_qty.as_double()) <= _QTY_EPS:
+            self.on_order_terminal(cid, precomp=precomp, is_live=is_live)
+
     def on_order_terminal(
         self, cid: ClientOrderId, *, precomp: PrecomputedTapeState, is_live: bool
     ) -> None:
@@ -215,6 +222,10 @@ class _ModeBExecutor:
                 self.next_flatten_ns = _next_flatten_ts_ns(
                     ts_event, self._spec.session_flatten_spec
                 )
+                if self._rebalancer.ctx.phase is not RebalancePhase.IDLE:
+                    self.cancel_rebalance_timeout_timer()
+                    for stale_cid in self._rebalancer.reset_to_idle():
+                        self._safe_cancel_order(stale_cid)
                 flattened_any = False
                 for iid in self._tradable_inst_ids:
                     if abs(float(self._host.portfolio.net_position(iid))) <= _QTY_EPS:

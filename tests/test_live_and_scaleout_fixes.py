@@ -850,13 +850,11 @@ def test_async_oms_scale_out_same_bar_be_keeps_protected_qty(
     assert ctx.be_moved is True
     assert ctx.protected_qty == pytest.approx(10.0)
 
-    # Both SL modifications (trim resize AND same-bar BE move) MUST keep quantity == 10.0
-    assert len(modified) == 2
+    # Trim resize and same-bar BE move coalesce into ONE atomic modify keeping quantity == 10.0
+    assert len(modified) == 1
     assert modified[0][0] == sl_cid
     assert float(modified[0][1].as_double()) == pytest.approx(10.0)
-    assert modified[1][0] == sl_cid
-    assert float(modified[1][1].as_double()) == pytest.approx(10.0)
-    assert float(modified[1][2].as_double()) == pytest.approx(102.0)
+    assert float(modified[0][2].as_double()) == pytest.approx(102.0)
 
 
 def test_directional_scale_out_long_and_short_with_mid_trade_opposite_signal() -> None:
@@ -968,3 +966,46 @@ def test_live_on_start_request_bars_passes_warmup_start_and_limit(
     warmup = int(compiled.naughty_plan.warmup_by_tf["1h"])
     assert isinstance(kw.get("limit"), int)
     assert kw["limit"] >= warmup + 5
+
+    # PortfolioModel history_window must also drive base-tf live warmup bar limit
+    class _HistModel:
+        history_window = 60
+
+        def on_bar(
+            self,
+            ts_event: int,
+            bars: Any,
+            aux: Any,
+        ) -> None:
+            del ts_event, bars, aux
+
+        def target_weights(self, ctx: nt.PortfolioContext) -> dict[str, float]:
+            return dict.fromkeys(ctx.symbols, 0.0)
+
+        def save_state(self) -> dict[str, Any]:
+            return {}
+
+        def load_state(self, state: Any) -> None:
+            del state
+
+        def reset(self) -> None:
+            pass
+
+    mb_compiled = compile_strategy(
+        nt.Strategy("live_model_hist").weights(model=_HistModel()),
+        instruments={"BTCUSDT": "BTCUSDT-PERP.BINANCE"},
+        timeframe="1h",
+        is_live=True,
+    )
+    mb_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(mb_compiled, "_detect_live_clock", lambda: True)
+    monkeypatch.setattr(mb_compiled, "_reconcile_open_state", lambda: None)
+    monkeypatch.setattr(
+        mb_compiled,
+        "request_bars",
+        lambda _bt, *a, **kw: mb_calls.append(dict(kw)) or "",
+    )
+    monkeypatch.setattr(mb_compiled, "subscribe_bars", lambda _bt, *a, **kw: None)
+    mb_compiled.on_start()
+    assert len(mb_calls) == 1
+    assert mb_calls[0]["limit"] >= 66

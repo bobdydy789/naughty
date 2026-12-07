@@ -20,6 +20,7 @@ from naughty.runner.data import (
     BarArraySeries,
     TimeBound,
     _format_adapter_bound,
+    _ingest_catalog,
     _parse_time_bound_ns,
     _parse_window_bounds_ns,
     _prepare_dataset,
@@ -1477,3 +1478,156 @@ def test_catalog_pushdown_arrow_ipc_open_timestamps_and_empty_window(tmp_path: P
             start="2026-09-01",
             end="2026-09-02",
         )
+
+
+def test_catalog_pushdown_empty_ref_window_2w_open_pad_and_query_bars_fallback(
+    tmp_path: Path,
+) -> None:
+    """Verify catalog pushdown handles empty-window ref symbols, >7d open pad, and fallback."""
+    btc_df = _make_5m_frame(base_price=150.0, slope=0.3)
+    # Reference symbol only has bars in July, outside the August [2026-08-05] window
+    ref_df = pl.DataFrame(
+        {
+            "timestamp": [
+                datetime(2026, 7, 1, 0, 0, tzinfo=UTC) + timedelta(days=i) for i in range(3)
+            ],
+            "open": [10.0, 11.0, 12.0],
+            "high": [10.5, 11.5, 12.5],
+            "low": [9.5, 10.5, 11.5],
+            "close": [10.2, 11.2, 12.2],
+            "volume": [100.0, 100.0, 100.0],
+        }
+    )
+
+    cat_dir = tmp_path / "ref_window_catalog"
+    cat_dir.mkdir()
+    catalog = ParquetDataCatalog(str(cat_dir))
+    btc_inst = build_synthetic_instrument(
+        alias="BTC",
+        instrument_id=InstrumentId.from_str("BTC-PERP.BINANCE"),
+        venue_spec=PRESET_VENUES["BINANCE_PERP"],
+        price_precision=4,
+    )
+    ref_inst = build_synthetic_instrument(
+        alias="DXY",
+        instrument_id=InstrumentId.from_str("DXY.TRADFI"),
+        venue_spec=PRESET_VENUES["EQUITY"],
+        price_precision=4,
+    )
+    catalog.write_instruments([btc_inst, ref_inst])
+    catalog.write_bars(
+        series_to_nautilus_bars(
+            normalize_ohlcv_frame(btc_df, timeframe="5m"), instrument=btc_inst, timeframe="5m"
+        )
+    )
+    catalog.write_bars(
+        series_to_nautilus_bars(
+            normalize_ohlcv_frame(ref_df, timeframe="1d"), instrument=ref_inst, timeframe="1d"
+        )
+    )
+
+    # 1. Reference symbol with 0 bars in window yields empty series instead of crashing
+    ds_ref = _prepare_dataset(
+        catalog,
+        timeframe="5m",
+        required_timeframes=("5m",),
+        venue_spec=PRESET_VENUES["BINANCE_PERP"],
+        symbol="BTC",
+        referenced_symbols=frozenset({"DXY"}),
+        reference_symbols=frozenset({"DXY"}),
+        start="2026-08-05",
+        end="2026-08-05",
+    )
+    assert len(ds_ref.bars_by_symbol_tf["BTC"]["5m"]) > 0
+    assert len(ds_ref.bars_by_symbol_tf["DXY"]["5m"]) == 0
+
+    # 2. bar_timestamps="open" with required_timeframes=("2w",) pads >= 14d backwards
+    open_2w_dir = tmp_path / "open_2w_catalog"
+    open_2w_dir.mkdir()
+    open_2w_cat = ParquetDataCatalog(str(open_2w_dir))
+    day_df = pl.DataFrame(
+        {
+            "timestamp": [
+                datetime(2026, 8, 1, 0, 0, tzinfo=UTC) + timedelta(days=i) for i in range(25)
+            ],
+            "open": [100.0 + i for i in range(25)],
+            "high": [101.0 + i for i in range(25)],
+            "low": [99.0 + i for i in range(25)],
+            "close": [100.5 + i for i in range(25)],
+            "volume": [10.0] * 25,
+        }
+    )
+    # 2w open-stamped bar at 2026-08-01 closes at 2026-08-15 (inside [2026-08-14, 2026-08-20])
+    biweek_open_df = pl.DataFrame(
+        {
+            "timestamp": [datetime(2026, 8, 1, 0, 0, tzinfo=UTC)],
+            "open": [100.0],
+            "high": [120.0],
+            "low": [95.0],
+            "close": [115.0],
+            "volume": [500.0],
+        }
+    )
+    open_2w_cat.write_instruments([btc_inst])
+    open_2w_cat.write_bars(
+        series_to_nautilus_bars(
+            normalize_ohlcv_frame(day_df, timeframe="1d", bar_timestamps="close"),
+            instrument=btc_inst,
+            timeframe="1d",
+        )
+    )
+    open_2w_cat.write_bars(
+        series_to_nautilus_bars(
+            normalize_ohlcv_frame(biweek_open_df, timeframe="2w", bar_timestamps="close"),
+            instrument=btc_inst,
+            timeframe="2w",
+        )
+    )
+    ds_2w = _prepare_dataset(
+        open_2w_cat,
+        timeframe="1d",
+        required_timeframes=("1d", "2w"),
+        venue_spec=PRESET_VENUES["BINANCE_PERP"],
+        symbol="BTC",
+        bar_timestamps="open",
+        start="2026-08-14",
+        end="2026-08-20",
+    )
+    assert len(ds_2w.bars_by_symbol_tf["BTC"]["2w"]) == 1
+    assert ds_2w.bars_by_symbol_tf["BTC"]["2w"].close[0] == pytest.approx(115.0)
+
+    # 3. Fallback to query_bars when query_data_arrow_bytes raises NotImplementedError
+    class _NoArrowCatalog:
+        def __init__(self, inner: ParquetDataCatalog) -> None:
+            self._inner = inner
+
+        def instruments(self) -> Any:
+            return self._inner.instruments()
+
+        def query_data_arrow_bytes(self, *args: Any, **kwargs: Any) -> bytes:
+            raise NotImplementedError("forced fallback")
+
+        def query_bars(self, **kwargs: Any) -> Any:
+            return self._inner.query_bars(**kwargs)
+
+    arrow_series, _, _, _ = _ingest_catalog(
+        catalog,
+        timeframe="5m",
+        instruments=None,
+        start_ns=int(datetime(2026, 8, 5, 0, 0, tzinfo=UTC).timestamp() * 1_000_000_000),
+        end_ns=int(datetime(2026, 8, 5, 23, 59, 59, tzinfo=UTC).timestamp() * 1_000_000_000),
+        keep_syms=frozenset({"BTC"}),
+    )
+    no_arrow: Any = _NoArrowCatalog(catalog)
+    fb_series, _, _, _ = _ingest_catalog(
+        no_arrow,
+        timeframe="5m",
+        instruments=None,
+        start_ns=int(datetime(2026, 8, 5, 0, 0, tzinfo=UTC).timestamp() * 1_000_000_000),
+        end_ns=int(datetime(2026, 8, 5, 23, 59, 59, tzinfo=UTC).timestamp() * 1_000_000_000),
+        keep_syms=frozenset({"BTC"}),
+    )
+    np.testing.assert_array_equal(
+        arrow_series["BTC"]["5m"].ts_event, fb_series["BTC"]["5m"].ts_event
+    )
+    np.testing.assert_allclose(arrow_series["BTC"]["5m"].close, fb_series["BTC"]["5m"].close)

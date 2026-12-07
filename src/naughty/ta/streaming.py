@@ -63,6 +63,13 @@ def _clamp_0_100(val: float) -> float:
     return 0.0 if val < 0.0 else (100.0 if val > 100.0 else val)
 
 
+def _safe_log_ratio(x: float, prev: float) -> float:
+    if x <= 0.0 or prev <= 0.0:
+        return _nan
+    ratio = x / prev
+    return _log(ratio) if (ratio > 0.0 and _isfinite(ratio)) else _nan
+
+
 @dataclass(slots=True)
 class RingBuffer:
     """Pre-allocated circular ``float`` buffer with O(1) push and lag access."""
@@ -252,7 +259,7 @@ class StreamingRollingStats:
                     if prev != prev:
                         return self._emit_nan()
                     if is_log:
-                        out = _log(x / prev) if (x > 0.0 and prev > 0.0) else _nan
+                        out = _safe_log_ratio(x, prev)
                     else:
                         out = (x / prev - 1.0) if prev != 0.0 else _nan
                     return self._emit(out) if _isfinite(out) else self._emit_nan()
@@ -273,7 +280,7 @@ class StreamingRollingStats:
                     prev_px = x
                     if p == p:
                         r = (
-                            (_log(x / p) if (x > 0.0 and p > 0.0) else _nan)
+                            _safe_log_ratio(x, p)
                             if is_log
                             else ((x / p - 1.0) if p != 0.0 else _nan)
                         )
@@ -828,12 +835,35 @@ class StreamingUdf:
         if len(values) != n_in:
             raise InvalidExprError(f"StreamingUdf expected {n_in} input values, got {len(values)}.")
 
+        win = self.window
+        if n_in == 1:
+            v0 = values[0]
+            if not _isfinite(v0):
+                self._value = _nan
+                return _nan
+            pos = self._pos
+            mb0 = self._mbufs[0]
+            mb0[pos] = v0
+            mb0[pos + win] = v0
+            pos, cnt, vc = self._advance_cursors()
+            if vc < self.warmup:
+                self._value = _nan
+                return _nan
+            if cnt < win:
+                view0 = self._ro_mbufs[0][:cnt]
+            elif self._full_views is not None:
+                view0 = self._full_views[pos][0]
+            else:
+                view0 = self._ro_mbufs[0][pos : pos + win]
+            raw = float(self.fn(view0, **self._kwargs) if self._has_kwargs else self.fn(view0))
+            self._value = raw if _isfinite(raw) else _nan
+            return self._value
+
         for v in values:
             if not _isfinite(v):
                 self._value = _nan
                 return _nan
 
-        win = self.window
         pos = self._pos
         for mb, val in zip(self._mbufs, values, strict=True):
             mb[pos] = val

@@ -52,7 +52,7 @@ if TYPE_CHECKING:
 
 NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
 MAX_ALLOWED_RPS: Final[float] = 42.0
-_FALLBACK_VERSION: Final[str] = "0.4.2"
+_FALLBACK_VERSION: Final[str] = "0.4.3"
 
 
 class AdapterError(NaughtyError):
@@ -591,6 +591,15 @@ def synthesize_ticks_from_bars(
     zero lookahead is introduced and resting limit / ``post_only`` fills execute
     realistically against intrabar bid/ask quotes and trade prints.
     """
+    if (
+        isinstance(price_precision, bool)
+        or isinstance(size_precision, bool)
+        or not (0 <= price_precision <= FIXED_PRECISION and 0 <= size_precision <= FIXED_PRECISION)
+    ):
+        raise ValueError(
+            f"price_precision ({price_precision!r}) and size_precision ({size_precision!r}) "
+            f"must be integers in [0, {FIXED_PRECISION}]"
+        )
     if df.is_empty():
         return []
 
@@ -631,11 +640,6 @@ def synthesize_ticks_from_bars(
     trade_id_cls = TradeId
     aggr_buy, aggr_sell = AggressorSide.BUY, AggressorSide.SELL
 
-    if not (0 <= price_precision <= FIXED_PRECISION and 0 <= size_precision <= FIXED_PRECISION):
-        raise ValueError(
-            f"price_precision ({price_precision}) and size_precision ({size_precision}) "
-            f"must be in [0, {FIXED_PRECISION}]"
-        )
     p_scale = float(10**price_precision)
     p_raw_mult = 10 ** (FIXED_PRECISION - price_precision)
     s_scale = float(10**size_precision)

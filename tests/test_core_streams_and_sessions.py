@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 import pytest
-from nautilus_trader.model import CustomData
+from nautilus_trader.model import CustomData, NautilusDataType, register_custom_data_class
+from nautilus_trader.persistence import ParquetDataCatalog
 
 import naughty as nt
 from conftest import make_bar_df as _make_bar_df
@@ -28,6 +29,7 @@ from naughty.streams import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from pathlib import Path
 
     from naughty.strategy import StrategyPlan
 
@@ -159,6 +161,64 @@ def test_live_aux_push_and_on_data_hook() -> None:
 
     upd_explicit = AuxStreamUpdate("BTCUSDT", 555, {"oi": 1.0}, ts_init=600)
     assert upd_explicit.ts_init == 600
+
+
+def test_aux_stream_update_edge_cases_catalog_and_registration_idempotency(
+    tmp_path: Path,
+) -> None:
+    # register_custom_data_class is idempotent on repeated calls
+    register_custom_data_class(AuxStreamUpdate)
+    register_custom_data_class(AuxStreamUpdate)
+
+    u_nan = AuxStreamUpdate(
+        symbol="BTC",
+        ts_event=1_700_000_000_000_000_000,
+        values={"nan_v": math.nan, "pos_inf": math.inf, "neg_inf": -math.inf, "ok": 42.5},
+        timeframe=None,
+        ts_init=None,
+    )
+    assert u_nan.ts_init == u_nan.ts_event
+
+    u_empty = AuxStreamUpdate(
+        symbol="ETH",
+        ts_event=1_700_000_060_000_000_000,
+        values={},
+        timeframe="1m",
+        ts_init=1_700_000_060_000_000_001,
+    )
+
+    # JSON & CustomData JSON bytes roundtrip with NaN / inf / -inf / empty values
+    u_nan_json = AuxStreamUpdate.from_json(u_nan.to_json().encode("utf-8"))
+    assert math.isnan(u_nan_json.values["nan_v"])
+    assert math.isinf(u_nan_json.values["pos_inf"]) and u_nan_json.values["pos_inf"] > 0
+    assert math.isinf(u_nan_json.values["neg_inf"]) and u_nan_json.values["neg_inf"] < 0
+    assert u_nan_json.values["ok"] == pytest.approx(42.5)
+    assert AuxStreamUpdate.from_json(u_empty.to_json()) == u_empty
+
+    cd_rt = CustomData.from_json_bytes(CustomData(AUX_STREAM_DATA_TYPE, u_nan).to_json_bytes())
+    assert math.isnan(cd_rt.data.values["nan_v"])
+    assert cd_rt.ts_event == u_nan.ts_event and cd_rt.ts_init == u_nan.ts_init
+
+    # from_dict handles None / null values safely
+    u_null = AuxStreamUpdate.from_dict({"symbol": "SOL", "ts_event": 100, "values": None})
+    assert u_null == AuxStreamUpdate(symbol="SOL", ts_event=100, values={}, ts_init=100)
+
+    # Empty & populated Arrow RecordBatch roundtrips via classmethod
+    empty_batch = AuxStreamUpdate.encode_record_batch_py([])
+    assert AuxStreamUpdate.decode_record_batch_py({}, empty_batch) == []
+
+    # Full Nautilus ParquetDataCatalog write + query roundtrip
+    cat_dir = tmp_path / "aux_cat"
+    cat_dir.mkdir()
+    catalog = ParquetDataCatalog(str(cat_dir))
+    catalog.write_custom_data(
+        [CustomData(AUX_STREAM_DATA_TYPE, u_nan), CustomData(AUX_STREAM_DATA_TYPE, u_empty)]
+    )
+    loaded = catalog.query_custom_data(NautilusDataType.Custom("AuxStreamUpdate"))
+    assert len(loaded) == 2
+    assert math.isnan(loaded[0].data.values["nan_v"])
+    assert math.isinf(loaded[0].data.values["pos_inf"])
+    assert loaded[1].data == u_empty
 
 
 # --- 2. Complete v2 TA Suite in Backtest ---

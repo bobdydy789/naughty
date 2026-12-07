@@ -5,8 +5,8 @@ Supports both standard Hyperliquid perps and HIP-3 perpetuals (e.g. ``xyz:XYZ100
   mapping (``xyz:XYZ100`` -> ``xyz:XYZ100-USD-PERP.HYPERLIQUID``), and Hyperliquid fee presets
   (including negative maker rebates such as ``conserv_tm``).
 - Paper (``nt.paper``): wires Nautilus v2's native Rust ``HyperliquidDataClient`` (mainnet/testnet)
-  paired with ``SandboxExecutionClient`` + a lightweight HIP-3 ``metaAndAssetCtxs`` companion
-  poller for real-time ``oi`` & ``premium``.
+  paired with ``SandboxExecutionClient`` + native Rust WebSocket ``HyperliquidAllDexsAssetCtxs`` /
+  ``HyperliquidOpenInterest`` subscriptions for real-time ``oi`` & ``premium``.
 - Live (``nt.live``): wires Nautilus v2's native Rust ``HyperliquidDataClient`` +
   ``HyperliquidExecutionClient`` with safe env-based key handling.
 """
@@ -17,7 +17,8 @@ import asyncio
 import json
 import math
 import time
-from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Coroutine, Generator, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from decimal import Decimal
@@ -159,16 +160,34 @@ def canonical_hl_coin(symbol: str) -> str:
     return s
 
 
+def _run_coro_sync[T](coro_factory: Callable[[], Coroutine[Any, Any, T]]) -> T:
+    """Run a coroutine synchronously, safely falling back to a worker thread if a loop is active."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro_factory())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(lambda: asyncio.run(coro_factory())).result()
+
+
 def _parse_ctx_fields(
     ctx: Mapping[str, Any], fields: tuple[tuple[str, str], ...]
 ) -> dict[str, float]:
-    out = {
-        dest: fv
-        for src, dest in fields
-        if (raw := ctx.get(src)) is not None and math.isfinite(fv := float(raw))
-    }
+    out: dict[str, float] = {}
+    for src, dest in fields:
+        raw = ctx.get(src)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            fv = float(raw)
+        except TypeError, ValueError:
+            continue
+        if math.isfinite(fv):
+            out[dest] = fv
     if "premium" not in out and "mark_px" in out and (oracle := out.get("oracle_px", 0.0)) > 0.0:
-        out["premium"] = (out["mark_px"] - oracle) / oracle
+        prem = (out["mark_px"] - oracle) / oracle
+        if math.isfinite(prem):
+            out["premium"] = prem
     return out
 
 
@@ -245,6 +264,14 @@ def _iter_meta_and_asset_ctxs(
 
 
 def _normalize_hl_environment(environment: HLEnvironmentLiteral) -> HLEnvironment:
+    if isinstance(environment, HLEnvironment):
+        return environment
+    if isinstance(environment, HyperliquidEnvironment):
+        return (
+            HLEnvironment.MAINNET
+            if environment == HyperliquidEnvironment.MAINNET
+            else HLEnvironment.TESTNET
+        )
     try:
         return HLEnvironment(str(environment).strip().lower())
     except ValueError:
@@ -702,9 +729,10 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         timeout: float,
     ) -> list[str]:
         """Fetch active Hyperliquid perpetual symbols via native Rust ``HyperliquidHttpClient``."""
+        eff_timeout = max(1, round(timeout)) if (math.isfinite(timeout) and timeout > 0.0) else 6
         nt_client = HyperliquidHttpClient(
             environment=self.nautilus_environment,
-            timeout_secs=max(1, round(timeout)),
+            timeout_secs=eff_timeout,
         )
 
         async def _load() -> list[Any]:
@@ -717,7 +745,7 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
                 )
             )
 
-        instruments = asyncio.run(_load())
+        instruments = _run_coro_sync(_load)
         dex_prefix = f"{self.dex}:" if (self.hip3 and self.dex) else ""
         return list(
             dict.fromkeys(

@@ -163,11 +163,15 @@ class _PortfolioValuation:
     def quote_currency_for_venue(self, venue: Venue, account: Any, cache: Any) -> Currency:
         if account.base_currency is not None:
             return account.base_currency
-        for iid in self._inst_map.values():
+        for iid in (*self._tradable_inst_ids, *self._inst_map.values()):
             if iid.venue == venue:
                 inst = cache.instrument(iid)
                 if inst is not None:
-                    q_ccy = getattr(inst, "quote_currency", None) or getattr(inst, "currency", None)
+                    q_ccy = (
+                        getattr(inst, "settlement_currency", None)
+                        or getattr(inst, "quote_currency", None)
+                        or getattr(inst, "currency", None)
+                    )
                     if q_ccy is not None:
                         return q_ccy
         currencies = account.currencies()
@@ -178,14 +182,17 @@ class _PortfolioValuation:
         portfolio: Any,
         venue: Venue,
         quote_ccy: Currency,
-        account: Any,
+        account: Any | None,
         *,
         is_cash: bool,
     ) -> float:
         if is_cash:
             # Multi-currency CASH accounts return raw per-currency balances from
             # portfolio.equity(); use quote cash + Rust mark_values(venue)[quote_ccy].
-            bal = account.balance_total(quote_ccy)
+            acct = account if account is not None else portfolio.account(venue)
+            if acct is None:
+                return 0.0
+            bal = acct.balance_total(quote_ccy)
             cash = float(bal.as_double()) if bal is not None else 0.0
             mark_map = portfolio.mark_values(venue)
             mark_money = mark_map.get(quote_ccy) if mark_map else None
@@ -194,7 +201,10 @@ class _PortfolioValuation:
         eq_money = eq_map.get(quote_ccy) if eq_map else None
         if eq_money is not None:
             return float(eq_money.as_double())
-        bal = account.balance_total(quote_ccy)
+        acct = account if account is not None else portfolio.account(venue)
+        if acct is None:
+            return 0.0
+        bal = acct.balance_total(quote_ccy)
         cash = float(bal.as_double()) if bal is not None else 0.0
         unreal_map = portfolio.unrealized_pnls(venue)
         unreal_money = unreal_map.get(quote_ccy) if unreal_map else None
@@ -207,27 +217,27 @@ class _PortfolioValuation:
         cache: Any,
         is_live: bool,
         cache_ts_event: int = -1,
-        exact_unrealized: bool = True,
+        allow_flat_cache: bool = False,
     ) -> float:
         vmetas = self.venue_meta_list
         if vmetas is not None:
             has_open = bool(self.open_inst_ids)
-            if not has_open and not exact_unrealized and self.flat_cash_valid and not is_live:
+            if not has_open and allow_flat_cache and self.flat_cash_valid and not is_live:
                 total_eq = self.flat_cash_total
             else:
                 total_eq = 0.0
                 for vm in vmetas:
-                    account = portfolio.account(vm.venue)
-                    if account is None:
-                        continue
                     if not has_open:
+                        account = portfolio.account(vm.venue)
+                        if account is None:
+                            continue
                         bal = account.balance_total(vm.quote_ccy)
                         total_eq += float(bal.as_double()) if bal is not None else 0.0
                     else:
                         total_eq += self._venue_equity(
-                            portfolio, vm.venue, vm.quote_ccy, account, is_cash=vm.is_cash_account
+                            portfolio, vm.venue, vm.quote_ccy, None, is_cash=vm.is_cash_account
                         )
-                if not has_open and not exact_unrealized and not is_live:
+                if not has_open and allow_flat_cache and not is_live:
                     self.flat_bar_streak += 1
                     self.flat_cash_total = total_eq
                     if self.flat_bar_streak >= 2:

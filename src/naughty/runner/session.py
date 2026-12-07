@@ -78,6 +78,17 @@ class CompiledStrategyProtocol(Protocol):
     def naughty_diagnostics(self) -> Mapping[str, int]: ...
 
 
+def _validate_capital(capital: Any) -> float:
+    if (
+        isinstance(capital, bool)
+        or not isinstance(capital, int | float)
+        or not math.isfinite(float(capital))
+        or capital <= 0.0
+    ):
+        raise InvalidExprError(f"capital must be a positive number > 0, got {capital!r}.")
+    return float(capital)
+
+
 def _resolve_fee_model(dataset: _PreparedDataset, fee_model: FeeModel | None) -> FeeModel:
     if fee_model is not None:
         return fee_model
@@ -185,20 +196,13 @@ class _ReusableBacktestSession:
         cse_cache: dict[Any, Any] | None = None,
         run_analysis: bool = True,
     ) -> None:
-        if (
-            isinstance(capital, bool)
-            or not isinstance(capital, int | float)
-            or not math.isfinite(float(capital))
-            or capital <= 0.0
-        ):
-            raise InvalidExprError(f"capital must be a positive number > 0, got {capital!r}.")
+        self._init_cap = _validate_capital(capital)
         if fee_model is not None and not isinstance(fee_model, FeeModel):
             raise InvalidExprError(
                 f"fee_model must be a Nautilus FeeModel, got {type(fee_model)!r}."
             )
 
         self._dataset = dataset
-        self._init_cap = float(capital)
         self._cse_cache = cse_cache
         self._has_run = False
         self._ref_set = dataset.reference_symbols
@@ -426,6 +430,10 @@ class _ReusableBacktestSession:
                 return None
             snap_ts = np.asarray(snap_ts_list, dtype=np.int64)
             snap_eq = np.asarray(snap_eq_list, dtype=np.float64)
+            if snap_ts.size > 1 and bool(np.any(snap_ts[1:] < snap_ts[:-1])):
+                order = np.argsort(snap_ts, kind="mergesort")
+                snap_ts = snap_ts[order]
+                snap_eq = snap_eq[order]
             idx = np.searchsorted(snap_ts, merged_ts, side="right") - 1
             total_eq += np.where(idx >= 0, snap_eq[np.maximum(idx, 0)], self._per_venue_cap)
         total_eq[-1] = final_equity
@@ -645,5 +653,6 @@ def execute_nautilus_backtest(
 __all__ = [
     "CompiledStrategyProtocol",
     "_ReusableBacktestSession",
+    "_validate_capital",
     "execute_nautilus_backtest",
 ]

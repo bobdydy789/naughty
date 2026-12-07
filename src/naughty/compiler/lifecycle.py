@@ -77,6 +77,7 @@ class FrozenRiskSpec:
     """Risk distances frozen at Mode A entry-order submission time."""
 
     sl_anchor: StopAnchor = StopAnchor.FILL_PRICE
+    limit_anchor_px: float = math.nan
     sl_kind: PriceRuleKind | None = None
     sl_val: float = math.nan
     tp_kind: PriceRuleKind | None = None
@@ -87,6 +88,7 @@ class FrozenRiskSpec:
     def to_dict(self) -> dict[str, str | float | None]:
         return {
             "sl_anchor": self.sl_anchor.value,
+            "limit_anchor_px": _encode_opt_float(self.limit_anchor_px),
             "sl_kind": self.sl_kind.value if self.sl_kind is not None else None,
             "sl_val": _encode_opt_float(self.sl_val),
             "tp_kind": self.tp_kind.value if self.tp_kind is not None else None,
@@ -102,6 +104,7 @@ class FrozenRiskSpec:
         tr_k = raw.get("trail_kind")
         return cls(
             sl_anchor=StopAnchor(str(raw.get("sl_anchor", StopAnchor.FILL_PRICE.value))),
+            limit_anchor_px=_decode_opt_float(raw.get("limit_anchor_px")),
             sl_kind=PriceRuleKind(str(sl_k)) if sl_k is not None else None,
             sl_val=_decode_opt_float(raw.get("sl_val")),
             tp_kind=PriceRuleKind(str(tp_k)) if tp_k is not None else None,

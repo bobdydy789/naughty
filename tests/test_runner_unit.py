@@ -59,6 +59,8 @@ from naughty.runner import (
     series_to_nautilus_bars,
     sweep,
 )
+from naughty.runner.results import _reconstruct_fallback_equity
+from naughty.runner.session import _ReusableBacktestSession
 from naughty.strategy import Range, Strategy, strategy
 from naughty.ta import sma
 
@@ -1180,3 +1182,168 @@ def test_native_margin_strategy_uses_portfolio_snapshots_for_mtm_fallback_equity
     assert eq[2] > 10_005.0
     assert eq[3] > eq[2]
     assert eq[-1] == pytest.approx(res.final_equity)
+
+
+def test_reconstruct_fallback_equity_vectorized_edge_cases() -> None:
+    class _FakePnl:
+        def __init__(self, val: float) -> None:
+            self._v = val
+
+        def as_double(self) -> float:
+            return self._v
+
+    class _FakePos:
+        def __init__(
+            self,
+            pos_id: str,
+            inst_id: str,
+            ts_opened: int,
+            ts_closed: int | None,
+            pnl: float | None,
+        ) -> None:
+            self.id = pos_id
+            self.instrument_id = inst_id
+            self.ts_opened = ts_opened
+            self.ts_closed = ts_closed
+            self.is_closed = ts_closed is not None
+            self.realized_pnl = _FakePnl(pnl) if pnl is not None else None
+
+    # 1. Empty merged_ts
+    assert (
+        _reconstruct_fallback_equity(
+            merged_ts=np.empty(0, dtype=np.int64),
+            initial_capital=1_000.0,
+            final_equity=1_000.0,
+            positions=[],
+        )
+        == []
+    )
+
+    # 2. Zero trades
+    ts = np.array([10, 20, 30, 40], dtype=np.int64)
+    assert _reconstruct_fallback_equity(
+        merged_ts=ts, initial_capital=1_000.0, final_equity=1_050.0, positions=[]
+    ) == [(10, 1_000.0), (20, 1_000.0), (30, 1_000.0), (40, 1_050.0)]
+
+    # 3. Pre-first-trade, exact same-ts multi-close aggregation, and post-last-trade
+    positions = [
+        _FakePos("P1", "BTC.BINANCE", 10, 20, 50.0),
+        _FakePos("P2", "ETH.BINANCE", 12, 20, -15.0),
+        _FakePos("P3", "SOL.BINANCE", 25, 30, 100.0),
+        _FakePos("P4", "BTC.BINANCE", 35, None, 999.0),  # open, ignored until final_equity
+    ]
+    pts = _reconstruct_fallback_equity(
+        merged_ts=np.array([10, 15, 20, 25, 30, 40], dtype=np.int64),
+        initial_capital=1_000.0,
+        final_equity=1_200.0,
+        positions=positions,
+    )
+    assert pts == [
+        (10, 1_000.0),
+        (15, 1_000.0),
+        (20, 1_035.0),
+        (25, 1_035.0),
+        (30, 1_135.0),
+        (40, 1_200.0),
+    ]
+
+
+def test_reusable_session_reset_preserves_registered_statistics_and_snapshot_order() -> None:
+    base_dt = datetime(2025, 1, 1, 0, 0, tzinfo=UTC)
+    prices = [100.0, 110.0, 120.0, 130.0, 140.0]
+    daily_df = pl.DataFrame(
+        {
+            "timestamp": [base_dt + timedelta(days=i) for i in range(len(prices))],
+            "open": prices,
+            "high": [p + 1.0 for p in prices],
+            "low": [p - 1.0 for p in prices],
+            "close": prices,
+            "volume": [100.0] * len(prices),
+        }
+    )
+    dataset = _prepare_dataset(
+        {"BTCUSDT": daily_df},
+        timeframe="1d",
+        required_timeframes=("1d",),
+        venue_spec=PRESET_VENUES["BINANCE_PERP"],
+    )
+    iid = InstrumentId.from_str(dataset.instrument_id_strs["BTCUSDT"])
+    sess = _ReusableBacktestSession(dataset=dataset, capital=10_000.0, run_analysis=True)
+    try:
+        res1 = sess.run_strategy(_PlainPassiveNautilusStrategy(iid, "1d"), strategy_name="run1")
+        res2 = sess.run_strategy(_PlainPassiveNautilusStrategy(iid, "1d"), strategy_name="run2")
+        for res in (res1, res2):
+            rets = res.stats()["returns"]
+            assert "Max Drawdown" in rets
+            assert "CAGR (252 days)" in rets
+            assert "Calmar Ratio (252 days)" in rets
+        assert res1.final_equity == pytest.approx(res2.final_equity)
+    finally:
+        sess.dispose()
+
+
+def test_sweep_rejects_bool_capital_and_logs_specific_unpicklable_model(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    df = _make_1h_polars_df(10)
+    with pytest.raises(InvalidExprError, match="capital"):
+        sweep(_sweep_ma_template, data=df, timeframe="1h", capital=True)
+
+    with caplog.at_level("WARNING", logger="naughty.runner.sweep"):
+        sweep(
+            _sweep_ma_template,
+            data=df,
+            timeframe="1h",
+            capital=10_000.0,
+            where=lambda p: bool(p.fast_n == 2 and p.slow_n == 4),
+            max_workers=2,
+            fill_model=DefaultFillModel(1.0, 0.0),
+        )
+    assert any("fill_model (DefaultFillModel)" in rec.message for rec in caplog.records)
+
+
+def test_collect_snapshot_equity_sorts_out_of_order_and_keeps_latest_same_ts() -> None:
+    class _Money:
+        def __init__(self, v: float) -> None:
+            self._v = v
+
+        def as_double(self) -> float:
+            return self._v
+
+    class _Snap:
+        def __init__(self, ts_event: int, eq: float) -> None:
+            self.ts_event = ts_event
+            self.base_currency_equity = _Money(eq)
+
+    class _FakeAcc:
+        id = "ACC-1"
+
+        def is_cash_account(self) -> bool:
+            return False
+
+    class _FakePortfolio:
+        def account(self, _v: Any) -> _FakeAcc:
+            return _FakeAcc()
+
+        def snapshots(self, _acc_id: Any) -> list[_Snap]:
+            # Unsorted + duplicate ts=20 (later entry 10_250 must win via stable mergesort)
+            return [_Snap(30, 10_400.0), _Snap(20, 10_100.0), _Snap(20, 10_250.0)]
+
+    fake_sess: Any = SimpleNamespace(
+        _run_analysis=True,
+        _traded_venues=["V1"],
+        _per_venue_cap=10_000.0,
+        _engine=SimpleNamespace(portfolio=_FakePortfolio()),
+    )
+    pts = _ReusableBacktestSession._collect_snapshot_equity(
+        fake_sess,
+        merged_ts=np.array([10, 20, 25, 30, 40], dtype=np.int64),
+        final_equity=10_500.0,
+    )
+    assert pts == [
+        (10, 10_000.0),
+        (20, 10_250.0),
+        (25, 10_250.0),
+        (30, 10_400.0),
+        (40, 10_500.0),
+    ]

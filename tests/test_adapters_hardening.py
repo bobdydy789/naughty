@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import math
 import threading
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from email.utils import format_datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -17,7 +20,9 @@ import httpx
 import polars as pl
 import pytest
 from nautilus_trader.adapters.hyperliquid import HyperliquidEnvironment
+from nautilus_trader.model import FIXED_PRECISION, InstrumentId
 
+import naughty.adapters.hyperliquid as hl_mod
 import naughty.adapters.oxarchive as ox_mod
 from naughty.adapters import (
     AdapterAuthError,
@@ -39,6 +44,7 @@ from naughty.adapters import (
 from naughty.adapters._http import (
     RetryPolicy,
     atomic_write_file,
+    atomic_write_json,
     compute_retry_delay,
     parse_retry_after,
     request_with_retry,
@@ -46,6 +52,11 @@ from naughty.adapters._http import (
 from naughty.adapters.base import (
     aggregate_liquidations_1m,
     package_version,
+    synthesize_ticks_from_bars,
+)
+from naughty.adapters.hyperliquid import (
+    parse_all_dex_asset_ctx_entry,
+    parse_asset_ctx_entry,
 )
 from naughty.expr import NaughtyError
 
@@ -476,3 +487,133 @@ def test_oxarchive_module_exposes_compat_exports() -> None:
     assert ox_mod.OxArchive is OxArchive
     assert ox_mod.OxArchiveClient is OxArchiveClient
     assert ox_mod.OxArchiveLiveLiquidationStream is OxArchiveLiveLiquidationStream
+
+
+def test_hyperliquid_fetch_perp_universe_inside_running_event_loop_and_ctx_parsing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeNtHttpClient:
+        def __init__(self, *, environment: Any, timeout_secs: int) -> None:
+            del environment, timeout_secs
+
+        async def load_instrument_definitions(self, **_kwargs: Any) -> list[Any]:
+            await asyncio.sleep(0)
+            return [
+                SimpleNamespace(id=InstrumentId.from_str("BTC-USD-PERP.HYPERLIQUID")),
+                SimpleNamespace(id=InstrumentId.from_str("ETH-USD-PERP.HYPERLIQUID")),
+            ]
+
+    monkeypatch.setattr(hl_mod, "HyperliquidHttpClient", _FakeNtHttpClient)
+    hl = Hyperliquid(hip3=False)
+
+    async def _call_inside_loop() -> list[str]:
+        return hl.fetch_perp_universe()
+
+    assert asyncio.run(_call_inside_loop()) == ["BTC", "ETH"]
+
+    # _parse_ctx_fields tolerates Decimal, str, float, None, empty/malformed strings, bool, NaN/inf
+    rest_parsed = parse_asset_ctx_entry(
+        {
+            "openInterest": Decimal("123.5"),
+            "markPx": "50100.0",
+            "oraclePx": 50000.0,
+            "funding": "",
+            "premium": "N/A",
+        }
+    )
+    assert rest_parsed["oi"] == pytest.approx(123.5)
+    assert rest_parsed["mark_px"] == pytest.approx(50100.0)
+    assert rest_parsed["oracle_px"] == pytest.approx(50000.0)
+    assert "funding" not in rest_parsed
+    assert rest_parsed["premium"] == pytest.approx((50100.0 - 50000.0) / 50000.0)
+
+    ws_parsed = parse_all_dex_asset_ctx_entry(
+        {
+            "open_interest": True,
+            "mark_price": float("nan"),
+            "oracle_price": float("inf"),
+            "funding_rate": Decimal("-0.0002"),
+            "premium": None,
+        }
+    )
+    assert ws_parsed == {"funding": pytest.approx(-0.0002)}
+
+
+def test_http_retry_and_precision_validation_edge_cases(tmp_path: Path) -> None:
+    # RetryPolicy rejects bool retries and non-finite / negative backoff fields
+    for bad_kwargs, err_match in (
+        ({"retries": True}, "retries"),
+        ({"min_delay": math.nan}, "delay bounds"),
+        ({"max_delay": math.inf}, "delay bounds"),
+        ({"jitter": math.nan}, "jitter"),
+        ({"status_backoff_factor": -0.5}, "status_backoff_factor"),
+        ({"transport_backoff_factor": math.inf}, "transport_backoff_factor"),
+    ):
+        with pytest.raises(ValueError, match=err_match):
+            RetryPolicy(**cast("Any", bad_kwargs))
+
+    # Final attempt with Retry-After must NOT sleep
+    sleeps: list[float] = []
+    policy = RetryPolicy(retries=2, min_delay=0.05, max_delay=5.0)
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(429, headers={"Retry-After": "1.5"}, text="slow down")
+        )
+    ) as client:
+        with pytest.raises(AdapterRequestError) as exc_info:
+            request_with_retry(
+                client, "GET", "https://example.test/x", policy=policy, sleeper=sleeps.append
+            )
+        assert exc_info.value.status_code == 429
+    assert sleeps == [1.5]
+
+    # Timeout & NetworkError subclasses of TransportError are retried cleanly
+    attempts = 0
+    net_sleeps: list[float] = []
+
+    def _flaky_net(req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise httpx.ReadTimeout("timed out", request=req)
+        if attempts == 2:
+            raise httpx.ConnectError("reset", request=req)
+        return httpx.Response(200, json={"ok": True})
+
+    with httpx.Client(transport=httpx.MockTransport(_flaky_net)) as client:
+        resp = request_with_retry(
+            client,
+            "GET",
+            "https://example.test/net",
+            policy=RetryPolicy(retries=3, min_delay=0.01, max_delay=1.0),
+            sleeper=net_sleeps.append,
+        )
+    assert resp.status_code == 200
+    assert attempts == 3 and len(net_sleeps) == 2
+
+    # atomic_write_json preserves default=str for non-JSON-native values (Path, Decimal)
+    out_json = tmp_path / "meta.json"
+    atomic_write_json(out_json, {"path": tmp_path / "a", "qty": Decimal("1.25")})
+    loaded = json.loads(out_json.read_text(encoding="utf-8"))
+    assert loaded["qty"] == "1.25"
+
+    # synthesize_ticks_from_bars validates precisions eagerly even on empty DataFrame
+    empty_df = pl.DataFrame(
+        schema={
+            "ts_event": pl.Int64,
+            "open": pl.Float64,
+            "high": pl.Float64,
+            "low": pl.Float64,
+            "close": pl.Float64,
+            "volume": pl.Float64,
+        }
+    )
+    iid = InstrumentId.from_str("BTC-USD-PERP.HYPERLIQUID")
+    for p_prec, s_prec in ((-1, 2), (2, -1), (FIXED_PRECISION + 1, 2), (True, 2), (2, False)):
+        with pytest.raises(ValueError, match="price_precision"):
+            synthesize_ticks_from_bars(
+                empty_df,
+                iid,
+                price_precision=cast("Any", p_prec),
+                size_precision=cast("Any", s_prec),
+            )

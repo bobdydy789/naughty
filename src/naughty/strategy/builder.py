@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Final, cast, overload
+from typing import TYPE_CHECKING, Any, Final, overload
 
 from naughty.expr import (
     CompilationError,
@@ -13,6 +13,7 @@ from naughty.expr import (
     InvalidExprError,
     as_expr,
     parse_timeframe_ns,
+    require_float_expr,
     validate_symbol,
 )
 from naughty.expr.validation import require_bool_flag, require_finite_number
@@ -343,7 +344,7 @@ class Strategy:
 
     def weights(
         self,
-        target: Expr[float] | Mapping[str, Expr[float] | float | int] | None = None,
+        target: object = None,
         *,
         model: PortfolioModel | None = None,
         every: str | None = None,
@@ -364,28 +365,27 @@ class Strategy:
         w_legs: tuple[tuple[str, Expr[float]], ...] | None = None
         default_mode = DriftMode.PER_LEG
 
-        if model is not None:
-            pass
-        elif isinstance(target, Mapping):
-            w_legs = tuple(
-                (
-                    valid_sym := validate_symbol(sym),
-                    _coerce_float_expr(raw_expr, f"weights[{valid_sym!r}]"),
+        if target is not None:
+            if isinstance(target, Mapping):
+                w_legs = tuple(
+                    (
+                        valid_sym := validate_symbol(sym),
+                        _coerce_float_expr(raw_expr, f"weights[{valid_sym!r}]"),
+                    )
+                    for sym, raw_expr in target.items()
                 )
-                for sym, raw_expr in target.items()
-            )
-            default_mode = DriftMode.BASKET_MAX
-        elif isinstance(target, Expr):
-            w_expr = cast("Expr[float]", target)
-        elif isinstance(target, PortfolioModel):
-            raise InvalidExprError(
-                "Pass a PortfolioModel via weights(model=...), not as a positional target."
-            )
-        else:
-            raise InvalidExprError(
-                "weights() target must be an Expr[float] or Mapping[str, Expr[float] | float], "
-                f"got {type(target).__name__!r}."
-            )
+                default_mode = DriftMode.BASKET_MAX
+            elif isinstance(target, Expr):
+                w_expr = require_float_expr(target, "weights()")
+            elif isinstance(target, PortfolioModel):
+                raise InvalidExprError(
+                    "Pass a PortfolioModel via weights(model=...), not as a positional target."
+                )
+            else:
+                raise InvalidExprError(
+                    "weights() target must be an Expr[float] or Mapping[str, Expr[float] | float], "
+                    f"got {type(target).__name__!r}."
+                )
 
         resolved_mode = (
             _parse_enum(drift_mode, DriftMode, "drift_mode")

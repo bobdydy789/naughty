@@ -383,7 +383,7 @@ def update_reference_bar(
 
         ohlcv_tf = tape.ohlcv[tf_idx]
         active_tf = tape.step_active[tf_idx]
-        _write_ohlcv_row(tape, tf_idx, sym_idx, o_v, h_v, l_v, c_v, vol_v)
+        _write_ohlcv_row(tape, tf_idx, sym_idx, o_v, h_v, l_v, c_v, vol_v, clear_missing=True)
 
         active_tf.fill(False)
         active_tf[sym_idx] = True

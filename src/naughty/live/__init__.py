@@ -42,6 +42,7 @@ from naughty.live.bridge import (
     _PollQueueItem as _PollQueueItem,
 )
 from naughty.live.node import (
+    CacheDatabaseConfig,
     LiveModeLiteral,
     LiveResult,
     live,
@@ -64,6 +65,7 @@ from naughty.live.state import (
 )
 
 __all__ = [
+    "CacheDatabaseConfig",
     "LiveModeLiteral",
     "LiveResult",
     "LiveSubscriptionPlan",

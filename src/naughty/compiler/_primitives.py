@@ -216,10 +216,12 @@ def _eval_binary_arr(op: BinaryOp, is_bool: bool, la: np.ndarray, ra: np.ndarray
         case BinaryOp.MUL:
             return la * ra
         case BinaryOp.DIV:
-            raw = np.where(ra != 0.0, la / ra, np.nan)
+            valid = np.isfinite(la) & np.isfinite(ra) & (ra != 0.0)
+            raw = np.where(valid, la / ra, np.nan)
             return np.where(np.isfinite(raw), raw, np.nan)
         case BinaryOp.POW:
-            raw = np.power(la, ra)
+            valid = np.isfinite(la) & np.isfinite(ra)
+            raw = np.where(valid, np.power(la, ra), np.nan)
             return np.where(np.isfinite(raw), raw, np.nan)
         case BinaryOp.LT:
             return la < ra
@@ -238,12 +240,9 @@ def _eval_binary_arr(op: BinaryOp, is_bool: bool, la: np.ndarray, ra: np.ndarray
 
 
 def _clip_arr(arr: np.ndarray, lower: float | None, upper: float | None) -> np.ndarray:
-    out = arr.copy()
-    if lower is not None:
-        out = np.where(np.isnan(out), np.nan, np.maximum(out, lower))
-    if upper is not None:
-        out = np.where(np.isnan(out), np.nan, np.minimum(out, upper))
-    return out
+    if lower is None and upper is None:
+        return arr.copy()
+    return np.clip(arr, lower, upper)
 
 
 def _is_timeframe_boundary(ts_event: int, tf_ns: int) -> bool:

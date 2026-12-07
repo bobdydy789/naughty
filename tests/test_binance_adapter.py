@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import threading
@@ -25,6 +26,7 @@ from nautilus_trader.model import AccountId
 
 import naughty as nt
 import naughty.adapters as nt_adapters
+import naughty.adapters.binance.adapter as binance_adapter_mod
 from naughty.adapters.base import (
     AdapterError,
     AdapterRequestError,
@@ -995,3 +997,32 @@ def test_binance_nautilus_v2_config_knobs() -> None:
     assert cfgs.execution.max_retries == 4
     assert cfgs.execution.futures_leverages == {"BTCUSDT": 5}
     assert cfgs.execution.futures_margin_types == {"BTCUSDT": BinanceMarginType.ISOLATED}
+
+
+def test_binance_load_nautilus_instruments_async_and_single_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_cfgs: list[BinanceDataClientConfig] = []
+
+    async def _fake_load(cfg: BinanceDataClientConfig) -> list[object]:
+        await asyncio.sleep(0)
+        seen_cfgs.append(cfg)
+        return ["INST-1"]
+
+    monkeypatch.setattr(binance_adapter_mod, "load_binance_instruments", _fake_load)
+    adapter = Binance(market="usdm")
+
+    async def _run() -> None:
+        r_all = await adapter.load_nautilus_instruments(environment="testnet")
+        assert r_all == ["INST-1"]
+        r_one = await adapter.load_nautilus_instruments(
+            load_ids="BTCUSDT-PERP.BINANCE", query_commission_rates=True
+        )
+        assert r_one == ["INST-1"]
+
+    asyncio.run(_run())
+    assert seen_cfgs[0].instrument_provider.load_all is True
+    assert seen_cfgs[0].instrument_provider.load_ids is None
+    assert seen_cfgs[1].instrument_provider.load_all is False
+    assert seen_cfgs[1].instrument_provider.load_ids == ["BTCUSDT-PERP.BINANCE"]
+    assert seen_cfgs[1].instrument_provider.query_commission_rates is True
