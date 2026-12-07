@@ -8,13 +8,13 @@ import json
 import logging
 import os
 import sys
-import tempfile
 import threading
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self, TextIO
 
+from naughty.adapters._http import atomic_write_json as _atomic_write_json
 from naughty.expr import NaughtyError
 from naughty.funding import FundingLedgerFSM
 
@@ -98,32 +98,6 @@ class StateDirLock:
 
     def __exit__(self, *_: object) -> None:
         self.release()
-
-
-def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    """Atomically write JSON via a unique sibling temp file + ``fsync`` + ``os.replace``."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n"
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_path = Path(fh.name)
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        tmp_path.replace(path)
-    except BaseException:
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def load_live_state(state_dir: str | Path) -> dict[str, Any] | None:

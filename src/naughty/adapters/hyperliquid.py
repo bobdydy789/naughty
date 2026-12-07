@@ -13,6 +13,7 @@ Supports both standard Hyperliquid perps and HIP-3 perpetuals (e.g. ``xyz:XYZ100
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import time
@@ -29,6 +30,7 @@ from nautilus_trader.adapters.hyperliquid import (
     HyperliquidDataClientConfig,
     HyperliquidEnvironment,
     HyperliquidExecutionClientConfig,
+    HyperliquidHttpClient,
     HyperliquidProductType,
 )
 from nautilus_trader.adapters.sandbox import SandboxExecutionClientConfig
@@ -66,7 +68,7 @@ class HLFeePreset(StrEnum):
     VIP_TT = "vip_tt"
 
 
-type HLEnvironmentLiteral = HLEnvironment | Literal["mainnet", "testnet"]
+type HLEnvironmentLiteral = HLEnvironment | HyperliquidEnvironment | Literal["mainnet", "testnet"]
 type HLFeePresetLiteral = HLFeePreset | Literal["retail_tt", "median_tt", "conserv_tm", "vip_tt"]
 
 HYPERLIQUID_MAINNET_INFO_URL = "https://api.hyperliquid.xyz/info"
@@ -99,6 +101,14 @@ _ASSET_CTX_FIELDS: tuple[tuple[str, str], ...] = (
     ("funding", "funding"),
     ("oraclePx", "oracle_px"),
     ("markPx", "mark_px"),
+)
+
+_WS_ALL_DEX_CTX_FIELDS: tuple[tuple[str, str], ...] = (
+    ("open_interest", "oi"),
+    ("premium", "premium"),
+    ("funding_rate", "funding"),
+    ("oracle_price", "oracle_px"),
+    ("mark_price", "mark_px"),
 )
 
 _DEFAULT_HL_RETRY = RetryPolicy(
@@ -149,8 +159,23 @@ def canonical_hl_coin(symbol: str) -> str:
 
 
 def parse_asset_ctx_entry(ctx: Mapping[str, Any]) -> dict[str, float]:
-    """Extract normalized aux stream values from a Hyperliquid ``assetCtx`` dict."""
+    """Extract normalized aux stream values from a Hyperliquid REST ``assetCtx`` dict."""
     out = {dest: float(val) for src, dest in _ASSET_CTX_FIELDS if (val := ctx.get(src)) is not None}
+    if "premium" not in out and "mark_px" in out and "oracle_px" in out and out["oracle_px"] > 0.0:
+        out["premium"] = (out["mark_px"] - out["oracle_px"]) / out["oracle_px"]
+    return out
+
+
+def parse_all_dex_asset_ctx_entry(entry: Mapping[str, Any]) -> dict[str, float]:
+    """Extract normalized aux streams from a Nautilus ``HyperliquidAllDexsAssetCtxs`` entry."""
+    out: dict[str, float] = {}
+    for src, dest in _WS_ALL_DEX_CTX_FIELDS:
+        raw = entry.get(src)
+        if raw is None:
+            continue
+        fv = float(raw)
+        if math.isfinite(fv):
+            out[dest] = fv
     if "premium" not in out and "mark_px" in out and "oracle_px" in out and out["oracle_px"] > 0.0:
         out["premium"] = (out["mark_px"] - out["oracle_px"]) / out["oracle_px"]
     return out
@@ -222,12 +247,21 @@ def _iter_meta_and_asset_ctxs(
 
 
 def _normalize_hl_environment(environment: HLEnvironmentLiteral) -> HLEnvironment:
-    env_low = str(environment).strip().lower()
-    if env_low == HLEnvironment.MAINNET:
-        return HLEnvironment.MAINNET
-    if env_low == HLEnvironment.TESTNET:
-        return HLEnvironment.TESTNET
-    raise ValueError(f"environment must be 'mainnet' or 'testnet', got {environment!r}")
+    if isinstance(environment, HyperliquidEnvironment):
+        return (
+            HLEnvironment.MAINNET
+            if environment == HyperliquidEnvironment.MAINNET
+            else HLEnvironment.TESTNET
+        )
+    try:
+        nt_env = HyperliquidEnvironment.from_str(str(environment).strip().lower())
+    except ValueError:
+        raise ValueError(
+            f"environment must be 'mainnet' or 'testnet', got {environment!r}"
+        ) from None
+    return (
+        HLEnvironment.MAINNET if nt_env == HyperliquidEnvironment.MAINNET else HLEnvironment.TESTNET
+    )
 
 
 def _hl_info_url(environment: HLEnvironmentLiteral) -> str:
@@ -474,11 +508,7 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
 
     @property
     def nautilus_environment(self) -> HyperliquidEnvironment:
-        return (
-            HyperliquidEnvironment.MAINNET
-            if self.environment is HLEnvironment.MAINNET
-            else HyperliquidEnvironment.TESTNET
-        )
+        return HyperliquidEnvironment.from_str(self.environment.value)
 
     @property
     def venue_spec(self) -> VenueSpec:
@@ -507,10 +537,27 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
     def resolve_instrument_id(self, symbol: str) -> str:
         return resolve_hl_instrument_id(symbol, hip3=self.hip3)
 
-    def build_data_client_config(self) -> HyperliquidDataClientConfig:
+    def build_data_client_config(
+        self,
+        *,
+        http_timeout_secs: int | None = None,
+        ws_timeout_secs: int | None = None,
+        update_instruments_interval_mins: int | None = None,
+        stale_stream_recovery_enabled: bool | None = None,
+        stale_stream_receive_timeout_secs: int | None = None,
+        book_feed: str | None = None,
+        proxy_url: str | None = None,
+    ) -> HyperliquidDataClientConfig:
         """Build Nautilus v2 native Rust ``HyperliquidDataClientConfig``."""
         return HyperliquidDataClientConfig(
             environment=self.nautilus_environment,
+            proxy_url=proxy_url,
+            http_timeout_secs=http_timeout_secs,
+            ws_timeout_secs=ws_timeout_secs,
+            update_instruments_interval_mins=update_instruments_interval_mins,
+            stale_stream_receive_timeout_secs=stale_stream_receive_timeout_secs,
+            stale_stream_recovery_enabled=stale_stream_recovery_enabled,
+            book_feed=book_feed,
         )
 
     def build_sandbox_exec_config(
@@ -544,6 +591,13 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         private_key: str | None = None,
         account_address: str | None = None,
         vault_address: str | None = None,
+        http_timeout_secs: int | None = None,
+        max_retries: int | None = None,
+        market_order_slippage_bps: int | None = None,
+        normalize_prices: bool | None = None,
+        include_builder_attribution: bool | None = None,
+        scheduled_cancel_timeout_secs: int | None = None,
+        proxy_url: str | None = None,
     ) -> HyperliquidExecutionClientConfig:
         """Build Nautilus v2 native Rust ``HyperliquidExecutionClientConfig`` for live trading."""
         resolved_pk = (
@@ -561,6 +615,13 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
             account_address=account_address or self._account_address,
             vault_address=vault_address or self._vault_address,
             environment=self.nautilus_environment,
+            proxy_url=proxy_url,
+            http_timeout_secs=http_timeout_secs,
+            max_retries=max_retries,
+            normalize_prices=normalize_prices,
+            market_order_slippage_bps=market_order_slippage_bps,
+            include_builder_attribution=include_builder_attribution,
+            scheduled_cancel_timeout_secs=scheduled_cancel_timeout_secs,
             product_types=product_types,
         )
 
@@ -672,6 +733,46 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
             sleeper=self._sleeper,
         )
 
+    def _fetch_perp_universe_nautilus(
+        self,
+        *,
+        excluded: set[str],
+        timeout: float,
+    ) -> list[str]:
+        """Fetch active Hyperliquid perpetual symbols via native Rust ``HyperliquidHttpClient``."""
+        nt_client = HyperliquidHttpClient(
+            environment=self.nautilus_environment,
+            timeout_secs=max(1, round(timeout)),
+        )
+
+        async def _load() -> list[Any]:
+            return list(
+                await nt_client.load_instrument_definitions(
+                    include_spot=False,
+                    include_perps=not (self.hip3 and bool(self.dex)),
+                    include_perps_hip3=self.hip3,
+                    include_outcomes=False,
+                )
+            )
+
+        instruments = asyncio.run(_load())
+        active: list[str] = []
+        seen: set[str] = set()
+        dex_prefix = f"{self.dex}:" if (self.hip3 and self.dex) else ""
+        for inst in instruments:
+            coin = canonical_hl_coin(str(inst.id))
+            if not coin or coin in seen or coin in excluded:
+                continue
+            if dex_prefix and not coin.startswith(dex_prefix):
+                continue
+            if not self.hip3 and ":" in coin:
+                continue
+            if self._symbols is not None and coin not in self._symbols:
+                continue
+            seen.add(coin)
+            active.append(coin)
+        return active
+
     def fetch_perp_universe(
         self,
         *,
@@ -680,8 +781,15 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         transport: httpx.BaseTransport | None = None,
         client: httpx.Client | None = None,
     ) -> list[str]:
-        """Discover active Hyperliquid perpetual symbols via ``/info`` ``meta`` endpoint."""
+        """Discover active Hyperliquid perpetual symbols via Nautilus Rust HTTP client.
+
+        Delegates to ``HyperliquidHttpClient.load_instrument_definitions`` by default,
+        falling back to the injected ``httpx`` client/transport path when unit-test DI is used.
+        """
         excluded = {str(s).strip() for s in exclude}
+        if client is None and transport is None and self._http_transport is None:
+            return self._fetch_perp_universe_nautilus(excluded=excluded, timeout=timeout)
+
         payload: dict[str, Any] = {"type": "meta"}
         if self.hip3 and self.dex:
             payload["dex"] = self.dex
@@ -755,6 +863,7 @@ __all__ = [
     "canonical_hl_coin",
     "discover_hl_universe",
     "fetch_hl_listing_timestamps_ms",
+    "parse_all_dex_asset_ctx_entry",
     "parse_asset_ctx_entry",
     "resolve_hl_instrument_id",
 ]

@@ -757,8 +757,12 @@ def test_paper_and_live_stop_event_and_on_bar_step_hooks(
 
     class _FakeNode:
         def __init__(self) -> None:
+            self._actors: list[Any] = []
             self._strategies: list[Any] = []
             self._handle = _FakeHandle()
+
+        def add_actor(self, actor: Any) -> None:
+            self._actors.append(actor)
 
         def add_strategy(self, strat: Any) -> None:
             self._strategies.append(strat)
@@ -768,7 +772,7 @@ def test_paper_and_live_stop_event_and_on_bar_step_hooks(
 
         def run(self) -> None:
             node_running_flag.set()
-            bridge = self._strategies[0]
+            bridge = self._actors[0]
             # Drive two multi-symbol bar steps through the bridge directly
             t1 = 1_780_000_060_000_000_000
             t2 = 1_780_000_120_000_000_000

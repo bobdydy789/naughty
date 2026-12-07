@@ -26,6 +26,8 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import polars as pl
 from nautilus_trader.model import (
+    FIXED_PRECISION,
+    FIXED_SCALAR,
     AggressorSide,
     InstrumentId,
     Price,
@@ -53,9 +55,9 @@ if TYPE_CHECKING:
 
 NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
 MAX_ALLOWED_RPS: Final[float] = 42.0
-_FIXED_RAW_UNIT: Final[int] = int(Price(1.0, 0).raw)
-_FIXED_PRECISION: Final[int] = round(math.log10(_FIXED_RAW_UNIT))
-_FALLBACK_VERSION: Final[str] = "0.4.0"
+_FIXED_RAW_UNIT: Final[int] = round(FIXED_SCALAR)
+_FIXED_PRECISION: Final[int] = FIXED_PRECISION
+_FALLBACK_VERSION: Final[str] = "0.4.1"
 
 
 class AdapterError(NaughtyError):

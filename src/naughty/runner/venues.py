@@ -307,13 +307,6 @@ def build_synthetic_instrument(
     )
 
 
-def _instrument_unit_notional(inst: NautilusInstrument, price: float) -> float:
-    mult = float(inst.multiplier.as_double())
-    if bool(getattr(inst, "is_inverse", False)):
-        return (mult / price) if price > 0.0 else 0.0
-    return price * mult
-
-
 class _SpreadSlipFeeModel(FeeModel):
     """Maker/taker fee model adding causal half-spread taker cost and stop-loss slippage."""
 
@@ -399,7 +392,6 @@ __all__ = [
     "NautilusInstrument",
     "VenueSpec",
     "_SpreadSlipFeeModel",
-    "_instrument_unit_notional",
     "_reconstruct_venue_spec",
     "build_synthetic_instrument",
     "make_bar_type",

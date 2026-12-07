@@ -10,8 +10,13 @@ import numpy as np
 import pandas as pd
 import polars as pl
 import pytest
+from nautilus_trader.indicators import ExponentialMovingAverage, KeltnerChannel
 
 import naughty as nt
+from naughty.compiler._primitives import (
+    _extract_multi_output_values,
+    _make_multi_output_spec,
+)
 from naughty.expr import (
     BarField,
     BinaryExpr,
@@ -54,7 +59,6 @@ from naughty.ta import (
     StochNode,
     StochOutput,
     StreamingAdx,
-    StreamingBBands,
     StreamingEwma,
     StreamingRollingBeta,
     StreamingRollingStats,
@@ -355,10 +359,21 @@ def test_multi_output_bbands_macd_stoch_keltner_donchian_cse_and_scoping() -> No
     assert isinstance(kc.tf("1h").lower, TimeframeExpr)
 
     kc_split = keltner(20, 1.5, atr_period=10)
-    assert isinstance(kc_split.middle, EmaExpr) and kc_split.middle.period == 20
-    assert isinstance(kc_split.upper, BinaryExpr) and isinstance(kc_split.lower, BinaryExpr)
+    assert isinstance(kc_split.middle, OutputFieldExpr)
+    assert isinstance(kc_split.upper, OutputFieldExpr)
+    assert isinstance(kc_split.lower, OutputFieldExpr)
+    assert isinstance(kc_split.middle.root, KeltnerNode)
+    assert kc_split.middle.root is kc_split.upper.root is kc_split.lower.root
+    assert kc_split.middle.root.period == 20 and kc_split.middle.root.atr_period == 10
+    assert kc_split.middle.root.intrinsic_warmup() == 20
     kc_split_btc = kc_split.on("BTCUSDT")
     assert kc_split_btc.upper.referenced_symbols() == frozenset({"BTCUSDT"})
+    kc_long_atr = keltner(10, 1.5, atr_period=20)
+    assert isinstance(kc_long_atr.middle, OutputFieldExpr)
+    assert isinstance(kc_long_atr.middle.root, KeltnerNode)
+    assert kc_long_atr.middle.root.intrinsic_warmup() == 20
+    kc_eq = keltner(20, 2.0, atr_period=20)
+    assert kc_eq.middle.structural_eq(kc.middle)
 
     dc = donchian(15)
     assert isinstance(dc, DonchianOutput) and dc.mid is dc.middle
@@ -743,60 +758,94 @@ def test_streaming_ewma_and_bbands_parity_and_guards() -> None:
     ew_id = StreamingEwma(alpha=1.0, min_periods=1)
     assert ew_id.update(12.5) == 12.5 and ew_id.update(-3.0) == -3.0
 
-    # StreamingBBands: sma (ddof=0 & ddof=1), ema (ddof=1), period=1, zero-mid width=NaN, reset
-    bb_sma0 = StreamingBBands(period=10, k=2.0, ddof=0, ma="sma")
-    bb_sma1 = StreamingBBands(period=10, k=2.0, ddof=1, ma="sma")
-    bb_ema1 = StreamingBBands(period=10, k=1.5, ddof=1, ma="ema")
-    ema_ref = StreamingEwma(alpha=2.0 / 11.0, min_periods=10)
-    assert all(math.isnan(x) for x in bb_sma1.update(math.nan))
+    # Unified Rust BollingerBands via _make_multi_output_spec: sma (ddof=0/1), ema (ddof=0/1), p=1
+    spec_s0 = _make_multi_output_spec(BBandsNode(source=close, period=10, k=2.0, ddof=0, ma="sma"))
+    spec_s1 = _make_multi_output_spec(BBandsNode(source=close, period=10, k=2.0, ddof=1, ma="sma"))
+    spec_e0 = _make_multi_output_spec(BBandsNode(source=close, period=10, k=1.5, ddof=0, ma="ema"))
+    spec_e1 = _make_multi_output_spec(BBandsNode(source=close, period=10, k=1.5, ddof=1, ma="ema"))
+    bb_s0, bb_s1, bb_e0, bb_e1 = spec_s0[3](), spec_s1[3](), spec_e0[3](), spec_e1[3]()
+    ema_nt = ExponentialMovingAverage(10)
 
     for idx, v in enumerate(vals):
-        u_s0, m_s0, l_s0, w_s0 = bb_sma0.update(float(v))
-        u_s, m_s, l_s, w_s = bb_sma1.update(float(v))
-        u_e, m_e, l_e, w_e = bb_ema1.update(float(v))
-        er = ema_ref.update(float(v))
+        fv = float(v)
+        bb_s0.update_raw(fv)
+        bb_s1.update_raw(fv)
+        bb_e0.update_raw(fv)
+        bb_e1.update_raw(fv)
+        ema_nt.update_raw(fv)
         if idx < 9:
-            assert all(
-                math.isnan(x)
-                for x in (u_s0, m_s0, l_s0, w_s0, u_s, m_s, l_s, w_s, u_e, m_e, l_e, w_e)
-            )
+            assert not bb_s0.initialized and not bb_s1.initialized
+            assert not bb_e0.initialized and not bb_e1.initialized
         else:
             win = vals[idx - 9 : idx + 1]
             mu = float(np.mean(win))
             sd0 = float(np.std(win, ddof=0))
             sd1 = float(np.std(win, ddof=1))
+            u_s0, m_s0, l_s0, w_s0 = _extract_multi_output_values(spec_s0[0], bb_s0)
+            u_s1, m_s1, l_s1, w_s1 = _extract_multi_output_values(spec_s1[0], bb_s1)
+            u_e0, m_e0, l_e0, w_e0 = _extract_multi_output_values(spec_e0[0], bb_e0)
+            u_e1, m_e1, l_e1, w_e1 = _extract_multi_output_values(spec_e1[0], bb_e1)
             assert m_s0 == pytest.approx(mu)
             assert u_s0 == pytest.approx(mu + 2.0 * sd0)
             assert l_s0 == pytest.approx(mu - 2.0 * sd0)
             assert w_s0 == pytest.approx((4.0 * sd0) / mu)
-            assert m_s == pytest.approx(mu)
-            assert u_s == pytest.approx(mu + 2.0 * sd1)
-            assert l_s == pytest.approx(mu - 2.0 * sd1)
-            assert w_s == pytest.approx((4.0 * sd1) / mu)
-            assert m_e == pytest.approx(er)
-            assert u_e == pytest.approx(er + 1.5 * sd1)
-            assert l_e == pytest.approx(er - 1.5 * sd1)
-            assert w_e == pytest.approx((3.0 * sd1) / er)
+            assert m_s1 == pytest.approx(mu)
+            assert u_s1 == pytest.approx(mu + 2.0 * sd1)
+            assert l_s1 == pytest.approx(mu - 2.0 * sd1)
+            assert w_s1 == pytest.approx((4.0 * sd1) / mu)
+            # Unified NT BollingerBands(Exponential): EMA middle + RMS deviation around EMA
+            em = float(ema_nt.value)
+            rms_e0 = float(np.sqrt(np.mean((win - em) ** 2)))
+            rms_e1 = rms_e0 * math.sqrt(10.0 / 9.0)
+            assert m_e0 == pytest.approx(em) and m_e1 == pytest.approx(em)
+            assert u_e0 == pytest.approx(em + 1.5 * rms_e0)
+            assert l_e0 == pytest.approx(em - 1.5 * rms_e0)
+            assert w_e0 == pytest.approx((3.0 * rms_e0) / em)
+            assert u_e1 == pytest.approx(em + 1.5 * rms_e1)
+            assert l_e1 == pytest.approx(em - 1.5 * rms_e1)
+            assert w_e1 == pytest.approx((3.0 * rms_e1) / em)
 
-    bb_sma0.reset()
-    bb_sma1.reset()
-    bb_ema1.reset()
-    assert not bb_sma0.initialized and not bb_sma1.initialized and not bb_ema1.initialized
+    bb_s0.reset()
+    bb_s1.reset()
+    bb_e0.reset()
+    bb_e1.reset()
+    assert not bb_s0.initialized and not bb_s1.initialized
+    assert not bb_e0.initialized and not bb_e1.initialized
 
     # period=1 -> sd == 0.0, upper == mid == lower; zero-mid -> width is NaN
-    bb1 = StreamingBBands(period=1, k=2.0, ddof=1)
-    assert bb1.update(50.0) == (50.0, 50.0, 50.0, 0.0)
-    u0, m0, l0, w0 = bb1.update(0.0)
+    spec_p1 = _make_multi_output_spec(BBandsNode(source=close, period=1, k=2.0, ddof=1))
+    bb1 = spec_p1[3]()
+    bb1.update_raw(50.0)
+    assert _extract_multi_output_values(spec_p1[0], bb1) == (50.0, 50.0, 50.0, 0.0)
+    bb1.update_raw(0.0)
+    u0, m0, l0, w0 = _extract_multi_output_values(spec_p1[0], bb1)
     assert (u0, m0, l0) == (0.0, 0.0, 0.0) and math.isnan(w0)
+
+    # Verify KeltnerNode with atr_period != period delegates directly to Rust KeltnerChannel
+    kc_spec = _make_multi_output_spec(
+        KeltnerNode(high=high, low=low, close=close, period=10, mult=1.5, atr_period=5)
+    )
+    kc_ind = kc_spec[3]()
+    kc_ref = KeltnerChannel(10, 1.5, atr_period=5)
+    for v in vals:
+        h_v, l_v, c_v = float(v) + 0.8, float(v) - 0.7, float(v)
+        kc_ind.update_raw(h_v, l_v, c_v)
+        kc_ref.update_raw(h_v, l_v, c_v)
+        if kc_ind.initialized:
+            assert _extract_multi_output_values(kc_spec[0], kc_ind) == (
+                float(kc_ref.middle),
+                float(kc_ref.upper),
+                float(kc_ref.lower),
+            )
 
     for bad in [
         lambda: StreamingEwma(alpha=0.0),
         lambda: StreamingEwma(alpha=1.5),
         lambda: StreamingEwma(alpha=0.2, min_periods=0),
-        lambda: StreamingBBands(period=0),
-        lambda: StreamingBBands(k=0.0),
-        lambda: StreamingBBands(ddof=2),
-        lambda: StreamingBBands(ma=cast("Any", "wma")),
+        lambda: BBandsNode(source=close, period=0),
+        lambda: BBandsNode(source=close, k=0.0),
+        lambda: BBandsNode(source=close, ddof=2),
+        lambda: BBandsNode(source=close, ma=cast("Any", "wma")),
     ]:
         with pytest.raises(InvalidExprError):
             bad()

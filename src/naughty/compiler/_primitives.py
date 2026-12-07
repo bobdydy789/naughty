@@ -468,11 +468,13 @@ def _make_multi_output_spec(
 ) -> tuple[_MultiKind, int, int, Callable[[], Any]]:
     if isinstance(expr, BBandsNode):
         bb_ma = MovingAverageType.Exponential if expr.ma == "ema" else MovingAverageType.Simple
-        p, k = expr.period, expr.k
-        return _MultiKind.BBANDS, 4, p, lambda: BollingerBands(p, k, bb_ma)
+        p = expr.period
+        k_eff = expr.k * math.sqrt(p / (p - 1)) if (expr.ddof == 1 and p >= 2) else expr.k
+        return _MultiKind.BBANDS, 4, p, lambda: BollingerBands(p, k_eff, bb_ma)
     if isinstance(expr, KeltnerNode):
-        p, m = expr.period, expr.mult
-        return _MultiKind.KELTNER, 3, p, lambda: KeltnerChannel(p, m)
+        p, m, ap = expr.period, expr.mult, expr.atr_period
+        min_v = p if ap is None else max(p, ap)
+        return _MultiKind.KELTNER, 3, min_v, lambda: KeltnerChannel(p, m, atr_period=ap)
     if isinstance(expr, DonchianNode):
         p = expr.period
         return _MultiKind.DONCHIAN, 3, p, lambda: DonchianChannel(p)

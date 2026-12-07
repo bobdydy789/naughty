@@ -7,6 +7,7 @@ import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -14,16 +15,26 @@ import httpx
 import numpy as np
 import polars as pl
 import pytest
-from nautilus_trader.adapters.hyperliquid import HyperliquidProductType
+from nautilus_trader.adapters.hyperliquid import (
+    HYPERLIQUID_CLIENT_ID,
+    HyperliquidAllDexsAssetCtxs,
+    HyperliquidEnvironment,
+    HyperliquidOpenInterest,
+    HyperliquidProductType,
+)
+from nautilus_trader.common import DataActor, DataActorConfig
 from nautilus_trader.execution import FeeModel
 from nautilus_trader.model import (
     Currency,
+    CustomData,
+    DataType,
     InstrumentId,
     Money,
 )
 from nautilus_trader.trading import StrategyConfig as NautilusStrategyConfig
 
 import naughty as nt
+import naughty.adapters.hyperliquid as hl_mod
 from naughty.adapters.hyperliquid import Hyperliquid
 from naughty.expr import InvalidExprError, close
 from naughty.funding import (
@@ -550,13 +561,55 @@ def test_hyperliquid_standard_perps_custom_fee_model_and_universe(
 
     monkeypatch.setattr(httpx, "Client", _mock_client)
 
-    universe = hl_std.fetch_perp_universe(exclude={"USDC"})
+    transport = httpx.MockTransport(_handler)
+    universe = hl_std.fetch_perp_universe(exclude={"USDC"}, transport=transport)
     assert universe == ["BTC", "ETH"]
     assert posted[0] == {"type": "meta"}  # no "dex": "xyz" for hip3=False
 
-    ctxs = hl_std.fetch_asset_ctxs(["BTC"])
+    ctxs = hl_std.fetch_asset_ctxs(["BTC"], transport=transport)
     assert ctxs["BTC"]["oi"] == pytest.approx(99.0)
     assert "dex" not in posted[1]
+
+    # Default (no transport/client DI) delegates to native Rust HyperliquidHttpClient
+    nt_calls: list[dict[str, Any]] = []
+
+    class _FakeNtHttpClient:
+        def __init__(self, *, environment: Any, timeout_secs: int) -> None:
+            nt_calls.append({"env": environment, "timeout_secs": timeout_secs})
+
+        async def load_instrument_definitions(
+            self,
+            *,
+            include_spot: bool = True,
+            include_perps: bool = True,
+            include_perps_hip3: bool = False,
+            include_outcomes: bool = False,
+        ) -> list[Any]:
+            nt_calls.append(
+                {
+                    "include_spot": include_spot,
+                    "include_perps": include_perps,
+                    "include_perps_hip3": include_perps_hip3,
+                    "include_outcomes": include_outcomes,
+                }
+            )
+            return [
+                SimpleNamespace(id=InstrumentId.from_str("BTC-USD-PERP.HYPERLIQUID")),
+                SimpleNamespace(id=InstrumentId.from_str("ETH-USD-PERP.HYPERLIQUID")),
+                SimpleNamespace(id=InstrumentId.from_str("USDC-USD-PERP.HYPERLIQUID")),
+                SimpleNamespace(id=InstrumentId.from_str("xyz:XYZ100-USD-PERP.HYPERLIQUID")),
+            ]
+
+    monkeypatch.setattr(hl_mod, "HyperliquidHttpClient", _FakeNtHttpClient)
+    nt_universe = hl_std.fetch_perp_universe(exclude={"USDC"})
+    assert nt_universe == ["BTC", "ETH"]
+    assert nt_calls[0]["env"] == HyperliquidEnvironment.MAINNET
+    assert nt_calls[1] == {
+        "include_spot": False,
+        "include_perps": True,
+        "include_perps_hip3": False,
+        "include_outcomes": False,
+    }
 
     # load_backtest handles plan with tradable_symbols=None and symbols=None gracefully
     bundle = hl_std.load_backtest(
@@ -604,17 +657,20 @@ def test_capability_gated_subscription_plan_and_bridge_on_start() -> None:
 
     # Quotes / trades / oi / mark / index / tick gating
     q_plan = build_live_subscription_plan(frozenset({"l1_depth_usd"}), settle_funding=False)
-    assert q_plan.quotes is True and q_plan.trades is False and q_plan.poll_asset_ctxs is False
+    assert q_plan.quotes is True and q_plan.trades is False and q_plan.asset_ctxs_ws is False
+    assert q_plan.poll_asset_ctxs is False
 
     t_plan = build_live_subscription_plan(frozenset({"buy_vol"}), settle_funding=False)
-    assert t_plan.trades is True and t_plan.quotes is False and t_plan.poll_asset_ctxs is False
+    assert t_plan.trades is True and t_plan.quotes is False and t_plan.asset_ctxs_ws is False
+    assert t_plan.poll_asset_ctxs is False
 
     oi_plan = build_live_subscription_plan(frozenset({"oi"}), settle_funding=False)
-    assert oi_plan.poll_asset_ctxs is True and oi_plan.needs_poller_thread is True
+    assert oi_plan.asset_ctxs_ws is True and oi_plan.poll_asset_ctxs is False
+    assert oi_plan.needs_poller_thread is False
     assert oi_plan.quotes is False and oi_plan.trades is False
 
     prem_plan = build_live_subscription_plan(frozenset({"premium"}), settle_funding=False)
-    assert prem_plan.poll_asset_ctxs is True
+    assert prem_plan.asset_ctxs_ws is True and prem_plan.poll_asset_ctxs is False
     assert prem_plan.mark_prices is True
     assert prem_plan.index_prices is True
 
@@ -623,7 +679,7 @@ def test_capability_gated_subscription_plan_and_bridge_on_start() -> None:
     )
     assert tick_plan.quotes is True and tick_plan.trades is True
 
-    # Verify via actual _LiveAuxBridgeStrategy.on_start() calls!
+    # Verify via actual _LiveAuxBridgeStrategy (DataActor) on_start() and on_data() calls!
     inst_id = InstrumentId.from_str("BTC-USD-PERP.HYPERLIQUID")
     calls: list[tuple[str, Any]] = []
 
@@ -686,13 +742,23 @@ def test_capability_gated_subscription_plan_and_bridge_on_start() -> None:
             del client_id, params
             calls.append(("bars", bar_type))
 
+        def subscribe_data(
+            self,
+            data_type: Any,
+            client_id: Any = None,
+            params: Any = None,
+        ) -> None:
+            del params
+            calls.append(("data", (data_type, client_id)))
+
     # Case 1: Lightweight bar+funding strategy -> only funding_rates + bars, no poller thread
     bar_strat = nt.Strategy("light").weights(model=_CountingPortfolioModel(), every="6h")
     compiled_light = bar_strat.compile(
         instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"},
         timeframe="1h",
     )
-    bridge1 = _SpyBridge(NautilusStrategyConfig())
+    bridge1 = _SpyBridge(DataActorConfig())
+    assert isinstance(bridge1, DataActor)
     bridge1.configure(
         compiled_strategy=compiled_light,
         symbol_by_inst_id={inst_id: "BTC"},
@@ -713,7 +779,7 @@ def test_capability_gated_subscription_plan_and_bridge_on_start() -> None:
     assert called_kinds == {"funding_rates", "bars"}
     assert bridge1._poller_thread is None
 
-    # Case 2: Rich aux strategy using quotes, trades, mark, index, oi, premium, funding
+    # Case 2: Rich aux strategy uses native WS HyperliquidAllDexsAssetCtxs (zero REST poller!)
     calls.clear()
     rich_strat = (
         nt.Strategy("rich")
@@ -737,7 +803,82 @@ def test_capability_gated_subscription_plan_and_bridge_on_start() -> None:
         settle_funding=True,
     )
     assert rich_sub.quotes and rich_sub.trades and rich_sub.mark_prices
-    assert rich_sub.index_prices and rich_sub.funding_rates and rich_sub.poll_asset_ctxs
+    assert rich_sub.index_prices and rich_sub.funding_rates
+    assert rich_sub.asset_ctxs_ws is True and rich_sub.poll_asset_ctxs is False
+    assert rich_sub.needs_poller_thread is False
+
+    compiled_rich = rich_strat.compile(
+        instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"},
+        timeframe="1m",
+    )
+    bridge2 = _SpyBridge(DataActorConfig())
+    bridge2.configure(
+        compiled_strategy=compiled_rich,
+        symbol_by_inst_id={inst_id: "BTC"},
+        hl_adapter=Hyperliquid(hip3=False),
+        tradfi_adapters=(),
+        event_logger=_JsonlEventLogger(None),
+        mode="paper",
+        strategy_name="rich",
+        trader_id="SPY-2",
+        timeframe="1m",
+        traded_symbols=("BTC",),
+        reference_symbols=(),
+        subscription_plan=rich_sub,
+    )
+    bridge2.on_start()
+    assert bridge2._poller_thread is None
+    data_subs = [payload for kind, payload in calls if kind == "data"]
+    assert len(data_subs) == 1
+    assert data_subs[0][0] == DataType(HyperliquidAllDexsAssetCtxs.__name__)
+    assert data_subs[0][1] == HYPERLIQUID_CLIENT_ID
+
+    # Native WS HyperliquidAllDexsAssetCtxs & HyperliquidOpenInterest update bridge + compiled
+    ws_all = HyperliquidAllDexsAssetCtxs.from_json(
+        {
+            "entries": [
+                {
+                    "dex": "",
+                    "instrument_id": "BTC-USD-PERP.HYPERLIQUID",
+                    "mark_price": "60120.0",
+                    "oracle_price": "60000.0",
+                    "prev_day_price": "59000.0",
+                    "funding_rate": "0.00015",
+                    "open_interest": "4321.5",
+                    "premium": "0.002",
+                    "day_ntl_volume": "100000000",
+                    "day_base_volume": "1666",
+                },
+                {
+                    "dex": "",
+                    "instrument_id": "ETH-USD-PERP.HYPERLIQUID",
+                    "mark_price": "3000.0",
+                    "oracle_price": "3000.0",
+                    "prev_day_price": "2950.0",
+                    "funding_rate": "0.0001",
+                    "open_interest": "9999.0",
+                    "day_ntl_volume": "50000000",
+                    "day_base_volume": "16666",
+                },
+            ],
+            "ts_event": 1_780_000_000_000_000_000,
+            "ts_init": 1_780_000_000_000_000_000,
+        }
+    )
+    bridge2.on_data(CustomData(DataType(HyperliquidAllDexsAssetCtxs.__name__), ws_all))
+    assert bridge2.last_aux["BTC"]["oi"] == pytest.approx(4321.5)
+    assert bridge2.last_aux["BTC"]["premium"] == pytest.approx(0.002)
+    assert bridge2.last_aux["BTC"]["mark_px"] == pytest.approx(60120.0)
+    assert "ETH" not in bridge2.last_aux
+
+    ws_oi = HyperliquidOpenInterest(
+        inst_id,
+        Decimal("5555.25"),
+        1_780_000_001_000_000_000,
+        1_780_000_001_000_000_000,
+    )
+    bridge2.on_data(ws_oi)
+    assert bridge2.last_aux["BTC"]["oi"] == pytest.approx(5555.25)
 
 
 # ---------------------------------------------------------------------------
@@ -878,9 +1019,13 @@ def test_live_paper_bulk_warmup_lock_and_state_reload_flow(
     assert isinstance(archive, WarmupAdapterProtocol)
 
     captured_exec_cfgs: list[Any] = []
+    captured_actors: list[Any] = []
     captured_strategies: list[Any] = []
 
     class _FakeNode:
+        def add_actor(self, actor: Any) -> None:
+            captured_actors.append(actor)
+
         def add_strategy(self, strat: Any) -> None:
             captured_strategies.append(strat)
 
@@ -947,11 +1092,13 @@ def test_live_paper_bulk_warmup_lock_and_state_reload_flow(
     assert res1.strategy_state_path == state_dir / "strategy_state.json"
     assert (state_dir / "strategy_state.json").is_file()
     assert (state_dir / "state.json").is_file()
-    # Bridge subscription plan must be lightweight (funding_rates only, no quotes/trades/poller)
-    bridge1 = captured_strategies[0]
+    # Bridge DataActor subscription plan must be lightweight (funding_rates only, no poller)
+    bridge1 = captured_actors[0]
+    assert isinstance(bridge1, DataActor)
     assert bridge1.subscription_plan.funding_rates is True
     assert bridge1.subscription_plan.quotes is False
     assert bridge1.subscription_plan.trades is False
+    assert bridge1.subscription_plan.asset_ctxs_ws is False
     assert bridge1.subscription_plan.poll_asset_ctxs is False
 
     # Run 2 (restart): restores strategy_state.json BEFORE warmup so model does NOT double-step!
@@ -1110,3 +1257,164 @@ def test_build_live_instrument_map_respects_universe_and_model_exclude_symbols(
         strat, hl_std, None, None, raw_adapters=(fake_adapter,)
     )
     assert traded_ad == ("BTC", "ETH")
+
+
+def test_live_node_clock_max_seconds_pure_hl_warmup_and_builder_knobs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Clock.set_time_alert_ns for max_seconds, pure-HL warmup, and LiveNodeBuilder knobs."""
+    builder_calls: list[tuple[str, Any]] = []
+    captured_actors: list[Any] = []
+    alerts: list[tuple[str, int, Any]] = []
+    stopped = {"called": False}
+
+    class _FakeClock:
+        def timestamp_ns(self) -> int:
+            return 1_780_000_000_000_000_000
+
+        def set_time_alert_ns(
+            self,
+            *,
+            name: str,
+            alert_time_ns: int,
+            callback: Any = None,
+            allow_past: Any = None,
+        ) -> None:
+            del allow_past
+            alerts.append((name, alert_time_ns, callback))
+
+        def cancel_timer(self, name: str) -> None:
+            builder_calls.append(("cancel_timer", name))
+
+    class _FakeHandle:
+        def stop(self) -> None:
+            stopped["called"] = True
+
+    class _FakeNode:
+        def add_actor(self, actor: Any) -> None:
+            captured_actors.append(actor)
+
+        def add_strategy(self, _strat: Any) -> None:
+            return None
+
+        def handle(self) -> _FakeHandle:
+            return _FakeHandle()
+
+        def run(self) -> None:
+            return None
+
+        def dispose(self) -> None:
+            return None
+
+    class _FakeBuilder:
+        def add_data_client(self, _name: Any, _factory: Any, cfg: Any) -> None:
+            builder_calls.append(("data_cfg", cfg))
+
+        def add_exec_client(self, _name: Any, _factory: Any, cfg: Any) -> None:
+            builder_calls.append(("exec_cfg", cfg))
+
+        def with_reconciliation(self, v: bool) -> None:
+            builder_calls.append(("reconciliation", v))
+
+        def with_reconciliation_lookback_mins(self, v: int) -> None:
+            builder_calls.append(("reconciliation_lookback_mins", v))
+
+        def with_cache_database_factory(self, cfg: Any) -> None:
+            builder_calls.append(("cache_db", cfg))
+
+        def with_load_state(self, v: bool) -> None:
+            builder_calls.append(("load_state", v))
+
+        def with_save_state(self, v: bool) -> None:
+            builder_calls.append(("save_state", v))
+
+        def with_timeout_connection_secs(self, _v: int) -> None:
+            return None
+
+        def with_timeout_disconnection_secs(self, _v: int) -> None:
+            return None
+
+        def with_delay_post_stop_secs(self, _v: int) -> None:
+            return None
+
+        def build(self) -> _FakeNode:
+            return _FakeNode()
+
+    monkeypatch.setattr(
+        sys.modules["naughty.live"],
+        "LiveNode",
+        SimpleNamespace(builder=lambda *_a, **_kw: _FakeBuilder()),
+    )
+
+    state_dir = tmp_path / "pure_hl_live"
+    fake_db = object()
+    strat = nt.Strategy("pure_hl").use(Hyperliquid(hip3=False)).weights(nt.close * 0.0)
+    res = nt.live(
+        strat,
+        timeframe="1m",
+        symbol="BTC",
+        private_key="0x" + "44" * 32,
+        confirm_live=True,
+        hydrate_warmup=True,
+        warmup_bars=10,
+        max_seconds=3.5,
+        state_dir=state_dir,
+        stale_stream_recovery=True,
+        max_retries=7,
+        reconciliation=True,
+        reconciliation_lookback_mins=15,
+        cache_database_config=fake_db,
+    )
+    assert res.warmup_bars_loaded == 0
+    events = [
+        json.loads(line)["event"]
+        for line in (state_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert "warmup_native_request_bars" in events
+
+    by_key = dict(builder_calls)
+    assert by_key["data_cfg"].stale_stream_recovery_enabled is True
+    assert by_key["exec_cfg"].max_retries == 7
+    assert by_key["reconciliation"] is True
+    assert by_key["reconciliation_lookback_mins"] == 15
+    assert by_key["cache_db"] is fake_db
+    assert by_key["load_state"] is True
+    assert by_key["save_state"] is True
+
+    # Verify Clock.set_time_alert_ns triggers stop_callback cleanly on _LiveAuxBridgeActor
+    class _ClockBridge(_LiveAuxBridgeStrategy):
+        @property
+        def cache(self) -> Any:  # type: ignore[override]
+            return SimpleNamespace(instrument=lambda _iid: object())
+
+        @property
+        def clock(self) -> Any:  # type: ignore[override]
+            return _FakeClock()
+
+        def subscribe_funding_rates(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    cb = _ClockBridge(DataActorConfig())
+    cb.configure(
+        compiled_strategy=SimpleNamespace(),
+        symbol_by_inst_id={InstrumentId.from_str("BTC-USD-PERP.HYPERLIQUID"): "BTC"},
+        hl_adapter=Hyperliquid(hip3=False),
+        tradfi_adapters=(),
+        event_logger=_JsonlEventLogger(None),
+        mode="paper",
+        strategy_name="clock_stop",
+        trader_id="CLK-1",
+        timeframe="1m",
+        traded_symbols=("BTC",),
+        reference_symbols=(),
+        subscription_plan=LiveSubscriptionPlan(funding_rates=True),
+        max_seconds=2.5,
+        stop_callback=lambda: stopped.__setitem__("called", True),
+    )
+    cb.on_start()
+    assert len(alerts) == 1
+    assert alerts[0][0] == "naughty-max-seconds-CLK-1"
+    assert alerts[0][1] == 1_780_000_000_000_000_000 + 2_500_000_000
+    alerts[0][2](None)
+    assert stopped["called"] is True

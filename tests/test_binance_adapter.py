@@ -17,6 +17,8 @@ from nautilus_trader.adapters.binance import (
     BinanceDataClientConfig,
     BinanceEnvironment,
     BinanceExecutionClientConfig,
+    BinanceInstrumentProviderConfig,
+    BinanceMarginType,
     BinanceProductType,
 )
 from nautilus_trader.model import AccountId
@@ -970,3 +972,26 @@ def test_adapter_base_and_oxarchive_timestamp_hardening() -> None:
     expr = _pl_ts_ms_col(df, "ts")
     assert expr is not None
     assert df.select(expr.alias("ms"))["ms"].to_list() == [0, -1, 1]
+
+
+def test_binance_nautilus_v2_config_knobs() -> None:
+    prov = BinanceInstrumentProviderConfig(
+        load_all=False,
+        load_ids=["BTCUSDT-PERP.BINANCE"],
+        query_commission_rates=True,
+    )
+    cfgs = Binance(market="usdm").build_nautilus_configs(
+        environment="testnet",
+        instrument_provider=prov,
+        max_retries=4,
+        use_usdm_raw_trades=True,
+        futures_leverages={"BTCUSDT": 5},
+        futures_margin_types={"BTCUSDT": BinanceMarginType.ISOLATED},
+    )
+    assert cfgs.data.instrument_provider.load_all is False
+    assert cfgs.data.instrument_provider.query_commission_rates is True
+    assert cfgs.data.max_retries == 4
+    assert cfgs.data.use_usdm_raw_trades is True
+    assert cfgs.execution.max_retries == 4
+    assert cfgs.execution.futures_leverages == {"BTCUSDT": 5}
+    assert cfgs.execution.futures_margin_types == {"BTCUSDT": BinanceMarginType.ISOLATED}

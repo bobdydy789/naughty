@@ -49,7 +49,6 @@ from naughty.expr.session import _NO_SESSION, SessionRangeFieldExpr, SessionRang
 from naughty.ta import (
     AdxExpr,
     AtrExpr,
-    BBandsNode,
     DemaExpr,
     EmaExpr,
     EwmaExpr,
@@ -65,7 +64,6 @@ from naughty.ta import (
     RollingStatExpr,
     RsiExpr,
     SmaExpr,
-    StreamingBBands,
     UdfExpr,
     WmaExpr,
 )
@@ -617,28 +615,6 @@ def _eval_multi_output_batch(
     t_tf: int,
     lanes: int,
 ) -> np.ndarray:
-    if isinstance(expr, BBandsNode) and expr.ddof != 0:
-        m_arr = np.full((4, t_tf, lanes), _NAN, dtype=np.float64)
-        for idx in range(lanes):
-            ev = StreamingBBands(expr.period, expr.k, ddof=expr.ddof, ma=expr.ma)
-            ev_upd = ev.update
-            v0_l = in_arrs[0][:, idx].tolist()
-            act_l = None if all_act else l_act[:, idx].tolist()
-            o0 = [_NAN] * t_tf
-            o1 = [_NAN] * t_tf
-            o2 = [_NAN] * t_tf
-            o3 = [_NAN] * t_tf
-            for t in range(t_tf):
-                if act_l is not None and not act_l[t]:
-                    continue
-                u_v, m_v, l_v, w_v = ev_upd(v0_l[t])
-                o0[t], o1[t], o2[t], o3[t] = u_v, m_v, l_v, w_v
-            m_arr[0, :, idx] = o0
-            m_arr[1, :, idx] = o1
-            m_arr[2, :, idx] = o2
-            m_arr[3, :, idx] = o3
-        return m_arr
-
     mkind, n_f, min_v, factory = _make_multi_output_spec(expr)
     m_arr = np.full((n_f, t_tf, lanes), _NAN, dtype=np.float64)
     n_in = len(in_arrs)

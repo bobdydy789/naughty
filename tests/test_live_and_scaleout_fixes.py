@@ -23,6 +23,8 @@ from nautilus_trader.model import (
     BarSpecification,
     BarType,
     ClientOrderId,
+    CustomData,
+    DataType,
     InstrumentId,
     OrderSide,
     Price,
@@ -34,7 +36,7 @@ from nautilus_trader.trading import StrategyConfig as NautilusStrategyConfig
 import naughty as nt
 from conftest import make_bar_df
 from naughty.adapters.hyperliquid import Hyperliquid
-from naughty.compiler import LifecycleState, NaughtyStrategy
+from naughty.compiler import LifecycleState, NaughtyStrategy, compile_strategy
 from naughty.expr import CompilationError
 from naughty.live import (
     _atomic_write_json,
@@ -46,7 +48,7 @@ from naughty.live import (
     load_live_state,
 )
 from naughty.runner import PRESET_VENUES, build_synthetic_instrument
-from naughty.streams import l1_depth_usd, oi
+from naughty.streams import AuxStreamUpdate, l1_depth_usd, oi
 from naughty.ta import bbands, close, ema, sma
 
 
@@ -900,3 +902,69 @@ def test_directional_scale_out_long_and_short_with_mid_trade_opposite_signal() -
     assert diag["stop_hits"] == 0
     assert diag["trade_count"] == 2
     assert res.final_equity > res.initial_capital
+
+
+def test_on_data_unwraps_custom_data_and_raw_aux_stream_update() -> None:
+    """NaughtyStrategy.on_data accepts both CustomData-wrapped and raw AuxStreamUpdate."""
+    spec = (
+        nt.Strategy("aux_unwrap")
+        .long(enter=nt.stream("funding") > 0.0, exit=nt.stream("funding") < 0.0)
+        .size(pct_equity=0.1)
+    )
+    compiled = compile_strategy(
+        spec,
+        instruments={"BTCUSDT": "BTCUSDT-PERP.BINANCE"},
+        timeframe="1h",
+    )
+    col_i = compiled._tape.aux_name_to_col["funding"]
+
+    aux_wrapped = AuxStreamUpdate(
+        symbol="BTCUSDT",
+        values={"funding": 0.0025},
+        ts_event=1_700_000_000_000_000_000,
+    )
+    compiled.on_data(CustomData(DataType("AuxStreamUpdate"), aux_wrapped))
+    assert compiled._live_aux_by_tf_sym[(None, 0)][col_i] == pytest.approx(0.0025)
+
+    aux_raw = AuxStreamUpdate(
+        symbol="BTCUSDT",
+        values={"funding": -0.001},
+        ts_event=1_700_003_600_000_000_000,
+    )
+    compiled.on_data(aux_raw)
+    assert compiled._live_aux_by_tf_sym[(None, 0)][col_i] == pytest.approx(-0.001)
+
+
+def test_live_on_start_request_bars_passes_warmup_start_and_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live on_start passes warmup-derived start datetime and limit to request_bars."""
+    spec = (
+        nt.Strategy("live_req_warmup")
+        .long(enter=close > sma(50), exit=close < sma(50))
+        .size(pct_equity=0.1)
+    )
+    compiled = compile_strategy(
+        spec,
+        instruments={"BTCUSDT": "BTCUSDT-PERP.BINANCE"},
+        timeframe="1h",
+        is_live=True,
+    )
+    calls: list[tuple[Any, dict[str, Any]]] = []
+    monkeypatch.setattr(compiled, "_detect_live_clock", lambda: True)
+    monkeypatch.setattr(compiled, "_reconcile_open_state", lambda: None)
+    monkeypatch.setattr(
+        compiled,
+        "request_bars",
+        lambda bar_type, *a, **kw: calls.append((bar_type, dict(kw))) or "",
+    )
+    monkeypatch.setattr(compiled, "subscribe_bars", lambda bar_type, *a, **kw: None)
+
+    compiled.on_start()
+    assert len(calls) == 1
+    _bt, kw = calls[0]
+    assert isinstance(kw.get("start"), datetime)
+    assert kw["start"].tzinfo is UTC
+    warmup = int(compiled.naughty_plan.warmup_by_tf["1h"])
+    assert isinstance(kw.get("limit"), int)
+    assert kw["limit"] >= warmup + 5

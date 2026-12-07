@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 import pytest
+from nautilus_trader.model import CustomData
 
 import naughty as nt
 from conftest import make_bar_df as _make_bar_df
@@ -16,6 +17,7 @@ from naughty.expr import CompilationError, InvalidExprError, StreamField
 from naughty.runner import Fees
 from naughty.streams import (
     AUX_RESAMPLE_AGG,
+    AUX_STREAM_DATA_TYPE,
     STANDARD_AUX_STREAMS,
     AdapterCapabilities,
     AdapterDataBundle,
@@ -144,6 +146,19 @@ def test_live_aux_push_and_on_data_hook() -> None:
     compiled.on_data({"not": "an_aux_update"})
     assert compiled._live_aux_by_tf_sym[(0, 0)][oi_col] == pytest.approx(825.0)
     assert compiled._live_aux_by_tf_sym[(None, 0)][oi_col] == pytest.approx(800.0)
+
+    # AuxStreamUpdate NT v2 CustomData registration, ts_init default, JSON & Arrow roundtrip
+    upd = AuxStreamUpdate(symbol="BTCUSDT", ts_event=555, values={"oi": 900.0}, timeframe="1m")
+    assert upd.ts_init == 555
+    cd = CustomData(AUX_STREAM_DATA_TYPE, upd)
+    assert cd.ts_event == 555 and cd.ts_init == 555
+    assert cd.data == upd
+    assert AuxStreamUpdate.from_json(upd.to_json()) == upd
+    batch = upd.encode_record_batch_py([upd])
+    assert AuxStreamUpdate.decode_record_batch_py({}, batch) == [upd]
+
+    upd_explicit = AuxStreamUpdate("BTCUSDT", 555, {"oi": 1.0}, ts_init=600)
+    assert upd_explicit.ts_init == 600
 
 
 # --- 2. Complete v2 TA Suite in Backtest ---

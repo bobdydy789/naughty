@@ -1,7 +1,8 @@
-"""Capability-driven live subscription planning and Nautilus auxiliary bridge strategy."""
+"""Capability-driven live subscription planning and Nautilus auxiliary bridge DataActor."""
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import threading
@@ -12,18 +13,29 @@ from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final
 
-from nautilus_trader.model import AggressorSide, InstrumentId
-from nautilus_trader.trading import Strategy as NautilusStrategy
-from nautilus_trader.trading import StrategyConfig as NautilusStrategyConfig
+from nautilus_trader.adapters.hyperliquid import (
+    HYPERLIQUID_CLIENT_ID,
+    HyperliquidAllDexsAssetCtxs,
+    HyperliquidOpenInterest,
+)
+from nautilus_trader.common import DataActor, DataActorConfig
+from nautilus_trader.model import AggressorSide, CustomData, DataType, InstrumentId
 
-from naughty.adapters.hyperliquid import Hyperliquid, canonical_hl_coin
+from naughty.adapters.hyperliquid import (
+    Hyperliquid,
+    canonical_hl_coin,
+    parse_all_dex_asset_ctx_entry,
+)
 from naughty.adapters.tradfi import ParquetTradFi, YahooTradFi
 from naughty.expr import parse_timeframe_ns
 from naughty.funding import FundingLedgerFSM, floor_hour_ns
 from naughty.live.state import _JsonlEventLogger, save_strategy_state
+from naughty.streams import AUX_STREAM_DATA_TYPE, AuxStreamUpdate
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from nautilus_trader.trading import StrategyConfig as NautilusStrategyConfig
 
     from naughty.adapters.oxarchive import (
         LiquidationTick,
@@ -48,15 +60,19 @@ _HL_POLL_TIMEOUT_SECS: Final[float] = 4.0
 _POLL_JOIN_TIMEOUT_SECS: Final[float] = 4.5
 
 
+_ALL_DEXS_ASSET_CTXS_DATA_TYPE: Final[DataType] = DataType(HyperliquidAllDexsAssetCtxs.__name__)
+
+
 @dataclass(frozen=True, slots=True)
 class LiveSubscriptionPlan:
-    """Explicit capability-driven subscription mask for ``_LiveAuxBridgeStrategy``."""
+    """Explicit capability-driven subscription mask for ``_LiveAuxBridgeActor``."""
 
     quotes: bool = False
     trades: bool = False
     mark_prices: bool = False
     index_prices: bool = False
     funding_rates: bool = True
+    asset_ctxs_ws: bool = False
     poll_asset_ctxs: bool = False
     poll_tradfi: bool = False
     liquidations: bool = False
@@ -82,7 +98,8 @@ def build_live_subscription_plan(
         mark_prices=bool(required_streams & _MARK_PRICE_STREAMS),
         index_prices=bool(required_streams & _INDEX_PRICE_STREAMS),
         funding_rates=bool(settle_funding) or ("funding" in required_streams),
-        poll_asset_ctxs=bool(required_streams & _ASSET_CTX_POLL_STREAMS),
+        asset_ctxs_ws=bool(required_streams & _ASSET_CTX_POLL_STREAMS),
+        poll_asset_ctxs=False,
         poll_tradfi=bool(has_tradfi_adapters),
         liquidations=bool(required_streams & _LIQUIDATION_STREAMS) and bool(has_oxarchive_adapter),
     )
@@ -177,26 +194,31 @@ _DEFAULT_FULL_SUB_PLAN: Final[LiveSubscriptionPlan] = LiveSubscriptionPlan(
     mark_prices=True,
     index_prices=True,
     funding_rates=True,
-    poll_asset_ctxs=True,
+    asset_ctxs_ws=True,
+    poll_asset_ctxs=False,
     poll_tradfi=False,
     liquidations=False,
 )
 
 
-class _LiveAuxBridgeStrategy(NautilusStrategy):
-    """Lightweight Nautilus v2 strategy bridging live HL/TradFi aux feeds into NaughtyStrategy.
+class _LiveAuxBridgeActor(DataActor):
+    """Lightweight Nautilus v2 ``DataActor`` bridging live HL/TradFi aux feeds into NaughtyStrategy.
 
     Runs on the exact same single-threaded Nautilus event loop as the compiled
-    ``NaughtyStrategy`` so all ``naughty_set_aux(...)``, funding ledger, and periodic
+    ``NaughtyStrategy`` so all ``AuxStreamUpdate`` publishing, funding ledger, and periodic
     state checkpoint operations are 100% thread-safe.
     """
 
-    def __init__(self, config: NautilusStrategyConfig | None = None) -> None:
-        super().__init__(config if config is not None else NautilusStrategyConfig())
+    def __init__(
+        self,
+        config: DataActorConfig | NautilusStrategyConfig | None = None,
+    ) -> None:
+        super().__init__(config if config is not None else DataActorConfig())
         self._compiled: Any = None
         self._set_aux_fn: Callable[..., Any] | None = None
         self._update_ref_bar_fn: Callable[..., Any] | None = None
         self._symbol_by_inst_id: dict[InstrumentId, str] = {}
+        self._symbol_by_inst_id_str: dict[str, str] = {}
         self._hl: Hyperliquid | None = None
         self._ox: OxArchive | None = None
         self._tradfi_adapters: tuple[YahooTradFi | ParquetTradFi, ...] = ()
@@ -216,6 +238,9 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
         self._sub_plan: LiveSubscriptionPlan = _DEFAULT_FULL_SUB_PLAN
         self._funding_ledger: FundingLedgerFSM | None = None
         self._on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None
+        self._max_seconds: float | None = None
+        self._stop_callback: Callable[[], None] | None = None
+        self._max_seconds_alert_name: str | None = None
         self._last_cutoff_ts_ns: int = -1
         self._last_bar_ts_seen: int = -1
         self._last_checkpoint_ts_ns: int = -1
@@ -270,6 +295,8 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
         strategy_state_path: Path | None = None,
         ox_adapter: OxArchive | None = None,
         on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
+        max_seconds: float | None = None,
+        stop_callback: Callable[[], None] | None = None,
     ) -> None:
         del state_path  # Retained for backward compatibility with callers/tests.
         self._compiled = compiled_strategy
@@ -278,6 +305,7 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
         upd_ref = getattr(compiled_strategy, "naughty_update_reference_bar", None)
         self._update_ref_bar_fn = upd_ref if callable(upd_ref) else None
         self._symbol_by_inst_id = dict(symbol_by_inst_id)
+        self._symbol_by_inst_id_str = {str(k): v for k, v in symbol_by_inst_id.items()}
         self._hl = hl_adapter
         self._ox = ox_adapter
         self._tradfi_adapters = tradfi_adapters
@@ -296,6 +324,9 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
             self._coin_to_symbol[canonical_hl_coin(sym)] = sym
         self._funding_ledger = funding_ledger
         self._on_bar_step = on_bar_step
+        self._max_seconds = float(max_seconds) if max_seconds is not None else None
+        self._stop_callback = stop_callback
+        self._max_seconds_alert_name = None
         self._shutdown_done = False
 
         if subscription_plan is not None:
@@ -362,8 +393,34 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
         except Exception as exc:
             self._logger.log("checkpoint_warning", reason=reason, error=str(exc))
 
+    def _publish_aux_custom_data(
+        self,
+        symbol: str,
+        values: Mapping[str, float],
+        *,
+        timeframe: str | None = None,
+        ts_event: int | None = None,
+    ) -> None:
+        """Publish ``AuxStreamUpdate`` wrapped in NT ``CustomData`` when attached to a node."""
+        if not self.is_running():
+            return
+        eff_ts = int(ts_event) if ts_event is not None else time.time_ns()
+        update = AuxStreamUpdate(
+            symbol=symbol,
+            ts_event=eff_ts,
+            values=dict(values),
+            timeframe=timeframe,
+        )
+        with contextlib.suppress(RuntimeError):
+            self.publish_data(AUX_STREAM_DATA_TYPE, CustomData(AUX_STREAM_DATA_TYPE, update))
+
     def _emit_aux(
-        self, symbol: str, values: dict[str, float], *, ts_event: int | None = None
+        self,
+        symbol: str,
+        values: dict[str, float],
+        *,
+        ts_event: int | None = None,
+        timeframe: str | None = None,
     ) -> None:
         clean: dict[str, float] = {}
         isfinite = math.isfinite
@@ -383,8 +440,12 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
         ):
             bucket["premium"] = (bucket["mark_px"] - bucket["oracle_px"]) / bucket["oracle_px"]
             clean["premium"] = bucket["premium"]
+        self._publish_aux_custom_data(symbol, clean, timeframe=timeframe, ts_event=ts_event)
         if self._set_aux_fn is not None:
-            self._set_aux_fn(symbol, clean, ts_event=ts_event)
+            if timeframe is not None:
+                self._set_aux_fn(symbol, clean, timeframe=timeframe, ts_event=ts_event)
+            else:
+                self._set_aux_fn(symbol, clean, ts_event=ts_event)
         self.aux_updates += 1
 
     def _drain_poll_queue(self) -> None:
@@ -529,8 +590,24 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
                 self.subscribe_index_prices(inst_id)
             if self._sub_plan.funding_rates:
                 self.subscribe_funding_rates(inst_id)
+        if self._sub_plan.asset_ctxs_ws:
+            self.subscribe_data(
+                _ALL_DEXS_ASSET_CTXS_DATA_TYPE,
+                client_id=HYPERLIQUID_CLIENT_ID,
+            )
         for bt in self._subscribe_bar_types:
             self.subscribe_bars(bt)
+
+        if self._max_seconds is not None and self._stop_callback is not None:
+            alert_name = f"naughty-max-seconds-{self._trader_id}"
+            with contextlib.suppress(RuntimeError):
+                self.clock.set_time_alert_ns(
+                    name=alert_name,
+                    alert_time_ns=int(self.clock.timestamp_ns())
+                    + max(1, round(self._max_seconds * 1_000_000_000)),
+                    callback=self._on_max_seconds_alert,
+                )
+                self._max_seconds_alert_name = alert_name
 
         try:
             if self._sub_plan.needs_poller_thread:
@@ -554,6 +631,45 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
         except BaseException:
             self.shutdown(reason="start_failure")
             raise
+
+    def _on_max_seconds_alert(self, _event: Any) -> None:
+        self._max_seconds_alert_name = None
+        if self._stop_callback is not None:
+            self._stop_callback()
+
+    def on_data(self, data: Any) -> None:
+        """Handle native Rust HL WS custom data (``AllDexsAssetCtxs`` / ``OpenInterest``)."""
+        payload = data.data if isinstance(data, CustomData) else data
+        if isinstance(payload, HyperliquidOpenInterest):
+            sym = self._symbol_by_inst_id.get(payload.instrument_id)
+            if sym is None:
+                return
+            self._emit_aux(
+                sym,
+                {"oi": float(payload.open_interest)},
+                ts_event=int(payload.ts_event),
+            )
+            return
+        if isinstance(payload, HyperliquidAllDexsAssetCtxs):
+            ts_ns = int(payload.ts_event)
+            for entry in payload.entries:
+                if not isinstance(entry, Mapping):
+                    continue
+                raw_iid = entry.get("instrument_id")
+                if raw_iid is None:
+                    continue
+                sym = self._symbol_by_inst_id_str.get(str(raw_iid))
+                if sym is None:
+                    continue
+                vals = parse_all_dex_asset_ctx_entry(entry)
+                if vals:
+                    self._emit_aux(sym, vals, ts_event=ts_ns)
+                    self._aux_poll_events += 1
+                    if (
+                        self._aux_poll_events <= _LOG_SAMPLE_INITIAL
+                        or self._aux_poll_events % _LOG_SAMPLE_EVERY == 0
+                    ):
+                        self._logger.log("aux_ws", symbol=sym, values=vals)
 
     def _record_multi_tf_flow(
         self,
@@ -835,6 +951,9 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
         self._update_last_price_from_bar(sym, bar)
         if self._sub_plan.trades:
             b_buy, b_sell = self._htf_flow_buckets.get((sym, bar_tf), {}).get(bar_ts, (0.0, 0.0))
+            self._publish_aux_custom_data(
+                sym, {"buy_vol": b_buy, "sell_vol": b_sell}, timeframe=bar_tf, ts_event=bar_ts
+            )
             if self._set_aux_fn is not None:
                 self._set_aux_fn(
                     sym,
@@ -846,6 +965,12 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
         if self._sub_plan.liquidations:
             l_buy, l_sell = self._pop_flow_bucket_up_to(
                 self._htf_liq_buckets.get((sym, bar_tf)), bar_ts
+            )
+            self._publish_aux_custom_data(
+                sym,
+                {"liq_buy_usd": l_buy, "liq_sell_usd": l_sell},
+                timeframe=bar_tf,
+                ts_event=bar_ts,
             )
             if self._set_aux_fn is not None:
                 self._set_aux_fn(
@@ -862,6 +987,11 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
             return
         self._shutdown_done = True
         self._stop_event.set()
+        if self._max_seconds_alert_name is not None:
+            alert_name = self._max_seconds_alert_name
+            self._max_seconds_alert_name = None
+            with contextlib.suppress(Exception):
+                self.clock.cancel_timer(alert_name)
         if self._liq_stream is not None:
             try:
                 self._liq_stream.stop()
@@ -899,9 +1029,13 @@ class _LiveAuxBridgeStrategy(NautilusStrategy):
         )
 
 
+# Backward-compatible alias for callers/tests referencing the former Strategy subclass name.
+_LiveAuxBridgeStrategy = _LiveAuxBridgeActor
+
 __all__ = [
     "LiveSubscriptionPlan",
     "_CoalescingPollBuffer",
+    "_LiveAuxBridgeActor",
     "_LiveAuxBridgeStrategy",
     "_PollPayloadKind",
     "_PollQueueItem",

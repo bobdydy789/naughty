@@ -10,9 +10,10 @@ from operator import attrgetter
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import numpy as np
+from nautilus_trader.analysis import CAGR, CalmarRatio, MaxDrawdown
 from nautilus_trader.backtest import BacktestEngine
-from nautilus_trader.config import BacktestEngineConfig, LoggerConfig
-from nautilus_trader.execution import DefaultFillModel, FeeModel, FillModel, MakerTakerFeeModel
+from nautilus_trader.config import BacktestEngineConfig, LoggerConfig, PortfolioConfig
+from nautilus_trader.execution import DefaultFillModel, FeeModel, MakerTakerFeeModel
 from nautilus_trader.model import (
     AccountType,
     Bar,
@@ -38,8 +39,6 @@ from naughty.runner.results import (
 from naughty.runner.venues import (
     PRESET_VENUES,
     AssetClass,
-    NautilusInstrument,
-    _instrument_unit_notional,
     _SpreadSlipFeeModel,
     build_synthetic_instrument,
 )
@@ -210,10 +209,10 @@ class _ReusableBacktestSession:
         "_has_run",
         "_has_ticks",
         "_init_cap",
-        "_instruments_by_alias",
         "_per_venue_cap",
         "_quantized_ohlcv",
         "_ref_set",
+        "_run_analysis",
         "_traded_venues",
     )
 
@@ -222,10 +221,11 @@ class _ReusableBacktestSession:
         *,
         dataset: _PreparedDataset,
         capital: float = 100_000.0,
-        fill_model: FillModel | None = None,
+        fill_model: Any | None = None,
         fee_model: FeeModel | None = None,
         settle_funding: bool = True,
         cse_cache: dict[Any, Any] | None = None,
+        run_analysis: bool = True,
     ) -> None:
         if (
             isinstance(capital, bool)
@@ -262,9 +262,21 @@ class _ReusableBacktestSession:
             dataset, settle_funding=settle_funding
         )
 
-        self._engine = BacktestEngine(
+        self._run_analysis = bool(run_analysis)
+        engine_cfg = (
             BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True))
+            if self._run_analysis
+            else BacktestEngineConfig(
+                logging=LoggerConfig(bypass_logging=True),
+                run_analysis=False,
+                portfolio=PortfolioConfig(equity_curve=False),
+            )
         )
+        self._engine = BacktestEngine(engine_cfg)
+        if self._run_analysis:
+            self._engine.portfolio.register_statistic(MaxDrawdown())
+            self._engine.portfolio.register_statistic(CAGR())
+            self._engine.portfolio.register_statistic(CalmarRatio())
         self._funding_modules: list[PerpFundingModule] = []
         self._per_venue_cap = self._init_cap / float(len(traded_venues))
 
@@ -284,7 +296,7 @@ class _ReusableBacktestSession:
         self,
         *,
         ref_only_venues: Sequence[Venue],
-        fill_model: FillModel | DefaultFillModel,
+        fill_model: Any,
         fee_model: FeeModel,
         funding_series_by_venue: Mapping[Venue, Mapping[InstrumentId, InstrumentFundingSeries]],
     ) -> None:
@@ -329,7 +341,6 @@ class _ReusableBacktestSession:
         ref_set = self._ref_set
         venue_spec = dataset.venue_spec
 
-        instruments_by_alias: dict[str, NautilusInstrument] = {}
         bar_groups: list[tuple[str, list[Bar]]] = []
         base_ts_union: list[np.ndarray] = []
         aux_payload: dict[tuple[str, str], tuple[np.ndarray, dict[str, np.ndarray]]] = {}
@@ -346,7 +357,6 @@ class _ReusableBacktestSession:
                     venue_spec=synth_vspec,
                     price_precision=dataset.price_precisions[alias],
                 )
-            instruments_by_alias[alias] = inst
             engine.add_instrument(inst)
             for tf_key, bar_series in dataset.bars_by_symbol_tf[alias].items():
                 if tf_key == dataset.timeframe and alias not in ref_set:
@@ -360,7 +370,6 @@ class _ReusableBacktestSession:
                     bar_groups.append((str(bars_chunk[0].bar_type), bars_chunk))
                     quantized_ohlcv[(alias, tf_key)] = q_ohlcv
 
-        self._instruments_by_alias = instruments_by_alias
         self._base_ts_union = base_ts_union
         self._aux_payload = aux_payload
         self._quantized_ohlcv = quantized_ohlcv
@@ -405,38 +414,66 @@ class _ReusableBacktestSession:
 
     def _compute_final_equity(self) -> float:
         engine = self._engine
-        dataset = self._dataset
         base_ccy = self._base_ccy
-        ref_set = self._ref_set
         final_equity = 0.0
         for v in self._traded_venues:
             account = engine.portfolio.account(v)
             if account is None:
                 final_equity += self._per_venue_cap
                 continue
-            bal_money = account.balance_total(base_ccy)
-            cash_bal = float(bal_money.as_double()) if bal_money is not None else 0.0
             if bool(account.is_cash_account()):
-                holdings_val = 0.0
-                for alias, inst in self._instruments_by_alias.items():
-                    if inst.id.venue != v or alias in ref_set:
-                        continue
-                    sqty = float(engine.portfolio.net_position(inst.id))
-                    if abs(sqty) <= 1e-12:
-                        continue
-                    base_bars = dataset.bars_by_symbol_tf[alias][dataset.timeframe]
-                    if len(base_bars) == 0:
-                        continue
-                    last_px = float(base_bars.close[-1])
-                    if math.isfinite(last_px) and last_px > 0.0:
-                        holdings_val += sqty * _instrument_unit_notional(inst, last_px)
-                final_equity += cash_bal + holdings_val
+                bal_money = account.balance_total(base_ccy)
+                cash_bal = float(bal_money.as_double()) if bal_money is not None else 0.0
+                mark_map = engine.portfolio.mark_values(v)
+                mark_money = mark_map.get(base_ccy) if mark_map else None
+                mark_val = float(mark_money.as_double()) if mark_money is not None else 0.0
+                final_equity += cash_bal + mark_val
             else:
-                unrealized_map = engine.portfolio.unrealized_pnls(v)
-                unreal_money = unrealized_map.get(base_ccy) if unrealized_map else None
-                unreal_val = float(unreal_money.as_double()) if unreal_money is not None else 0.0
-                final_equity += cash_bal + unreal_val
+                eq_map = engine.portfolio.equity(v)
+                eq_money = eq_map.get(base_ccy) if eq_map else None
+                if eq_money is not None:
+                    final_equity += float(eq_money.as_double())
+                else:
+                    bal_money = account.balance_total(base_ccy)
+                    cash_bal = float(bal_money.as_double()) if bal_money is not None else 0.0
+                    unreal_map = engine.portfolio.unrealized_pnls(v)
+                    unreal_money = unreal_map.get(base_ccy) if unreal_map else None
+                    unreal_val = (
+                        float(unreal_money.as_double()) if unreal_money is not None else 0.0
+                    )
+                    final_equity += cash_bal + unreal_val
         return final_equity
+
+    def _collect_snapshot_equity(
+        self,
+        *,
+        merged_ts: np.ndarray,
+        final_equity: float,
+    ) -> list[tuple[int, float]] | None:
+        if not self._run_analysis or merged_ts.size == 0:
+            return None
+        engine = self._engine
+        total_eq = np.zeros(merged_ts.shape[0], dtype=np.float64)
+        for v in self._traded_venues:
+            account = engine.portfolio.account(v)
+            if account is None or bool(account.is_cash_account()):
+                return None
+            snaps = engine.portfolio.snapshots(account.id)
+            snap_ts_list: list[int] = []
+            snap_eq_list: list[float] = []
+            for snap in snaps:
+                base_eq = snap.base_currency_equity
+                if base_eq is not None:
+                    snap_ts_list.append(int(snap.ts_event))
+                    snap_eq_list.append(float(base_eq.as_double()))
+            if not snap_ts_list:
+                return None
+            snap_ts = np.asarray(snap_ts_list, dtype=np.int64)
+            snap_eq = np.asarray(snap_eq_list, dtype=np.float64)
+            idx = np.searchsorted(snap_ts, merged_ts, side="right") - 1
+            total_eq += np.where(idx >= 0, snap_eq[np.maximum(idx, 0)], self._per_venue_cap)
+        total_eq[-1] = final_equity
+        return list(zip(merged_ts.tolist(), total_eq.tolist(), strict=True))
 
     def _extract_nautilus_stats(
         self,
@@ -508,11 +545,19 @@ class _ReusableBacktestSession:
                 if merged_ts.size == 1:
                     equity_points = [(int(merged_ts[0]), final_equity)]
                 elif merged_ts.size >= 2:
-                    equity_points = _reconstruct_fallback_equity(
+                    snap_eq = self._collect_snapshot_equity(
                         merged_ts=merged_ts,
-                        initial_capital=self._init_cap,
                         final_equity=final_equity,
-                        positions=positions,
+                    )
+                    equity_points = (
+                        snap_eq
+                        if snap_eq is not None
+                        else _reconstruct_fallback_equity(
+                            merged_ts=merged_ts,
+                            initial_capital=self._init_cap,
+                            final_equity=final_equity,
+                            positions=positions,
+                        )
                     )
 
         watched_columns: dict[str, list[Any]] | None = None
@@ -564,13 +609,18 @@ class _ReusableBacktestSession:
         engine.run()
 
         final_equity = self._compute_final_equity()
-        (
-            n_stats_pnls,
-            n_stats_returns,
-            n_stats_general,
-            n_ret_ts,
-            n_ret_vals,
-        ) = self._extract_nautilus_stats()
+        if self._run_analysis:
+            (
+                n_stats_pnls,
+                n_stats_returns,
+                n_stats_general,
+                n_ret_ts,
+                n_ret_vals,
+            ) = self._extract_nautilus_stats()
+        else:
+            n_stats_pnls, n_stats_returns, n_stats_general = {}, {}, {}
+            n_ret_ts = np.empty(0, dtype=np.int64)
+            n_ret_vals = np.empty(0, dtype=np.float64)
         total_funding_pnl = sum(mod.total_funding_pnl for mod in self._funding_modules)
         positions = [*engine.cache.position_snapshots(), *engine.cache.positions()]
         (
@@ -616,7 +666,7 @@ def execute_nautilus_backtest(
     capital: float = 100_000.0,
     strategy_name: str = "strategy",
     params: Mapping[str, Any] | None = None,
-    fill_model: FillModel | None = None,
+    fill_model: Any | None = None,
     fee_model: FeeModel | None = None,
     settle_funding: bool = True,
 ) -> BacktestResult:
@@ -649,7 +699,7 @@ def _compile_and_execute_prepared(
     ffill_limit: int | None,
     sync_grace_ms: int,
     rebalance_timeout_ms: int,
-    fill_model: FillModel | None,
+    fill_model: Any | None,
     fee_model: FeeModel | None,
     settle_funding: bool,
     plan: StrategyPlan | None = None,

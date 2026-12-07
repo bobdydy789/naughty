@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkable
+
+from nautilus_trader.model import DataType, register_custom_data_class
 
 from naughty.expr import StreamField, stream
 
@@ -63,12 +66,98 @@ force_cancels: StreamField = StreamField("force_cancels")
 
 @dataclass(frozen=True, slots=True)
 class AuxStreamUpdate:
-    """Causal auxiliary stream payload emitted to ``NaughtyStrategy.on_data`` in live/paper."""
+    """Causal auxiliary stream payload emitted to ``NaughtyStrategy.on_data`` in live/paper.
+
+    Registered with NautilusTrader v2 ``register_custom_data_class`` so instances can be
+    wrapped in ``CustomData(AUX_STREAM_DATA_TYPE, update)`` and routed over the native
+    Rust ``MessageBus`` or persisted to ``ParquetDataCatalog``.
+    """
 
     symbol: str
     ts_event: int
     values: Mapping[str, float]
     timeframe: str | None = None
+    ts_init: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.ts_init is None:
+            object.__setattr__(self, "ts_init", int(self.ts_event))
+
+    @classmethod
+    def type_name_static(cls) -> str:
+        return cls.__name__
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": self.__class__.__name__,
+            "symbol": self.symbol,
+            "values": json.dumps(dict(self.values), sort_keys=True),
+            "timeframe": self.timeframe,
+            "ts_event": int(self.ts_event),
+            "ts_init": int(self.ts_event if self.ts_init is None else self.ts_init),
+        }
+
+    @classmethod
+    def from_dict(cls, values: Mapping[str, Any]) -> AuxStreamUpdate:
+        raw_vals = values["values"]
+        parsed_vals = json.loads(raw_vals) if isinstance(raw_vals, str) else dict(raw_vals)
+        ts_ev = int(values["ts_event"])
+        raw_init = values.get("ts_init")
+        return cls(
+            symbol=str(values["symbol"]),
+            ts_event=ts_ev,
+            values={str(k): float(v) for k, v in parsed_vals.items()},
+            timeframe=values.get("timeframe"),
+            ts_init=ts_ev if raw_init is None else int(raw_init),
+        )
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict())
+
+    @classmethod
+    def from_json(cls, data: bytes | str | Mapping[str, Any]) -> AuxStreamUpdate:
+        parsed = json.loads(data) if isinstance(data, (bytes, str)) else data
+        return cls.from_dict(parsed)
+
+    @classmethod
+    def arrow_schema_py(cls) -> Any:
+        import pyarrow as pa  # noqa: PLC0415
+
+        return pa.schema(
+            [
+                pa.field("symbol", pa.string()),
+                pa.field("values", pa.string()),
+                pa.field("timeframe", pa.string()),
+                pa.field("type", pa.string(), nullable=False),
+                pa.field("ts_event", pa.timestamp("ns", tz="UTC"), nullable=False),
+                pa.field("ts_init", pa.timestamp("ns", tz="UTC"), nullable=False),
+            ]
+        )
+
+    def encode_record_batch_py(self, items: Sequence[AuxStreamUpdate]) -> Any:
+        import pyarrow as pa  # noqa: PLC0415
+
+        return pa.RecordBatch.from_pylist(
+            [item.to_dict() for item in items],
+            schema=self.__class__.arrow_schema_py(),
+        )
+
+    @classmethod
+    def decode_record_batch_py(
+        cls,
+        metadata: Mapping[str, Any],
+        batch: Any,
+    ) -> list[AuxStreamUpdate]:
+        del metadata
+        for name in ("ts_event", "ts_init"):
+            idx = batch.schema.get_field_index(name)
+            if idx >= 0:
+                batch = batch.set_column(idx, name, batch.column(idx).cast("int64"))
+        return [cls.from_dict(row) for row in batch.to_pylist()]
+
+
+register_custom_data_class(AuxStreamUpdate)
+AUX_STREAM_DATA_TYPE: Final[DataType] = DataType(AuxStreamUpdate.__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +228,7 @@ class WarmupAdapterProtocol(Protocol):
 
 __all__ = [
     "AUX_RESAMPLE_AGG",
+    "AUX_STREAM_DATA_TYPE",
     "OHLCV_STREAMS",
     "STANDARD_AUX_STREAMS",
     "AdapterCapabilities",

@@ -1322,6 +1322,36 @@ class _ModeAExecutor:
             idx=idx, lfsm=lfsm, iid=iid, inst=meta.inst, leg=leg, ts_event=ts_event
         )
 
+    @staticmethod
+    def _resolve_trailing_stop_params(
+        inst: Any,
+        side: OrderSide,
+        ref_px: float,
+        trail_kind: PriceRuleKind,
+        trail_val: float,
+    ) -> tuple[Decimal, TrailingOffsetType, Price] | None:
+        if not (_isfinite(ref_px) and ref_px > 0.0 and _isfinite(trail_val) and trail_val > 0.0):
+            return None
+        match trail_kind:
+            case PriceRuleKind.PCT:
+                offset_dec = Decimal(f"{trail_val * 10_000.0:.6f}")
+                offset_type = TrailingOffsetType.BASIS_POINTS
+                trig_f = (
+                    ref_px * (1.0 - trail_val)
+                    if side is OrderSide.BUY
+                    else ref_px * (1.0 + trail_val)
+                )
+            case PriceRuleKind.OFFSET:
+                trig_px_step = inst.make_price(trail_val)
+                offset_dec = Decimal(str(trig_px_step))
+                offset_type = TrailingOffsetType.PRICE
+                trig_f = ref_px - trail_val if side is OrderSide.BUY else ref_px + trail_val
+            case PriceRuleKind.AT:
+                return None
+        if not (_isfinite(trig_f) and trig_f > 0.0):
+            return None
+        return offset_dec, offset_type, inst.make_price(trig_f)
+
     def _submit_contingent_bracket_or_oto(
         self,
         *,
@@ -1339,8 +1369,17 @@ class _ModeAExecutor:
         entry_cid = factory.generate_client_order_id()
         sl_cid = factory.generate_client_order_id() if sl_px_obj is not None else None
         tp_cid = factory.generate_client_order_id() if tp_px_obj is not None else None
+        trail_cid: ClientOrderId | None = None
         is_limit_entry = leg.order_spec.kind is OrderKind.LIMIT
         quant_px = leg.entry_px_obj or inst.make_price(leg.entry_ref_px)
+
+        trail_params = (
+            self._resolve_trailing_stop_params(
+                inst, leg.side, float(quant_px.as_double()), frozen.trail_kind, frozen.trail_val
+            )
+            if (sl_px_obj is None and tp_px_obj is not None and frozen.trail_kind is not None)
+            else None
+        )
 
         if sl_px_obj is not None and tp_px_obj is not None:
             contingent_orders: list[Any] = list(
@@ -1360,6 +1399,33 @@ class _ModeAExecutor:
                     tp_client_order_id=tp_cid,
                     sl_trigger_price=sl_px_obj,
                     sl_client_order_id=sl_cid,
+                    tp_reduce_only=True,
+                    sl_reduce_only=True,
+                )
+            )
+        elif trail_params is not None and tp_px_obj is not None:
+            offset_dec, offset_type, trig_px_obj = trail_params
+            trail_cid = factory.generate_client_order_id()
+            contingent_orders = list(
+                factory.bracket(
+                    instrument_id=iid,
+                    order_side=leg.side,
+                    quantity=leg.qty_obj,
+                    entry_order_type=OrderType.LIMIT if is_limit_entry else OrderType.STOP_MARKET,
+                    entry_price=quant_px if is_limit_entry else None,
+                    entry_trigger_price=None if is_limit_entry else quant_px,
+                    expire_time=leg.deadline_ns,
+                    time_in_force=leg.tif,
+                    entry_post_only=leg.order_spec.post_only,
+                    entry_client_order_id=entry_cid,
+                    tp_price=tp_px_obj,
+                    tp_post_only=False,
+                    tp_client_order_id=tp_cid,
+                    sl_order_type=OrderType.TRAILING_STOP_MARKET,
+                    sl_trailing_offset=offset_dec,
+                    sl_trailing_offset_type=offset_type,
+                    sl_trigger_price=trig_px_obj,
+                    sl_client_order_id=trail_cid,
                     tp_reduce_only=True,
                     sl_reduce_only=True,
                 )
@@ -1404,7 +1470,7 @@ class _ModeAExecutor:
                 ),
             ]
 
-        for cid in (entry_cid, sl_cid, tp_cid):
+        for cid in (entry_cid, sl_cid, tp_cid, trail_cid):
             if cid is not None:
                 self._order_to_tradable_idx[cid] = idx
 
@@ -1416,6 +1482,7 @@ class _ModeAExecutor:
             frozen_risk=frozen,
             sl_order_id=sl_cid,
             tp_order_id=tp_cid,
+            trail_order_id=trail_cid,
         )
         self._host.submit_order_list(contingent_orders)
 
@@ -1529,7 +1596,7 @@ class _ModeAExecutor:
                         tif=TimeInForce.GTC,
                         reduce_only=True,
                         now_ns=now_ns,
-                        contingency_type=ContingencyType.OCO,
+                        contingency_type=ContingencyType.OUO,
                         order_list_id=ol_id,
                         linked_order_ids=[other_cid],
                     )
@@ -1590,28 +1657,11 @@ class _ModeAExecutor:
                 )
                 if not _isfinite(ref_px) or ref_px <= 0.0:
                     ref_px = anchor_px
-                match frozen.trail_kind:
-                    case PriceRuleKind.PCT:
-                        offset_dec = Decimal(f"{frozen.trail_val * 10_000.0:.6f}")
-                        offset_type = TrailingOffsetType.BASIS_POINTS
-                        trig_f = (
-                            ref_px * (1.0 - frozen.trail_val)
-                            if ctx.side is OrderSide.BUY
-                            else ref_px * (1.0 + frozen.trail_val)
-                        )
-                    case PriceRuleKind.OFFSET:
-                        trig_px_step = inst.make_price(frozen.trail_val)
-                        offset_dec = Decimal(str(trig_px_step))
-                        offset_type = TrailingOffsetType.PRICE
-                        trig_f = (
-                            ref_px - frozen.trail_val
-                            if ctx.side is OrderSide.BUY
-                            else ref_px + frozen.trail_val
-                        )
-                    case PriceRuleKind.AT:
-                        return
-
-                if _isfinite(trig_f) and trig_f > 0.0:
+                trail_params = self._resolve_trailing_stop_params(
+                    inst, ctx.side, ref_px, frozen.trail_kind, frozen.trail_val
+                )
+                if trail_params is not None:
+                    offset_dec, offset_type, trig_px_obj = trail_params
                     self._submit_protection_order(
                         idx,
                         ctx,
@@ -1622,7 +1672,7 @@ class _ModeAExecutor:
                             quantity=qty_obj,
                             trailing_offset=offset_dec,
                             trailing_offset_type=offset_type,
-                            trigger_price=inst.make_price(trig_f),
+                            trigger_price=trig_px_obj,
                             reduce_only=True,
                         ),
                         qty_f,
@@ -1749,6 +1799,7 @@ class _ModeAExecutor:
         iid = self._tradable_inst_ids[idx]
         sl_cid = lfsm.ctx.sl_order_id
         tp_cid = lfsm.ctx.tp_order_id
+        trail_cid = lfsm.ctx.trail_order_id
         is_flat = abs(float(self._host.portfolio.net_position(iid))) <= _QTY_EPS
         outcome = lfsm.on_order_terminated_unfilled(cid, is_position_flat=is_flat)
         match outcome:
@@ -1757,6 +1808,7 @@ class _ModeAExecutor:
             case UnfilledTerminationOutcome.CANCEL_BRACKET_CHILDREN:
                 self.safe_cancel_order(sl_cid)
                 self.safe_cancel_order(tp_cid)
+                self.safe_cancel_order(trail_cid)
             case UnfilledTerminationOutcome.CANCEL_OCO_SIBLING:
                 self.safe_cancel_order(lfsm.ctx.entry_order_id)
             case (

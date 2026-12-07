@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import logging
 import os
+import pickle
 import threading
 from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
@@ -42,7 +43,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from types import SimpleNamespace
 
-    from nautilus_trader.execution import FeeModel, FillModel
+    from nautilus_trader.execution import FeeModel
 
     from naughty.runner.venues import Fees, VenueSpec
 
@@ -166,7 +167,7 @@ class _SweepSharedConfig:
     ffill_limit: int | None
     sync_grace_ms: int
     rebalance_timeout_ms: int
-    fill_model: FillModel | None
+    fill_model: Any | None
     fee_model: FeeModel | None
     settle_funding: bool
     ref_tuple: tuple[str, ...]
@@ -238,6 +239,7 @@ def _run_sweep_worker_chunk(
         fee_model=cfg.fee_model,
         settle_funding=cfg.settle_funding,
         cse_cache=cse_cache,
+        run_analysis=False,
     )
     out: list[tuple[int, BacktestResult]] = []
     try:
@@ -263,6 +265,16 @@ def _run_sweep_worker_chunk(
     finally:
         cse_cache.clear()
         session.dispose()
+
+
+def _is_picklable(obj: Any) -> bool:
+    if obj is None:
+        return True
+    try:
+        pickle.dumps(obj)
+    except TypeError, AttributeError, pickle.PicklingError:
+        return False
+    return True
 
 
 def _validate_window_and_tf(
@@ -297,7 +309,7 @@ def run(
     sync_grace_ms: int = 250,
     rebalance_timeout_ms: int = 5_000,
     bar_timestamps: BarTimestampAlignment = "close",
-    fill_model: FillModel | None = None,
+    fill_model: Any | None = None,
 ) -> BacktestResult:
     """Validate, compile, and backtest an immutable ``Strategy`` on ``BacktestEngine``."""
     if not isinstance(strategy, Strategy):
@@ -373,7 +385,7 @@ def sweep[**P](
     sync_grace_ms: int = 250,
     rebalance_timeout_ms: int = 5_000,
     bar_timestamps: BarTimestampAlignment = "close",
-    fill_model: FillModel | None = None,
+    fill_model: Any | None = None,
 ) -> SweepResult:
     """Expand parameter grid + ``where`` in parent process and execute backtests."""
     if not isinstance(template, StrategyTemplate):
@@ -485,6 +497,12 @@ def sweep[**P](
     else:
         cpu_cnt = os.cpu_count() or 1
         eff_workers = min(max_workers if max_workers is not None else cpu_cnt, n_tasks)
+
+    if eff_workers > 1 and (not _is_picklable(fill_model) or not _is_picklable(fee_model)):
+        logger.warning(
+            "Sweep fill_model/fee_model is not picklable; falling back to serial execution."
+        )
+        eff_workers = 1
 
     if eff_workers <= 1:
         paired = _run_sweep_worker_chunk((shared_cfg, indexed_items))

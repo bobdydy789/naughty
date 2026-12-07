@@ -83,7 +83,6 @@ from naughty.ta.nodes import (
 from naughty.ta.streaming import (
     RingBuffer,
     StreamingAdx,
-    StreamingBBands,
     StreamingEwma,
     StreamingRollingBeta,
     StreamingRollingStats,
@@ -123,7 +122,6 @@ __all__ = [
     "StochNode",
     "StochOutput",
     "StreamingAdx",
-    "StreamingBBands",
     "StreamingEwma",
     "StreamingOpLiteral",
     "StreamingRollingBeta",

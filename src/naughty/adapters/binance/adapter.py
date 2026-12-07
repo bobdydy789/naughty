@@ -12,7 +12,10 @@ from nautilus_trader.adapters.binance import (
     BinanceDataClientConfig,
     BinanceEnvironment,
     BinanceExecutionClientConfig,
+    BinanceInstrumentProviderConfig,
+    BinanceMarginType,
     BinanceProductType,
+    load_binance_instruments,
 )
 from nautilus_trader.model import AccountId
 
@@ -54,7 +57,7 @@ from naughty.runner.venues import PRESET_VENUES, Fees, VenueSpec
 from naughty.streams import AdapterCapabilities, AdapterDataBundle
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
     from datetime import date, datetime
 
     import httpx
@@ -174,6 +177,11 @@ def build_nautilus_binance_configs(
     base_url_ws_trading: str | None = None,
     use_ws_trading: bool = True,
     default_taker_fee: float | None = None,
+    instrument_provider: BinanceInstrumentProviderConfig | None = None,
+    max_retries: int | None = None,
+    use_usdm_raw_trades: bool = False,
+    futures_leverages: Mapping[str, int] | None = None,
+    futures_margin_types: Mapping[str, BinanceMarginType] | None = None,
 ) -> BinanceClientConfigs:
     """Build upstream NautilusTrader Binance data and execution client configs."""
     product_type = _MARKET_PRODUCT_TYPES[_normalize_binance_market(market)]
@@ -187,7 +195,10 @@ def build_nautilus_binance_configs(
             base_url_ws=base_url_ws,
             api_key=api_key,
             api_secret=api_secret,
+            instrument_provider=instrument_provider,
             us=bool(us),
+            max_retries=max_retries,
+            use_usdm_raw_trades=bool(use_usdm_raw_trades),
         ),
         execution=BinanceExecutionClientConfig(
             account_id=resolved_acct,
@@ -197,10 +208,14 @@ def build_nautilus_binance_configs(
             base_url_ws=base_url_ws,
             base_url_ws_trading=base_url_ws_trading,
             use_ws_trading=bool(use_ws_trading),
+            instrument_provider=instrument_provider,
             default_taker_fee=default_taker_fee,
             us=bool(us),
             api_key=api_key,
             api_secret=api_secret,
+            futures_leverages=futures_leverages,
+            futures_margin_types=futures_margin_types,
+            max_retries=max_retries,
         ),
     )
 
@@ -366,6 +381,11 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         base_url_ws_trading: str | None = None,
         use_ws_trading: bool = True,
         default_taker_fee: float | None = None,
+        instrument_provider: BinanceInstrumentProviderConfig | None = None,
+        max_retries: int | None = None,
+        use_usdm_raw_trades: bool = False,
+        futures_leverages: Mapping[str, int] | None = None,
+        futures_margin_types: Mapping[str, BinanceMarginType] | None = None,
     ) -> BinanceClientConfigs:
         """Build upstream NautilusTrader Binance data & execution client configs for this market."""
         return build_nautilus_binance_configs(
@@ -382,7 +402,37 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
             default_taker_fee=(
                 self._fees.taker if default_taker_fee is None else default_taker_fee
             ),
+            instrument_provider=instrument_provider,
+            max_retries=max_retries,
+            use_usdm_raw_trades=use_usdm_raw_trades,
+            futures_leverages=futures_leverages,
+            futures_margin_types=futures_margin_types,
         )
+
+    async def load_nautilus_instruments(
+        self,
+        *,
+        environment: BinanceEnvironment | BinanceEnvironmentLiteral = "live",
+        api_key: str | None = None,
+        api_secret: str | None = None,
+        us: bool = False,
+        load_ids: Sequence[str] | None = None,
+        query_commission_rates: bool = False,
+    ) -> list[object]:
+        """Load authoritative Binance instrument definitions via NautilusTrader v2."""
+        provider_cfg = BinanceInstrumentProviderConfig(
+            load_all=load_ids is None,
+            load_ids=list(load_ids) if load_ids is not None else None,
+            query_commission_rates=bool(query_commission_rates),
+        )
+        cfg = self.build_nautilus_configs(
+            environment=environment,
+            api_key=api_key,
+            api_secret=api_secret,
+            us=us,
+            instrument_provider=provider_cfg,
+        ).data
+        return await load_binance_instruments(cfg)
 
     def _vision_prefix(self, cadence: str, dataset: str, *parts: str) -> str:
         return f"{_MARKET_PREFIX_ROOTS[self.market]}/{cadence}/{dataset}/{'/'.join(parts)}/"

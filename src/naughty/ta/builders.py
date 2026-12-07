@@ -394,17 +394,18 @@ def bbands(
 
 
 def keltner(period: int = 20, mult: float = 2.0, atr_period: int | None = None) -> KeltnerOutput:
-    """Keltner Channel ``(middle, upper, lower)`` backed by Rust ``KeltnerChannel`` / EMA+ATR."""
+    """Keltner Channel ``(middle, upper, lower)`` backed by Rust ``KeltnerChannel``."""
     p = _require_param_int_ge(period, 1, "period", "keltner")
     m = _require_param_pos_float(mult, "mult", "keltner")
-    if atr_period is None or atr_period == p:
-        return _project_outputs(
-            KeltnerOutput, KeltnerNode(high=high, low=low, close=close, period=p, mult=m)
-        )
-    ap = _require_param_int_ge(atr_period, 1, "atr_period", "keltner")
-    mid = EmaExpr(source=close, period=p)
-    band = AtrExpr(high=high, low=low, close=close, period=ap, method="wilder") * m
-    return KeltnerOutput(middle=mid, upper=mid + band, lower=mid - band)
+    ap = (
+        None
+        if atr_period is None or atr_period == p
+        else _require_param_int_ge(atr_period, 1, "atr_period", "keltner")
+    )
+    return _project_outputs(
+        KeltnerOutput,
+        KeltnerNode(high=high, low=low, close=close, period=p, mult=m, atr_period=ap),
+    )
 
 
 def donchian(period: int = 20) -> DonchianOutput:

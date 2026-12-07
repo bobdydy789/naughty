@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import math
 import re
@@ -17,9 +18,12 @@ from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, TypeIs
 import numpy as np
 import polars as pl
 from nautilus_trader.model import (
+    FIXED_PRECISION,
+    FIXED_SCALAR,
     Bar,
     BarType,
     InstrumentId,
+    NautilusDataType,
     Price,
     Quantity,
     QuoteTick,
@@ -86,9 +90,8 @@ _EPOCH_SEC_CUTOFF: Final[int] = 100_000_000_000
 _EPOCH_MS_CUTOFF: Final[int] = 100_000_000_000_000
 _EPOCH_US_CUTOFF: Final[int] = 100_000_000_000_000_000
 _PRICE_SAMPLE_LIMIT: Final[int] = 256
-_FIXED_RAW_UNIT: Final[int] = int(Price(1.0, 0).raw)
-_FIXED_PRECISION: Final[int] = round(math.log10(_FIXED_RAW_UNIT))
-_FIXED_SCALAR: Final[float] = float(_FIXED_RAW_UNIT)
+_FIXED_PRECISION: Final[int] = int(FIXED_PRECISION)
+_FIXED_SCALAR: Final[float] = float(FIXED_SCALAR)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1148,6 +1151,74 @@ def _group_and_slice_bars(
     return grouped, series_map
 
 
+def _catalog_arrow_to_series(
+    df: pl.DataFrame,
+    inst_map: Mapping[str, InstrumentId],
+    *,
+    timeframe: str,
+    bar_timestamps: BarTimestampAlignment,
+    start_ns: int | None,
+    end_ns: int | None,
+    reference_symbols: frozenset[str],
+) -> dict[str, dict[str, BarArraySeries]]:
+    id_to_alias = {iid: alias for alias, iid in inst_map.items()}
+    series_map: dict[str, dict[str, BarArraySeries]] = {alias: {} for alias in inst_map}
+    if df.height > 0:
+        for key_tuple, sub_df in df.partition_by(
+            "bar_type", as_dict=True, maintain_order=True
+        ).items():
+            bt = BarType.from_str(str(key_tuple[0]))
+            alias = id_to_alias.get(bt.instrument_id)
+            if alias is None or (tf := _bar_type_to_tf_str(bt)) is None:
+                continue
+            offset_ns = parse_timeframe_ns(tf) if bar_timestamps == "open" else 0
+            ts_ev = (
+                sub_df.get_column("ts_event").dt.epoch("ns").to_numpy().astype(np.int64, copy=False)
+            )
+            ts_in = (
+                sub_df.get_column("ts_init").dt.epoch("ns").to_numpy().astype(np.int64, copy=False)
+            )
+            ts_raw = np.maximum(ts_ev + offset_ns if offset_ns else ts_ev, ts_in)
+            ts, order = _sort_unique_ts(ts_raw)
+            ohlcv: dict[str, np.ndarray] = {}
+            for col in _REQUIRED_OHLCV:
+                col_arr = (
+                    sub_df.get_column(col)
+                    .cast(pl.Float64)
+                    .to_numpy()
+                    .astype(np.float64, copy=False)
+                )
+                ohlcv[col] = np.ascontiguousarray(
+                    col_arr if order is None else col_arr[order],
+                    dtype=np.float64,
+                )
+            _validate_ohlcv_arrays(ohlcv)
+            series = BarArraySeries(
+                ts_event=np.ascontiguousarray(ts, dtype=np.int64),
+                open=ohlcv["open"],
+                high=ohlcv["high"],
+                low=ohlcv["low"],
+                close=ohlcv["close"],
+                volume=ohlcv["volume"],
+            )
+            series_map[alias][tf] = _slice_bar_series(series, start_ns=start_ns, end_ns=end_ns)
+
+    has_window = start_ns is not None or end_ns is not None
+    for alias, tf_dict in series_map.items():
+        if alias not in reference_symbols and timeframe not in tf_dict:
+            if has_window:
+                tf_dict[timeframe] = _empty_bar_series()
+            else:
+                raise CompilationError(
+                    f"ParquetDataCatalog has no base timeframe ({timeframe!r}) bars for {alias!r}."
+                )
+        elif not tf_dict and not has_window:
+            raise CompilationError(
+                f"ParquetDataCatalog has no base timeframe ({timeframe!r}) bars for {alias!r}."
+            )
+    return series_map
+
+
 def _ingest_catalog(
     catalog: ParquetDataCatalog,
     *,
@@ -1174,16 +1245,46 @@ def _ingest_catalog(
     if not inst_map:
         return {}, {}, {}, avail_syms
 
-    _, series_map = _group_and_slice_bars(
-        catalog.query_bars(),
-        inst_map,
-        timeframe=timeframe,
-        bar_timestamps=bar_timestamps,
-        start_ns=start_ns,
-        end_ns=end_ns,
-        reference_symbols=reference_symbols,
-        source_label="ParquetDataCatalog",
-    )
+    identifiers = [str(iid) for iid in inst_map.values()]
+    query_start_ns = start_ns
+    if start_ns is not None and bar_timestamps == "open":
+        pad_ns = max(parse_timeframe_ns(timeframe), 7 * _DAY_NS)
+        query_start_ns = max(0, start_ns - pad_ns)
+
+    arrow_fn = getattr(catalog, "query_data_arrow_bytes", None)
+    series_map: dict[str, dict[str, BarArraySeries]] | None = None
+    if callable(arrow_fn):
+        try:
+            raw_ipc = arrow_fn(
+                NautilusDataType.Bar,
+                identifiers=identifiers,
+                start=query_start_ns,
+                end=end_ns,
+            )
+            arrow_df = pl.read_ipc_stream(io.BytesIO(raw_ipc)) if raw_ipc else pl.DataFrame()
+            series_map = _catalog_arrow_to_series(
+                arrow_df,
+                inst_map,
+                timeframe=timeframe,
+                bar_timestamps=bar_timestamps,
+                start_ns=start_ns,
+                end_ns=end_ns,
+                reference_symbols=reference_symbols,
+            )
+        except AttributeError, NotImplementedError, TypeError:
+            series_map = None
+
+    if series_map is None:
+        _, series_map = _group_and_slice_bars(
+            catalog.query_bars(identifiers=identifiers, start=query_start_ns, end=end_ns),
+            inst_map,
+            timeframe=timeframe,
+            bar_timestamps=bar_timestamps,
+            start_ns=start_ns,
+            end_ns=end_ns,
+            reference_symbols=reference_symbols,
+            source_label="ParquetDataCatalog",
+        )
     precisions = {
         alias: int(cat_inst.price_precision)
         for alias, iid in inst_map.items()

@@ -7,6 +7,7 @@ import pickle
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
@@ -17,6 +18,7 @@ import numpy as np
 import pandas as pd
 import polars as pl
 import pytest
+from nautilus_trader.execution import DefaultFillModel, MakerTakerFeeModel
 from nautilus_trader.model import (
     AccountType,
     Bar,
@@ -33,6 +35,7 @@ from nautilus_trader.model import (
 from nautilus_trader.persistence import ParquetDataCatalog
 from nautilus_trader.trading import Strategy as NautilusStrategy
 
+import naughty.runner.results as results_mod
 from naughty.expr import CompilationError, InvalidExprError, close
 from naughty.runner import (
     PRESET_VENUES,
@@ -1022,3 +1025,158 @@ def test_align_reference_series_asof_causal_boundary_and_empty() -> None:
     before = _align_reference_series_asof(src, np.array([10, 50], dtype=np.int64))
     assert len(before) == 0
     assert "vix" in before.aux and before.aux["vix"].size == 0
+
+
+def test_cash_tearsheet_all_nan_fallback_and_registered_margin_stats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Single MARGIN run registers MaxDrawdown, CAGR, CalmarRatio natively on engine.portfolio
+    base_dt = datetime(2025, 1, 1, 0, 0, tzinfo=UTC)
+    daily_prices = [100.0, 102.0, 106.0, 103.0, 108.0, 112.0, 109.0, 115.0]
+    daily_df = pl.DataFrame(
+        {
+            "timestamp": [base_dt + timedelta(days=i) for i in range(len(daily_prices))],
+            "open": [p - 0.5 for p in daily_prices],
+            "high": [p + 1.5 for p in daily_prices],
+            "low": [p - 1.5 for p in daily_prices],
+            "close": daily_prices,
+            "volume": [100.0] * len(daily_prices),
+        }
+    )
+    strat = (
+        Strategy("stats_check")
+        .long(enter=close > close.lag(1), exit=close < close.lag(1))
+        .size(pct_equity=0.5)
+    )
+    margin_res = run(strat, data=daily_df, timeframe="1d", capital=10_000.0, venue="BINANCE_PERP")
+    margin_ret_stats = margin_res.stats()["returns"]
+    assert "Max Drawdown" in margin_ret_stats
+    assert "CAGR (252 days)" in margin_ret_stats
+    assert "Calmar Ratio (252 days)" in margin_ret_stats
+
+    # 2. Open-position CASH venue produces empty returns_series and NaN NT Sharpe/Sortino
+    #    (while registered MaxDrawdown/CAGR default to 0.0); tearsheet() must fall back to metrics.
+    hold_strat = Strategy("cash_hold").long(enter=close > 0.0, exit=False).size(pct_equity=0.5)
+    cash_res = run(
+        hold_strat, data=daily_df, timeframe="1d", capital=10_000.0, venue="BINANCE_SPOT"
+    )
+    raw_cash_returns = cash_res.stats()["returns"]
+    assert raw_cash_returns
+    assert math.isnan(float(raw_cash_returns["Sharpe Ratio (252 days)"]))
+    assert cash_res._nautilus_returns_ts.size == 0
+
+    captured: dict[str, Any] = {}
+    orig_create = results_mod.create_tearsheet_from_stats
+
+    def _spy_create(**kwargs: Any) -> Any:
+        captured.update(kwargs)
+        return orig_create(**kwargs)
+
+    monkeypatch.setattr(results_mod, "create_tearsheet_from_stats", _spy_create)
+    out_html = cash_res.tearsheet(tmp_path / "cash_tearsheet.html")
+    assert out_html.exists() and out_html.stat().st_size > 0
+    passed_ret_stats = captured["stats_returns"]
+    assert all(math.isfinite(float(v)) for v in passed_ret_stats.values())
+    assert passed_ret_stats["Sharpe Ratio (252 days)"] == pytest.approx(cash_res.metrics["sharpe"])
+    assert passed_ret_stats["Max Drawdown"] == pytest.approx(
+        -abs(float(cash_res.metrics["max_drawdown"]))
+    )
+    assert "CAGR (252 days)" in passed_ret_stats
+    assert "Calmar Ratio (252 days)" in passed_ret_stats
+
+    # Also verify non-empty returns_ts with all-NaN _nautilus_stats_returns falls back cleanly
+    nan_res = BacktestResult(
+        strategy_name="all_nan_stats",
+        params={},
+        timeframe="1d",
+        initial_capital=10_000.0,
+        final_equity=10_500.0,
+        metrics={
+            "total_return": 0.05,
+            "sharpe": 1.25,
+            "sortino": 2.0,
+            "profit_factor": 1.8,
+            "max_drawdown": 0.03,
+            "cagr": 0.2,
+            "calmar": 6.67,
+            "win_rate": 0.6,
+            "expectancy": 50.0,
+        },
+        compiler_diagnostics={},
+        _nautilus_stats_returns={"Sharpe Ratio (252 days)": float("nan")},
+        _nautilus_returns_ts=np.array([1_700_000_000_000_000_000], dtype=np.int64),
+        _nautilus_returns_vals=np.array([0.05], dtype=np.float64),
+    )
+    captured.clear()
+    nan_res.tearsheet(tmp_path / "nan_fallback.html")
+    assert captured["stats_returns"]["Sharpe Ratio (252 days)"] == pytest.approx(1.25)
+
+
+def test_sweep_disables_nt_analysis_and_handles_unpicklable_models() -> None:
+    prices = [100.0, 101.0, 103.0, 106.0, 104.0, 102.0, 105.0, 109.0, 107.0, 111.0]
+    df = _make_1h_polars_df(len(prices), prices=prices)
+    nt_fill = DefaultFillModel(1.0, 0.0)
+    nt_fee = MakerTakerFeeModel(Decimal("0.0002"), Decimal("0.0004"))
+
+    def _filter(p: Any) -> bool:
+        return bool(p.fast_n == 2 and p.slow_n == 4)
+
+    seq_res = sweep(
+        _sweep_ma_template,
+        data=df,
+        timeframe="1h",
+        capital=10_000.0,
+        where=_filter,
+        max_workers=1,
+        fill_model=nt_fill,
+        fee_model=nt_fee,
+    )
+    # Passing unpicklable NT PyO3 fill_model/fee_model with max_workers=2 must NOT crash
+    par_res = sweep(
+        _sweep_ma_template,
+        data=df,
+        timeframe="1h",
+        capital=10_000.0,
+        where=_filter,
+        max_workers=2,
+        fill_model=nt_fill,
+        fee_model=nt_fee,
+    )
+    assert len(seq_res) == len(par_res) == 2
+    for r_seq, r_par in zip(seq_res.results, par_res.results, strict=True):
+        assert r_seq.final_equity == pytest.approx(r_par.final_equity)
+        assert r_seq.stats()["returns"] == {}
+        assert r_seq.stats()["pnls"] == {}
+
+
+def test_native_margin_strategy_uses_portfolio_snapshots_for_mtm_fallback_equity() -> None:
+    base_dt = datetime(2025, 1, 1, 0, 0, tzinfo=UTC)
+    prices = [100.0, 110.0, 120.0, 130.0, 140.0]
+    daily_df = pl.DataFrame(
+        {
+            "timestamp": [base_dt + timedelta(days=i) for i in range(len(prices))],
+            "open": prices,
+            "high": [p + 1.0 for p in prices],
+            "low": [p - 1.0 for p in prices],
+            "close": prices,
+            "volume": [100.0] * len(prices),
+        }
+    )
+    dataset = _prepare_dataset(
+        {"BTCUSDT": daily_df},
+        timeframe="1d",
+        required_timeframes=("1d",),
+        venue_spec=PRESET_VENUES["BINANCE_PERP"],
+    )
+    iid = InstrumentId.from_str(dataset.instrument_id_strs["BTCUSDT"])
+    res = execute_nautilus_backtest(
+        _PlainPassiveNautilusStrategy(iid, "1d"),
+        dataset=dataset,
+        capital=10_000.0,
+    )
+    eq = res.equity_curve().get_column("equity").to_list()
+    assert len(eq) == len(prices)
+    # Position stays open across all 5 days: intermediate MTM snapshots rise (not flat 10_000!)
+    assert eq[2] > 10_005.0
+    assert eq[3] > eq[2]
+    assert eq[-1] == pytest.approx(res.final_equity)

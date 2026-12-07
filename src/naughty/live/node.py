@@ -20,10 +20,9 @@ from nautilus_trader.adapters.hyperliquid import (
     HyperliquidExecutionClientFactory,
 )
 from nautilus_trader.adapters.sandbox import SandboxExecutionClientFactory
-from nautilus_trader.common import Environment
-from nautilus_trader.live import LiveNode
+from nautilus_trader.common import DataActorConfig, Environment
+from nautilus_trader.live import LiveDataEngineConfig, LiveExecutionEngineConfig, LiveNode
 from nautilus_trader.model import InstrumentId, TraderId
-from nautilus_trader.trading import StrategyConfig as NautilusStrategyConfig
 
 from naughty.adapters.hyperliquid import Hyperliquid, canonical_hl_coin
 from naughty.adapters.oxarchive import OxArchive
@@ -31,7 +30,7 @@ from naughty.adapters.tradfi import ParquetTradFi, YahooTradFi
 from naughty.expr import CompilationError, parse_timeframe_ns
 from naughty.funding import FundingLedgerFSM, floor_hour_ns
 from naughty.live.bridge import (
-    _LiveAuxBridgeStrategy,
+    _LiveAuxBridgeActor,
     build_live_subscription_plan,
 )
 from naughty.live.state import (
@@ -56,7 +55,6 @@ logger = logging.getLogger(__name__)
 type LiveModeLiteral = Literal["paper", "live"]
 
 _STOP_WATCHER_POLL_SECS: Final[float] = 0.05
-_FINAL_CTX_SNAPSHOT_TIMEOUT_SECS: Final[float] = 3.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,6 +289,15 @@ def _hydrate_live_warmup(
                     compiled.naughty_hydrate_warmup_frame(sym, wdf, base_timeframe=timeframe)
                 )
                 _seed_from_warmup_frame(sym, wdf, seeded_aux, seeded_prices)
+    elif hydrate_warmup:
+        # Pure Hyperliquid strategies without an external warmup adapter rely on native
+        # Nautilus ``Strategy.request_bars(...)`` triggered in ``NaughtyStrategy.on_start()``.
+        event_logger.log(
+            "warmup_native_request_bars",
+            timeframe=timeframe,
+            traded_symbols=list(traded_syms),
+            warmup_bars=warmup_bars,
+        )
 
     if ref_syms and tradfi_adapters:
         for tf_ad in tradfi_adapters:
@@ -339,6 +346,13 @@ def _build_nautilus_live_node(
     account_address: str | None,
     vault_address: str | None,
     timeout_connection_secs: int,
+    stale_stream_recovery: bool | None = None,
+    max_retries: int | None = None,
+    reconciliation: bool | None = None,
+    reconciliation_lookback_mins: int | None = None,
+    cache_database_config: Any | None = None,
+    data_engine_config: LiveDataEngineConfig | None = None,
+    exec_engine_config: LiveExecutionEngineConfig | None = None,
 ) -> LiveNode:
     env = Environment.SANDBOX if mode == "paper" else Environment.LIVE
     live_node_cls = getattr(sys.modules.get("naughty.live"), "LiveNode", LiveNode)
@@ -346,7 +360,9 @@ def _build_nautilus_live_node(
     builder.add_data_client(
         HYPERLIQUID,
         HyperliquidDataClientFactory(),
-        hl_adapter.build_data_client_config(),
+        hl_adapter.build_data_client_config(
+            stale_stream_recovery_enabled=stale_stream_recovery,
+        ),
     )
     if mode == "paper":
         builder.add_simulated_exec_client(
@@ -366,8 +382,21 @@ def _build_nautilus_live_node(
                 private_key=private_key,
                 account_address=account_address,
                 vault_address=vault_address,
+                max_retries=max_retries,
             ),
         )
+    if reconciliation is not None:
+        builder.with_reconciliation(bool(reconciliation))
+    if reconciliation_lookback_mins is not None:
+        builder.with_reconciliation_lookback_mins(int(reconciliation_lookback_mins))
+    if cache_database_config is not None:
+        builder.with_cache_database_factory(cache_database_config)
+        builder.with_load_state(True)
+        builder.with_save_state(True)
+    if data_engine_config is not None:
+        builder.with_data_engine_config(data_engine_config)
+    if exec_engine_config is not None:
+        builder.with_exec_engine_config(exec_engine_config)
     builder.with_timeout_connection_secs(int(timeout_connection_secs))
     builder.with_timeout_disconnection_secs(2)
     builder.with_delay_post_stop_secs(1)
@@ -418,6 +447,13 @@ def _run_node(
     timeout_connection_secs: int = 12,
     stop_event: threading.Event | None = None,
     on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
+    stale_stream_recovery: bool | None = None,
+    max_retries: int | None = None,
+    reconciliation: bool | None = None,
+    reconciliation_lookback_mins: int | None = None,
+    cache_database_config: Any | None = None,
+    data_engine_config: LiveDataEngineConfig | None = None,
+    exec_engine_config: LiveExecutionEngineConfig | None = None,
 ) -> LiveResult:
     if max_seconds is not None and max_seconds <= 0:
         raise ValueError(f"max_seconds must be positive, got {max_seconds}")
@@ -523,10 +559,23 @@ def _run_node(
             account_address=account_address,
             vault_address=vault_address,
             timeout_connection_secs=timeout_connection_secs,
+            stale_stream_recovery=stale_stream_recovery,
+            max_retries=max_retries,
+            reconciliation=reconciliation,
+            reconciliation_lookback_mins=reconciliation_lookback_mins,
+            cache_database_config=cache_database_config,
+            data_engine_config=data_engine_config,
+            exec_engine_config=exec_engine_config,
         )
 
+        handle = node.handle()
+
+        def _safe_stop() -> None:
+            with contextlib.suppress(Exception):
+                handle.stop()
+
         symbol_by_inst_id = {InstrumentId.from_str(inst_map[sym]): sym for sym in traded_syms}
-        bridge = _LiveAuxBridgeStrategy(NautilusStrategyConfig())
+        bridge = _LiveAuxBridgeActor(DataActorConfig())
         bridge.configure(
             compiled_strategy=compiled,
             symbol_by_inst_id=symbol_by_inst_id,
@@ -545,29 +594,20 @@ def _run_node(
             strategy_state_path=strategy_state_path,
             ox_adapter=ox_adapter,
             on_bar_step=on_bar_step,
+            max_seconds=max_seconds,
+            stop_callback=_safe_stop,
         )
         for sym, vals in seeded_aux.items():
             bridge.last_aux[sym] = dict(vals)
         for sym_k, px_v in seeded_prices.items():
             bridge.last_prices[sym_k] = px_v
 
-        node.add_strategy(bridge)
+        node.add_actor(bridge)
         node.add_strategy(compiled)
 
-        handle = node.handle()
-        timer: threading.Timer | None = None
         stop_watcher: threading.Thread | None = None
         watcher_done = threading.Event()
         t0 = time.monotonic()
-
-        def _safe_stop() -> None:
-            with contextlib.suppress(Exception):
-                handle.stop()
-
-        if max_seconds is not None:
-            timer = threading.Timer(float(max_seconds), _safe_stop)
-            timer.daemon = True
-            timer.start()
 
         if stop_event is not None:
 
@@ -588,8 +628,6 @@ def _run_node(
             node.run()
         finally:
             watcher_done.set()
-            if timer is not None:
-                timer.cancel()
             if stop_watcher is not None and stop_watcher.is_alive():
                 stop_watcher.join(timeout=1.0)
             bridge.shutdown(reason="shutdown")
@@ -601,19 +639,6 @@ def _run_node(
             node.dispose()
 
         elapsed = time.monotonic() - t0
-
-        if sub_plan.poll_asset_ctxs and not any("oi" in v for v in bridge.last_aux.values()):
-            try:
-                ctxs = hl_adapter.fetch_asset_ctxs(
-                    traded_syms, timeout=_FINAL_CTX_SNAPSHOT_TIMEOUT_SECS
-                )
-                for sym, vals in ctxs.items():
-                    if vals:
-                        bridge.last_aux.setdefault(sym, {}).update(vals)
-                        bridge.aux_updates += 1
-                        event_logger.log("aux_snapshot", symbol=sym, values=vals)
-            except Exception as exc:
-                logger.debug("Final Hyperliquid asset_ctxs snapshot failed: %s", exc)
 
         result = LiveResult(
             mode=mode,
@@ -675,6 +700,10 @@ def paper(
     timeout_connection_secs: int = 12,
     stop_event: threading.Event | None = None,
     on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
+    stale_stream_recovery: bool | None = None,
+    cache_database_config: Any | None = None,
+    data_engine_config: LiveDataEngineConfig | None = None,
+    exec_engine_config: LiveExecutionEngineConfig | None = None,
 ) -> LiveResult:
     """Run ``strategy`` in paper-trading mode against live exchange market data + Nautilus Sandbox.
 
@@ -704,6 +733,10 @@ def paper(
         timeout_connection_secs=timeout_connection_secs,
         stop_event=stop_event,
         on_bar_step=on_bar_step,
+        stale_stream_recovery=stale_stream_recovery,
+        cache_database_config=cache_database_config,
+        data_engine_config=data_engine_config,
+        exec_engine_config=exec_engine_config,
     )
 
 
@@ -729,6 +762,13 @@ def live(
     timeout_connection_secs: int = 12,
     stop_event: threading.Event | None = None,
     on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
+    stale_stream_recovery: bool | None = None,
+    max_retries: int | None = None,
+    reconciliation: bool | None = None,
+    reconciliation_lookback_mins: int | None = None,
+    cache_database_config: Any | None = None,
+    data_engine_config: LiveDataEngineConfig | None = None,
+    exec_engine_config: LiveExecutionEngineConfig | None = None,
 ) -> LiveResult:
     """Run ``strategy`` live with real capital on NautilusTrader v2 ``HyperliquidExecutionClient``.
 
@@ -760,6 +800,13 @@ def live(
         timeout_connection_secs=timeout_connection_secs,
         stop_event=stop_event,
         on_bar_step=on_bar_step,
+        stale_stream_recovery=stale_stream_recovery,
+        max_retries=max_retries,
+        reconciliation=reconciliation,
+        reconciliation_lookback_mins=reconciliation_lookback_mins,
+        cache_database_config=cache_database_config,
+        data_engine_config=data_engine_config,
+        exec_engine_config=exec_engine_config,
     )
 
 

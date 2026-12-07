@@ -14,6 +14,10 @@ import pytest
 
 import naughty as nt
 from naughty import cs, expr, streams, ta
+from naughty.compiler._primitives import (
+    _extract_multi_output_values,
+    _make_multi_output_spec,
+)
 from naughty.expr import (
     BinaryExpr,
     BinaryOp,
@@ -47,7 +51,6 @@ from naughty.ta import (
     RetExpr,
     RetVolExpr,
     RollingOp,
-    StreamingBBands,
     StreamingRollingStats,
     StreamingStatOp,
 )
@@ -170,16 +173,26 @@ def test_ret_exprs_initialize_expr_cache_slots_and_preserve_compat() -> None:
 
 def test_streaming_rolling_stats_op_specific_allocation_and_bbands_parity() -> None:
     st_min = StreamingRollingStats(RollingOp.MIN, 5)
-    assert st_min._ring is None and st_min._scratch is None and st_min._dq_idx is not None
+    assert (
+        st_min._ring is None
+        and st_min._scratch is None
+        and st_min._zscore is None
+        and st_min._dq_idx is not None
+    )
 
     st_std = StreamingRollingStats(RollingOp.STD, 5, ddof=1)
-    assert st_std._ring is not None and st_std._dq_idx is None
+    assert st_std._zscore is not None and st_std._ring is None and st_std._dq_idx is None
 
-    bb = StreamingBBands(period=5, k=2.0, ddof=1, ma="sma")
+    bb_kind, _, _, bb_factory = _make_multi_output_spec(
+        BBandsNode(source=close, period=5, k=2.0, ddof=1, ma="sma")
+    )
+    bb = bb_factory()
     for x in (100.0, 102.0, 101.0, 105.0, 104.0, 108.0, 107.0):
         sd = st_std.update(x)
-        upper, mid, lower, width = bb.update(x)
+        bb.update_raw(x)
         if math.isfinite(sd):
+            assert bb.initialized
+            upper, mid, lower, width = _extract_multi_output_values(bb_kind, bb)
             assert math.isclose(upper - mid, 2.0 * sd, rel_tol=1e-12)
             assert math.isclose(mid - lower, 2.0 * sd, rel_tol=1e-12)
             assert math.isclose(width, (upper - lower) / mid, rel_tol=1e-12)
@@ -264,9 +277,9 @@ def test_package_contracts_version_and_strategy_shadowing_preserved() -> None:
     assert strategy_pkg.Strategy is Strategy
     assert len(nt.__all__) == 137
     assert len(expr.__all__) == 64
-    assert len(ta.__all__) == 84
+    assert len(ta.__all__) == 83
     assert len(cs.__all__) == 5
-    assert len(streams.__all__) == 26
+    assert len(streams.__all__) == 27
     assert len(strategy_pkg.__all__) == 43
 
 

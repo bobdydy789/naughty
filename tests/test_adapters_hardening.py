@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 import httpx
 import polars as pl
 import pytest
+from nautilus_trader.adapters.hyperliquid import HyperliquidEnvironment
 
 import naughty.adapters.oxarchive as ox_mod
 from naughty.adapters import (
@@ -368,6 +369,28 @@ def test_hyperliquid_di_retries_context_manager_and_strenums() -> None:
         assert universe == ["BTC"]
 
     assert pooled is not None and pooled.is_closed
+
+    # Hyperliquid accepts native NT HyperliquidEnvironment and forwards v2 data/exec knobs
+    hl_nt_env = Hyperliquid(hip3=False, environment=HyperliquidEnvironment.TESTNET)
+    assert hl_nt_env.environment is HLEnvironment.TESTNET
+    assert hl_nt_env.nautilus_environment == HyperliquidEnvironment.TESTNET
+    dc = hl_nt_env.build_data_client_config(
+        stale_stream_recovery_enabled=True,
+        stale_stream_receive_timeout_secs=15,
+        http_timeout_secs=30,
+    )
+    assert dc.stale_stream_recovery_enabled is True
+    assert dc.stale_stream_receive_timeout_secs == 15
+    assert dc.http_timeout_secs == 30
+    ec = hl_nt_env.build_live_exec_config(
+        private_key="0x" + "33" * 32,
+        max_retries=5,
+        market_order_slippage_bps=25,
+        scheduled_cancel_timeout_secs=60,
+    )
+    assert ec.max_retries == 5
+    assert ec.market_order_slippage_bps == 25
+    assert ec.scheduled_cancel_timeout_secs == 60
 
 
 # ---------------------------------------------------------------------------

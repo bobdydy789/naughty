@@ -606,7 +606,9 @@ def test_oco_asymmetric_expiry_cancels_pair_and_mixed_stop_limit_executes() -> N
     assert len(res_asym["positions"]) == 0
     assert c_asym.lifecycle_fsms[0].ctx.state is LifecycleState.FLAT_READY
     statuses = {o.side: o.status for o in res_asym["orders"]}
-    assert statuses[OrderSide.BUY] is OrderStatus.EXPIRED
+    # With manage_gtd_expiry=True, mid-bar GTD orders are canceled at the exact wall-clock
+    # deadline (CANCELED) before the next bar's venue expiration sweep (EXPIRED).
+    assert statuses[OrderSide.BUY] in (OrderStatus.EXPIRED, OrderStatus.CANCELED)
     assert statuses[OrderSide.SELL] is OrderStatus.CANCELED
 
     strat_mixed = (

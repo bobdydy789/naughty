@@ -50,6 +50,12 @@ class _ModeBHost(Protocol):
     def submit_order(self, order: Any) -> None: ...
     def cancel_order(self, client_order_id: ClientOrderId) -> None: ...
     def cancel_all_orders(self, instrument_id: InstrumentId) -> None: ...
+    def close_all_positions(
+        self,
+        instrument_id: InstrumentId,
+        *,
+        reduce_only: bool | None = ...,
+    ) -> None: ...
 
 
 @dataclass(slots=True)
@@ -212,19 +218,15 @@ class _ModeBExecutor:
                     ts_event, self._spec.session_flatten_spec
                 )
                 flattened_any = False
-                for idx, iid in enumerate(self._tradable_inst_ids):
+                for iid in self._tradable_inst_ids:
                     sqty = float(self._host.portfolio.net_position(iid))
                     if abs(sqty) <= _QTY_EPS:
                         continue
-                    meta = self._valuation.get_inst_meta(idx, self._host.cache)
-                    if meta is None:
-                        continue
                     self._host.cancel_all_orders(iid)
-                    close_ord = self._build_reduce_only_market(meta, iid, sqty)
-                    if close_ord is not None:
-                        self._host.submit_order(close_ord)
-                        flattened_any = True
+                    self._host.close_all_positions(iid, reduce_only=True)
+                    flattened_any = True
                 if flattened_any:
+                    self._valuation.invalidate_step_equity()
                     self._diagnostics["session_flattens"] += 1
                     return
 

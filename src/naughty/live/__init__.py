@@ -5,10 +5,11 @@ Design invariants:
   frozen ``slots=True`` dataclasses (``LiveResult``, ``LiveSubscriptionPlan``,
   ``FundingLedgerFSM``) with explicit atomic temp-file-then-``os.replace`` JSON state
   persistence, an exclusive advisory ``.lock`` guard, and structured JSONL logs.
-- Capability-driven subscriptions: ``_LiveAuxBridgeStrategy`` subscribes only to the market
-  data feeds (quotes, trades, mark/index prices, funding rates, REST ``metaAndAssetCtxs``
-  poller) actually required by ``plan.required_streams``, ``plan.min_resolution``, and
-  ``settle_funding`` — scaling cleanly to 200+ perpetuals on bar timeframes.
+- Capability-driven subscriptions: ``_LiveAuxBridgeActor`` (a ``DataActor``) subscribes only
+  to the market data feeds (quotes, trades, mark/index prices, funding rates, native Rust WS
+  ``HyperliquidAllDexsAssetCtxs``) actually required by ``plan.required_streams``,
+  ``plan.min_resolution``, and ``settle_funding`` — scaling cleanly to 200+ perpetuals on bar
+  timeframes.
 - Native Nautilus v2 Rust execution & data:
   * ``nt.paper()`` wires Nautilus ``HyperliquidDataClient`` (real mainnet/testnet market
     data) + Nautilus ``SandboxExecutionClient`` (realistic paper fills + fees) +
@@ -27,6 +28,9 @@ from naughty.live.bridge import (
 )
 from naughty.live.bridge import (
     _CoalescingPollBuffer as _CoalescingPollBuffer,
+)
+from naughty.live.bridge import (
+    _LiveAuxBridgeActor as _LiveAuxBridgeActor,
 )
 from naughty.live.bridge import (
     _LiveAuxBridgeStrategy as _LiveAuxBridgeStrategy,

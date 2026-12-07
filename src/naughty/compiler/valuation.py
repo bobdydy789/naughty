@@ -25,7 +25,6 @@ from naughty.compiler._primitives import (
     _bar_snapshot_from_row,
     _build_inst_meta,
     _InstMeta,
-    _unit_notional,
     _VenueEquityMeta,
 )
 from naughty.portfolio import BarHistoryEntry, BarSnapshot, PortfolioContext
@@ -142,26 +141,13 @@ class _PortfolioValuation:
                     continue
                 quote_ccy = self.quote_currency_for_venue(venue, account, cache)
                 is_cash = bool(account.is_cash_account())
-                fast_lin = (not is_cash) and (not is_live) and (not self.has_ticks)
-                if fast_lin:
-                    for idx, iid in enumerate(self._tradable_inst_ids):
-                        if iid.venue != venue:
-                            continue
-                        meta = self.inst_meta_by_idx[idx]
-                        if meta is None or meta.is_inverse:
-                            fast_lin = False
-                            break
-                        settle_ccy = getattr(meta.inst, "settlement_currency", quote_ccy)
-                        if settle_ccy is not None and settle_ccy != quote_ccy:
-                            fast_lin = False
-                            break
                 venue_metas.append(
                     _VenueEquityMeta(
                         venue=venue,
                         quote_ccy=quote_ccy,
                         quote_prec=int(quote_ccy.precision),
                         is_cash_account=is_cash,
-                        fast_linear_unreal=fast_lin,
+                        fast_linear_unreal=False,
                     )
                 )
             self.venue_meta_list = venue_metas if len(venue_metas) == len(self._venues) else None
@@ -241,73 +227,25 @@ class _PortfolioValuation:
         currencies = account.currencies()
         return currencies[0] if currencies else Currency.from_str("USDT")
 
-    def _mark_price_fast(
-        self,
-        idx: int,
-        *,
-        precomp_close: tuple[list[float], ...] | None,
-        prow: int,
-        tape: CompiledTape,
-        precomp: PrecomputedTapeState,
-        cache: Any,
-    ) -> float:
-        if precomp_close is not None:
-            px = precomp_close[idx][prow]
-            if _isfinite(px) and px > 0.0:
-                return px
-        return self.latest_mark_price(idx, tape=tape, precomp=precomp, cache=cache)
-
-    def _cash_holdings_for_venue(
-        self,
-        venue: Venue,
-        *,
-        use_pos_state: bool,
-        filter_open_ids: bool,
-        precomp_close: tuple[list[float], ...] | None,
-        prow: int,
-        portfolio: Any,
-        cache: Any,
-        tape: CompiledTape,
-        precomp: PrecomputedTapeState,
-    ) -> float:
-        holdings_val = 0.0
-        inst_ids = self._tradable_inst_ids
-        if use_pos_state:
-            for idx, (sqty, _) in self.open_pos_state.items():
-                if inst_ids[idx].venue != venue or abs(sqty) <= _QTY_EPS:
-                    continue
-                meta = self.inst_meta_by_idx[idx] or self.get_inst_meta(idx, cache)
-                px = self._mark_price_fast(
-                    idx,
-                    precomp_close=precomp_close,
-                    prow=prow,
-                    tape=tape,
-                    precomp=precomp,
-                    cache=cache,
-                )
-                if meta is not None and _isfinite(px) and px > 0.0:
-                    holdings_val += sqty * _unit_notional(meta, px)
-            return holdings_val
-
-        for idx, iid in enumerate(inst_ids):
-            if iid.venue != venue:
-                continue
-            if filter_open_ids and iid not in self.open_inst_ids:
-                continue
-            sqty = float(portfolio.net_position(iid))
-            if abs(sqty) <= _QTY_EPS:
-                continue
-            meta = self.get_inst_meta(idx, cache)
-            px = self.latest_mark_price(idx, tape=tape, precomp=precomp, cache=cache)
-            if meta is not None and _isfinite(px) and px > 0.0:
-                holdings_val += sqty * _unit_notional(meta, px)
-        return holdings_val
+    @staticmethod
+    def _venue_mark_value(portfolio: Any, venue: Venue, quote_ccy: Currency) -> float:
+        mark_map = portfolio.mark_values(venue)
+        mark_money = mark_map.get(quote_ccy) if mark_map else None
+        return float(mark_money.as_double()) if mark_money is not None else 0.0
 
     @staticmethod
-    def _venue_unrealized_pnl(portfolio: Any, venue: Venue, quote_ccy: Currency) -> float:
+    def _venue_margin_equity(
+        portfolio: Any, venue: Venue, quote_ccy: Currency, account: Any
+    ) -> float:
+        eq_map = portfolio.equity(venue)
+        eq_money = eq_map.get(quote_ccy) if eq_map else None
+        if eq_money is not None:
+            return float(eq_money.as_double())
+        bal = account.balance_total(quote_ccy)
+        cash = float(bal.as_double()) if bal is not None else 0.0
         unreal_map = portfolio.unrealized_pnls(venue)
         unreal_money = unreal_map.get(quote_ccy) if unreal_map else None
-        return float(unreal_money.as_double()) if unreal_money is not None else 0.0
+        return cash + (float(unreal_money.as_double()) if unreal_money is not None else 0.0)
 
     def compute_portfolio_equity(
         self,
@@ -320,6 +258,7 @@ class _PortfolioValuation:
         cache_ts_event: int = -1,
         exact_unrealized: bool = True,
     ) -> float:
+        del tape, precomp
         vmetas = self.venue_meta_list
         if vmetas is not None:
             has_open = bool(self.open_inst_ids)
@@ -331,74 +270,24 @@ class _PortfolioValuation:
                 return total_eq
 
             total_eq = 0.0
-            use_pos_state = (
-                self.open_pos_state_valid
-                and not self.open_pos_state_dirty
-                and len(self.open_pos_state) == len(self.open_inst_ids)
-            )
-            precomp_close = precomp.close_lists if (precomp.active and precomp.row >= 0) else None
-            prow = precomp.row
-            inst_metas = self.inst_meta_by_idx
-            inst_ids = self._tradable_inst_ids
-
             for vm in vmetas:
                 account = portfolio.account(vm.venue)
                 if account is None:
                     continue
-                bal = account.balance_total(vm.quote_ccy)
-                cash = float(bal.as_double()) if bal is not None else 0.0
                 if not has_open:
-                    total_eq += cash
+                    bal = account.balance_total(vm.quote_ccy)
+                    total_eq += float(bal.as_double()) if bal is not None else 0.0
                     continue
                 if vm.is_cash_account:
-                    holdings_val = self._cash_holdings_for_venue(
-                        vm.venue,
-                        use_pos_state=use_pos_state,
-                        filter_open_ids=True,
-                        precomp_close=precomp_close,
-                        prow=prow,
-                        portfolio=portfolio,
-                        cache=cache,
-                        tape=tape,
-                        precomp=precomp,
-                    )
-                    total_eq += cash + holdings_val
-                elif (
-                    not exact_unrealized
-                    and not self.has_ticks
-                    and vm.fast_linear_unreal
-                    and use_pos_state
-                ):
-                    unreal = 0.0
-                    prec = vm.quote_prec
-                    fast_ok = True
-                    for idx, (sqty, avg_px) in self.open_pos_state.items():
-                        if inst_ids[idx].venue != vm.venue:
-                            continue
-                        meta = inst_metas[idx]
-                        if meta is None:
-                            fast_ok = False
-                            break
-                        px = self._mark_price_fast(
-                            idx,
-                            precomp_close=precomp_close,
-                            prow=prow,
-                            tape=tape,
-                            precomp=precomp,
-                            cache=cache,
-                        )
-                        if not (_isfinite(px) and px > 0.0):
-                            fast_ok = False
-                            break
-                        unreal += round((px - avg_px) * sqty * meta.multiplier, prec)
-                    if fast_ok:
-                        total_eq += cash + round(unreal, prec)
-                    else:
-                        total_eq += cash + self._venue_unrealized_pnl(
-                            portfolio, vm.venue, vm.quote_ccy
-                        )
+                    # Multi-currency CASH accounts return raw per-currency balances from
+                    # portfolio.equity(); use quote cash + Rust mark_values(venue)[quote_ccy].
+                    bal = account.balance_total(vm.quote_ccy)
+                    cash = float(bal.as_double()) if bal is not None else 0.0
+                    total_eq += cash + self._venue_mark_value(portfolio, vm.venue, vm.quote_ccy)
                 else:
-                    total_eq += cash + self._venue_unrealized_pnl(portfolio, vm.venue, vm.quote_ccy)
+                    total_eq += self._venue_margin_equity(
+                        portfolio, vm.venue, vm.quote_ccy, account
+                    )
 
             if not has_open and not exact_unrealized and not is_live:
                 self.flat_bar_streak += 1
@@ -412,23 +301,12 @@ class _PortfolioValuation:
                 if account is None:
                     continue
                 quote_ccy = self.quote_currency_for_venue(venue, account, cache)
-                bal = account.balance_total(quote_ccy)
-                cash = float(bal.as_double()) if bal is not None else 0.0
                 if bool(account.is_cash_account()):
-                    holdings_val = self._cash_holdings_for_venue(
-                        venue,
-                        use_pos_state=False,
-                        filter_open_ids=False,
-                        precomp_close=None,
-                        prow=-1,
-                        portfolio=portfolio,
-                        cache=cache,
-                        tape=tape,
-                        precomp=precomp,
-                    )
-                    total_eq += cash + holdings_val
+                    bal = account.balance_total(quote_ccy)
+                    cash = float(bal.as_double()) if bal is not None else 0.0
+                    total_eq += cash + self._venue_mark_value(portfolio, venue, quote_ccy)
                 else:
-                    total_eq += cash + self._venue_unrealized_pnl(portfolio, venue, quote_ccy)
+                    total_eq += self._venue_margin_equity(portfolio, venue, quote_ccy, account)
 
         if cache_ts_event >= 0:
             self.step_equity_ts = cache_ts_event
@@ -443,19 +321,17 @@ class _PortfolioValuation:
         tape: CompiledTape,
         precomp: PrecomputedTapeState,
     ) -> float:
+        del cache, tape, precomp
         if self.venue_meta_list is not None and not self.open_inst_ids:
             return 0.0
         gross = 0.0
-        for idx, iid in enumerate(self._tradable_inst_ids):
-            if self.venue_meta_list is not None and iid not in self.open_inst_ids:
-                continue
-            net_qty = abs(float(portfolio.net_position(iid)))
-            if net_qty <= _QTY_EPS:
-                continue
-            meta = self.get_inst_meta(idx, cache)
-            px = self.latest_mark_price(idx, tape=tape, precomp=precomp, cache=cache)
-            if meta is not None and _isfinite(px) and px > 0.0:
-                gross += net_qty * _unit_notional(meta, px)
+        for venue in self._venues:
+            exp_map = portfolio.net_exposures(venue)
+            if exp_map:
+                for exp_money in exp_map.values():
+                    val = abs(float(exp_money.as_double()))
+                    if _isfinite(val):
+                        gross += val
         return gross
 
     def build_portfolio_context(

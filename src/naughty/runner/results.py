@@ -63,6 +63,13 @@ _SWEEP_METRIC_COLS: Final[tuple[str, ...]] = (
 )
 
 
+def _has_finite_stat_values(stats: Mapping[str, Any]) -> bool:
+    return any(
+        isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(float(v))
+        for v in stats.values()
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class BacktestResult:
     """Structured single-backtest performance metrics, diagnostics, trades, and telemetry."""
@@ -281,15 +288,29 @@ class BacktestResult:
                 "Expectancy": float(self.metrics.get("expectancy", 0.0)),
             }
         }
-        stats_returns = self._nautilus_stats_returns or {
-            "Sharpe Ratio (252 days)": float(self.metrics.get("sharpe", 0.0)),
-            "Sortino Ratio (252 days)": float(self.metrics.get("sortino", 0.0)),
-            "Profit Factor": float(self.metrics.get("profit_factor", 0.0)),
-        }
-        stats_general = self._nautilus_stats_general or {
-            "Win Rate": float(self.metrics.get("win_rate", 0.0)),
-            "Expectancy": float(self.metrics.get("expectancy", 0.0)),
-        }
+        stats_returns = (
+            self._nautilus_stats_returns
+            if (
+                self._nautilus_returns_ts.size > 0
+                and _has_finite_stat_values(self._nautilus_stats_returns)
+            )
+            else {
+                "Sharpe Ratio (252 days)": float(self.metrics.get("sharpe", 0.0)),
+                "Sortino Ratio (252 days)": float(self.metrics.get("sortino", 0.0)),
+                "Profit Factor": float(self.metrics.get("profit_factor", 0.0)),
+                "Max Drawdown": -abs(float(self.metrics.get("max_drawdown", 0.0))),
+                "CAGR (252 days)": float(self.metrics.get("cagr", 0.0)),
+                "Calmar Ratio (252 days)": float(self.metrics.get("calmar", 0.0)),
+            }
+        )
+        stats_general = (
+            self._nautilus_stats_general
+            if _has_finite_stat_values(self._nautilus_stats_general)
+            else {
+                "Win Rate": float(self.metrics.get("win_rate", 0.0)),
+                "Expectancy": float(self.metrics.get("expectancy", 0.0)),
+            }
+        )
         cfg = TearsheetConfig(theme=theme, title=resolved_title)
         create_tearsheet_from_stats(
             stats_pnls=stats_pnls,

@@ -34,7 +34,9 @@ from nautilus_trader.model import (
     Price,
     Quantity,
     Symbol,
+    TimeInForce,
     TraderId,
+    Venue,
 )
 
 import naughty.cs  # noqa: F401  # Registers Expr.cs CrossSection namespace
@@ -56,12 +58,14 @@ from conftest import (
 from naughty.compiler import (
     BarrierFSM,
     BarrierPhase,
+    FrozenRiskSpec,
     LifecycleState,
     NaughtyStrategy,
     RebalancePhase,
     StopCooldownState,
     compile_strategy,
 )
+from naughty.compiler.oms_mode_a import _PreparedEntryLeg
 from naughty.expr import (
     InvalidExprError,
     all_of,
@@ -74,7 +78,12 @@ from naughty.expr import (
     volume,
     when,
 )
-from naughty.strategy import Order, Strategy
+from naughty.strategy import (
+    Order,
+    PriceRuleKind,
+    StopAnchor,
+    Strategy,
+)
 from naughty.ta import (
     adx,
     atr,
@@ -1828,3 +1837,298 @@ def test_strategy_on_reset_reproducibility_and_on_stop_pending_flush() -> None:
     )
     assert len(res_stop["watched"]) == 2  # flushed on_stop for both tradable symbols
     assert res_stop["orders"] == []  # allow_orders=False on_stop!
+
+
+def test_portfolio_valuation_rust_equity_mark_values_and_gross_exposures() -> None:
+    """Verify _PortfolioValuation delegates to Rust equity, mark_values (CASH), & net_exposures."""
+    # 1. Multi-currency CASH account (base_currency=None): equity = quote cash + mark_values
+    btc_spot = CurrencyPair(
+        instrument_id=InstrumentId.from_str("BTCUSDT.BINANCE"),
+        raw_symbol=Symbol("BTCUSDT"),
+        base_currency=Currency.from_str("BTC"),
+        quote_currency=Currency.from_str("USDT"),
+        price_precision=2,
+        size_precision=3,
+        price_increment=Price.from_str("0.01"),
+        size_increment=Quantity.from_str("0.001"),
+        ts_event=0,
+        ts_init=0,
+    )
+    cash_strat = compile_strategy(
+        Strategy("cash_mark_vals")
+        .long(enter=close >= 100.0, exit=close < 50.0)
+        .size(pct_equity=0.5),
+        instruments={"BTCUSDT": btc_spot.id},
+        timeframe="1h",
+    )
+    cash_bars = _make_bars(
+        btc_spot,
+        [
+            (_T0_NS + 1 * _HOUR_NS, 100.0, 100.0, 100.0, 100.0, 10_000.0),
+            (_T0_NS + 2 * _HOUR_NS, 100.0, 110.0, 100.0, 110.0, 10_000.0),
+            (_T0_NS + 3 * _HOUR_NS, 110.0, 120.0, 110.0, 120.0, 10_000.0),
+        ],
+    )
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_venue(
+            venue=Venue("BINANCE"),
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[Money(100_000.0, Currency.from_str("USDT"))],
+            base_currency=None,
+            fill_model=DefaultFillModel(1.0, 0.0),
+            fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
+        )
+        engine.add_instrument(btc_spot)
+        engine.add_data(cash_bars)
+        engine.add_strategy(cash_strat)
+        engine.run()
+        eq_pts = cash_strat.naughty_equity_points()
+        # Bought 500 BTC @ 100 ($50k cash + 500 BTC). At 110 -> $105k; at 120 -> $110k!
+        assert eq_pts[1][1] == pytest.approx(105_000.0)
+        assert eq_pts[2][1] == pytest.approx(110_000.0)
+    finally:
+        engine.dispose()
+
+    # 2. Hedged MARGIN account (+50k BTC long, -50k ETH short) -> net_exposures is 100k GROSS,
+    #    so SOL signaling on bar 2 is blocked by max_gross=1.0!
+    btc = _make_linear_perp("BTCUSDT")
+    eth = _make_linear_perp("ETHUSDT")
+    sol = _make_linear_perp("SOLUSDT")
+    hedged_strat = compile_strategy(
+        Strategy("hedged_gross_cap")
+        .long(enter=close == 100.0, exit=close < 0.0)
+        .short(enter=close == 200.0, exit=close < 0.0)
+        .size(pct_equity=0.5, max_gross=1.0),
+        instruments={"BTCUSDT": btc.id, "ETHUSDT": eth.id, "SOLUSDT": sol.id},
+        timeframe="1h",
+    )
+    # Bar 1: BTC=100 (LONG 50k), ETH=200 (SHORT 50k), SOL=50 (no signal)
+    # Bar 2: SOL=100 signals LONG -> blocked because net_exposures=100k == max_gross!
+    bars_h = (
+        _make_bars(
+            btc,
+            [
+                (_T0_NS + 1 * _HOUR_NS, 100.0, 100.0, 100.0, 100.0, 10_000.0),
+                (_T0_NS + 2 * _HOUR_NS, 100.0, 100.0, 100.0, 100.0, 10_000.0),
+            ],
+        )
+        + _make_bars(
+            eth,
+            [
+                (_T0_NS + 1 * _HOUR_NS, 200.0, 200.0, 200.0, 200.0, 10_000.0),
+                (_T0_NS + 2 * _HOUR_NS, 200.0, 200.0, 200.0, 200.0, 10_000.0),
+            ],
+        )
+        + _make_bars(
+            sol,
+            [
+                (_T0_NS + 1 * _HOUR_NS, 50.0, 50.0, 50.0, 50.0, 10_000.0),
+                (_T0_NS + 2 * _HOUR_NS, 100.0, 100.0, 100.0, 100.0, 10_000.0),
+            ],
+        )
+    )
+    res_h = _run_engine(hedged_strat, instruments=[btc, eth, sol], bars=bars_h)
+    assert res_h["net_positions"]["BTCUSDT.BINANCE"] == pytest.approx(500.0)
+    assert res_h["net_positions"]["ETHUSDT.BINANCE"] == pytest.approx(-250.0)
+    assert res_h["net_positions"]["SOLUSDT.BINANCE"] == pytest.approx(0.0)
+
+
+def test_mode_a_ouo_protection_native_gtd_and_trailing_tp_bracket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify manage_contingent_orders/manage_gtd_expiry, OUO SL/TP, and trailing+TP bracket."""
+    btc = _make_linear_perp("BTCUSDT")
+
+    # 1. Default config enables manage_contingent_orders & manage_gtd_expiry; [sl, tp] uses OUO
+    strat_ouo = compile_strategy(
+        Strategy("ouo_check")
+        .long(enter=close == 100.0, exit=close < 10.0)
+        .size(qty=2.0)
+        .stop_loss(offset=5.0)
+        .take_profit(offset=10.0),
+        instruments={"BTCUSDT": btc.id},
+        timeframe="1h",
+    )
+    assert strat_ouo.config is not None
+    assert strat_ouo.config.manage_contingent_orders is True
+    assert strat_ouo.config.manage_gtd_expiry is True
+
+    # Run with venue support_contingent_orders=False -> NT OrderManager cancels TP when SL fills!
+    bars_ouo = _make_bars(
+        btc,
+        [
+            (_T0_NS + 1 * _HOUR_NS, 100.0, 100.0, 100.0, 100.0, 1_000.0),
+            (_T0_NS + 2 * _HOUR_NS, 100.0, 100.0, 94.0, 94.5, 1_000.0),
+            (_T0_NS + 3 * _HOUR_NS, 94.5, 115.0, 94.5, 114.0, 1_000.0),
+        ],
+    )
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_venue(
+            venue=Venue("BINANCE"),
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            starting_balances=[Money(100_000.0, Currency.from_str("USDT"))],
+            base_currency=Currency.from_str("USDT"),
+            fill_model=DefaultFillModel(1.0, 0.0),
+            fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
+            support_contingent_orders=False,
+        )
+        engine.add_instrument(btc)
+        engine.add_data(bars_ouo)
+        engine.add_strategy(strat_ouo)
+        engine.run()
+        prot_orders = [o for o in engine.cache.orders() if o.is_reduce_only]
+        assert len(prot_orders) == 2
+        assert all(o.contingency_type is ContingencyType.OUO for o in prot_orders)
+        assert len(engine.cache.orders_open()) == 0
+        assert float(engine.portfolio.net_position(btc.id)) == pytest.approx(0.0)
+    finally:
+        engine.dispose()
+
+    # 2. Local GTD expiry works when venue has support_gtd_orders=False
+    strat_gtd = compile_strategy(
+        Strategy("local_gtd_check")
+        .long(
+            enter=close == 100.0,
+            exit=close < 10.0,
+            order=Order.limit(at=90.0, expire="90m"),
+        )
+        .size(qty=1.0),
+        instruments={"BTCUSDT": btc.id},
+        timeframe="1h",
+    )
+    bars_gtd = _make_bars(
+        btc,
+        [
+            (_T0_NS + 1 * _HOUR_NS, 100.0, 100.0, 100.0, 100.0, 1_000.0),
+            (_T0_NS + 2 * _HOUR_NS, 101.0, 101.0, 101.0, 101.0, 1_000.0),
+            (_T0_NS + 3 * _HOUR_NS, 101.0, 101.0, 85.0, 86.0, 1_000.0),
+        ],
+    )
+    engine_gtd = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine_gtd.add_venue(
+            venue=Venue("BINANCE"),
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            starting_balances=[Money(100_000.0, Currency.from_str("USDT"))],
+            base_currency=Currency.from_str("USDT"),
+            fill_model=DefaultFillModel(1.0, 0.0),
+            fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
+            support_gtd_orders=False,
+        )
+        engine_gtd.add_instrument(btc)
+        engine_gtd.add_data(bars_gtd)
+        engine_gtd.add_strategy(strat_gtd)
+        engine_gtd.run()
+        assert len(engine_gtd.cache.positions()) == 0
+        assert engine_gtd.cache.orders()[0].status is OrderStatus.CANCELED
+    finally:
+        engine_gtd.dispose()
+
+    # 3. Trailing-stop + TP atomic OrderFactory.bracket under StopAnchor.LIMIT_PRICE
+    strat_tb = compile_strategy(
+        Strategy("trail_tp_bracket")
+        .long(enter=close > 1000.0, exit=close < 1.0, order=Order.limit(at=95.0))
+        .size(qty=1.0)
+        .take_profit(offset=25.0)
+        .trailing_stop(offset=5.0),
+        instruments={"BTCUSDT": btc.id},
+        timeframe="1h",
+    )
+    submitted_lists: list[list[Any]] = []
+    engine_tb = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine_tb.add_venue(
+            venue=Venue("BINANCE"),
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            starting_balances=[Money(100_000.0, Currency.from_str("USDT"))],
+            base_currency=Currency.from_str("USDT"),
+            fill_model=DefaultFillModel(1.0, 0.0),
+            fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
+        )
+        engine_tb.add_instrument(btc)
+        engine_tb.add_data(
+            _make_bars(
+                btc,
+                [
+                    (_T0_NS + 1 * _HOUR_NS, 100.0, 100.0, 100.0, 100.0, 1_000.0),
+                ],
+            )
+        )
+        engine_tb.add_strategy(strat_tb)
+        engine_tb.run()
+
+        monkeypatch.setattr(
+            strat_tb, "submit_order_list", lambda ol, *_a, **_kw: submitted_lists.append(list(ol))
+        )
+        leg = _PreparedEntryLeg(
+            side=OrderSide.BUY,
+            order_spec=Order.limit(at=95.0),
+            entry_ref_px=95.0,
+            entry_px_obj=btc.make_price(95.0),
+            qty_obj=btc.make_qty(1.0),
+            tif=TimeInForce.GTC,
+            deadline_ns=None,
+            frozen=FrozenRiskSpec(
+                sl_anchor=StopAnchor.LIMIT_PRICE,
+                tp_kind=PriceRuleKind.OFFSET,
+                tp_val=25.0,
+                trail_kind=PriceRuleKind.OFFSET,
+                trail_val=5.0,
+            ),
+            sl_f=math.nan,
+            tp_f=120.0,
+        )
+        strat_tb._mode_a._submit_contingent_bracket_or_oto(
+            idx=0,
+            lfsm=strat_tb.lifecycle_fsms[0],
+            iid=btc.id,
+            inst=btc,
+            leg=leg,
+            ts_event=_T0_NS + 1 * _HOUR_NS,
+        )
+        assert len(submitted_lists) == 1
+        ol = submitted_lists[0]
+        assert [o.order_type for o in ol] == [
+            OrderType.LIMIT,
+            OrderType.TRAILING_STOP_MARKET,
+            OrderType.LIMIT,
+        ]
+        assert [o.contingency_type for o in ol] == [
+            ContingencyType.OTO,
+            ContingencyType.OUO,
+            ContingencyType.OUO,
+        ]
+        assert strat_tb.lifecycle_fsms[0].ctx.trail_order_id == ol[1].client_order_id
+        assert strat_tb.lifecycle_fsms[0].ctx.tp_order_id == ol[2].client_order_id
+    finally:
+        engine_tb.dispose()
+
+
+def test_mode_b_session_flatten_delegates_to_close_all_positions() -> None:
+    """Mode B session_flatten flattens open legs via cancel_all_orders + close_all_positions."""
+    btc = _make_linear_perp("BTCUSDT")
+    strat_mb = compile_strategy(
+        Strategy("mode_b_sf_close_all")
+        .weights({"BTCUSDT": 0.5})
+        .session_flatten("02:00", tz="UTC"),
+        instruments={"BTCUSDT": btc.id},
+        timeframe="1h",
+    )
+    # _T0_NS is 2025-01-01 00:00 UTC -> bar 1 opens at 01:00, bar 2 flattens at 02:00
+    bars_mb = _make_bars(
+        btc,
+        [
+            (_T0_NS + 1 * _HOUR_NS, 100.0, 100.0, 100.0, 100.0, 10_000.0),
+            (_T0_NS + 2 * _HOUR_NS, 102.0, 102.0, 102.0, 102.0, 10_000.0),
+        ],
+    )
+    res_mb = _run_engine(strat_mb, instruments=[btc], bars=bars_mb)
+    assert res_mb["diagnostics"]["session_flattens"] == 1
+    assert res_mb["net_positions"]["BTCUSDT.BINANCE"] == pytest.approx(0.0)
+    assert any(o.is_reduce_only and o.side is OrderSide.SELL for o in res_mb["orders"])

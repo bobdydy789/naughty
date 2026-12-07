@@ -525,6 +525,7 @@ class LifecycleFSM:
         frozen_risk: FrozenRiskSpec,
         sl_order_id: ClientOrderId | None = None,
         tp_order_id: ClientOrderId | None = None,
+        trail_order_id: ClientOrderId | None = None,
         oco_side: OrderSide | None = None,
         oco_entry_order_id: ClientOrderId | None = None,
         oco_deadline_ns: int | None = None,
@@ -559,6 +560,7 @@ class LifecycleFSM:
         self.ctx.oco_frozen_risk = oco_frozen_risk
         self.ctx.sl_order_id = sl_order_id
         self.ctx.tp_order_id = tp_order_id
+        self.ctx.trail_order_id = trail_order_id
         self.ctx.entry_submitted_ts = ts_event
         self.ctx.entry_deadline_ns = deadline_ns
         self.ctx.flatten_deadline_ns = (
@@ -659,7 +661,9 @@ class LifecycleFSM:
                         self.promote_oco_entry()
                         return UnfilledTerminationOutcome.CANCEL_OCO_SIBLING
                     has_children = (
-                        self.ctx.sl_order_id is not None or self.ctx.tp_order_id is not None
+                        self.ctx.sl_order_id is not None
+                        or self.ctx.tp_order_id is not None
+                        or self.ctx.trail_order_id is not None
                     )
                     self.ctx.clear_position_fields()
                     self.ctx.state = LifecycleState.FLAT_READY
@@ -679,6 +683,8 @@ class LifecycleFSM:
                     self.ctx.sl_order_id = None
                 elif self.ctx.tp_order_id == cid:
                     self.ctx.tp_order_id = None
+                elif self.ctx.trail_order_id == cid:
+                    self.ctx.trail_order_id = None
                 return UnfilledTerminationOutcome.NONE
 
             case LifecycleState.OPEN_PROTECTED:

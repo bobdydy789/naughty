@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import time
 from array import array
 from collections import deque
+from datetime import UTC, datetime
 from math import isfinite as _isfinite
 from math import nan as _NAN
 from types import MappingProxyType
@@ -14,6 +16,7 @@ from nautilus_trader.model import (
     Bar,
     BarType,
     ClientOrderId,
+    CustomData,
     InstrumentId,
     OmsType,
     OrderAccepted,
@@ -111,8 +114,8 @@ class NaughtyStrategyConfig(StrategyConfig):
         strategy_id: StrategyId | None = None,
         order_id_tag: str | None = None,
         oms_type: OmsType | None = None,
-        manage_contingent_orders: bool = False,
-        manage_gtd_expiry: bool = False,
+        manage_contingent_orders: bool = True,
+        manage_gtd_expiry: bool = True,
     ) -> Self:
         del timeframe, missing_bar, ffill_limit, sync_grace_ms, rebalance_timeout_ms, is_live
         # Upstream NautilusTrader PyO3 stub omits kwargs on StrategyConfig.__new__
@@ -136,8 +139,8 @@ class NaughtyStrategyConfig(StrategyConfig):
         strategy_id: StrategyId | None = None,
         order_id_tag: str | None = None,
         oms_type: OmsType | None = None,
-        manage_contingent_orders: bool = False,
-        manage_gtd_expiry: bool = False,
+        manage_contingent_orders: bool = True,
+        manage_gtd_expiry: bool = True,
     ) -> None:
         del strategy_id, order_id_tag, oms_type, manage_contingent_orders, manage_gtd_expiry
         self.timeframe = timeframe
@@ -911,13 +914,14 @@ class NaughtyStrategy(NautilusStrategy):
     # --- Nautilus Lifecycle & Data Hooks ---
 
     def on_data(self, data: Any) -> None:
-        """Consume causal ``AuxStreamUpdate`` messages published over Nautilus MessageBus."""
-        if isinstance(data, AuxStreamUpdate):
+        """Consume causal ``AuxStreamUpdate`` messages (raw or wrapped in ``CustomData``)."""
+        payload: Any = data.data if isinstance(data, CustomData) else data
+        if isinstance(payload, AuxStreamUpdate):
             self.naughty_set_aux(
-                data.symbol,
-                data.values,
-                timeframe=data.timeframe,
-                ts_event=data.ts_event,
+                payload.symbol,
+                payload.values,
+                timeframe=payload.timeframe,
+                ts_event=payload.ts_event,
             )
 
     def _detect_live_clock(self) -> bool:
@@ -952,6 +956,26 @@ class NaughtyStrategy(NautilusStrategy):
             ),
         )
 
+    def _resolve_live_now_ns(self) -> int:
+        try:
+            ts = int(self.clock.timestamp_ns())
+        except RuntimeError:
+            ts = 0
+        return ts if ts > 0 else time.time_ns()
+
+    def _request_live_warmup_bars(self, bt: BarType) -> None:
+        feed = self._bar_type_to_feed.get(bt)
+        if feed is None:
+            self.request_bars(bt)
+            return
+        sub = self._tape.sub_tapes[feed[0]]
+        warmup = int(self._plan.warmup_by_tf.get(sub.timeframe, 0))
+        limit = max(warmup + max(5, warmup // 10), 10)
+        now_ns = self._resolve_live_now_ns()
+        start_ns = max(0, now_ns - limit * sub.tf_ns)
+        start_dt = datetime.fromtimestamp(start_ns / 1_000_000_000, tz=UTC)
+        self.request_bars(bt, start=start_dt, limit=limit)
+
     def on_start(self) -> None:
         is_live = self._detect_live_clock()
         self._barrier.set_live_mode(is_live)
@@ -970,7 +994,7 @@ class NaughtyStrategy(NautilusStrategy):
         self._reconcile_open_state()
         for bt in self._subscribe_bar_types:
             if is_live and bt not in self._pre_hydrated_bar_types:
-                self.request_bars(bt)
+                self._request_live_warmup_bars(bt)
             self.subscribe_bars(bt)
 
     def on_historical_bars(self, bars: Sequence[Bar]) -> None:
@@ -1408,7 +1432,7 @@ def compile_strategy(
         is_live=is_live,
         strategy_id=resolved_sid,
         oms_type=oms_type,
-        manage_contingent_orders=False,
-        manage_gtd_expiry=False,
+        manage_contingent_orders=True,
+        manage_gtd_expiry=True,
     )
     return NaughtyStrategy(config=cfg, strategy_spec=strategy, plan=plan)

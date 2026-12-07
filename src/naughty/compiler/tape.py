@@ -52,7 +52,6 @@ from naughty.expr.session import _NO_SESSION, SessionRangeFieldExpr, SessionRang
 from naughty.ta import (
     AdxExpr,
     AtrExpr,
-    BBandsNode,
     DemaExpr,
     EmaExpr,
     EwmaExpr,
@@ -68,7 +67,6 @@ from naughty.ta import (
     RollingStatExpr,
     RsiExpr,
     SmaExpr,
-    StreamingBBands,
     UdfExpr,
     WmaExpr,
 )
@@ -973,41 +971,6 @@ class _OutputFieldProjExec:
 
 
 @dataclass(slots=True)
-class _StreamingBBandsExec:
-    slot_id: int
-    src_slot_id: int
-    is_vec: bool
-    sym_idx: int | None
-    ref_indices: tuple[int, ...]
-    evaluators: tuple[StreamingBBands, ...]
-    multi_buf: np.ndarray
-
-    def step(
-        self,
-        fbuf: np.ndarray,
-        bbuf: np.ndarray,
-        ohlcv_tf: np.ndarray,
-        step_active_tf: np.ndarray,
-    ) -> None:
-        del bbuf, ohlcv_tf
-        for idx, ev in enumerate(self.evaluators):
-            if not _lane_active(step_active_tf, idx, self.sym_idx, self.ref_indices, self.is_vec):
-                vals: tuple[float, float, float, float] = (_NAN, _NAN, _NAN, _NAN)
-            else:
-                vals = ev.update(float(fbuf[self.src_slot_id, idx]))
-            for f_i, v in enumerate(vals):
-                _write_slot(self.multi_buf, f_i, idx, v, self.is_vec)
-            _write_slot(fbuf, self.slot_id, idx, vals[0], self.is_vec)
-
-    def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
-        del bbuf
-        for ev in self.evaluators:
-            ev.reset()
-        self.multi_buf.fill(_NAN)
-        fbuf[self.slot_id, :] = _NAN
-
-
-@dataclass(slots=True)
 class _StreamingExec:
     slot_id: int
     input_slot_ids: tuple[int, ...]
@@ -1510,21 +1473,6 @@ def _build_slot_executor(
                 universe_where_slot=plan.universe_where_slot,
                 apply_universe_where=(slot.tf_scope == plan.base_timeframe),
                 num_tradable=num_tradable,
-            )
-
-        case BBandsNode(period=p, k=k, ddof=ddof, ma=ma_kind) if ddof != 0:
-            mbuf = np.full((4, width), _NAN, dtype=np.float64)
-            multi_buffers[sid] = mbuf
-            return _StreamingBBandsExec(
-                slot_id=sid,
-                src_slot_id=slot.child_slots[0],
-                is_vec=is_vec,
-                sym_idx=sym_idx,
-                ref_indices=ref_indices,
-                evaluators=tuple(
-                    StreamingBBands(p, k, ddof=ddof, ma=ma_kind) for _ in range(lanes)
-                ),
-                multi_buf=mbuf,
             )
 
         case MultiOutputRoot():

@@ -1385,3 +1385,95 @@ def test_catalog_reference_symbols_csv_dir_and_canonical_tick_keys(
     res_csv = nt.run(strat, data=csv_dir, timeframe="5m", symbol="BTC")
     res_df = nt.run(strat, data=btc_5m, timeframe="5m", symbol="BTC")
     assert res_csv.equity_curve().equals(res_df.equity_curve())
+
+
+def test_catalog_pushdown_arrow_ipc_open_timestamps_and_empty_window(tmp_path: Path) -> None:
+    """Verify ParquetDataCatalog pushdown (identifiers/start/end) via Arrow IPC & open stamps."""
+    btc_df = _make_5m_frame(base_price=150.0, slope=0.3)
+    eth_df = _make_5m_frame(base_price=50.0, slope=-0.1)
+
+    cat_dir = tmp_path / "pushdown_catalog"
+    cat_dir.mkdir()
+    catalog = ParquetDataCatalog(str(cat_dir))
+    btc_inst = build_synthetic_instrument(
+        alias="BTC",
+        instrument_id=InstrumentId.from_str("BTC-PERP.BINANCE"),
+        venue_spec=PRESET_VENUES["BINANCE_PERP"],
+        price_precision=4,
+    )
+    eth_inst = build_synthetic_instrument(
+        alias="ETH",
+        instrument_id=InstrumentId.from_str("ETH-PERP.BINANCE"),
+        venue_spec=PRESET_VENUES["BINANCE_PERP"],
+        price_precision=4,
+    )
+    catalog.write_instruments([btc_inst, eth_inst])
+    catalog.write_bars(
+        series_to_nautilus_bars(
+            normalize_ohlcv_frame(btc_df, timeframe="5m"), instrument=btc_inst, timeframe="5m"
+        )
+    )
+    catalog.write_bars(
+        series_to_nautilus_bars(
+            normalize_ohlcv_frame(eth_df, timeframe="5m"), instrument=eth_inst, timeframe="5m"
+        )
+    )
+
+    # 1. Scoped symbol + window pushdown returns exact BTC day-5 slice without loading ETH
+    ds_close = _prepare_dataset(
+        catalog,
+        timeframe="5m",
+        required_timeframes=("5m",),
+        venue_spec=PRESET_VENUES["BINANCE_PERP"],
+        symbol="BTC",
+        start="2026-08-05",
+        end="2026-08-05",
+    )
+    assert list(ds_close.instrument_id_strs) == ["BTC"]
+    ref_day5 = normalize_ohlcv_frame(_filter_window(btc_df), timeframe="5m")
+    np.testing.assert_array_equal(
+        ds_close.bars_by_symbol_tf["BTC"]["5m"].ts_event, ref_day5.ts_event
+    )
+    np.testing.assert_allclose(ds_close.bars_by_symbol_tf["BTC"]["5m"].close, ref_day5.close)
+
+    # 2. bar_timestamps="open" pads pushdown start backwards so boundary open-stamped bar is kept
+    open_cat_dir = tmp_path / "open_pushdown_catalog"
+    open_cat_dir.mkdir()
+    open_cat = ParquetDataCatalog(str(open_cat_dir))
+    open_btc_df = btc_df.with_columns(
+        (pl.col("timestamp") - pl.duration(minutes=5)).alias("timestamp")
+    )
+    open_cat.write_instruments([btc_inst])
+    open_cat.write_bars(
+        series_to_nautilus_bars(
+            normalize_ohlcv_frame(open_btc_df, timeframe="5m", bar_timestamps="close"),
+            instrument=btc_inst,
+            timeframe="5m",
+        )
+    )
+    ds_open = _prepare_dataset(
+        open_cat,
+        timeframe="5m",
+        required_timeframes=("5m",),
+        venue_spec=PRESET_VENUES["BINANCE_PERP"],
+        symbol="BTC",
+        bar_timestamps="open",
+        start="2026-08-05",
+        end="2026-08-05",
+    )
+    np.testing.assert_array_equal(
+        ds_open.bars_by_symbol_tf["BTC"]["5m"].ts_event, ref_day5.ts_event
+    )
+    np.testing.assert_allclose(ds_open.bars_by_symbol_tf["BTC"]["5m"].close, ref_day5.close)
+
+    # 3. Empty time window on ParquetDataCatalog raises CompilationError ("zero base-timeframe")
+    with pytest.raises(CompilationError, match="zero base-timeframe"):
+        _prepare_dataset(
+            catalog,
+            timeframe="5m",
+            required_timeframes=("5m",),
+            venue_spec=PRESET_VENUES["BINANCE_PERP"],
+            symbol="BTC",
+            start="2026-09-01",
+            end="2026-09-02",
+        )

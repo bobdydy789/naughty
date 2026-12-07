@@ -316,11 +316,16 @@ class KeltnerNode(MultiOutputRoot):
     close: Expr[float]
     period: int = 20
     mult: float = 2.0
+    atr_period: int | None = None
 
     def __post_init__(self) -> None:
         _validate_ohlc(self.high, self.low, self.close, "KeltnerNode")
         _require_param_int_ge(self.period, 1, "period", "KeltnerNode")
         object.__setattr__(self, "mult", _require_param_pos_float(self.mult, "mult", "KeltnerNode"))
+        if self.atr_period is not None:
+            ap = _require_param_int_ge(self.atr_period, 1, "atr_period", "KeltnerNode")
+            if ap == self.period:
+                object.__setattr__(self, "atr_period", None)
 
     def output_fields(self) -> tuple[str, ...]:
         return ("middle", "upper", "lower")
@@ -329,7 +334,7 @@ class KeltnerNode(MultiOutputRoot):
         return (self.high, self.low, self.close)
 
     def intrinsic_warmup(self) -> int:
-        return self.period
+        return self.period if self.atr_period is None else max(self.period, self.atr_period)
 
 
 @dataclass(frozen=True, slots=True, eq=False)
