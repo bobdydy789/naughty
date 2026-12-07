@@ -1,0 +1,29 @@
+[project]
+name = "{{project_name}}"
+version = "0.1.0"
+description = "Quantitative trading strategies built with naughty on NautilusTrader"
+readme = "README.md"
+requires-python = ">=3.15"
+dependencies = [
+    "naughty>={{naughty_version}}",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+    "ty>=1.1.0",
+]
+
+[tool.uv]
+prerelease = "allow"
+
+[tool.ruff]
+target-version = "py315"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM"]
+
+[tool.ty.environment]
+python-version = "3.15"

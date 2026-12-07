@@ -133,7 +133,7 @@ from naughty.ta import indicator
 try:
     __version__: str = _pkg_version("naughty")
 except PackageNotFoundError:
-    __version__ = "0.1.0"
+    __version__ = "0.2.0"
 
 __all__ = [
     "PRESET_VENUES",

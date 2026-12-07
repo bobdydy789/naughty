@@ -1,0 +1,346 @@
+---
+name: naughty
+description: >-
+  Author, validate, backtest, parameter-sweep, tearsheet, and paper/live-deploy
+  declarative trading strategies using naughty (the type-safe Python 3.15 DSL on
+  NautilusTrader v2 with pluggable Hyperliquid, 0xArchive, and TradFi adapters).
+  Use when writing, refactoring, debugging, optimizing, or deploying single-asset,
+  microstructure/derivative, cross-venue (TradFi -> Hyperliquid), multi-timeframe,
+  cross-sectional factor, or multi-leg spread strategies with naughty.
+---
+
+# `naughty` Agent Runbook
+
+`naughty` (`import naughty as nt`) compiles immutable, strictly causal `Expr[float]` / `Expr[bool]` DAGs into native `nautilus_trader` (`v2.0.0rc10` Rust/PyO3) `Strategy` instances for `BacktestEngine` (`nt.run` / `nt.sweep`), paper trading (`nt.paper`), and live trading (`nt.live`)—using **one unified AST** across OHLCV, microstructure/derivatives, cross-venue TradFi reference feeds, and bar/tick resolutions.
+
+## 1. Agent Workflow Checklist
+
+1. **Author immutable AST & attach adapters via `.use(...)`:** Compose OHLCV, auxiliary stream (`oi`, `premium`, `buy_vol`, `l1_depth_usd`), and reference-symbol (`close["^VIX"]`, `close["NQ=F"]`) expressions on `nt.Strategy` (or `@nt.strategy` template), and attach `.use(nt.Hyperliquid(...), nt.OxArchive(...), nt.ParquetTradFi(...))`.
+2. **Validate statically BEFORE loading data:** Always call `plan = strat.inspect(timeframe="3m")` first. Check `plan.traded_symbols`, `plan.reference_symbols`, `plan.required_streams`, `plan.min_resolution`, and `plan.warnings`. When adapters are attached via `.use(...)`, any uncovered `required_streams` or missing `"tick"` resolution capability raises `CompilationError` immediately (with zero adapters attached, `plan.warnings` reminds you to pass aux streams via `data=` or `.use(...)`).
+3. **Run backtest or parallel sweep:** Call `res = nt.run(strat, timeframe="3m")` (data auto-loads from attached adapters when `data=` is omitted) or `grid = nt.sweep(template, timeframe="3m", where=...)`.
+4. **Inspect tearsheet & diagnostics:** Check `res.summary()`, `res.diagnose()`, `res.stats()`, `res.monthly()`, `res.trades()`, `res.watched()`, and generate an interactive Nautilus Plotly tearsheet via `res.tearsheet("tearsheet.html")`.
+5. **Deploy to live paper/sandbox:** Call `live_res = nt.paper(strat, timeframe="1m", state_dir="/tmp/paper_state", max_seconds=8)` to stream real Hyperliquid mainnet data into Nautilus v2's Rust `SandboxExecutionClient` with atomic state persistence.
+
+## 2. Non-Negotiable Guardrails & Unit Conventions
+
+- **Ratio vs price-point scales (ZERO ambiguity):**
+  - `pct=` parameters and `Fees(maker=..., taker=...)` are **decimal ratios (`0.0..1.0`)**: `0.03` = 3%, `nt.bps(0.9)` = `0.00009`. Negative maker rebates are valid: `Fees(maker=-nt.bps(0.01), taker=nt.bps(0.90), include_spread=True, stop_slip_offset=1.0)`.
+  - `offset=` parameters (e.g. `.stop_loss(offset=60.0)`, `be_offset=2.0`, `stop_slip_offset=1.0`) are in **raw quote price points**.
+  - Auxiliary stream units from `OxArchive` & `Hyperliquid`:
+    - `premium` & `funding`: **decimal ratios** (e.g. `+5 bps` is `0.0005`; `premium > 0.0` or `premium * 1e4 > 0.0`).
+    - `oi`, `buy_vol`, `sell_vol`, `bid_sz`, `ask_sz`: **native unscaled coin units** (`OxArchive(legacy_nq_dir=...)` automatically unscales legacy `bid_sz`/`ask_sz` by `/ 1000.0`).
+    - `l1_depth_usd`, `liq_buy_usd`, `liq_sell_usd`: **USD notional** (`l1_depth_usd = (bid_sz + ask_sz) * close`; `LiquidationTick.side == "short"` -> forced buy `liq_buy_usd`, `side == "long"` -> forced sell `liq_sell_usd`).
+    - `spread`: **quote price points** (`ask - bid`).
+- **Causal Stateful Ops & Expanding UDFs:**
+  - `expr.cooldown(bars)` / `nt.cooldown(source, bars)` requires `Expr[bool]` and integer `bars >= 1` (raises `InvalidExprError` otherwise). Greedy non-retriggering refractory lockout: fires at `t`, suppresses `t+1..t+bars-1`, re-arms at `t+bars`, with `warmup == source.warmup` and full `on_save()`/`on_load()` persistence.
+  - `@nt.indicator(window=W, warmup=None, *, min_periods=None)`: when `min_periods` is omitted, legacy `warmup >= window` holds; when `min_periods` is provided, requires `1 <= min_periods <= window`, emits as soon as `valid_count >= min_periods` using causal prefix slices of length `min(valid_count, window)`, and round-trips cleanly across `on_save()`/`on_load()`.
+- **Explicit price keyword required:** `.stop_loss()`, `.take_profit()`, `nt.Order.limit()`, and `nt.Order.stop()` require **exactly one** of `pct=`, `offset=`, or `at=`. `.trailing_stop()` accepts `pct=` or `offset=` only.
+- **Strict `Expr[float]` vs `Expr[bool]`:**
+  - `Expr.__bool__` raises `TypeError`: **NEVER** use Python `and`, `or`, `not`, `if expr:`, `min()`, or `max()`.
+  - Combine booleans with `nt.all_of(*conds)`, `nt.any_of(*conds)`, `nt.not_(cond)`.
+  - **NEVER** apply arithmetic (`+`, `-`, `*`, `/`) to `Expr[bool]`; use `.as_float()` or `nt.when(c1, v1).when(c2, v2).otherwise(default)`.
+- **Scoping, causality & reference symbols (`TradFi -> HL`):**
+  - Subscript `field["SYM"]` works on ALL leaf streams (`open_`, `high`, `low`, `close`, `volume`, `oi`, `premium`, `l1_depth_usd`, `nt.stream("...")`), never on compound expressions (use `.on("SYM")` on compound expressions).
+  - Symbols served by `ParquetTradFi` / `YahooTradFi` / `TradFi` always have `tradeable=False` and become `plan.reference_symbols`—they can NEVER receive orders!
+  - Coarser TradFi reference feeds (`1d` `^VIX`/`^VXN`, `1h` `NQ=F`/`QQQ`) are causally backward-aligned (`ref_ts <= bar_ts`, prior US `16:00 ET` close for `1d`, closed bar end for `1h`) whether written as `close["^VIX"] / close["^VXN"]` or `(close["^VIX"] / close["^VXN"]).tf("1d")`. `ParquetTradFi(dir_path)` defaults to `default_tf="1d"` (so daily macro pairs stay on identical frequency); use `.tf("1h")` or an explicit dict map (e.g. `nt.ParquetTradFi({"NQ=F": ".../nqf_1h.parquet", "^VIX": ".../vix_1d.parquet", "^VXN": ".../vxn_1d.parquet"})`) to mix hourly futures with daily volatility indices cleanly!
+  - **NEVER** use nested `.tf()`, sub-base `.tf()` (`tf < timeframe`), re-binding `.on()`, or `.lag(n)` with `n < 1`.
+- **Intent modes & parameter templates:**
+  - **Mode A** (`.long`/`.short` + `.size`) and **Mode B** (`.weights`) are mutually exclusive.
+  - `.size(...)` accepts `pct_equity=`, `risk_pct=` (requires `.stop_loss`), `equal_weight=True`, or `qty=` (fixed coin/contract units, e.g. `.size(qty=20.0)`).
+  - `@nt.strategy` parameters use `Annotated[int, nt.Range(start, stop, step)] = default` (`stop` is inclusive) or `nt.Choice(*opts)` and return a `StrategyTemplate`. Build concrete strategies via `tmpl(...)`.
+
+## 3. Quick API Reference
+
+| Module / Surface | Exact Signatures & Contracts |
+| :--- | :--- |
+| **Core Streams & Logic** (`nt.*` / `naughty.streams`) | OHLCV leaves: `open_`, `high`, `low`, `close`, `volume`. Auxiliary stream leaves: `oi`, `premium`, `funding`, `oracle_px`, `mark_px`, `spread`, `buy_vol`, `sell_vol`, `bid_sz`, `ask_sz`, `l1_depth_usd`, `liq_buy_usd`, `liq_sell_usd`, plus custom `nt.stream("name")`. Logic: `nt.all_of(*c)`, `nt.any_of(*c)`, `nt.not_(c)`, `nt.when(c, v).when(...).otherwise(d)`, `nt.hold(enter, exit, *, on_conflict="exit"\|"enter")`, `expr.cooldown(bars)` / `nt.cooldown(source, bars)` (O(1) greedy refractory lockout, `bars >= 1`), `nt.bps(x)`. |
+| **Session Clock** (`nt.*`) | `nt.in_session(tz="America/New_York", start="17:00", end="09:24", *, exclude=(), sunday_start=None, skip_half_hour=False, weekdays=None) -> Expr[bool]`. `exclude` accepts `["02:00-05:00"]` or `[("02:00", "05:00")]`. Strategy method: `.session_flatten("09:30", tz="America/New_York")`. |
+| **TA Suite & Custom UDFs** (`from naughty.ta import ...` & `Expr.*` methods) | Rust-backed MAs: `sma(x, n)`, `ema(x, n)`, `ewma(x, *, alpha=None, span=None, halflife=None, com=None)`, `rma(x, n)`, `wma(x, n)`, `dema(x, n)`, `hma(x, n)`, `kama(x, n)`, `vwma(price, n)`. Volatility & channels: `bbands(x, period=20, k=2.0, *, ddof=1, ma="sma"\|"ema")` (returns 4-tuple `BBandsOutput(upper, mid, lower, width)` + `.middle`/`.pct_b`; **prefer attribute access** `bb.middle, bb.upper, bb.lower`), `std(x, period, *, ddof=1)`, `atr(period=14, *, method="wilder"\|"sma"\|"ema")`, `sma_atr(period=14)`, `keltner(period=20, mult=2.0, atr_period=14)` (3-tuple `(middle, upper, lower)`), `donchian(period=20)` (3-tuple `(middle, upper, lower)`). Rolling: `median(x, n)` / `.median(n)`, `sum_(x, n)` / `.sum(n)`, `rsi(14)`, `adx(14)`, `ret(n)`, `zscore(n)`, `rolling_beta(other, n)`. Custom causal UDFs: `@nt.indicator(window=W, warmup=None, *, min_periods=None)`. |
+| **Mode A Exits & Sizing** (`nt.Strategy`) | `.long(enter=..., exit=False, order=..., reenter=..., on_opposite=...)`, `.short(enter=..., exit=False, ...)`, `.size(pct_equity=\|risk_pct=\|equal_weight=\|qty=...)`, `.stop_loss(pct=\|offset=\|at=...)`, `.take_profit(pct=\|offset=\|at=..., dynamic=False)`, `.trailing_stop(pct=\|offset=...)`, `.scale_out(fraction=0.5, *, target=None, long_target=None, short_target=None, pct=None, offset=None, at=None, be_trigger=None, long_be_trigger=None, short_be_trigger=None, be_offset=0.0, runner_target=None, long_runner_target=None, short_runner_target=None, runner_max_hold=None)`, `.max_hold("30b")`, `.session_flatten("09:30", tz="America/New_York")`, `.resolution("auto"\|"bar"\|"tick")`, `.use(*adapters)`, `.watch(**exprs)`, `.compile(...) -> NaughtyStrategy`. |
+| **Multi-Sleeve Mode B Composition** (`nt.*` / `naughty.portfolio`) | `nt.CausalBarRollup(target_timeframe, *, base_timeframe=None, sum_streams=(), sum_funding=True)` (`.ingest(ts_event, bars, aux)`, `.save_state()`, `.load_state()`, `.reset()`). `nt.SleeveSpec(name, model, *, timeframe=None, weight_scale=1.0, enabled=True)`. `nt.CompositePortfolioModel(sleeves, *, base_timeframe="1m", max_long_weight_per_symbol=None, max_short_weight_per_symbol=None, max_gross_leverage=None, cap_mode="sleeve_gross"\|"net", exclude_symbols=())` (`.paused`, `.sleeve_weights`, `.save_state()`, `.load_state()`, `.reset()`). |
+| **Pluggable Adapters** (`nt.*` / `naughty.adapters`) | `nt.Hyperliquid(hip3=True, environment="mainnet"\|"testnet", fee_preset="retail_tt"\|"median_tt"\|"conserv_tm"\|"vip_tt")` with `.discover_universe(top_n=None, min_day_ntl_vlm=0.0, include_hip3=None, exclude=())` & `.fetch_listing_timestamps_ms(coins, cache_path=None)` (also `discover_hl_universe`, `fetch_hl_listing_timestamps_ms` in `naughty.adapters`). `nt.OxArchive(api_key=None, cache_dir=None, legacy_nq_dir=None, *, bars_dir=None, deriv_dir=None, symbols=None)` with `OxArchiveClient.fetch_liquidations_window(...)`, `nt.LiquidationTick`, and live WS `nt.OxArchiveLiveLiquidationStream(...)` (`OXARCHIVE_LIVE_STREAMS = {"liq_buy_usd", "liq_sell_usd"}`). `nt.ParquetTradFi(dir_or_map, *, symbols=None, default_tf="1d")`, `nt.YahooTradFi(symbols, *, cache_dir=None, interval="1d")`, `nt.TradFi(...)`. |
+| **Backtest, Sweep & Tearsheets** (`nt.*`) | `nt.run(strat, *, data=None, timeframe, symbol=None, symbols=None, instruments=None, start=None, end=None, capital=100_000.0, venue=None, fees=None, ...) -> BacktestResult`. `nt.sweep(template, *, data=None, timeframe, where=None, ...) -> SweepResult`. `BacktestResult`: `.summary()`, `.diagnose()` (includes `net_pnl`, `sharpe`, `win_rate`, `max_drawdown`, OMS counts), `.stats()`, `.monthly()`, `.trades()`, `.equity_curve()`, `.watched()`, `.tearsheet(path="tearsheet.html", *, title=None, theme="nautilus_dark")`. Venue presets: `"HYPERLIQUID_HIP3"`, `"HYPERLIQUID_PERP"`, `"BINANCE_PERP"`, `"BINANCE_SPOT"`, `"BYBIT_PERP"`, `"EQUITY"`. |
+| **Paper, Live & Parity** (`nt.*` / `naughty.live`) | `nt.paper(strat, *, timeframe="1m", instruments=None, symbol=None, symbols=None, capital=100_000.0, fees=None, state_dir=None, max_seconds=None, hydrate_warmup=False, warmup_minutes=90, warmup_bars=None, stop_event=None, on_bar_step=None) -> LiveResult`. `nt.live(strat, *, confirm_live=True, private_key=None, stop_event=None, on_bar_step=None, ...) -> LiveResult`. Persistence & parity: `nt.StateDirLock`, `nt.StateDirLockError`, `nt.load_live_state(state_dir)`, `nt.verify_parity(strat, *, data, timeframe, warmup_bars=None, restart_bar=None, capital=100_000.0, venue=None, fees=None, atol=1e-9) -> nt.ParityReport`. |
+
+## 4. Canonical Blueprints (Copy-Pasteable)
+
+### Pattern 1: Microstructure + Derivatives + TradFi Guard on HL HIP-3 (`v1A` & `v1B`)
+```python
+import naughty as nt
+from naughty.streams import ask_sz, bid_sz, buy_vol, l1_depth_usd, oi, premium, sell_vol
+from naughty.ta import bbands, close, high, low
+
+bb = bbands(close, 20, 3.0, ddof=0)
+mean, upper, lower = bb.middle, bb.upper, bb.lower
+sd = (upper - mean) / 3.0
+
+# Poke on previous bar, first in run, confirmed back inside on current bar
+# (Outside-bar precedence: upper band poke takes precedence over lower band)
+st_up = high > upper
+st_dn = nt.all_of(low < lower, nt.not_(st_up))
+poke_up = nt.all_of(st_up.lag(1), nt.not_(st_up.lag(2)), nt.not_(st_up))
+poke_dn = nt.all_of(st_dn.lag(1), nt.not_(st_dn.lag(2)), nt.not_(st_dn))
+
+# Poke-bar wick rejection + aggressor flow + confirm-bar L1 book absorption
+span_prev = (high.lag(1) - low.lag(1)).clip(lower=1e-9)
+vol_prev = (buy_vol.lag(1) + sell_vol.lag(1)).clip(lower=1e-9)
+tot_book = (bid_sz + ask_sz).clip(lower=1e-9)
+
+wick_short = (high.lag(1) - close.lag(1)) / span_prev > 0.40
+wick_long = (close.lag(1) - low.lag(1)) / span_prev > 0.40
+push_short = (buy_vol.lag(1) - sell_vol.lag(1)) / vol_prev > 0.0
+push_long = (sell_vol.lag(1) - buy_vol.lag(1)) / vol_prev > 0.0
+book_short = (ask_sz - bid_sz) / tot_book >= -0.35
+book_long = (bid_sz - ask_sz) / tot_book >= -0.35
+
+# Hyperliquid derivatives (6m OI build = 2x 3m bars) + 60m L1 depth + TradFi macro guard
+doi_6m_ok = (oi - oi.lag(2)) / oi.lag(2).clip(lower=1e-9) >= 0.0
+l1_ok = l1_depth_usd.median(20) >= 100_000.0
+vix_ok = (close["^VIX"] / close["^VXN"]) <= 0.78
+sess_ok = nt.in_session(
+    tz="America/New_York",
+    start="17:00",
+    end="09:24",
+    exclude=["02:00-05:00"],
+    sunday_start="18:00",
+    skip_half_hour=True,
+)
+
+enter_short = nt.all_of(
+    poke_up, wick_short, push_short, book_short, doi_6m_ok, premium > 0.0, l1_ok, vix_ok, sess_ok
+)
+enter_long = nt.all_of(
+    poke_dn, wick_long, push_long, book_long, doi_6m_ok, premium < 0.0, l1_ok, vix_ok, sess_ok
+)
+
+adapters = (
+    nt.Hyperliquid(hip3=True, fee_preset="retail_tt"),
+    nt.OxArchive(legacy_nq_dir="/home/this_pc/nq-absorption-fade/data"),
+    nt.ParquetTradFi("/home/this_pc/nq-absorption-fade/data/tradfi_2026"),
+)
+
+# v1A: single +0.25*sd overshoot exit
+strat_v1a = (
+    nt.Strategy("xyz100_fade_v1a")
+    .use(*adapters)
+    .short(enter=enter_short, exit=close <= mean - 0.25 * sd)
+    .long(enter=enter_long, exit=close >= mean + 0.25 * sd)
+    .size(qty=20.0)
+    .stop_loss(offset=60.0)
+    .max_hold("30b")
+    .session_flatten("09:30", tz="America/New_York")
+)
+
+# v1B: 50/50 scale-out (+0.25*sd core, BE+2 runner to +1.0*sd)
+# First-class directional scale_out selects long vs short slots directly from the open position side!
+strat_v1b = (
+    nt.Strategy("xyz100_fade_v1b")
+    .use(*adapters)
+    .short(enter=enter_short)  # exit defaults to False when exiting via stop/scale_out/max_hold
+    .long(enter=enter_long)
+    .size(qty=20.0)
+    .stop_loss(offset=60.0)
+    .scale_out(
+        fraction=0.5,
+        long_target=mean + 0.25 * sd,
+        short_target=mean - 0.25 * sd,
+        be_trigger=mean,
+        be_offset=2.0,
+        long_runner_target=mean + 1.0 * sd,
+        short_runner_target=mean - 1.0 * sd,
+        runner_max_hold="50b",
+    )
+    .max_hold("30b")
+    .session_flatten("09:30", tz="America/New_York")
+)
+
+plan = strat_v1a.inspect(timeframe="3m")
+# plan.traded_symbols == ('xyz:XYZ100',), plan.reference_symbols == ('^VIX', '^VXN')
+res = nt.run(strat_v1a, timeframe="3m", symbol="xyz:XYZ100")
+print(res.summary())
+```
+
+### Pattern 2: Cross-Venue `TradFi -> Hyperliquid` Signal & Parallel Sweep
+```python
+from typing import Annotated
+import naughty as nt
+from naughty.streams import oi, premium
+from naughty.ta import close, ema
+
+
+@nt.strategy
+def cme_lead_hl(
+    lookback: Annotated[int, nt.Range(5, 15, 5)] = 10,
+    vix_cap: Annotated[float, nt.Choice(0.78, 0.85)] = 0.85,
+) -> nt.Strategy:
+    # Signal from TradFi reference feeds (tradeable=False), execution strictly on xyz:XYZ100
+    nq_up = close["NQ=F"] > ema(close["NQ=F"], lookback)
+    qqq_up = close["QQQ"] > close["QQQ"].lag(1)
+    calm_vol = (close["^VIX"] / close["^VXN"]) <= vix_cap
+    hl_ok = nt.all_of(oi > oi.lag(1), premium < 0.002)
+
+    return (
+        nt.Strategy("cme_lead_hl")
+        .use(
+            nt.Hyperliquid(hip3=True, fee_preset="retail_tt"),
+            nt.OxArchive(legacy_nq_dir="/home/this_pc/nq-absorption-fade/data"),
+            nt.ParquetTradFi("/home/this_pc/nq-absorption-fade/data/tradfi_2026"),
+        )
+        .long(enter=nt.all_of(nq_up, qqq_up, calm_vol, hl_ok), exit=nt.not_(nq_up))
+        .size(qty=5.0)
+        .stop_loss(pct=0.01)
+        .max_hold("20b")
+    )
+
+
+plan = cme_lead_hl().inspect(timeframe="3m")
+# plan.reference_symbols includes ('NQ=F', 'QQQ', '^VIX', '^VXN') -> NEVER traded!
+grid = nt.sweep(
+    cme_lead_hl, timeframe="3m", symbol="xyz:XYZ100", start="2026-06-01", end="2026-06-15"
+)
+best = grid.best(metric="sharpe")
+```
+
+### Pattern 3: Capability-Driven `bar` vs `tick` Resolution & Live Paper Smoke
+```python
+import naughty as nt
+from naughty.ta import atr, close, sma
+
+# 1. Bar resolution (default fast path) vs Tick resolution (auto-selected by post_only limit or .resolution("tick"))
+limit_strat = (
+    nt.Strategy("hl_post_only_pullback")
+    .use(
+        nt.Hyperliquid(hip3=True, environment="mainnet", fee_preset="conserv_tm"),
+        nt.OxArchive(legacy_nq_dir="/home/this_pc/nq-absorption-fade/data"),
+    )
+    .long(
+        enter=close > sma(20),
+        exit=close < sma(20),
+        order=nt.Order.limit(at=close - 0.25 * atr(14, method="sma"), post_only=True, expire="3b"),
+    )
+    .size(qty=1.0)
+    .stop_loss(offset=40.0)
+)
+
+plan = limit_strat.inspect(timeframe="3m")
+assert plan.min_resolution == "tick"  # Auto-detected from Order.limit(post_only=True)!
+
+res_tick = nt.run(
+    limit_strat, timeframe="3m", symbol="xyz:XYZ100", start="2026-06-01", end="2026-06-05"
+)
+res_tick.tearsheet("/tmp/pullback_tearsheet.html")
+
+# 2. Live paper trading against real Hyperliquid mainnet + Nautilus Rust Sandbox
+live_res = nt.paper(
+    limit_strat,
+    timeframe="1m",
+    symbol="xyz:XYZ100",
+    state_dir="/tmp/hl_paper_smoke",
+    max_seconds=6,
+)
+print(live_res.summary())
+```
+
+### Pattern 4: Cross-Sectional Factor & Multi-Leg Stat-Arb (Mode B)
+```python
+import naughty as nt
+from naughty.ta import close, volume
+
+# Cross-sectional factor portfolio
+liquid = ((close * volume).sma(20) > 10_000_000).tf("1d")
+alpha = -(close.ret(5) / close.ret_vol(20))
+cs_rev = (
+    nt.Strategy("cs_reversion")
+    .universe(where=liquid)
+    .weights(
+        alpha.cs.winsorize(0.05).cs.zscore().cs.demean().cs.scale(gross=1.0, max_abs=0.08),
+        every="4h",
+        drift=0.02,
+    )
+    .stop_loss(pct=0.06, ref="rebalance_px", cooldown="next_rebalance")
+)
+
+# Multi-leg stat-arb
+eth_ret, btc_ret = close["ETHUSDT"].ret(1), close["BTCUSDT"].ret(1)
+beta = eth_ret.rolling_beta(btc_ret, 60)
+z = (close["ETHUSDT"].log() - beta * close["BTCUSDT"].log()).zscore(60)
+side = (
+    nt.when(nt.hold(z < -2.0, z > -0.2), 1.0).when(nt.hold(z > 2.0, z < 0.2), -1.0).otherwise(0.0)
+)
+pair_arb = nt.Strategy("eth_btc_statarb").weights(
+    {"ETHUSDT": 0.5 * side, "BTCUSDT": -0.5 * beta * side}, drift=0.03, drift_mode="basket_max"
+)
+```
+
+### Pattern 5: Multi-Sleeve `CompositePortfolioModel`, `.cooldown()`, Expanding `@indicator`, HL Discovery & 3-Way Parity
+```python
+import threading
+import numpy as np
+import naughty as nt
+from naughty.streams import liq_buy_usd, liq_sell_usd
+from naughty.ta import close, indicator
+
+
+# 1. Expanding-window @indicator (fires at bar 16, grows to full 96-bar window) + O(1) .cooldown(24)
+@indicator(window=96, min_periods=16)
+def exhaustion_score(liq_arr: np.ndarray) -> float:
+    return float(liq_arr[-1]) / max(float(np.mean(liq_arr)), 1.0)
+
+
+squeeze_entry = (exhaustion_score(liq_buy_usd) > 4.0).cooldown(24)
+squeeze_strat = (
+    nt.Strategy("squeeze_fade")
+    .use(nt.Hyperliquid(hip3=False), nt.OxArchive())
+    .short(enter=squeeze_entry)
+    .size(pct_equity=0.10)
+    .max_hold("6b")
+)
+
+# 2. Multi-sleeve mixed-timeframe composition (1m + 1h sleeves with CausalBarRollup)
+# comp = nt.CompositePortfolioModel(
+#     [
+#         nt.SleeveSpec("liq_1m", liq_model, timeframe="1m"),
+#         nt.SleeveSpec("squeeze_1h", squeeze_model, timeframe="1h", weight_scale=0.5),
+#         nt.SleeveSpec("listing_1h", listing_model, timeframe="1h", weight_scale=0.5),
+#     ],
+#     base_timeframe="1m",
+#     max_short_weight_per_symbol=0.25,
+#     cap_mode="sleeve_gross",
+#     max_gross_leverage=1.5,
+# )
+# desk_strat = nt.Strategy("hl_desk").use(nt.Hyperliquid(hip3=False), nt.OxArchive()).weights(comp, every="1m")
+
+# 3. Hyperliquid universe discovery + listing timestamps + 3-way parity check
+hl = nt.Hyperliquid(hip3=False)
+coins = hl.discover_universe(top_n=40, min_day_ntl_vlm=2_000_000.0)
+listings = hl.fetch_listing_timestamps_ms(coins, cache_path="/tmp/hl_listings.json")
+
+parity = nt.verify_parity(squeeze_strat, data=bars_by_sym, timeframe="1h", warmup_bars=24)
+assert parity.passed, parity.mismatches
+
+# 4. Paper runner with external stop_event, on_bar_step telemetry, and live OxArchive liquidations
+stop_ev = threading.Event()
+live_res = nt.paper(
+    squeeze_strat,
+    timeframe="1m",
+    symbols=coins[:10],
+    state_dir="/tmp/desk_state",
+    stop_event=stop_ev,
+    on_bar_step=lambda ts_ns, closes: None,
+)
+snapshot = nt.load_live_state("/tmp/desk_state")
+```
+
+## 5. CLI Commands (`naughty`)
+
+| Command | Purpose & Key Flags |
+| :--- | :--- |
+| `naughty init [folder]` | Scaffold a `uv` project with `AGENTS.md`, `.agents/skills/naughty/`, `README.md`, and `strategies/ema_cross.py`. Prompts for a folder on TTY when omitted; supports `-f`/`--force`, `--skill-only` (refresh skill in-place, defaults to `.`), `--no-input`, `-q`/`--quiet`, `--json`. |
+| `naughty backtest <target>` | Load `path.py[:attr]` or `pkg.mod[:attr]` and run `nt.run(...)`. Supports `-t`/`--timeframe`, `-s`/`--symbol`, `--symbols`, `-d`/`--data`, `--start`, `--end`, `--capital`, `--venue`, `--param KEY=VALUE`, `--tearsheet PATH`, `--diagnose`, `-q`/`--quiet`, `--json`. |
+| `naughty run dry <target>` | Static `inspect()` + `compile()` check with zero network calls and zero orders (optional `--verify-parity`, `--data`, `--json`). |
+| `naughty run paper <target>` | Run `nt.paper(...)` against live Hyperliquid feeds + Nautilus Sandbox with graceful two-stage Ctrl-C shutdown (`--capital`, `--state-dir`, `--max-seconds`, `--hydrate-warmup`, `--warmup-minutes`, `--warmup-bars`, `--trader-id`, `--json`). |
+| `naughty run live <target>` | Run `nt.live(...)` with real capital; requires `--confirm-live` and reads `HL_PRIVATE_KEY` / `HYPERLIQUID_PRIVATE_KEY` strictly from the environment. |
+
+## 6. Deep Semantics & Verification
+
+For full compiler internals, adapter protocols, causal alignment contracts, Rust `nautilus_trader.indicators` & `nautilus_trader.analysis` mappings, and `LiveNode` paper/live internals, read [references/spec.md](./references/spec.md).

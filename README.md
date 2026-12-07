@@ -30,10 +30,39 @@ To add `naughty` to a Python `>= 3.15` project managed by `uv`:
 ```toml
 [project]
 requires-python = ">=3.15"
-dependencies = ["naughty"]
+dependencies = ["naughty>=0.2.0"]
 
 [tool.uv]
 prerelease = "allow"
+```
+
+---
+
+## CLI Quickstart
+
+Bootstrap a ready-to-run `uv` quant workspace (with `AGENTS.md`, `.agents/skills/naughty/`, `README.md`, and a commented classical EMA crossover strategy in `strategies/ema_cross.py`):
+
+```bash
+# Scaffold a new project (omit the folder to be prompted interactively)
+naughty init my-quant-project
+cd my-quant-project
+uv sync
+
+# Refresh only .agents/skills/naughty/ inside an existing project after upgrading naughty
+uv run naughty init --skill-only
+
+# Run a backtest (supports --data, --param KEY=VALUE, --tearsheet, --diagnose, --json)
+uv run naughty backtest strategies/ema_cross.py
+uv run naughty backtest strategies/ema_cross.py --param fast=9 --param slow=21 --diagnose
+
+# Validate statically & compile without touching the network (add --verify-parity for 3-way parity)
+uv run naughty run dry strategies/ema_cross.py --symbol BTC
+
+# Paper trade on live Hyperliquid mainnet feeds + Nautilus Sandbox
+uv run naughty run paper strategies/ema_cross.py --symbol BTC --timeframe 1m --max-seconds 60
+
+# Live execution (requires HL_PRIVATE_KEY in environment + explicit --confirm-live)
+uv run naughty run live strategies/ema_cross.py --symbol BTC --timeframe 1m --confirm-live
 ```
 
 ---

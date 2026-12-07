@@ -1,0 +1,141 @@
+"""Classical dual-EMA crossover starter strategy for naughty.
+
+Run via the CLI:
+    uv run naughty backtest strategies/ema_cross.py
+    uv run naughty backtest strategies/ema_cross.py --param fast=9 --param slow=21
+    uv run naughty run dry strategies/ema_cross.py --symbol BTC
+    uv run naughty run paper strategies/ema_cross.py --symbol BTC --timeframe 1m --max-seconds 30
+
+Or run directly with Python:
+    uv run python strategies/ema_cross.py
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Annotated
+
+import naughty as nt
+import numpy as np
+import polars as pl
+from naughty.ta import close, ema
+
+# Default metadata picked up by `naughty backtest` and `naughty run`
+# (override any of these with CLI flags: --timeframe, --symbol, --data, --param).
+TIMEFRAME = "1h"
+SYMBOL = "BTC"
+
+
+@nt.strategy
+def ema_cross(
+    fast: Annotated[int, nt.Range(8, 20, 4)] = 12,
+    slow: Annotated[int, nt.Range(24, 48, 8)] = 26,
+    stop_pct: Annotated[float, nt.Choice(0.02, 0.03)] = 0.02,
+) -> nt.Strategy:
+    """Classical trend-following dual-EMA crossover.
+
+    Key naughty conventions demonstrated here:
+    - All expressions are immutable, strictly causal AST nodes (no lookahead).
+    - Combine boolean expressions with `nt.all_of(...)` / `nt.any_of(...)` / `nt.not_(...)`
+      — never Python `and`, `or`, `not`, or `if expr:`.
+    - `pct=` parameters are decimal ratios (`0.02` = 2%).
+    - `.lag(1)` references the previous closed bar so crossovers trigger once on the
+      exact bar the fast EMA crosses the slow EMA.
+    """
+    fast_ema = ema(close, fast)
+    slow_ema = ema(close, slow)
+
+    # Strict causal crossover detection: previous bar was <= (or >=), current bar crossed.
+    cross_up = nt.all_of(fast_ema.lag(1) <= slow_ema.lag(1), fast_ema > slow_ema)
+    cross_down = nt.all_of(fast_ema.lag(1) >= slow_ema.lag(1), fast_ema < slow_ema)
+
+    return (
+        nt.Strategy("ema_cross")
+        # Attach pluggable adapters when moving to live Hyperliquid / 0xArchive / TradFi feeds:
+        # .use(nt.Hyperliquid(hip3=False, fee_preset="retail_tt"))
+        .long(enter=cross_up, exit=cross_down)
+        .short(enter=cross_down, exit=cross_up)
+        # Allocate 25% of equity per position and guard every entry with a 2% stop-loss.
+        .size(pct_equity=0.25)
+        .stop_loss(pct=stop_pct)
+        # Record indicator series so `res.watched()` exposes them after backtesting.
+        .watch(fast_ema=fast_ema, slow_ema=slow_ema)
+    )
+
+
+# Concrete default Strategy instance (auto-discovered by `naughty backtest` & `naughty run`).
+# When `--param` overrides are passed to the CLI, the `ema_cross` template above is called instead.
+strategy = ema_cross()
+
+
+def load_data(n_bars: int = 720) -> pl.DataFrame:
+    """Generate deterministic synthetic hourly OHLCV bars for an instant offline backtest.
+
+    Replace this with `pl.read_parquet("data/btc_1h.parquet")` or pass `--data <path>`
+    to `naughty backtest` when working with real historical data.
+    """
+    rng = np.random.default_rng(42)
+    t = np.arange(n_bars, dtype=np.float64)
+
+    # Smooth regime swings + mild noise so fast/slow EMAs experience clear trends and reversals.
+    trend = 50_000.0 + 4_500.0 * np.sin(2.0 * np.pi * t / 180.0) + 1_500.0 * np.sin(t / 19.0)
+    noise = np.cumsum(rng.normal(0.0, 90.0, size=n_bars))
+    closes = np.maximum(trend + noise, 1_000.0)
+
+    opens = np.empty_like(closes)
+    opens[0] = closes[0]
+    opens[1:] = closes[:-1]
+
+    wick = np.abs(rng.normal(0.0, 140.0, size=n_bars))
+    highs = np.maximum(opens, closes) + wick
+    lows = np.maximum(np.minimum(opens, closes) - wick, 1.0)
+    volumes = rng.uniform(50.0, 250.0, size=n_bars)
+
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    timestamps = [start + timedelta(hours=i) for i in range(n_bars)]
+
+    return pl.DataFrame(
+        {
+            "timestamp": timestamps,
+            "open": opens,
+            "high": highs,
+            "low": lows,
+            "close": closes,
+            "volume": volumes,
+        }
+    )
+
+
+def main() -> None:
+    """Inspect, backtest, and print diagnostics for the starter strategy."""
+    # 1. Always validate statically BEFORE loading data.
+    plan = strategy.inspect(timeframe=TIMEFRAME, symbol=SYMBOL)
+    print(
+        f"Plan: {plan.strategy_name} | mode={plan.mode.value} | "
+        f"warmup={plan.warmup_by_tf} | resolution={plan.min_resolution}"
+    )
+
+    # 2. Backtest on the sample OHLCV series.
+    df = load_data()
+    res = nt.run(strategy, data=df, timeframe=TIMEFRAME, symbol=SYMBOL, capital=100_000.0)
+    print(res.summary())
+    print("Diagnostics:", res.diagnose())
+
+    # 3. Next steps:
+    # - Parameter sweep:
+    #     grid = nt.sweep(
+    #         ema_cross,
+    #         data=df,
+    #         timeframe=TIMEFRAME,
+    #         symbol=SYMBOL,
+    #         where=lambda p: p.fast < p.slow,
+    #     )
+    #     print(grid.to_polars())
+    # - Interactive Nautilus Plotly tearsheet (requires `naughty[tearsheet]`):
+    #     res.tearsheet("ema_cross_tearsheet.html")
+    # - Paper trade on real Hyperliquid mainnet feeds:
+    #     nt.paper(strategy, timeframe="1m", symbol=SYMBOL, max_seconds=60)
+
+
+if __name__ == "__main__":
+    main()

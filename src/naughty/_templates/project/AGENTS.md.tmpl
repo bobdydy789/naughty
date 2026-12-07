@@ -1,0 +1,52 @@
+# {{project_name}} — Agent Guide
+
+This workspace is a `uv`-managed Python 3.15 quantitative trading project built with [`naughty`](https://github.com/voladelta/naughty) on NautilusTrader v2.
+
+## Required Skill Runbook
+
+Before writing, refactoring, backtesting, sweeping, or deploying any strategy in this project, **read the bundled skill**:
+
+- `.agents/skills/naughty/SKILL.md` — concise API reference, guardrails, unit conventions, and canonical strategy blueprints.
+- `.agents/skills/naughty/references/spec.md` — full technical specification when you need edge-case semantics.
+
+## Workspace Layout
+
+- `strategies/` — declarative `nt.Strategy` modules (start from `strategies/ema_cross.py`).
+- `data/` — local Parquet / CSV datasets and adapter caches (gitignored).
+- `state/` — atomic paper/live runtime state & `events.jsonl` logs (gitignored).
+
+## Standard Commands
+
+Always execute inside the project's `uv` environment:
+
+```bash
+# Sync dependencies
+uv sync
+
+# Run a backtest via the naughty CLI
+uv run naughty backtest strategies/ema_cross.py
+
+# Override @nt.strategy parameters or point to real OHLCV Parquet/CSV data
+uv run naughty backtest strategies/ema_cross.py --param fast=9 --param slow=21
+uv run naughty backtest strategies/ema_cross.py --data data/btc_1h.parquet --timeframe 1h --symbol BTC
+
+# Static dry-run (inspect + compile check, zero network / zero orders)
+uv run naughty run dry strategies/ema_cross.py --symbol BTC
+
+# Paper-trade against live Hyperliquid mainnet feeds + Nautilus Sandbox
+uv run naughty run paper strategies/ema_cross.py --symbol BTC --timeframe 1m --max-seconds 60
+
+# Live execution (requires HL_PRIVATE_KEY env var and explicit --confirm-live)
+uv run naughty run live strategies/ema_cross.py --symbol BTC --timeframe 1m --confirm-live
+
+# Static checks
+uv run ruff check . && uv run ty check
+```
+
+## Non-Negotiable Strategy Workflow
+
+1. **Validate statically first:** Call `strat.inspect(timeframe=...)` (or `uv run naughty run dry ...`) before loading data or running paper/live sessions.
+2. **Respect strict causality & DSL types:** Never use Python `and`, `or`, `not`, or `if expr:` on `Expr` nodes — use `nt.all_of(...)`, `nt.any_of(...)`, `nt.not_(...)`, and `nt.when(...)`.
+3. **Keep ratio vs price-point units explicit:** `pct=` and `Fees(...)` are decimal ratios (`0.02` = 2%, `nt.bps(1.0)` = `0.0001`); `offset=` is in quote price points.
+4. **Verify parity before paper/live:** Run `nt.verify_parity(strat, data=..., timeframe=...)` whenever adding custom `@nt.indicator` UDFs, `.cooldown(...)`, or multi-sleeve models.
+5. **Refresh the bundled skill after upgrading `naughty`:** Run `uv run naughty init --skill-only`.

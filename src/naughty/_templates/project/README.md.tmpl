@@ -1,0 +1,64 @@
+# {{project_name}}
+
+Quantitative trading project bootstrapped with `naughty` (declarative, strictly causal Python 3.15 DSL on NautilusTrader v2).
+
+## Quickstart
+
+```bash
+# 1. Install dependencies (Python >= 3.15 + uv)
+uv sync
+
+# 2. Backtest the starter classical EMA crossover strategy
+uv run naughty backtest strategies/ema_cross.py
+
+#    ...or run it directly as a Python script
+uv run python strategies/ema_cross.py
+```
+
+## Starter Strategy: Classical EMA Crossover
+
+`strategies/ema_cross.py` implements a clean, heavily commented dual-EMA trend-following strategy:
+
+- **Long entry:** Fast EMA crosses above Slow EMA (`fast.lag(1) <= slow.lag(1)` and `fast > slow`).
+- **Short entry:** Fast EMA crosses below Slow EMA (`fast.lag(1) >= slow.lag(1)` and `fast < slow`).
+- **Risk controls:** Fixed equity sizing (`pct_equity=0.25`) + stop-loss (`pct=0.02`).
+- **Zero-config sample data:** Generates a deterministic synthetic OHLCV series so your first backtest works immediately offline. Pass `--data path/to/ohlcv.parquet` (or attach `.use(nt.Hyperliquid(...), nt.OxArchive(...))`) to test on real market data.
+
+## CLI Workflow
+
+```bash
+# Backtest with custom parameters
+uv run naughty backtest strategies/ema_cross.py --param fast=12 --param slow=26
+
+# Backtest on local Parquet / CSV data and export an interactive Plotly tearsheet
+# (install optional tearsheet extra first: uv add "naughty[tearsheet]")
+uv run naughty backtest strategies/ema_cross.py \
+  --data data/btc_1h.parquet \
+  --timeframe 1h \
+  --symbol BTC \
+  --tearsheet ema_cross_tearsheet.html
+
+# Dry-run: static AST validation + compilation check (no network, no orders)
+uv run naughty run dry strategies/ema_cross.py --symbol BTC --timeframe 1m
+
+# Paper trading: live Hyperliquid mainnet feeds + Nautilus Sandbox execution
+uv run naughty run paper strategies/ema_cross.py --symbol BTC --timeframe 1m --max-seconds 60
+
+# Live trading: requires HL_PRIVATE_KEY in environment + explicit --confirm-live
+uv run naughty run live strategies/ema_cross.py --symbol BTC --timeframe 1m --confirm-live
+```
+
+## Working with a Coding Agent
+
+This project includes `AGENTS.md` and the full `naughty` skill under `.agents/skills/naughty/`.
+Open this folder in your coding agent and try prompts like:
+
+- *"Add an ATR-based volatility filter and a parameter sweep to `strategies/ema_cross.py`."*
+- *"Create a Hyperliquid perp funding + OI mean-reversion strategy in `strategies/` and dry-run it."*
+- *"Run `nt.verify_parity` on my strategy before launching a 5-minute paper session."*
+
+After upgrading `naughty` to a newer version, refresh the bundled agent skill with:
+
+```bash
+uv run naughty init --skill-only
+```

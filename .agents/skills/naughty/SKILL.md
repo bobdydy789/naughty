@@ -331,6 +331,16 @@ live_res = nt.paper(
 snapshot = nt.load_live_state("/tmp/desk_state")
 ```
 
-## 5. Deep Semantics & Verification
+## 5. CLI Commands (`naughty`)
+
+| Command | Purpose & Key Flags |
+| :--- | :--- |
+| `naughty init [folder]` | Scaffold a `uv` project with `AGENTS.md`, `.agents/skills/naughty/`, `README.md`, and `strategies/ema_cross.py`. Prompts for a folder on TTY when omitted; supports `-f`/`--force`, `--skill-only` (refresh skill in-place, defaults to `.`), `--no-input`, `-q`/`--quiet`, `--json`. |
+| `naughty backtest <target>` | Load `path.py[:attr]` or `pkg.mod[:attr]` and run `nt.run(...)`. Supports `-t`/`--timeframe`, `-s`/`--symbol`, `--symbols`, `-d`/`--data`, `--start`, `--end`, `--capital`, `--venue`, `--param KEY=VALUE`, `--tearsheet PATH`, `--diagnose`, `-q`/`--quiet`, `--json`. |
+| `naughty run dry <target>` | Static `inspect()` + `compile()` check with zero network calls and zero orders (optional `--verify-parity`, `--data`, `--json`). |
+| `naughty run paper <target>` | Run `nt.paper(...)` against live Hyperliquid feeds + Nautilus Sandbox with graceful two-stage Ctrl-C shutdown (`--capital`, `--state-dir`, `--max-seconds`, `--hydrate-warmup`, `--warmup-minutes`, `--warmup-bars`, `--trader-id`, `--json`). |
+| `naughty run live <target>` | Run `nt.live(...)` with real capital; requires `--confirm-live` and reads `HL_PRIVATE_KEY` / `HYPERLIQUID_PRIVATE_KEY` strictly from the environment. |
+
+## 6. Deep Semantics & Verification
 
 For full compiler internals, adapter protocols, causal alignment contracts, Rust `nautilus_trader.indicators` & `nautilus_trader.analysis` mappings, and `LiveNode` paper/live internals, read [references/spec.md](./references/spec.md).
