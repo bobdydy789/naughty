@@ -17,7 +17,16 @@ if TYPE_CHECKING:
 
 LEGACY_BOOK_SCALE: Final[float] = 1000.0
 _DERIV_STREAMS: Final[frozenset[str]] = frozenset(
-    {"oi", "premium", "funding", "oracle_px", "mark_px", "liq_buy_usd", "liq_sell_usd"}
+    {
+        "oi",
+        "premium",
+        "funding",
+        "oracle_px",
+        "mark_px",
+        "liq_buy_usd",
+        "liq_sell_usd",
+        "force_cancels",
+    }
 )
 _DATE_RE: Final[re.Pattern[str]] = re.compile(r"(\d{8})")
 _DERIV_COLUMN_SPECS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
@@ -28,6 +37,7 @@ _DERIV_COLUMN_SPECS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
     ("mark_px", ("mark_px", "mark", "mark_price")),
     ("liq_buy_usd", ("liq_buy_usd",)),
     ("liq_sell_usd", ("liq_sell_usd",)),
+    ("force_cancels", ("force_cancels", "orders_force_canceled")),
 )
 
 

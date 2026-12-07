@@ -23,8 +23,12 @@ from nautilus_trader.model import (
     Venue,
 )
 
-from naughty.expr import InvalidExprError
-from naughty.funding import InstrumentFundingSeries, PerpFundingModule
+from naughty.expr import InvalidExprError, parse_timeframe_ns
+from naughty.funding import (
+    InstrumentFundingSeries,
+    PerpFundingModule,
+    resolve_funding_settlement_rates,
+)
 from naughty.runner.data import QuantizedOhlcv, _PreparedDataset, _series_to_bars_and_quantized
 from naughty.runner.results import (
     BacktestResult,
@@ -154,15 +158,21 @@ def _build_funding_series_by_venue(
     funding_series_by_venue: dict[Venue, dict[InstrumentId, InstrumentFundingSeries]] = {}
     if not (settle_funding and dataset.venue_spec.asset_class is AssetClass.CRYPTO_PERP):
         return funding_series_by_venue
+    tf_ns = parse_timeframe_ns(dataset.timeframe)
     ref_set = dataset.reference_symbols
     for alias, iid_str in dataset.instrument_id_strs.items():
         if alias in ref_set:
             continue
         base_s = dataset.bars_by_symbol_tf.get(alias, {}).get(dataset.timeframe)
-        if base_s is None or "funding" not in base_s.aux:
+        if base_s is None:
             continue
-        rates = base_s.aux["funding"]
-        if not bool(np.any(np.isfinite(rates) & (rates != 0.0))):
+        rates = resolve_funding_settlement_rates(
+            base_s.ts_event,
+            base_s.aux.get("funding"),
+            timeframe_ns=tf_ns,
+            explicit_settlement=base_s.aux.get("funding_settlement"),
+        )
+        if rates is None or not bool(np.any(np.isfinite(rates) & (rates != 0.0))):
             continue
         raw_mark = base_s.aux.get("mark_px")
         if raw_mark is not None:

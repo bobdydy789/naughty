@@ -307,11 +307,11 @@ def test_package_contracts_version_and_strategy_shadowing_preserved() -> None:
     # Subpackage import resolves cleanly via sys.modules
     strategy_pkg = importlib.import_module("naughty.strategy")
     assert strategy_pkg.Strategy is Strategy
-    assert len(nt.__all__) == 116
+    assert len(nt.__all__) == 117
     assert len(expr.__all__) == 56
     assert len(ta.__all__) == 78
     assert len(cs.__all__) == 5
-    assert len(streams.__all__) == 25
+    assert len(streams.__all__) == 26
     assert len(strategy_pkg.__all__) == 41
 
 

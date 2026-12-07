@@ -3,7 +3,8 @@
 Design invariants:
 - Capability-driven by ``StrategyPlan``: only loads/fetches the ``required_streams``
   (``oi``, ``premium``, ``funding``, ``oracle_px``, ``mark_px``, ``spread``, ``buy_vol``,
-  ``sell_vol``, ``bid_sz``, ``ask_sz``, ``l1_depth_usd``, ``liq_buy_usd``, ``liq_sell_usd``)
+  ``sell_vol``, ``bid_sz``, ``ask_sz``, ``l1_depth_usd``, ``liq_buy_usd``, ``liq_sell_usd``,
+  ``force_cancels``)
   and ``min_resolution`` (``"bar"`` -> fast enriched Polars frames; ``"tick"`` -> Nautilus
   ``QuoteTick`` + ``TradeTick`` streams).
 - Strictly causal:

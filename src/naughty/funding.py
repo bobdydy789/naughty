@@ -77,6 +77,46 @@ def floor_hour_ns(ts_ns: int) -> int:
     return (int(ts_ns) // _HOUR_NS) * _HOUR_NS
 
 
+def resolve_funding_settlement_rates(
+    ts_event: np.ndarray,
+    funding_rates: np.ndarray | None,
+    *,
+    timeframe_ns: int,
+    explicit_settlement: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """Resolve causal funding settlement rates for ``PerpFundingModule``.
+
+    - If ``explicit_settlement`` (e.g. ``aux["funding_settlement"]``) is provided, use it directly
+      so continuous ``aux["funding"]`` remains untouched for DSL guards.
+    - Otherwise, when ``timeframe_ns < _HOUR_NS`` (sub-hourly bars such as ``1m``/``5m``) and
+      ``funding_rates`` contains non-zero entries on non-``:00`` UTC bars, mask settlement
+      strictly to exact ``:00`` UTC hour boundaries (``(ts_event % _HOUR_NS) == 0``) whenever
+      ``:00`` boundaries exist or multiple non-zero bars occur within the same UTC hour
+      (preventing 60x/12x over-settlement on forward-filled sub-hourly funding while preserving
+      continuous ``nt.funding`` across ``:01..:59``).
+    """
+    if explicit_settlement is not None:
+        return np.asarray(explicit_settlement, dtype=np.float64)
+    if funding_rates is None:
+        return None
+    rates = np.asarray(funding_rates, dtype=np.float64)
+    if timeframe_ns >= _HOUR_NS or rates.size == 0:
+        return rates
+    nz_mask = np.isfinite(rates) & (rates != 0.0)
+    if not bool(nz_mask.any()):
+        return rates
+    ts = np.asarray(ts_event, dtype=np.int64)
+    hour_mask = (ts % _HOUR_NS) == 0
+    if not bool((nz_mask & ~hour_mask).any()):
+        return rates
+    if bool(hour_mask.any()):
+        return np.where(hour_mask, rates, 0.0)
+    nz_hours = ts[nz_mask] // _HOUR_NS
+    if np.unique(nz_hours).size < int(nz_hours.size):
+        return np.zeros_like(rates)
+    return rates
+
+
 # ---------------------------------------------------------------------------
 # 1. BacktestEngine SimulationModule: PerpFundingModule
 # ---------------------------------------------------------------------------
@@ -1091,5 +1131,6 @@ __all__ = [
     "PerpFundingModule",
     "RebalanceCutoffEvent",
     "floor_hour_ns",
+    "resolve_funding_settlement_rates",
     "step_funding_ledger",
 ]

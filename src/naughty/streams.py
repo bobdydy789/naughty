@@ -34,6 +34,7 @@ AUX_RESAMPLE_AGG: Final[dict[str, AuxAggLiteral]] = {
     "l1_depth_usd": "last",
     "liq_buy_usd": "sum",
     "liq_sell_usd": "sum",
+    "force_cancels": "sum",
 }
 
 STANDARD_AUX_STREAMS: Final[tuple[str, ...]] = tuple(AUX_RESAMPLE_AGG)
@@ -52,6 +53,7 @@ ask_sz: StreamField = StreamField("ask_sz")
 l1_depth_usd: StreamField = StreamField("l1_depth_usd")
 liq_buy_usd: StreamField = StreamField("liq_buy_usd")
 liq_sell_usd: StreamField = StreamField("liq_sell_usd")
+force_cancels: StreamField = StreamField("force_cancels")
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +151,7 @@ __all__ = [
     "ask_sz",
     "bid_sz",
     "buy_vol",
+    "force_cancels",
     "funding",
     "l1_depth_usd",
     "liq_buy_usd",
