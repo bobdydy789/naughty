@@ -34,6 +34,8 @@ class CsOp(StrEnum):
     TOP = "top"
     BOTTOM = "bottom"
     SCALE = "scale"
+    SUM = "sum"
+    MEAN = "mean"
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -116,6 +118,14 @@ class CrossSection:
     def scale(self, gross: float = 1.0, max_abs: float | None = None) -> CsExpr[float]:
         """Scale weights to ``sum(|w|) == gross`` with optional cap ``|w_i| <= max_abs``."""
         return CsExpr(CsOp.SCALE, self.expr, gross=gross, max_abs=max_abs)
+
+    def sum(self) -> CsExpr[float]:
+        """Universe-wide cross-sectional sum across active valid instruments (``NaN`` if none)."""
+        return CsExpr(CsOp.SUM, self.expr)
+
+    def mean(self) -> CsExpr[float]:
+        """Universe-wide cross-sectional mean across active valid instruments (``NaN`` if none)."""
+        return CsExpr(CsOp.MEAN, self.expr)
 
 
 _RANK_CACHE_MAX_M: Final[int] = 4096
@@ -330,18 +340,18 @@ def _top_bottom_indices_1d(active: np.ndarray, take: int, *, is_top: bool) -> np
 def _resolve_valid_1d(
     vals: np.ndarray,
     universe_mask: np.ndarray | None,
-) -> tuple[np.ndarray | None, int, float | None]:
-    """Return ``(valid_mask_or_None_if_all_valid, n_valid, pre_sum)`` for 1D ``vals``."""
+) -> tuple[np.ndarray | None, int, float | None, np.ndarray | None]:
+    """Return ``(valid_or_None, n_valid, pre_sum, mask_or_None)`` for 1D ``vals``."""
     n_total = vals.shape[0]
     if universe_mask is None:
         if n_total == 0:
-            return None, 0, None
+            return None, 0, None, None
         s_all = float(_add_reduce(vals))
         if _isfinite(s_all):
-            return None, n_total, s_all
+            return None, n_total, s_all, None
         valid = _np_isfinite(vals)
         n_valid = int(_count_nonzero(valid))
-        return (None if n_valid == n_total else valid), n_valid, None
+        return (None if n_valid == n_total else valid), n_valid, None, None
 
     mask = (
         universe_mask
@@ -353,11 +363,11 @@ def _resolve_valid_1d(
             f"universe_mask shape {mask.shape} does not match values shape {vals.shape}."
         )
     if n_total == 0:
-        return None, 0, None
+        return None, 0, None, mask
     valid = _np_isfinite(vals)
     valid &= mask
     n_valid = int(_count_nonzero(valid))
-    return (None if n_valid == n_total else valid), n_valid, None
+    return (None if n_valid == n_total else valid), n_valid, None, mask
 
 
 def eval_cs_op(
@@ -367,10 +377,15 @@ def eval_cs_op(
 ) -> np.ndarray:
     """Evaluate a ``CsExpr`` over 1D ``values`` masked by ``universe_mask & np.isfinite(values)``.
 
-    Excluded instruments (``~valid``) receive:
-    - ``np.nan`` for intermediate float transforms (``rank``, ``zscore``, ``demean``, ``winsorize``)
-    - ``False`` for boolean selectors (``top``, ``bottom``)
-    - ``0.0`` for portfolio weight normalization (``scale``)
+    Excluded instruments receive:
+    - ``np.nan`` on ``~valid`` for per-instrument float transforms
+      (``rank``, ``zscore``, ``demean``, ``winsorize``)
+    - ``False`` on ``~valid`` for boolean selectors (``top``, ``bottom``)
+    - ``0.0`` on ``~valid`` for portfolio weight normalization (``scale``)
+    - For universe-wide reductions (``sum``, ``mean``): ``np.nan`` everywhere when zero active
+      instruments are finite; otherwise the aggregate scalar broadcast across all active universe
+      lanes (``universe_mask``, or all lanes when ``universe_mask is None``) and ``np.nan`` on
+      masked-out lanes (``~universe_mask``).
     """
     vals = (
         values
@@ -381,7 +396,7 @@ def eval_cs_op(
         raise ValueError(f"eval_cs_op requires a 1D values array, got shape {vals.shape}.")
 
     n_total = vals.shape[0]
-    valid, n_valid, pre_sum = _resolve_valid_1d(vals, universe_mask)
+    valid, n_valid, pre_sum, mask_arr = _resolve_valid_1d(vals, universe_mask)
     op = node.op
 
     if op is CsOp.TOP or op is CsOp.BOTTOM:
@@ -420,6 +435,21 @@ def eval_cs_op(
         out_empty = _empty(n_total, dtype=_f64)
         out_empty.fill(_nan)
         return out_empty
+
+    if op is CsOp.SUM or op is CsOp.MEAN:
+        total = (
+            pre_sum
+            if pre_sum is not None
+            else float(_add_reduce(vals if valid is None else vals[valid]))
+        )
+        agg = total if op is CsOp.SUM else (total / float(n_valid))
+        out_agg = _empty(n_total, dtype=_f64)
+        if mask_arr is None or valid is None:
+            out_agg.fill(agg)
+        else:
+            out_agg.fill(_nan)
+            out_agg[mask_arr] = agg
+        return out_agg
 
     active = vals if valid is None else vals[valid]
     match op:
@@ -624,6 +654,27 @@ def _winsorize_2d(vals: np.ndarray, valid: np.ndarray, p: float) -> np.ndarray:
     return np.where(valid, np.where(has_2[:, None], clipped, vals), np.nan)
 
 
+def _aggregate_2d(
+    vals: np.ndarray,
+    valid: np.ndarray,
+    mask: np.ndarray | None,
+    *,
+    is_mean: bool,
+) -> np.ndarray:
+    counts = valid.sum(axis=1)
+    has_valid = counts > 0
+    clean = np.where(valid, vals, 0.0)
+    totals = clean.sum(axis=1)
+    if is_mean:
+        safe_cnt = np.where(has_valid, counts, 1)
+        row_agg = np.where(has_valid, totals / safe_cnt, np.nan)
+    else:
+        row_agg = np.where(has_valid, totals, np.nan)
+    if mask is None:
+        return np.broadcast_to(row_agg[:, None], vals.shape).copy()
+    return np.where(mask, row_agg[:, None], np.nan)
+
+
 def eval_cs_op_2d(
     node: CsExpr[Any],
     values_2d: np.ndarray,
@@ -645,6 +696,7 @@ def eval_cs_op_2d(
     t_len, n_cols = vals.shape
     op = node.op
     if mask_2d is None:
+        mask: np.ndarray | None = None
         valid = np.isfinite(vals)
     else:
         mask = (
@@ -677,6 +729,10 @@ def eval_cs_op_2d(
             return _rank_2d(vals, valid, pct=node.pct)
         case CsOp.WINSORIZE:
             return _winsorize_2d(vals, valid, node.p)
+        case CsOp.SUM:
+            return _aggregate_2d(vals, valid, mask, is_mean=False)
+        case CsOp.MEAN:
+            return _aggregate_2d(vals, valid, mask, is_mean=True)
         case _ as unreachable:
             assert_never(unreachable)
 
