@@ -235,6 +235,105 @@ class PriceRule:
         return cls(kind=kind, expr=expr_val)
 
 
+def _parse_side_price_rule(
+    *,
+    side: str,
+    rule: PriceRule | None,
+    pct: Expr[float] | float | int | None,
+    offset: Expr[float] | float | int | None,
+    at: Expr[float] | float | int | None,
+    allow_at: bool,
+    context: str,
+) -> PriceRule | None:
+    has_kw = pct is not None or offset is not None or at is not None
+    if rule is not None:
+        if not isinstance(rule, PriceRule):
+            raise InvalidExprError(f"{context}({side}=...) must be a PriceRule, got {rule!r}.")
+        if not allow_at and rule.kind is PriceRuleKind.AT:
+            raise InvalidExprError(f"{context}({side}=...) only supports pct or offset, not at.")
+        if has_kw:
+            raise InvalidExprError(
+                f"{context}() cannot combine {side}= with {side}_pct=, {side}_offset=, "
+                f"or {side}_at=."
+            )
+        return rule
+    if not has_kw:
+        return None
+    return PriceRule.from_kwargs(
+        pct=pct,
+        offset=offset,
+        at=at,
+        allow_at=allow_at,
+        context=f"{context}({side})",
+    )
+
+
+def _parse_directional_price_rules(
+    *,
+    pct: Expr[float] | float | int | None,
+    offset: Expr[float] | float | int | None,
+    at: Expr[float] | float | int | None,
+    long: PriceRule | None,
+    short: PriceRule | None,
+    long_pct: Expr[float] | float | int | None,
+    short_pct: Expr[float] | float | int | None,
+    long_offset: Expr[float] | float | int | None,
+    short_offset: Expr[float] | float | int | None,
+    long_at: Expr[float] | float | int | None,
+    short_at: Expr[float] | float | int | None,
+    allow_at: bool,
+    context: str,
+) -> tuple[PriceRule | None, PriceRule | None, PriceRule | None]:
+    """Parse shared ``(pct/offset/at)`` or directional ``(long_*/short_*)`` price rules."""
+    has_shared = pct is not None or offset is not None or at is not None
+    has_dir = any(
+        val is not None
+        for val in (
+            long,
+            short,
+            long_pct,
+            short_pct,
+            long_offset,
+            short_offset,
+            long_at,
+            short_at,
+        )
+    )
+    if has_shared and has_dir:
+        raise InvalidExprError(
+            f"{context}() cannot mix shared pct=/offset=/at= with directional "
+            "long=/short=/long_*/short_* arguments."
+        )
+    if has_dir:
+        long_rule = _parse_side_price_rule(
+            side="long",
+            rule=long,
+            pct=long_pct,
+            offset=long_offset,
+            at=long_at,
+            allow_at=allow_at,
+            context=context,
+        )
+        short_rule = _parse_side_price_rule(
+            side="short",
+            rule=short,
+            pct=short_pct,
+            offset=short_offset,
+            at=short_at,
+            allow_at=allow_at,
+            context=context,
+        )
+        return None, long_rule, short_rule
+    shared = PriceRule.from_kwargs(
+        pct=pct,
+        offset=offset,
+        at=at,
+        allow_at=allow_at,
+        context=context,
+    )
+    return shared, None, None
+
+
 class OrderKind(StrEnum):
     """Mode A entry order execution type."""
 

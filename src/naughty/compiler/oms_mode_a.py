@@ -139,10 +139,32 @@ class _ModeAExecutor:
         self._inst_id_to_tradable_idx = inst_id_to_tradable_idx
         self._order_to_tradable_idx = order_to_tradable_idx
         self._diagnostics = diagnostics
-        self._has_dynamic_tp_or_scaleout = bool(
-            (spec.take_profit_dynamic and spec.take_profit_rule is not None)
-            or spec.scale_out_spec is not None
+        has_any_tp = (
+            spec.take_profit_rule is not None
+            or spec.long_take_profit_rule is not None
+            or spec.short_take_profit_rule is not None
         )
+        self._has_dynamic_tp_or_scaleout = bool(
+            (spec.take_profit_dynamic and has_any_tp) or spec.scale_out_spec is not None
+        )
+
+    def _stop_loss_for_side(self, side: OrderSide) -> tuple[StopLossSpec | None, int | None]:
+        spec = self._spec
+        plan = self._plan
+        if spec.stop_loss_spec is not None:
+            return spec.stop_loss_spec, plan.stop_loss_slot
+        if side is OrderSide.BUY:
+            return spec.long_stop_loss_spec, plan.stop_loss_long_slot
+        return spec.short_stop_loss_spec, plan.stop_loss_short_slot
+
+    def _take_profit_for_side(self, side: OrderSide) -> tuple[PriceRule | None, int | None]:
+        spec = self._spec
+        plan = self._plan
+        if spec.take_profit_rule is not None:
+            return spec.take_profit_rule, plan.take_profit_slot
+        if side is OrderSide.BUY:
+            return spec.long_take_profit_rule, plan.take_profit_long_slot
+        return spec.short_take_profit_rule, plan.take_profit_short_slot
 
     # --- Low-level Order Helpers ---
 
@@ -658,26 +680,28 @@ class _ModeAExecutor:
             return shared if shared is not None else (long_v if is_long else short_v)
 
         # 1. Dynamic take_profit(..., dynamic=True)
-        if self._spec.take_profit_dynamic and self._spec.take_profit_rule is not None:
-            hit_tp, tp_px = self._eval_target_hit(
-                self._spec.take_profit_rule,
-                self._plan.take_profit_slot,
-                idx,
-                ctx.side,
-                ctx.avg_entry_px,
-                close_px,
-                precomp,
-            )
-            if hit_tp:
-                self._diagnostics["tp_hits"] += 1
-                self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
-                return
-            if (
-                _isfinite(tp_px)
-                and ctx.tp_order_id is not None
-                and self._host.cache.is_order_open(ctx.tp_order_id)
-            ):
-                self.safe_modify_order(ctx.tp_order_id, price=inst.make_price(tp_px))
+        if self._spec.take_profit_dynamic:
+            tp_rule, tp_slot = self._take_profit_for_side(ctx.side)
+            if tp_rule is not None:
+                hit_tp, tp_px = self._eval_target_hit(
+                    tp_rule,
+                    tp_slot,
+                    idx,
+                    ctx.side,
+                    ctx.avg_entry_px,
+                    close_px,
+                    precomp,
+                )
+                if hit_tp:
+                    self._diagnostics["tp_hits"] += 1
+                    self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
+                    return
+                if (
+                    _isfinite(tp_px)
+                    and ctx.tp_order_id is not None
+                    and self._host.cache.is_order_open(ctx.tp_order_id)
+                ):
+                    self.safe_modify_order(ctx.tp_order_id, price=inst.make_price(tp_px))
 
         # 2. Optional 2-leg scale_out
         so: ScaleOutSpec | None = self._spec.scale_out_spec
@@ -823,23 +847,19 @@ class _ModeAExecutor:
         lfsm.begin_exit(exit_order_id=close_cid, reverse_to=reverse_to)
         self._host.submit_order(close_order)
 
-    def _capture_frozen_risk(self, idx: int, precomp: PrecomputedTapeState) -> FrozenRiskSpec:
+    def _capture_frozen_risk(
+        self, idx: int, side: OrderSide, precomp: PrecomputedTapeState
+    ) -> FrozenRiskSpec:
         plan = self._plan
-        sl_spec: StopLossSpec | None = self._spec.stop_loss_spec
-        tp_rule: PriceRule | None = self._spec.take_profit_rule
+        sl_spec, sl_slot = self._stop_loss_for_side(side)
+        tp_rule, tp_slot = self._take_profit_for_side(side)
         tr_rule: PriceRule | None = self._spec.trailing_stop_rule
         return FrozenRiskSpec(
             sl_anchor=sl_spec.sl_anchor if sl_spec is not None else StopAnchor.FILL_PRICE,
             sl_kind=sl_spec.rule.kind if sl_spec is not None else None,
-            sl_val=(
-                self._read_float(precomp, plan.stop_loss_slot, idx) if sl_spec is not None else _NAN
-            ),
+            sl_val=self._read_float(precomp, sl_slot, idx) if sl_spec is not None else _NAN,
             tp_kind=tp_rule.kind if tp_rule is not None else None,
-            tp_val=(
-                self._read_float(precomp, plan.take_profit_slot, idx)
-                if tp_rule is not None
-                else _NAN
-            ),
+            tp_val=self._read_float(precomp, tp_slot, idx) if tp_rule is not None else _NAN,
             trail_kind=tr_rule.kind if tr_rule is not None else None,
             trail_val=(
                 self._read_float(precomp, plan.trailing_stop_slot, idx)
@@ -979,7 +999,7 @@ class _ModeAExecutor:
                 return
             entry_ref_px = float(inst.make_price(raw_ord_px).as_double())
 
-        frozen = self._capture_frozen_risk(idx, precomp)
+        frozen = self._capture_frozen_risk(idx, side, precomp)
 
         sl_f = (
             _compute_sl_price(frozen.sl_kind, frozen.sl_val, side, entry_ref_px)

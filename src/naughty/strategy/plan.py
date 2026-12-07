@@ -144,7 +144,11 @@ class StrategyPlan:
     weights_slot: int | None = None
     leg_weight_slots: dict[str, int] = field(default_factory=dict)
     stop_loss_slot: int | None = None
+    stop_loss_long_slot: int | None = None
+    stop_loss_short_slot: int | None = None
     take_profit_slot: int | None = None
+    take_profit_long_slot: int | None = None
+    take_profit_short_slot: int | None = None
     trailing_stop_slot: int | None = None
     scale_out_target_slot: int | None = None
     scale_out_long_target_slot: int | None = None
@@ -220,7 +224,11 @@ class StrategyPlan:
             ("size.rank_by", self.rank_by_slot),
             ("weights", self.weights_slot),
             ("stop_loss", self.stop_loss_slot),
+            ("stop_loss.long", self.stop_loss_long_slot),
+            ("stop_loss.short", self.stop_loss_short_slot),
             ("take_profit", self.take_profit_slot),
+            ("take_profit.long", self.take_profit_long_slot),
+            ("take_profit.short", self.take_profit_short_slot),
             ("trailing_stop", self.trailing_stop_slot),
             ("scale_out.target", self.scale_out_target_slot),
             ("scale_out.long_target", self.scale_out_long_target_slot),

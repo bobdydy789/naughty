@@ -267,10 +267,12 @@ class LifecycleFSM:
     """Explicit ``match/case`` OMS state machine for a single Mode A symbol."""
 
     __slots__ = (
+        "_long_max_hold",
         "_long_rule",
         "_max_hold",
         "_runner_max_hold",
         "_session_flatten",
+        "_short_max_hold",
         "_short_rule",
         "ctx",
         "symbol",
@@ -283,6 +285,8 @@ class LifecycleFSM:
         long_rule: SideRule | None,
         short_rule: SideRule | None,
         max_hold: DurationSpec | None,
+        long_max_hold: DurationSpec | None = None,
+        short_max_hold: DurationSpec | None = None,
         runner_max_hold: DurationSpec | None = None,
         session_flatten: SessionFlattenSpec | None = None,
     ) -> None:
@@ -290,6 +294,8 @@ class LifecycleFSM:
         self._long_rule = long_rule
         self._short_rule = short_rule
         self._max_hold = max_hold
+        self._long_max_hold = long_max_hold
+        self._short_max_hold = short_max_hold
         self._runner_max_hold = runner_max_hold
         self._session_flatten = session_flatten
         self.ctx = LifecycleContext()
@@ -321,11 +327,20 @@ class LifecycleFSM:
                     and ts_event >= self.ctx.entry_deadline_ns
                 )
 
+    def _max_hold_for_side(self, side: OrderSide | None) -> DurationSpec | None:
+        if self._max_hold is not None:
+            return self._max_hold
+        if side is OrderSide.BUY:
+            return self._long_max_hold
+        if side is OrderSide.SELL:
+            return self._short_max_hold
+        return None
+
     def _max_hold_reached(self, ts_event: int) -> bool:
         mh = (
             self._runner_max_hold
             if (self.ctx.scale_out_done and self._runner_max_hold is not None)
-            else self._max_hold
+            else self._max_hold_for_side(self.ctx.side)
         )
         if mh is None:
             return False

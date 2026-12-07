@@ -239,7 +239,11 @@ def _capture_step_snapshot(
             ("size", plan.size_slot),
             ("rank_by", plan.rank_by_slot),
             ("stop_loss", plan.stop_loss_slot),
+            ("stop_loss_long", plan.stop_loss_long_slot),
+            ("stop_loss_short", plan.stop_loss_short_slot),
             ("take_profit", plan.take_profit_slot),
+            ("take_profit_long", plan.take_profit_long_slot),
+            ("take_profit_short", plan.take_profit_short_slot),
             ("trailing_stop", plan.trailing_stop_slot),
         )
         for idx, sym in enumerate(tradable_syms):

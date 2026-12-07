@@ -57,6 +57,7 @@ from naughty.strategy.specs import (
     WeightsSpec,
     _coerce_bool_expr,
     _coerce_float_expr,
+    _parse_directional_price_rules,
     _parse_enum,
     _parse_opt_duration,
     _validate_strategy_name,
@@ -85,7 +86,11 @@ class _InternedRoots:
     weights_slot: int | None
     leg_weight_slots: dict[str, int]
     stop_loss_slot: int | None
+    stop_loss_long_slot: int | None
+    stop_loss_short_slot: int | None
     take_profit_slot: int | None
+    take_profit_long_slot: int | None
+    take_profit_short_slot: int | None
     trailing_stop_slot: int | None
     scale_out_target_slot: int | None
     scale_out_long_target_slot: int | None
@@ -110,10 +115,16 @@ class Strategy:
     size_spec: SizeSpec | None = None
     weights_spec: WeightsSpec | None = None
     stop_loss_spec: StopLossSpec | None = None
+    long_stop_loss_spec: StopLossSpec | None = None
+    short_stop_loss_spec: StopLossSpec | None = None
     take_profit_rule: PriceRule | None = None
+    long_take_profit_rule: PriceRule | None = None
+    short_take_profit_rule: PriceRule | None = None
     take_profit_dynamic: bool = False
     trailing_stop_rule: PriceRule | None = None
     max_hold_spec: DurationSpec | None = None
+    long_max_hold_spec: DurationSpec | None = None
+    short_max_hold_spec: DurationSpec | None = None
     session_flatten_spec: SessionFlattenSpec | None = None
     scale_out_spec: ScaleOutSpec | None = None
     adapters: tuple[AdapterProtocol, ...] = ()
@@ -125,6 +136,27 @@ class Strategy:
         if self.resolution_mode not in ("auto", "bar", "tick"):
             raise InvalidExprError(
                 f"resolution_mode must be 'auto', 'bar', or 'tick', got {self.resolution_mode!r}."
+            )
+        if self.stop_loss_spec is not None and (
+            self.long_stop_loss_spec is not None or self.short_stop_loss_spec is not None
+        ):
+            raise InvalidExprError(
+                "Strategy cannot combine shared stop_loss_spec with directional "
+                "long_stop_loss_spec/short_stop_loss_spec."
+            )
+        if self.take_profit_rule is not None and (
+            self.long_take_profit_rule is not None or self.short_take_profit_rule is not None
+        ):
+            raise InvalidExprError(
+                "Strategy cannot combine shared take_profit_rule with directional "
+                "long_take_profit_rule/short_take_profit_rule."
+            )
+        if self.max_hold_spec is not None and (
+            self.long_max_hold_spec is not None or self.short_max_hold_spec is not None
+        ):
+            raise InvalidExprError(
+                "Strategy cannot combine shared max_hold_spec with directional "
+                "long_max_hold_spec/short_max_hold_spec."
             )
 
     def named(self, name: str) -> Strategy:
@@ -385,21 +417,54 @@ class Strategy:
         pct: Expr[float] | float | int | None = None,
         offset: Expr[float] | float | int | None = None,
         at: Expr[float] | float | int | None = None,
+        long: PriceRule | None = None,
+        short: PriceRule | None = None,
+        long_pct: Expr[float] | float | int | None = None,
+        short_pct: Expr[float] | float | int | None = None,
+        long_offset: Expr[float] | float | int | None = None,
+        short_offset: Expr[float] | float | int | None = None,
+        long_at: Expr[float] | float | int | None = None,
+        short_at: Expr[float] | float | int | None = None,
         sl_anchor: StopAnchorLiteral | StopAnchor = "fill_price",
         ref: StopRefLiteral | StopRef = "rebalance_px",
         cooldown: StopCooldownLiteral | StopCooldown = "next_rebalance",
     ) -> Strategy:
-        """Return a new ``Strategy`` with Mode A bracket or Mode B emergency stop-loss."""
-        rule = PriceRule.from_kwargs(
-            pct=pct, offset=offset, at=at, allow_at=True, context="stop_loss"
+        """Return a new ``Strategy`` with Mode A (shared or directional) or Mode B stop-loss."""
+        shared_rule, long_rule, short_rule = _parse_directional_price_rules(
+            pct=pct,
+            offset=offset,
+            at=at,
+            long=long,
+            short=short,
+            long_pct=long_pct,
+            short_pct=short_pct,
+            long_offset=long_offset,
+            short_offset=short_offset,
+            long_at=long_at,
+            short_at=short_at,
+            allow_at=True,
+            context="stop_loss",
         )
-        spec = StopLossSpec(
-            rule=rule,
-            sl_anchor=_parse_enum(sl_anchor, StopAnchor, "sl_anchor"),
-            ref=_parse_enum(ref, StopRef, "ref"),
-            cooldown=_parse_enum(cooldown, StopCooldown, "cooldown"),
+        anchor_enum = _parse_enum(sl_anchor, StopAnchor, "sl_anchor")
+        ref_enum = _parse_enum(ref, StopRef, "ref")
+        cooldown_enum = _parse_enum(cooldown, StopCooldown, "cooldown")
+
+        def _make_sl(rule: PriceRule | None) -> StopLossSpec | None:
+            if rule is None:
+                return None
+            return StopLossSpec(
+                rule=rule,
+                sl_anchor=anchor_enum,
+                ref=ref_enum,
+                cooldown=cooldown_enum,
+            )
+
+        return replace(
+            self,
+            stop_loss_spec=_make_sl(shared_rule),
+            long_stop_loss_spec=_make_sl(long_rule),
+            short_stop_loss_spec=_make_sl(short_rule),
         )
-        return replace(self, stop_loss_spec=spec)
 
     def take_profit(
         self,
@@ -407,19 +472,41 @@ class Strategy:
         pct: Expr[float] | float | int | None = None,
         offset: Expr[float] | float | int | None = None,
         at: Expr[float] | float | int | None = None,
+        long: PriceRule | None = None,
+        short: PriceRule | None = None,
+        long_pct: Expr[float] | float | int | None = None,
+        short_pct: Expr[float] | float | int | None = None,
+        long_offset: Expr[float] | float | int | None = None,
+        short_offset: Expr[float] | float | int | None = None,
+        long_at: Expr[float] | float | int | None = None,
+        short_at: Expr[float] | float | int | None = None,
         dynamic: bool = False,
     ) -> Strategy:
-        """Return a new ``Strategy`` with a Mode A take-profit target."""
+        """Return a new ``Strategy`` with a Mode A (shared or directional) take-profit target."""
         if not isinstance(dynamic, bool):
             raise InvalidExprError(f"take_profit(dynamic=...) must be a bool, got {dynamic!r}.")
-        rule = PriceRule.from_kwargs(
+        shared_rule, long_rule, short_rule = _parse_directional_price_rules(
             pct=pct,
             offset=offset,
             at=at,
+            long=long,
+            short=short,
+            long_pct=long_pct,
+            short_pct=short_pct,
+            long_offset=long_offset,
+            short_offset=short_offset,
+            long_at=long_at,
+            short_at=short_at,
             allow_at=True,
             context="take_profit",
         )
-        return replace(self, take_profit_rule=rule, take_profit_dynamic=dynamic)
+        return replace(
+            self,
+            take_profit_rule=shared_rule,
+            long_take_profit_rule=long_rule,
+            short_take_profit_rule=short_rule,
+            take_profit_dynamic=dynamic,
+        )
 
     def trailing_stop(
         self,
@@ -437,9 +524,37 @@ class Strategy:
         )
         return replace(self, trailing_stop_rule=rule)
 
-    def max_hold(self, duration: str | DurationSpec) -> Strategy:
-        """Return a new ``Strategy`` capping Mode A open position duration."""
-        return replace(self, max_hold_spec=_parse_opt_duration(duration))
+    def max_hold(
+        self,
+        duration: str | DurationSpec | None = None,
+        *,
+        long: str | DurationSpec | None = None,
+        short: str | DurationSpec | None = None,
+    ) -> Strategy:
+        """Return a new ``Strategy`` capping Mode A open position duration (shared or per side)."""
+        has_shared = duration is not None
+        has_dir = long is not None or short is not None
+        if has_shared and has_dir:
+            raise InvalidExprError(
+                "max_hold() cannot combine positional duration with directional long= or short=."
+            )
+        if not has_shared and not has_dir:
+            raise InvalidExprError(
+                "max_hold() requires either duration or at least one of long= or short=."
+            )
+        if has_dir:
+            return replace(
+                self,
+                max_hold_spec=None,
+                long_max_hold_spec=_parse_opt_duration(long),
+                short_max_hold_spec=_parse_opt_duration(short),
+            )
+        return replace(
+            self,
+            max_hold_spec=_parse_opt_duration(duration),
+            long_max_hold_spec=None,
+            short_max_hold_spec=None,
+        )
 
     def session_flatten(self, time: str, *, tz: str = "America/New_York") -> Strategy:
         """Force clean position flatten at the local session bell (e.g. ``'09:30'`` ET)."""
@@ -624,7 +739,11 @@ class Strategy:
             weights_slot=roots.weights_slot,
             leg_weight_slots=roots.leg_weight_slots,
             stop_loss_slot=roots.stop_loss_slot,
+            stop_loss_long_slot=roots.stop_loss_long_slot,
+            stop_loss_short_slot=roots.stop_loss_short_slot,
             take_profit_slot=roots.take_profit_slot,
+            take_profit_long_slot=roots.take_profit_long_slot,
+            take_profit_short_slot=roots.take_profit_short_slot,
             trailing_stop_slot=roots.trailing_stop_slot,
             scale_out_target_slot=roots.scale_out_target_slot,
             scale_out_long_target_slot=roots.scale_out_long_target_slot,
@@ -702,7 +821,15 @@ class Strategy:
         stop_loss_slot = builder.intern_rule(
             self.stop_loss_spec.rule if self.stop_loss_spec is not None else None
         )
+        stop_loss_long_slot = builder.intern_rule(
+            self.long_stop_loss_spec.rule if self.long_stop_loss_spec is not None else None
+        )
+        stop_loss_short_slot = builder.intern_rule(
+            self.short_stop_loss_spec.rule if self.short_stop_loss_spec is not None else None
+        )
         take_profit_slot = builder.intern_rule(self.take_profit_rule)
+        take_profit_long_slot = builder.intern_rule(self.long_take_profit_rule)
+        take_profit_short_slot = builder.intern_rule(self.short_take_profit_rule)
         trailing_stop_slot = builder.intern_rule(self.trailing_stop_rule)
         so = self.scale_out_spec
         scale_out_target_slot = builder.intern_rule(so.target if so else None)
@@ -735,7 +862,11 @@ class Strategy:
             weights_slot=weights_slot,
             leg_weight_slots=leg_weight_slots,
             stop_loss_slot=stop_loss_slot,
+            stop_loss_long_slot=stop_loss_long_slot,
+            stop_loss_short_slot=stop_loss_short_slot,
             take_profit_slot=take_profit_slot,
+            take_profit_long_slot=take_profit_long_slot,
+            take_profit_short_slot=take_profit_short_slot,
             trailing_stop_slot=trailing_stop_slot,
             scale_out_target_slot=scale_out_target_slot,
             scale_out_long_target_slot=scale_out_long_target_slot,
@@ -884,29 +1015,48 @@ class Strategy:
             raise InvalidExprError(
                 f"Mode A strategy {self.name!r} requires an explicit .size(...) policy."
             )
-        if self.size_spec.kind is SizeKind.RISK_PCT and self.stop_loss_spec is None:
-            raise InvalidExprError(
-                f"Mode A strategy {self.name!r} uses .size(risk_pct=...) without .stop_loss(...)."
-            )
-        if self.stop_loss_spec is not None:
-            if (
-                self.stop_loss_spec.ref is not StopRef.REBALANCE_PX
-                or self.stop_loss_spec.cooldown is not StopCooldown.NEXT_REBALANCE
+        all_sl_specs = (self.stop_loss_spec, self.long_stop_loss_spec, self.short_stop_loss_spec)
+        long_sl = self.stop_loss_spec or self.long_stop_loss_spec
+        short_sl = self.stop_loss_spec or self.short_stop_loss_spec
+        if self.size_spec.kind is SizeKind.RISK_PCT:
+            if not any(sl is not None for sl in all_sl_specs):
+                raise InvalidExprError(
+                    f"Mode A strategy {self.name!r} uses .size(risk_pct=...) without "
+                    ".stop_loss(...)."
+                )
+            if self.long_rule is not None and long_sl is None:
+                raise InvalidExprError(
+                    f"Mode A strategy {self.name!r} uses .size(risk_pct=...) with .long(...) "
+                    "but has no long or shared .stop_loss(...)."
+                )
+            if self.short_rule is not None and short_sl is None:
+                raise InvalidExprError(
+                    f"Mode A strategy {self.name!r} uses .size(risk_pct=...) with .short(...) "
+                    "but has no short or shared .stop_loss(...)."
+                )
+        for sl_spec in all_sl_specs:
+            if sl_spec is not None and (
+                sl_spec.ref is not StopRef.REBALANCE_PX
+                or sl_spec.cooldown is not StopCooldown.NEXT_REBALANCE
             ):
                 raise InvalidExprError(
                     "stop_loss(ref=..., cooldown=...) options are only valid in Mode B (.weights)."
                 )
-            if self.stop_loss_spec.sl_anchor is StopAnchor.LIMIT_PRICE:
-                for side_label, side_rule in (
-                    ("long", self.long_rule),
-                    ("short", self.short_rule),
-                ):
-                    if side_rule is not None and side_rule.order.kind is OrderKind.MARKET:
-                        raise InvalidExprError(
-                            f"sl_anchor='limit_price' cannot be used when {side_label} side "
-                            "uses Order.market(); use Order.limit()/Order.stop() or "
-                            "sl_anchor='fill_price'."
-                        )
+        for side_label, side_rule, side_sl in (
+            ("long", self.long_rule, long_sl),
+            ("short", self.short_rule, short_sl),
+        ):
+            if (
+                side_rule is not None
+                and side_sl is not None
+                and side_sl.sl_anchor is StopAnchor.LIMIT_PRICE
+                and side_rule.order.kind is OrderKind.MARKET
+            ):
+                raise InvalidExprError(
+                    f"sl_anchor='limit_price' cannot be used when {side_label} side "
+                    "uses Order.market(); use Order.limit()/Order.stop() or "
+                    "sl_anchor='fill_price'."
+                )
 
         for side_label, side_rule in (("long", self.long_rule), ("short", self.short_rule)):
             if (
@@ -932,10 +1082,21 @@ class Strategy:
                 self.size_spec,
                 ".size(...) is only valid for Mode A (.long/.short), not Mode B (.weights).",
             ),
-            (self.take_profit_rule, ".take_profit(...) is not supported in Mode B (.weights)."),
+            (
+                self.take_profit_rule or self.long_take_profit_rule or self.short_take_profit_rule,
+                ".take_profit(...) is not supported in Mode B (.weights).",
+            ),
             (self.trailing_stop_rule, ".trailing_stop(...) is not supported in Mode B (.weights)."),
-            (self.max_hold_spec, ".max_hold(...) is not supported in Mode B (.weights)."),
+            (
+                self.max_hold_spec or self.long_max_hold_spec or self.short_max_hold_spec,
+                ".max_hold(...) is not supported in Mode B (.weights).",
+            ),
             (self.scale_out_spec, ".scale_out(...) is only supported in Mode A (.long/.short)."),
+            (
+                self.long_stop_loss_spec or self.short_stop_loss_spec,
+                "Directional .stop_loss(long_*/short_*) is only supported in Mode A "
+                "(.long/.short), not Mode B (.weights).",
+            ),
         ):
             if spec_val is not None:
                 raise InvalidExprError(msg)
