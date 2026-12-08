@@ -224,6 +224,29 @@ saved = nt.load_live_state("/tmp/hl_paper_state")
 
 `nt.paper(...)` connects NautilusTrader v2's native Rust `HyperliquidDataClient` to live Hyperliquid mainnet quotes, trades, mark/index prices, funding, and bars, routes orders into Nautilus's `SandboxExecutionClient`, refreshes HIP-3 `oi`/`premium` via `metaAndAssetCtxs`, streams live `liq_buy_usd`/`liq_sell_usd` over `OxArchiveLiveLiquidationStream` whenever an `OxArchive` adapter is attached and required by the strategy, supports external `stop_event` and `on_bar_step` lifecycle hooks, and persists atomic `state.json` + `strategy_state.json` + structured `events.jsonl` guarded by `nt.StateDirLock` in `state_dir`.
 
+### 5. Desired-Position WebSocket Feed into `trade-gw` (`nt.signal_feed`)
+
+Broadcast a paper session's net position as trade-gw `desired_position` intents. Position opens, changes, and closes publish immediately with zero bar lag, and each bar close emits a full-universe heartbeat snapshot. Naughty hosts the WebSocket; trade-gw's `ws_client` signal source connects out, and the destination account is selected in the trade-gw dashboard. No exchange order is placed by naughty.
+
+```python
+import naughty as nt
+
+feed = nt.TradeGwSignalFeed(strategy=strat.name, port=8765)  # account=None -> routed by trade-gw
+res = nt.paper(strat, timeframe="1m", signal_feed=feed, stop_event=stop)
+# or the convenience wrapper:
+# res = nt.signal_feed(strat, timeframe="1m", port=8765, stop_event=stop)
+```
+
+Or via the CLI (including `--service` for a systemd user unit; supply bearer auth via `NAUGHTY_SIGNAL_AUTH_TOKEN` / `--env-file`):
+
+```bash
+naughty run signal-feed strategies/ema_cross.py --symbol BTC -t 1m --port 8765
+```
+
+When the feed starts it prints one line: an import token (`naughty-import:v1:...`). Paste it into trade-gw's **Signals → Import from naughty** box, pick the account, and press Import. trade-gw decodes the token, creates (or refreshes) the `ws_client` source with the full JSON-Pointer mapping, and binds it to the selected account. Re-pasting the same token updates the existing source instead of duplicating it. The token never contains the bearer secret; supply it separately in the import form if you set `auth_token=` / `NAUGHTY_SIGNAL_AUTH_TOKEN`.
+
+When trade-gw runs in Docker, trade-gw automatically rewrites a loopback URL (`127.0.0.1`/`localhost`) to `host.docker.internal` on import so the container can reach the feed on the host. Pass `advertise_url="ws://..."` (or `--advertise-url`) if the feed must be reached through another address. Set `disconnect_flatten_after_ms` (default `30_000` ms in `nt.signal_feed(...)`) as the safety net; reconnects replay the latest per-symbol target.
+
 ---
 
 ## Documentation & Verification
