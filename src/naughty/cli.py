@@ -389,6 +389,28 @@ def _parse_params(raw_params: Sequence[str] | None) -> dict[str, Any]:
     return parsed
 
 
+def _parse_symbol_map(raw_items: Sequence[str] | None) -> dict[str, str] | None:
+    if not raw_items:
+        return None
+    mapping: dict[str, str] = {}
+    for item in raw_items:
+        if "=" not in item:
+            raise CliError(
+                f"Invalid --symbol-map value {item!r}.",
+                hint="Pass symbol mappings as SRC=DST (e.g. `--symbol-map BTC=BTCUSDT`).",
+                exit_code=2,
+            )
+        src, dst = (part.strip() for part in item.split("=", 1))
+        if not src or not dst:
+            raise CliError(
+                f"Invalid --symbol-map value {item!r}; "
+                "both source and wire symbol must be non-empty.",
+                exit_code=2,
+            )
+        mapping[src] = dst
+    return mapping
+
+
 def _parse_symbols_arg(raw_symbols: Sequence[str] | None) -> tuple[str, ...] | None:
     if not raw_symbols:
         return None
@@ -839,6 +861,7 @@ def _cmd_run_dry(args: argparse.Namespace) -> int:
 
 def _cmd_run_session(args: argparse.Namespace) -> int:
     is_live = args.mode == "live"
+    is_signal_feed = args.mode == "signal-feed"
     capital = 0.0
     if is_live:
         if not args.confirm_live:
@@ -853,6 +876,26 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             )
     else:
         capital = _validate_positive_float(args.capital, "--capital")
+
+    signal_symbol_map: dict[str, str] | None = None
+    signal_max_notional_usd: float | None = None
+    signal_port: int | None = None
+    signal_disconnect_ms: int | None = None
+    if is_signal_feed:
+        if args.port < 0 or args.port > 65_535:
+            raise CliError(
+                f"--port must be between 0 and 65535, got {args.port!r}.",
+                exit_code=2,
+            )
+        signal_port = int(args.port)
+        signal_disconnect_ms = _validate_nonneg_int(
+            args.disconnect_flatten_after_ms, "--disconnect-flatten-after-ms"
+        )
+        if args.max_notional_usd is not None:
+            signal_max_notional_usd = _validate_positive_float(
+                args.max_notional_usd, "--max-notional-usd"
+            )
+        signal_symbol_map = _parse_symbol_map(args.symbol_map)
 
     max_seconds = (
         _validate_positive_float(args.max_seconds, "--max-seconds")
@@ -928,6 +971,21 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             account_address=getattr(args, "account_address", None),
             vault_address=getattr(args, "vault_address", None),
             confirm_live=bool(getattr(args, "confirm_live", False)),
+            signal_host=args.host if is_signal_feed and args.host != "127.0.0.1" else None,
+            signal_port=signal_port if is_signal_feed and signal_port != 8765 else None,
+            signal_account=getattr(args, "account", None) if is_signal_feed else None,
+            signal_advertise_url=getattr(args, "advertise_url", None) if is_signal_feed else None,
+            signal_exec_style=(
+                args.exec_style if is_signal_feed and args.exec_style != "market" else None
+            ),
+            signal_disconnect_flatten_after_ms=(
+                signal_disconnect_ms if is_signal_feed and signal_disconnect_ms != 30_000 else None
+            ),
+            signal_max_notional_usd=signal_max_notional_usd if is_signal_feed else None,
+            signal_symbol_map=args.symbol_map if is_signal_feed else None,
+            signal_no_announce=bool(getattr(args, "no_announce", False))
+            if is_signal_feed
+            else False,
         )
         install_res = install_and_start_service(
             name=run_name,
@@ -1002,6 +1060,27 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
                 account_address=args.account_address,
                 vault_address=args.vault_address,
                 confirm_live=True,
+                stop_event=stop_event,
+            )
+        elif is_signal_feed:
+            auth_token = os.environ.get("NAUGHTY_SIGNAL_AUTH_TOKEN") or None
+            live_res = nt.signal_feed(
+                loaded.strategy,
+                host=args.host,
+                port=signal_port if signal_port is not None else 8765,
+                account=args.account,
+                auth_token=auth_token,
+                symbol_map=signal_symbol_map,
+                max_notional_usd=signal_max_notional_usd,
+                advertise_url=args.advertise_url,
+                exec_style=args.exec_style,
+                disconnect_flatten_after_ms=(
+                    signal_disconnect_ms if signal_disconnect_ms is not None else 30_000
+                ),
+                announce=not bool(args.no_announce or args.json or args.quiet),
+                **common_kwargs,
+                capital=capital,
+                trader_id=args.trader_id or "NAUGHTY-SIGNAL",
                 stop_event=stop_event,
             )
         else:
@@ -1311,23 +1390,25 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p = _add_subparser(
         subparsers,
         "run",
-        help_text="Run a strategy in dry, paper, or live mode.",
+        help_text="Run a strategy in dry, paper, signal-feed, or live mode.",
         description=(
             "Validate or run a naughty strategy:\n"
-            "  dry   - static inspect + compile check (zero network, zero orders)\n"
-            "  paper - live Hyperliquid mainnet feeds + Nautilus Sandbox execution\n"
-            "  live  - real Hyperliquid execution (requires HL_PRIVATE_KEY + --confirm-live)"
+            "  dry         - static inspect + compile check (zero network, zero orders)\n"
+            "  paper       - live Hyperliquid mainnet feeds + Nautilus Sandbox execution\n"
+            "  signal-feed - paper session broadcasting desired positions to trade-gw over WS\n"
+            "  live        - real Hyperliquid execution (requires HL_PRIVATE_KEY + --confirm-live)"
         ),
         epilog=(
             "Examples:\n"
             "  naughty run dry strategies/ema_cross.py --symbol BTC\n"
             "  naughty run dry strategies/ema_cross.py --verify-parity\n"
             "  naughty run paper strategies/ema_cross.py --symbol BTC -t 1m --max-seconds 60\n"
+            "  naughty run signal-feed strategies/ema_cross.py --symbol BTC -t 1m --port 8765\n"
             "  naughty run live strategies/ema_cross.py --symbol BTC -t 1m --confirm-live\n"
         ),
     )
     run_p.set_defaults(help_parser=run_p)
-    run_sub = run_p.add_subparsers(dest="mode", metavar="{dry,paper,live}")
+    run_sub = run_p.add_subparsers(dest="mode", metavar="{dry,paper,signal-feed,live}")
 
     dry_p = _add_subparser(
         run_sub,
@@ -1367,6 +1448,70 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Sandbox starting capital (default: 100000.0).",
     )
     _add_live_session_flags(paper_p, "NAUGHTY-PAPER")
+
+    sf_p = _add_subparser(
+        run_sub,
+        "signal-feed",
+        help_text="Broadcast paper desired positions to trade-gw over a local WebSocket.",
+        description=(
+            "Run a paper session against live Hyperliquid feeds + Nautilus Sandbox while "
+            "broadcasting desired_position intents to trade-gw. Set NAUGHTY_SIGNAL_AUTH_TOKEN "
+            "(or --env-file with --service) to enable bearer auth."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  naughty run signal-feed strategies/ema_cross.py --symbol BTC -t 1m --port 8765\n"
+            "  naughty run signal-feed strategies/ema_cross.py --symbol BTC --port 8765 --service\n"
+        ),
+        handler=_cmd_run_session,
+        with_target=True,
+    )
+    sf_p.add_argument(
+        "--capital",
+        type=float,
+        default=100_000.0,
+        help="Sandbox starting capital (default: 100000.0).",
+    )
+    sf_p.add_argument(
+        "--host", default="127.0.0.1", help="WebSocket bind host (default: 127.0.0.1)."
+    )
+    sf_p.add_argument("--port", type=int, default=8765, help="WebSocket bind port (default: 8765).")
+    sf_p.add_argument(
+        "--account", help="Optional target account name (default: routed by trade-gw)."
+    )
+    sf_p.add_argument(
+        "--advertise-url",
+        help="Optional ws:// or wss:// URL embedded in the trade-gw import token.",
+    )
+    sf_p.add_argument(
+        "--exec-style",
+        choices=("market", "passive_join", "chase_limit"),
+        default="market",
+        help="Execution style hint embedded in the import token (default: market).",
+    )
+    sf_p.add_argument(
+        "--disconnect-flatten-after-ms",
+        type=int,
+        default=30_000,
+        help="trade-gw disconnect-flatten safety timeout in ms (default: 30000).",
+    )
+    sf_p.add_argument(
+        "--max-notional-usd",
+        type=float,
+        help="Optional per-symbol max notional USD cap included in target intents.",
+    )
+    sf_p.add_argument(
+        "--symbol-map",
+        action="append",
+        metavar="SRC=DST",
+        help="Map strategy symbol SRC to wire symbol DST (repeatable).",
+    )
+    sf_p.add_argument(
+        "--no-announce",
+        action="store_true",
+        help="Suppress printing the naughty-import:v1 token on start.",
+    )
+    _add_live_session_flags(sf_p, "NAUGHTY-SIGNAL")
 
     live_p = _add_subparser(
         run_sub,

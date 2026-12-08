@@ -1,4 +1,4 @@
-"""Live and paper runners (``nt.paper()`` and ``nt.live()``) on NautilusTrader v2 ``LiveNode``.
+"""Live, paper, and signal-feed runners on NautilusTrader v2 ``LiveNode``.
 
 Design invariants:
 - ZERO implicit state machine: runtime subscriptions, funding settlement, and snapshots use
@@ -14,6 +14,9 @@ Design invariants:
   * ``nt.paper()`` wires Nautilus ``HyperliquidDataClient`` (real mainnet/testnet market
     data) + Nautilus ``SandboxExecutionClient`` (realistic paper fills + fees) +
     ``FundingLedgerFSM`` for hourly ``:00`` perpetual funding attribution.
+  * ``nt.signal_feed()`` (or ``nt.paper(..., signal_feed=nt.TradeGwSignalFeed(...))``)
+    broadcasts paper-session net positions to ``trade-gw`` over a local WebSocket on
+    position changes and bar-close heartbeats without placing exchange orders directly.
   * ``nt.live()`` wires Nautilus ``HyperliquidDataClient`` + ``HyperliquidExecutionClient``
     and requires an explicit ``confirm_live=True`` safety flag.
 """
@@ -41,6 +44,12 @@ from naughty.live.bridge import (
 from naughty.live.bridge import (
     _PollQueueItem as _PollQueueItem,
 )
+from naughty.live.feed import (
+    ExecStyleLiteral,
+    SignalFeedProtocol,
+    TargetModeLiteral,
+    TradeGwSignalFeed,
+)
 from naughty.live.ledger import (
     LEDGER_FILENAME,
     LEDGER_SCHEMA_VERSION,
@@ -62,6 +71,7 @@ from naughty.live.node import (
     LiveResult,
     live,
     paper,
+    signal_feed,
 )
 from naughty.live.node import _build_live_instrument_map as _build_live_instrument_map
 from naughty.live.parity import ParityReport, verify_parity
@@ -131,6 +141,7 @@ __all__ = [
     "CommandResult",
     "CommandRunner",
     "EquitySnapshotRecord",
+    "ExecStyleLiteral",
     "FillRecord",
     "FundingRecord",
     "LedgerReport",
@@ -151,9 +162,12 @@ __all__ = [
     "ServiceError",
     "ServiceInstallResult",
     "SessionMetaRecord",
+    "SignalFeedProtocol",
     "StateDirLock",
     "StateDirLockError",
     "StopResult",
+    "TargetModeLiteral",
+    "TradeGwSignalFeed",
     "TradeRecord",
     "build_live_subscription_plan",
     "build_run_report",
@@ -183,6 +197,7 @@ __all__ = [
     "sanitize_run_name",
     "save_run_manifest",
     "save_strategy_state",
+    "signal_feed",
     "stop_run",
     "strip_ansi",
     "supports_unicode",

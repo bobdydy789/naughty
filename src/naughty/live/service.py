@@ -38,7 +38,11 @@ _MULTI_DASH_RE: Final[re.Pattern[str]] = re.compile(r"-{2,}")
 _MAX_RUN_NAME_LEN: Final[int] = 64
 _POLL_INTERVAL_SECS: Final[float] = 0.05
 _SIGKILL_WAIT_SECS: Final[float] = 2.0
-_FORBIDDEN_UNIT_SECRETS: Final[tuple[str, ...]] = ("HL_PRIVATE_KEY", "HYPERLIQUID_PRIVATE_KEY")
+_FORBIDDEN_UNIT_SECRETS: Final[tuple[str, ...]] = (
+    "HL_PRIVATE_KEY",
+    "HYPERLIQUID_PRIVATE_KEY",
+    "NAUGHTY_SIGNAL_AUTH_TOKEN",
+)
 
 
 class ServiceError(NaughtyError, RuntimeError):
@@ -553,6 +557,15 @@ def build_service_exec_start(
     account_address: str | None = None,
     vault_address: str | None = None,
     confirm_live: bool = False,
+    signal_host: str | None = None,
+    signal_port: int | None = None,
+    signal_account: str | None = None,
+    signal_advertise_url: str | None = None,
+    signal_exec_style: str | None = None,
+    signal_disconnect_flatten_after_ms: int | None = None,
+    signal_max_notional_usd: float | None = None,
+    signal_symbol_map: Sequence[str] | None = None,
+    signal_no_announce: bool = False,
     python_executable: str | None = None,
 ) -> str:
     """Build systemd ``ExecStart`` invoking ``<python> -m naughty run <mode> ...``.
@@ -570,7 +583,7 @@ def build_service_exec_start(
         cmd.extend(["--symbols", sym])
     for param in params or ():
         cmd.extend(["--param", param])
-    if mode == "paper" and capital is not None:
+    if mode in {"paper", "signal-feed"} and capital is not None:
         cmd.extend(["--capital", str(capital)])
     cmd.extend(["--name", name])
     cmd.extend(["--state-dir", str(state_dir.resolve())])
@@ -586,6 +599,25 @@ def build_service_exec_start(
         cmd.extend(["--trader-id", trader_id])
     if no_settle_funding:
         cmd.append("--no-settle-funding")
+    if mode == "signal-feed":
+        if signal_host is not None:
+            cmd.extend(["--host", signal_host])
+        if signal_port is not None:
+            cmd.extend(["--port", str(signal_port)])
+        if signal_account is not None:
+            cmd.extend(["--account", signal_account])
+        if signal_advertise_url is not None:
+            cmd.extend(["--advertise-url", signal_advertise_url])
+        if signal_exec_style is not None:
+            cmd.extend(["--exec-style", signal_exec_style])
+        if signal_disconnect_flatten_after_ms is not None:
+            cmd.extend(["--disconnect-flatten-after-ms", str(signal_disconnect_flatten_after_ms)])
+        if signal_max_notional_usd is not None:
+            cmd.extend(["--max-notional-usd", str(signal_max_notional_usd)])
+        for mapping in signal_symbol_map or ():
+            cmd.extend(["--symbol-map", mapping])
+        if signal_no_announce:
+            cmd.append("--no-announce")
     if mode == "live":
         if account_address is not None:
             cmd.extend(["--account-address", account_address])

@@ -1,4 +1,8 @@
-"""Live and paper ``LiveNode`` orchestration (``nt.paper()`` and ``nt.live()``)."""
+"""Live, paper, and signal-feed ``LiveNode`` orchestration.
+
+Provides ``nt.paper()``, ``nt.signal_feed()``, and ``nt.live()`` runners on top of
+NautilusTrader v2 ``LiveNode``.
+"""
 
 from __future__ import annotations
 
@@ -34,6 +38,7 @@ from naughty.live.bridge import (
     _LiveAuxBridgeActor,
     build_live_subscription_plan,
 )
+from naughty.live.feed import TradeGwSignalFeed
 from naughty.live.ledger import LiveLedger, LiveLedgerObserver
 from naughty.live.service import (
     RUN_MANIFEST_FILENAME,
@@ -53,11 +58,48 @@ from naughty.strategy import InstrumentsInput, Strategy, StrategyPlan, resolve_i
 from naughty.streams import WarmupAdapterProtocol
 
 if TYPE_CHECKING:
+    from typing import TypedDict, Unpack
+
     from nautilus_trader.execution import FeeModel
     from nautilus_trader.infrastructure import PostgresCacheConfig, RedisCacheConfig
+    from nautilus_trader.model import (
+        OrderFilled,
+        PositionChanged,
+        PositionClosed,
+        PositionOpened,
+    )
 
     from naughty.compiler import NaughtyStrategy
+    from naughty.compiler.strategy import StrategyLifecycleObserver
+    from naughty.live.feed import ExecStyleLiteral, SignalFeedProtocol
     from naughty.runner.venues import Fees
+
+    class _PaperKwargs(TypedDict, total=False):
+        timeframe: str
+        instruments: InstrumentsInput | None
+        symbol: str | None
+        symbols: Sequence[str] | None
+        capital: float
+        fees: Fees | None
+        fee_model: FeeModel | None
+        settle_funding: bool
+        ffill_limit: int | None
+        state_dir: str | Path | None
+        run_name: str | None
+        max_seconds: float | None
+        hydrate_warmup: bool
+        warmup_minutes: int
+        warmup_bars: int | None
+        trader_id: str
+        timeout_connection_secs: int
+        stop_event: threading.Event | None
+        on_bar_step: Callable[[int, Mapping[str, float]], None] | None
+        stale_stream_recovery: bool | None
+        cache_database_config: CacheDatabaseConfig | None
+        data_engine_config: LiveDataEngineConfig | None
+        exec_engine_config: LiveExecutionEngineConfig | None
+        _manifest_target: str | None
+
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +137,7 @@ class LiveResult:
     funding_settlements: int = 0
     strategy_state_path: Path | None = None
     ledger_path: Path | None = None
+    signal_feed_url: str | None = None
 
     def summary(self) -> str:
         """Human-readable one-line summary of the live/paper session."""
@@ -323,6 +366,113 @@ def _hydrate_live_warmup(
     return warmup_bars_loaded, seeded_aux, seeded_prices
 
 
+def _sanitize_positive_price(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        as_double = getattr(raw, "as_double", None)
+        px = float(as_double()) if callable(as_double) else float(raw)
+    except TypeError, ValueError:
+        return None
+    return px if math.isfinite(px) and px > 0.0 else None
+
+
+class _SignalFeedObserver:
+    """``StrategyLifecycleObserver`` publishing position events immediately to a signal feed."""
+
+    __slots__ = ("_feed", "_inner", "_last_prices", "_symbol_by_inst_id")
+
+    def __init__(
+        self,
+        feed: SignalFeedProtocol,
+        *,
+        symbol_by_inst_id: Mapping[InstrumentId, str],
+        last_prices: Mapping[str, float],
+        inner: StrategyLifecycleObserver | None = None,
+    ) -> None:
+        self._feed = feed
+        self._symbol_by_inst_id = symbol_by_inst_id
+        self._last_prices = last_prices
+        self._inner = inner
+
+    def _publish(self, event: Any, strategy: NaughtyStrategy) -> None:
+        inst_id = event.instrument_id
+        sym = self._symbol_by_inst_id.get(inst_id)
+        if sym is None:
+            return
+        try:
+            net = float(strategy.portfolio.net_position(inst_id)) or 0.0
+            px = _sanitize_positive_price(self._last_prices.get(sym))
+            if px is None:
+                px = _sanitize_positive_price(getattr(event, "last_px", None))
+            prices = {sym: px} if px is not None else None
+            self._feed.publish_many({sym: net}, prices=prices, ts_ns=int(event.ts_event))
+        except Exception as exc:
+            logger.warning("signal_feed position publish failed for %s: %s", sym, exc)
+
+    def on_order_filled(self, event: OrderFilled, *, strategy: NaughtyStrategy) -> None:
+        if self._inner is not None:
+            self._inner.on_order_filled(event, strategy=strategy)
+
+    def on_position_opened(self, event: PositionOpened, *, strategy: NaughtyStrategy) -> None:
+        if self._inner is not None:
+            self._inner.on_position_opened(event, strategy=strategy)
+        self._publish(event, strategy)
+
+    def on_position_changed(self, event: PositionChanged, *, strategy: NaughtyStrategy) -> None:
+        if self._inner is not None:
+            self._inner.on_position_changed(event, strategy=strategy)
+        self._publish(event, strategy)
+
+    def on_position_closed(self, event: PositionClosed, *, strategy: NaughtyStrategy) -> None:
+        if self._inner is not None:
+            self._inner.on_position_closed(event, strategy=strategy)
+        self._publish(event, strategy)
+
+
+def _wire_signal_feed(
+    feed: SignalFeedProtocol,
+    *,
+    compiled: NaughtyStrategy,
+    symbol_by_inst_id: Mapping[InstrumentId, str],
+    last_prices: Mapping[str, float],
+    on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
+) -> Callable[[int, Mapping[str, float]], None]:
+    """Attach zero-lag position publishing to ``compiled`` and return a heartbeat ``on_bar_step``.
+
+    Composes cleanly with any existing ``StrategyLifecycleObserver`` (such as
+    ``LiveLedgerObserver``) already attached to ``compiled``.
+    """
+    inst_by_sym = tuple((sym, inst_id) for inst_id, sym in symbol_by_inst_id.items())
+    compiled.naughty_set_observer(
+        _SignalFeedObserver(
+            feed,
+            symbol_by_inst_id=symbol_by_inst_id,
+            last_prices=last_prices,
+            inner=getattr(compiled, "_observer", None),
+        )
+    )
+
+    def _step(ts_ns: int, closes: Mapping[str, float]) -> None:
+        try:
+            portfolio = compiled.portfolio
+            targets = {
+                sym: float(portfolio.net_position(inst_id)) or 0.0 for sym, inst_id in inst_by_sym
+            }
+            prices = {
+                sym: px
+                for sym, raw_px in closes.items()
+                if (px := _sanitize_positive_price(raw_px)) is not None
+            }
+            feed.publish_many(targets, prices=prices, ts_ns=ts_ns)
+        except Exception as exc:
+            logger.warning("signal_feed bar heartbeat publish failed at %d: %s", ts_ns, exc)
+        if on_bar_step is not None:
+            on_bar_step(ts_ns, closes)
+
+    return _step
+
+
 def _run_node(
     strategy: Strategy,
     *,
@@ -357,7 +507,21 @@ def _run_node(
     data_engine_config: LiveDataEngineConfig | None = None,
     exec_engine_config: LiveExecutionEngineConfig | None = None,
     _manifest_target: str | None = None,
+    signal_feed: SignalFeedProtocol | None = None,
 ) -> LiveResult:
+    if signal_feed is not None:
+        if mode != "paper":
+            raise ValueError(
+                "signal_feed is only supported in paper mode; nt.live() would double-execute "
+                "orders on Hyperliquid in addition to trade-gw."
+            )
+        target_mode = getattr(signal_feed, "target_mode", "qty")
+        if target_mode != "qty":
+            raise ValueError(
+                f"signal_feed.target_mode must be 'qty' for paper-position publishing, "
+                f"got {target_mode!r}. Paper publishing emits base-asset contract quantities "
+                "from portfolio.net_position()."
+            )
     if max_seconds is not None and (
         isinstance(max_seconds, bool)
         or not math.isfinite(float(max_seconds))
@@ -586,6 +750,15 @@ def _run_node(
                 handle.stop()
 
         bridge = _LiveAuxBridgeActor(DataActorConfig())
+        effective_on_bar_step = on_bar_step
+        if signal_feed is not None:
+            effective_on_bar_step = _wire_signal_feed(
+                signal_feed,
+                compiled=compiled,
+                symbol_by_inst_id=symbol_by_inst_id,
+                last_prices=bridge.last_prices,
+                on_bar_step=on_bar_step,
+            )
         bridge.configure(
             compiled_strategy=compiled,
             symbol_by_inst_id=symbol_by_inst_id,
@@ -603,7 +776,7 @@ def _run_node(
             ledger=ledger,
             strategy_state_path=strategy_state_path,
             ox_adapter=ox_adapter,
-            on_bar_step=on_bar_step,
+            on_bar_step=effective_on_bar_step,
             max_seconds=max_seconds,
             stop_callback=_safe_stop,
         )
@@ -612,6 +785,10 @@ def _run_node(
 
         node.add_actor(bridge)
         node.add_strategy(compiled)
+
+        if signal_feed is not None and not signal_feed.is_running:
+            stack.callback(signal_feed.stop)
+            signal_feed.start()
 
         stop_watcher: threading.Thread | None = None
         watcher_done = threading.Event()
@@ -676,6 +853,7 @@ def _run_node(
             funding_settlements=funding_ledger.settlement_seq if funding_ledger is not None else 0,
             strategy_state_path=strategy_state_path,
             ledger_path=ledger_path,
+            signal_feed_url=(signal_feed.url if signal_feed is not None else None),
         )
 
         if state_path is not None:
@@ -720,6 +898,7 @@ def paper(
     data_engine_config: LiveDataEngineConfig | None = None,
     exec_engine_config: LiveExecutionEngineConfig | None = None,
     _manifest_target: str | None = None,
+    signal_feed: SignalFeedProtocol | None = None,
 ) -> LiveResult:
     """Run ``strategy`` in paper-trading mode against live exchange market data + Nautilus Sandbox.
 
@@ -727,6 +906,13 @@ def paper(
     ``SandboxExecutionClient``, capability-driven market data subscriptions,
     ``FundingLedgerFSM`` for hourly ``:00`` perpetual funding accounting, and
     atomic ``state_dir`` persistence protected by an exclusive ``.lock`` file.
+
+    When ``signal_feed`` is provided (must have ``target_mode == "qty"``), position
+    open/change/close events immediately publish updated per-symbol net quantities and
+    each bar close emits a full-universe heartbeat snapshot. Lifecycle ownership: if
+    ``signal_feed.is_running`` is ``False``, ``paper()`` starts it right before
+    ``node.run()`` and stops it on exit; if already running, the caller retains
+    start/stop ownership.
     """
     return _run_node(
         strategy,
@@ -755,7 +941,51 @@ def paper(
         data_engine_config=data_engine_config,
         exec_engine_config=exec_engine_config,
         _manifest_target=_manifest_target,
+        signal_feed=signal_feed,
     )
+
+
+def signal_feed(
+    strategy: Strategy,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    account: str | None = None,
+    auth_token: str | None = None,
+    symbol_map: Mapping[str, str] | None = None,
+    max_notional_usd: float | None = None,
+    advertise_url: str | None = None,
+    exec_style: ExecStyleLiteral = "market",
+    disconnect_flatten_after_ms: int = 30_000,
+    announce: bool = True,
+    **paper_kwargs: Unpack[_PaperKwargs],
+) -> LiveResult:
+    """Run ``strategy`` in paper mode while broadcasting desired positions to trade-gw.
+
+    Convenience wrapper that constructs a ``TradeGwSignalFeed`` (with
+    ``strategy=strategy.name`` and ``target_mode="qty"``) and delegates to
+    :func:`paper` with all remaining keyword arguments forwarded.
+
+    Market data comes from NautilusTrader's Hyperliquid data client and fills are
+    simulated by the Nautilus sandbox. Position opens, changes, and closes publish
+    immediately with zero bar lag, and each bar close emits a full-universe heartbeat
+    snapshot over a local WebSocket; trade-gw routes intents to whichever account is
+    selected in its dashboard. Naughty never places an exchange order in this mode.
+    """
+    active_feed = TradeGwSignalFeed(
+        strategy=strategy.name,
+        host=host,
+        port=port,
+        account=account,
+        auth_token=auth_token,
+        symbol_map=symbol_map,
+        max_notional_usd=max_notional_usd,
+        advertise_url=advertise_url,
+        exec_style=exec_style,
+        disconnect_flatten_after_ms=disconnect_flatten_after_ms,
+        announce=announce,
+    )
+    return paper(strategy, signal_feed=active_feed, **paper_kwargs)
 
 
 def live(
@@ -839,4 +1069,5 @@ __all__ = [
     "_build_live_instrument_map",
     "live",
     "paper",
+    "signal_feed",
 ]
