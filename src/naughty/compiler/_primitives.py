@@ -493,21 +493,31 @@ def _unit_notional(meta: _InstMeta, price: float) -> float:
     return price * meta.multiplier
 
 
-def _quantize_qty_down(meta: _InstMeta, raw_qty: float) -> tuple[float, Quantity | None]:
-    """Quantize ``raw_qty`` toward zero using cached ``_InstMeta``."""
+def _to_qty_decimal(raw_qty: float | Decimal) -> Decimal | None:
+    """Convert a positive finite ``float`` or ``Decimal`` quantity without ``.12f`` noise."""
+    if isinstance(raw_qty, Decimal):
+        return raw_qty if (raw_qty.is_finite() and raw_qty > 0) else None
     if not _isfinite(raw_qty) or raw_qty <= 0.0:
+        return None
+    return Decimal(str(raw_qty))
+
+
+def _quantize_qty_down(meta: _InstMeta, raw_qty: float | Decimal) -> tuple[float, Quantity | None]:
+    """Quantize ``raw_qty`` toward zero using cached ``_InstMeta``."""
+    raw_dec = _to_qty_decimal(raw_qty)
+    if raw_dec is None:
         return 0.0, None
     inc_dec = meta.size_inc_dec
-    raw_dec = Decimal(f"{raw_qty:.12f}")
     steps = (raw_dec / inc_dec).to_integral_value(rounding=ROUND_DOWN)
     floored_dec = steps * inc_dec
     if floored_dec <= 0:
         return 0.0, None
     if meta.is_pow10_size_inc:
+        qty_obj = Quantity.from_decimal_dp(floored_dec, meta.size_precision)
         qty_f = float(floored_dec)
         if qty_f <= 0.0:
             return 0.0, None
-        return qty_f, Quantity(qty_f, meta.size_precision)
+        return qty_f, qty_obj
     qty_obj = meta.inst.make_qty(floored_dec)
     qty_f = float(qty_obj.as_double())
     if qty_f <= 0.0:

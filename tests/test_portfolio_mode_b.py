@@ -26,6 +26,8 @@ from nautilus_trader.model import (
     OmsType,
     Price,
     Quantity,
+    Symbol,
+    Venue,
 )
 
 from conftest import HOUR_NS as _HOUR_NS
@@ -41,6 +43,7 @@ from naughty import (
     WeightsSpec,
     close,
     compile_strategy,
+    when,
 )
 from naughty.compiler import RebalancePhase
 from naughty.expr import CompilationError, InvalidExprError
@@ -816,3 +819,179 @@ def test_mode_b_session_flatten_resets_inflight_phase1_without_triggering_phase2
     assert canceled_all == [btc.id]
     assert closed_positions == [(btc.id, True)]
     assert strat.naughty_diagnostics()["session_flattens"] == 1
+
+
+def _make_six_dec_meme_perp(symbol: str = "MEMEUSDT") -> CryptoPerpetual:
+    inst_id = InstrumentId.from_str(f"{symbol}.BINANCE")
+    usdt = Currency.from_str("USDT")
+    return CryptoPerpetual(
+        instrument_id=inst_id,
+        raw_symbol=Symbol(symbol),
+        base_currency=Currency.from_str(symbol[:-4]),
+        quote_currency=usdt,
+        settlement_currency=usdt,
+        is_inverse=False,
+        price_precision=6,
+        size_precision=6,
+        price_increment=Price.from_str("0.000001"),
+        size_increment=Quantity.from_str("0.000001"),
+        ts_event=0,
+        ts_init=0,
+        margin_init=Decimal("0.05"),
+        margin_maint=Decimal("0.025"),
+    )
+
+
+def test_mode_b_large_six_dec_position_closes_without_1e6_dust() -> None:
+    """Mode B full closes & emergency stops must not leave 1e-6 dust or merge separate trades."""
+    inst = _make_six_dec_meme_perp()
+    bt = _bar_type(inst.id)
+
+    # 1. Two distinct short trades of ~705965.407695 coins
+    # (where f"{x:.12f}" previously floored to .407694)
+    spec = Strategy("mode_b_no_close_dust").weights(
+        when(close > 0.014160, -0.1).otherwise(0.0),
+        every="1h",
+        drift=0.0,
+        always_close_zero=True,
+    )
+    compiled = compile_strategy(spec, instruments=[str(inst.id)], timeframe="1h")
+    engine = BacktestEngine(BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True)))
+    engine.add_venue(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        starting_balances=[Money(100_000, Currency.from_str("USDT"))],
+        fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
+    )
+    engine.add_instrument(inst)
+    prices = [0.014165, 0.014150, 0.014150, 0.014150, 0.014165, 0.014150]
+    bars = [
+        Bar(
+            bt,
+            Price(px, 6),
+            Price(px, 6),
+            Price(px, 6),
+            Price(px, 6),
+            Quantity(1000.0, 6),
+            _T0_NS + i * _HOUR_NS,
+            _T0_NS + i * _HOUR_NS,
+        )
+        for i, px in enumerate(prices)
+    ]
+    engine.add_data(bars)
+    engine.add_strategy(compiled)
+    engine.run()
+
+    orders = engine.cache.orders()
+    positions = [*engine.cache.position_snapshots(), *engine.cache.positions()]
+    assert len(orders) == 4
+    assert orders[0].quantity.as_decimal() == Decimal("705965.407695")
+    assert orders[1].quantity.as_decimal() == Decimal("705965.407695")
+    assert len(positions) == 2
+    assert all(p.is_closed for p in positions)
+    assert engine.portfolio.net_position(inst.id) == Decimal("0")
+
+    # 2. Emergency stop-loss on the same 705965.407695 position must also close to exact 0
+    stop_spec = (
+        Strategy("mode_b_stop_no_dust")
+        .weights(when(close > 0.014160, -1.0).otherwise(0.0), every="1h", drift=0.0)
+        .stop_loss(pct=0.02)
+    )
+    stop_compiled = compile_strategy(stop_spec, instruments=[str(inst.id)], timeframe="1h")
+    stop_engine = BacktestEngine(BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True)))
+    stop_engine.add_venue(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        starting_balances=[Money(10_000, Currency.from_str("USDT"))],
+        fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
+    )
+    stop_engine.add_instrument(inst)
+    stop_bars = [
+        Bar(
+            bt,
+            Price(px, 6),
+            Price(px, 6),
+            Price(px, 6),
+            Price(px, 6),
+            Quantity(1000.0, 6),
+            _T0_NS + i * _HOUR_NS,
+            _T0_NS + i * _HOUR_NS,
+        )
+        for i, px in enumerate([0.014165, 0.014600, 0.014150])
+    ]
+    stop_engine.add_data(stop_bars)
+    stop_engine.add_strategy(stop_compiled)
+    stop_engine.run()
+
+    stop_positions = stop_engine.cache.positions()
+    assert stop_compiled.naughty_diagnostics()["stop_hits"] == 1
+    assert len(stop_positions) == 1
+    assert stop_positions[0].is_closed is True
+    assert stop_engine.portfolio.net_position(inst.id) == Decimal("0")
+
+
+def test_mode_b_always_close_zero_detects_tiny_qty_below_weight_eps() -> None:
+    """always_close_zero must check signed_qtys > _QTY_EPS even when actual_weight <= 1e-12."""
+    inst = _make_six_dec_meme_perp()
+    spec = Strategy("mode_b_zero_close_tiny_weight").weights(
+        when(close > 1.0, -0.1).otherwise(0.0),
+        every="1h",
+        drift=0.05,
+        always_close_zero=True,
+    )
+    compiled = compile_strategy(spec, instruments=[str(inst.id)], timeframe="1h")
+    compiled._tape.step_active[0][0] = True
+    compiled._tape.stale_expired[0][0] = False
+    compiled._tape.ohlcv[0, 0, :] = [0.01415, 0.01415, 0.01415, 0.01415, 1000.0]
+    assert compiled._plan.weights_slot is not None
+    compiled._tape.fbuf[compiled._plan.weights_slot, 0] = 0.0
+
+    submitted: list[Any] = []
+
+    class _MockCache:
+        def instrument(self, q_iid: InstrumentId) -> Any:
+            return inst if q_iid == inst.id else None
+
+    class _MockPortfolio:
+        def net_position(self, _iid: InstrumentId) -> Decimal:
+            # weight = 1e-6 * 0.01415 / 100_000 = 1.415e-13 <= _QTY_EPS (1e-12)
+            return Decimal("-0.000001")
+
+        def account(self, _venue: Venue) -> Any:
+            return SimpleNamespace(
+                base_currency=Currency.from_str("USDT"),
+                is_cash_account=lambda: False,
+                balance_total=lambda _ccy: Money(100_000, Currency.from_str("USDT")),
+                currencies=lambda: [Currency.from_str("USDT")],
+            )
+
+        def equity(self, _venue: Venue) -> dict[Currency, Money]:
+            return {Currency.from_str("USDT"): Money(100_000, Currency.from_str("USDT"))}
+
+    class _MockFactory:
+        def market(self, **kwargs: Any) -> Any:
+            return SimpleNamespace(client_order_id=ClientOrderId("O-DUST-CLOSE-1"), **kwargs)
+
+    mock_host: Any = SimpleNamespace(
+        strategy_id=compiled.strategy_id,
+        clock=SimpleNamespace(
+            timestamp_ns=lambda: _T0_NS,
+            timer_names=list,
+            set_time_alert_ns=lambda *_args: None,
+        ),
+        cache=_MockCache(),
+        portfolio=_MockPortfolio(),
+        order_factory=_MockFactory(),
+        submit_order=submitted.append,
+        cancel_order=lambda _cid: None,
+        cancel_all_orders=lambda _iid: None,
+        close_all_positions=lambda _iid, *, reduce_only=None: None,
+    )
+    compiled._mode_b._host = mock_host
+    compiled._mode_b.evaluate(_T0_NS, precomp=compiled._precomp, is_live=False)
+
+    assert len(submitted) == 1
+    assert submitted[0].reduce_only is True
+    assert submitted[0].quantity.as_decimal() == Decimal("0.000001")

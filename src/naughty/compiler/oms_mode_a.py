@@ -37,6 +37,7 @@ from naughty.compiler._primitives import (
     _meets_min_limits,
     _quantize_qty_down,
     _resolve_target_price_unrestricted,
+    _to_qty_decimal,
     _unit_notional,
 )
 from naughty.compiler.lifecycle import (
@@ -622,9 +623,10 @@ class _ModeAExecutor:
         if so is None:
             return
 
-        net_qty = abs(float(self._host.portfolio.net_position(iid)))
-        if net_qty <= _QTY_EPS:
+        net_abs_dec = _to_qty_decimal(abs(self._host.portfolio.net_position(iid)))
+        if net_abs_dec is None or float(net_abs_dec) <= _QTY_EPS:
             return
+        net_qty = float(net_abs_dec)
         exit_side = OrderSide.SELL if is_long else OrderSide.BUY
 
         # Leg 1 partial scale-out
@@ -644,7 +646,12 @@ class _ModeAExecutor:
             )
             if hit_t1:
                 trim_f, trim_obj = _quantize_qty_down(meta, net_qty * so.fraction)
-                rem_f, rem_obj = _quantize_qty_down(meta, max(0.0, net_qty - trim_f))
+                rem_raw: float | Decimal = (
+                    net_abs_dec - trim_obj.as_decimal()
+                    if trim_obj is not None
+                    else max(0.0, net_qty - trim_f)
+                )
+                rem_f, rem_obj = _quantize_qty_down(meta, rem_raw)
                 if trim_obj is None or rem_obj is None or rem_f <= 0.0:
                     self._diagnostics["tp_hits"] += 1
                     self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
@@ -698,13 +705,15 @@ class _ModeAExecutor:
             if be_triggered:
                 be_px = self._effective_be_price(ctx)
                 if _isfinite(be_px):
-                    cur_rem = abs(float(self._host.portfolio.net_position(iid)))
-                    if ctx.scale_out_done and ctx.protected_qty > 0.0:
-                        cur_rem = min(cur_rem, ctx.protected_qty)
+                    cur_rem_dec = _to_qty_decimal(abs(self._host.portfolio.net_position(iid)))
+                    if cur_rem_dec is not None and ctx.scale_out_done and ctx.protected_qty > 0.0:
+                        prot_dec = _to_qty_decimal(ctx.protected_qty)
+                        if prot_dec is not None:
+                            cur_rem_dec = min(cur_rem_dec, prot_dec)
                     ctx.be_price = be_px
                     ctx.be_moved = True
-                    if cur_rem > _QTY_EPS:
-                        cur_rem_f, cur_rem_obj = _quantize_qty_down(meta, cur_rem)
+                    if cur_rem_dec is not None and float(cur_rem_dec) > _QTY_EPS:
+                        cur_rem_f, cur_rem_obj = _quantize_qty_down(meta, cur_rem_dec)
                         if self._is_open(ctx.sl_order_id):
                             self.safe_modify_order(
                                 ctx.sl_order_id,
@@ -761,12 +770,13 @@ class _ModeAExecutor:
 
         self.cancel_lifecycle_orders(lfsm.ctx, track_canceling_entry_idx=idx)
 
-        net_qty = float(self._host.portfolio.net_position(iid))
+        net_pos = self._host.portfolio.net_position(iid)
+        net_qty = float(net_pos)
         if abs(net_qty) <= _QTY_EPS:
             self.handle_position_flat(idx, int(self._host.clock.timestamp_ns()), precomp, is_live)
             return
 
-        _, qty_obj = _quantize_qty_down(meta, abs(net_qty))
+        _, qty_obj = _quantize_qty_down(meta, abs(net_pos))
         if qty_obj is None:
             return
         close_order = self._host.order_factory.market(
@@ -1380,12 +1390,17 @@ class _ModeAExecutor:
             return
         inst = meta.inst
 
-        target_qty = ctx.filled_qty
+        net_abs_dec = _to_qty_decimal(abs(self._host.portfolio.net_position(iid)))
+        target_qty: float | Decimal = ctx.filled_qty
         if ctx.scale_out_done:
-            net_qty = abs(float(self._host.portfolio.net_position(iid)))
-            if net_qty <= _QTY_EPS:
+            if net_abs_dec is None or float(net_abs_dec) <= _QTY_EPS:
                 return
-            target_qty = min(net_qty, ctx.protected_qty) if ctx.protected_qty > 0.0 else net_qty
+            prot_dec = _to_qty_decimal(ctx.protected_qty) if ctx.protected_qty > 0.0 else None
+            target_qty = min(net_abs_dec, prot_dec) if prot_dec is not None else net_abs_dec
+        elif net_abs_dec is not None and abs(float(net_abs_dec) - ctx.filled_qty) <= max(
+            _QTY_EPS, 1e-9 * ctx.filled_qty
+        ):
+            target_qty = net_abs_dec
 
         qty_f, qty_obj = _quantize_qty_down(meta, target_qty)
         if qty_obj is None:
@@ -1601,17 +1616,24 @@ class _ModeAExecutor:
             else:
                 self.safe_cancel_order(cid)
             iid = self._tradable_inst_ids[idx]
-            net_qty = float(self._host.portfolio.net_position(iid))
+            net_pos = self._host.portfolio.net_position(iid)
+            net_qty = float(net_pos)
             if abs(net_qty) > _QTY_EPS:
                 if ctx.state is LifecycleState.OPEN_PROTECTED:
                     ctx.filled_qty = abs(net_qty)
                     self.spawn_or_resize_fill_protection(idx, precomp=precomp)
                 else:
                     # Late fill from a canceling partial entry after exit/close: flatten stray qty
-                    stray_abs = (
-                        abs(net_qty)
+                    net_abs = abs(net_pos)
+                    last_abs: float | Decimal = (
+                        event.last_qty.as_decimal()
+                        if isinstance(net_abs, Decimal)
+                        else float(event.last_qty.as_double())
+                    )
+                    stray_abs: float | Decimal = (
+                        net_abs
                         if ctx.state in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT)
-                        else min(abs(net_qty), float(event.last_qty.as_double()))
+                        else min(net_abs, last_abs)
                     )
                     meta = self._valuation.get_inst_meta(idx, self._host.cache)
                     if meta is not None:

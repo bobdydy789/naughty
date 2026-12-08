@@ -1,6 +1,7 @@
 """Mode B portfolio emergency-stop & two-phase sell-before-buy rebalancer executor."""
 
 from dataclasses import dataclass
+from decimal import Decimal
 from math import isfinite as _isfinite
 from math import nan as _NAN
 from typing import Any, Protocol
@@ -158,14 +159,14 @@ class _ModeBExecutor:
             self._host.cancel_order(cid)
 
     def _build_reduce_only_market(
-        self, meta: _InstMeta, iid: InstrumentId, signed_pos: float
+        self, meta: _InstMeta, iid: InstrumentId, signed_pos: float | Decimal
     ) -> Any | None:
         _, qty_obj = _quantize_qty_down(meta, abs(signed_pos))
         if qty_obj is None:
             return None
         return self._host.order_factory.market(
             instrument_id=iid,
-            order_side=OrderSide.SELL if signed_pos > 0.0 else OrderSide.BUY,
+            order_side=OrderSide.SELL if signed_pos > 0 else OrderSide.BUY,
             quantity=qty_obj,
             reduce_only=True,
         )
@@ -370,7 +371,7 @@ class _ModeBExecutor:
             zero_close_mask = (
                 active_leg
                 & (np.abs(sc.eff_weights) <= _QTY_EPS)
-                & (np.abs(sc.actual_weights) > _QTY_EPS)
+                & (np.abs(sc.signed_qtys) > _QTY_EPS)
             )
             force_mask = active_leg & (sc.force_flatten | zero_close_mask)
         else:
@@ -412,7 +413,8 @@ class _ModeBExecutor:
             is_sign_flip = abs(cur_qty) > _QTY_EPS and (cur_qty * w_tgt < 0.0)
             if is_flat_tgt or is_sign_flip:
                 if abs(cur_qty) > _QTY_EPS:
-                    ord_p1 = self._build_reduce_only_market(meta, iid, cur_qty)
+                    exact_pos = self._host.portfolio.net_position(iid)
+                    ord_p1 = self._build_reduce_only_market(meta, iid, exact_pos)
                     if ord_p1 is not None:
                         p1_orders.append((idx, ord_p1))
                 if is_sign_flip:
@@ -420,8 +422,14 @@ class _ModeBExecutor:
                 continue
 
             if abs(cur_qty) > _QTY_EPS and abs(w_tgt) < abs(w_act):
-                tgt_abs_qty, _ = _quantize_qty_down(meta, (equity * abs(w_tgt)) / unit_not)
-                trim_f, trim_obj = _quantize_qty_down(meta, abs(cur_qty) - tgt_abs_qty)
+                tgt_abs_qty, tgt_obj = _quantize_qty_down(meta, (equity * abs(w_tgt)) / unit_not)
+                exact_abs_pos = abs(self._host.portfolio.net_position(iid))
+                trim_raw: float | Decimal = (
+                    exact_abs_pos - (tgt_obj.as_decimal() if tgt_obj is not None else Decimal(0))
+                    if isinstance(exact_abs_pos, Decimal)
+                    else abs(cur_qty) - tgt_abs_qty
+                )
+                trim_f, trim_obj = _quantize_qty_down(meta, trim_raw)
                 if trim_obj is None or not _meets_min_limits(meta, trim_f, px):
                     self._diagnostics["dust_skips"] += 1
                     continue
@@ -565,7 +573,8 @@ class _ModeBExecutor:
             leg_ctx = rebal_legs[idx]
             if leg_ctx.stop_close_order_id is not None:
                 continue
-            net_qty = float(self._host.portfolio.net_position(iid))
+            net_pos = self._host.portfolio.net_position(iid)
+            net_qty = float(net_pos)
             if abs(net_qty) <= _QTY_EPS:
                 continue
             close_px = self._valuation.latest_mark_price(
@@ -602,7 +611,7 @@ class _ModeBExecutor:
             if meta is None:
                 continue
             self._host.cancel_all_orders(iid)
-            stop_ord = self._build_reduce_only_market(meta, iid, net_qty)
+            stop_ord = self._build_reduce_only_market(meta, iid, net_pos)
             if stop_ord is None:
                 continue
             self._valuation.invalidate_step_equity()

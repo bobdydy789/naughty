@@ -1,20 +1,31 @@
 """Regression tests for compiler subpackage hardening (P0/P1/P2 fixes)."""
 
 from datetime import UTC, datetime
+from decimal import Decimal
 from enum import StrEnum
 from types import SimpleNamespace
 from typing import Any, cast
 
 import numpy as np
 import pytest
+from nautilus_trader.backtest import BacktestEngine
+from nautilus_trader.config import BacktestEngineConfig, LoggerConfig
+from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.model import (
+    AccountType,
     Bar,
     BarType,
     ClientOrderId,
+    CryptoPerpetual,
+    Currency,
     InstrumentId,
+    Money,
+    OmsType,
     OrderSide,
     Price,
     Quantity,
+    Symbol,
+    Venue,
 )
 
 import naughty as nt
@@ -30,7 +41,11 @@ from naughty.compiler import (
     UnfilledTerminationOutcome,
     _is_timeframe_boundary,
 )
-from naughty.compiler._primitives import _next_flatten_ts_ns
+from naughty.compiler._primitives import (
+    _build_inst_meta,
+    _next_flatten_ts_ns,
+    _quantize_qty_down,
+)
 from naughty.compiler.persistence import reconcile_open_state
 from naughty.expr import close
 from naughty.runner import PRESET_VENUES, build_synthetic_instrument
@@ -532,3 +547,153 @@ def test_compiler_subpackage_exports_and_strenum() -> None:
         StopCooldownState,
     ):
         assert issubclass(enum_cls, StrEnum)
+
+
+def test_quantize_qty_down_preserves_exact_large_quantities() -> None:
+    """_quantize_qty_down must not suffer float64 .12f truncation or float Quantity rounding."""
+    inst_id = InstrumentId.from_str("MEMEUSDT.BINANCE")
+    usdt = Currency.from_str("USDT")
+    inst = CryptoPerpetual(
+        instrument_id=inst_id,
+        raw_symbol=Symbol("MEMEUSDT"),
+        base_currency=Currency.from_str("MEME"),
+        quote_currency=usdt,
+        settlement_currency=usdt,
+        is_inverse=False,
+        price_precision=6,
+        size_precision=6,
+        price_increment=Price.from_str("0.000001"),
+        size_increment=Quantity.from_str("0.000001"),
+        ts_event=0,
+        ts_init=0,
+        margin_init=Decimal("0.05"),
+        margin_maint=Decimal("0.025"),
+    )
+    meta = _build_inst_meta(inst)
+
+    # Float exact grid value that f"{x:.12f}" previously truncated by 1e-6
+    qty_f, qty_obj = _quantize_qty_down(meta, 705965.407695)
+    assert qty_obj is not None
+    assert qty_obj.as_decimal() == Decimal("705965.407695")
+    assert qty_f == pytest.approx(705965.407695, rel=0.0, abs=1e-9)
+
+    # Sub-increment float still floors toward zero (never rounds up)
+    _, sub_obj = _quantize_qty_down(meta, 705965.4076959)
+    assert sub_obj is not None
+    assert sub_obj.as_decimal() == Decimal("705965.407695")
+
+    # 17-significant-digit Decimal (beyond float64 precision) stays exact via from_decimal_dp
+    huge = Decimal("10000000000.407695")
+    _, huge_obj = _quantize_qty_down(meta, huge)
+    assert huge_obj is not None
+    assert huge_obj.as_decimal() == huge
+
+
+def test_mode_a_large_six_dec_position_closes_and_reenters_without_deadlock() -> None:
+    """Mode A signal exit & SL must close 705965.407695 to exact 0 without deadlocking."""
+    inst_id = InstrumentId.from_str("MEMEUSDT.BINANCE")
+    usdt = Currency.from_str("USDT")
+    inst = CryptoPerpetual(
+        instrument_id=inst_id,
+        raw_symbol=Symbol("MEMEUSDT"),
+        base_currency=Currency.from_str("MEME"),
+        quote_currency=usdt,
+        settlement_currency=usdt,
+        is_inverse=False,
+        price_precision=6,
+        size_precision=6,
+        price_increment=Price.from_str("0.000001"),
+        size_increment=Quantity.from_str("0.000001"),
+        ts_event=0,
+        ts_init=0,
+        margin_init=Decimal("0.05"),
+        margin_maint=Decimal("0.025"),
+    )
+    bt = BarType.from_str("MEMEUSDT.BINANCE-1-HOUR-LAST-EXTERNAL")
+    hour_ns = 3_600_000_000_000
+    t0 = 1_704_067_200_000_000_000
+
+    # 1. Signal exit followed by a second trade
+    strat = (
+        nt.Strategy("mode_a_no_close_dust")
+        .short(enter=close > 0.014160, exit=close <= 0.014160)
+        .size(pct_equity=1.0)
+    )
+    compiled = nt.compile_strategy(strat, instruments=[str(inst_id)], timeframe="1h")
+    engine = BacktestEngine(BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True)))
+    engine.add_venue(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        starting_balances=[Money(10_000, usdt)],
+        fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
+    )
+    engine.add_instrument(inst)
+    bars = [
+        Bar(
+            bt,
+            Price(px, 6),
+            Price(px, 6),
+            Price(px, 6),
+            Price(px, 6),
+            Quantity(1000.0, 6),
+            t0 + i * hour_ns,
+            t0 + i * hour_ns,
+        )
+        for i, px in enumerate([0.014165, 0.014150, 0.014150, 0.014165, 0.014150, 0.014150])
+    ]
+    engine.add_data(bars)
+    engine.add_strategy(compiled)
+    engine.run()
+
+    positions = [*engine.cache.position_snapshots(), *engine.cache.positions()]
+    assert len(positions) == 2
+    assert all(p.is_closed for p in positions)
+    assert engine.portfolio.net_position(inst_id) == Decimal("0")
+    assert compiled.lifecycle_fsms[0].ctx.state is LifecycleState.FLAT_READY
+
+    # 2. Fill protection stop-loss on 705965.407695 closes to exact 0
+    sl_strat = (
+        nt.Strategy("mode_a_sl_no_dust")
+        .short(enter=close > 0.014160)
+        .size(pct_equity=1.0)
+        .stop_loss(pct=0.02)
+    )
+    sl_compiled = nt.compile_strategy(sl_strat, instruments=[str(inst_id)], timeframe="1h")
+    sl_engine = BacktestEngine(BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True)))
+    sl_engine.add_venue(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        starting_balances=[Money(10_000, usdt)],
+        fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
+    )
+    sl_engine.add_instrument(inst)
+    sl_bars = [
+        Bar(
+            bt,
+            Price(o, 6),
+            Price(h, 6),
+            Price(lo, 6),
+            Price(c, 6),
+            Quantity(1000.0, 6),
+            t0 + i * hour_ns,
+            t0 + i * hour_ns,
+        )
+        for i, (o, h, lo, c) in enumerate(
+            [
+                (0.014165, 0.014165, 0.014165, 0.014165),
+                (0.014165, 0.014600, 0.014165, 0.014600),
+                (0.014150, 0.014150, 0.014150, 0.014150),
+            ]
+        )
+    ]
+    sl_engine.add_data(sl_bars)
+    sl_engine.add_strategy(sl_compiled)
+    sl_engine.run()
+
+    sl_positions = sl_engine.cache.positions()
+    assert len(sl_positions) == 1
+    assert sl_positions[0].is_closed is True
+    assert sl_engine.portfolio.net_position(inst_id) == Decimal("0")
+    assert sl_compiled.lifecycle_fsms[0].ctx.state is LifecycleState.FLAT_READY
