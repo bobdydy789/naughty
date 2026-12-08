@@ -12,6 +12,7 @@ from naughty.expr.errors import InvalidExprError
 type BarFieldName = Literal["open", "high", "low", "close", "volume"]
 type TimeframeUnit = Literal["s", "m", "h", "d", "w"]
 type WallDurationInput = str | timedelta
+type FfillLimitInput = int | str | None
 
 OHLCV_BAR_FIELDS: Final[frozenset[str]] = frozenset({"open", "high", "low", "close", "volume"})
 
@@ -114,6 +115,33 @@ def parse_wall_duration_ns(spec: WallDurationInput) -> int:
     return _parse_wall_duration_str_ns(spec.strip())
 
 
+def resolve_ffill_limit(ffill_limit: FfillLimitInput, timeframe: str) -> int | None:
+    """Resolve ``ffill_limit`` (``int`` bar count, duration ``str``, or ``None``) into bar count.
+
+    - ``None`` -> ``None`` (unbounded forward-fill).
+    - ``int`` -> validated non-negative integer bar count (``>= 0``, rejecting ``bool``).
+    - ``str`` -> wall-clock duration (e.g. ``'1h'``, ``'30m'``, ``'90s'``, ``'1h30m'``) converted
+      to ``ceil(duration_ns / timeframe_ns)`` bars using exact integer arithmetic.
+    """
+    if ffill_limit is None:
+        return None
+    if isinstance(ffill_limit, int) and not isinstance(ffill_limit, bool):
+        if ffill_limit < 0:
+            raise InvalidExprError(f"ffill_limit must be >= 0, got {ffill_limit!r}.")
+        return ffill_limit
+    if isinstance(ffill_limit, str):
+        step_ns = parse_timeframe_ns(timeframe)
+        try:
+            dur_ns = parse_wall_duration_ns(ffill_limit)
+        except InvalidExprError as exc:
+            raise InvalidExprError(f"Invalid ffill_limit {ffill_limit!r}: {exc}") from exc
+        return (dur_ns + step_ns - 1) // step_ns
+    raise InvalidExprError(
+        f"ffill_limit must be a non-negative integer, duration string, or None, "
+        f"got {ffill_limit!r}."
+    )
+
+
 @lru_cache(maxsize=256)
 def _resolve_zoneinfo_cached(tz: str) -> ZoneInfo:
     try:
@@ -198,6 +226,7 @@ __all__ = [
     "OHLCV_BAR_FIELDS",
     "UNIT_NS",
     "BarFieldName",
+    "FfillLimitInput",
     "TimeframeUnit",
     "WallDurationInput",
     "parse_clock_time_sec",
@@ -209,6 +238,7 @@ __all__ = [
     "require_finite_number",
     "require_int_ge",
     "require_positive_finite_float",
+    "resolve_ffill_limit",
     "resolve_zoneinfo",
     "validate_symbol",
 ]

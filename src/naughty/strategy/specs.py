@@ -45,6 +45,7 @@ type StopRefLiteral = Literal["rebalance_px", "avg_entry"]
 type StopCooldownLiteral = Literal["next_rebalance", "on_sign_flip"]
 type DriftModeLiteral = Literal["per_leg", "basket_max", "basket_l1"]
 type MissingBarPolicy = Literal["ffill", "skip"]
+type StalePositionPolicy = Literal["flatten", "hold"]
 type ResolutionModeLiteral = Literal["auto", "bar", "tick"]
 type InstrumentsInput = Mapping[str, str | InstrumentId] | Sequence[str | InstrumentId]
 
@@ -756,6 +757,7 @@ __all__ = [
     "SideRule",
     "SizeKind",
     "SizeSpec",
+    "StalePositionPolicy",
     "StopAnchor",
     "StopAnchorLiteral",
     "StopCooldown",

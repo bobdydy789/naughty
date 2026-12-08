@@ -367,8 +367,27 @@ class _BucketAccumulator:
 class CausalBarRollup:
     """Strictly causal online sub-timeframe to coarser-timeframe bar & aux stream aggregator.
 
-    Accumulates closed sub-bars in UTC buckets ``(bucket_end_ns - target_tf_ns, bucket_end_ns]``
-    and emits ``(closed_bars, closed_aux)`` strictly when ``ts_event % target_tf_ns == 0``.
+    Accumulates closed sub-bars in UTC half-open/right-closed buckets
+    ``(bucket_end_ns - target_tf_ns, bucket_end_ns]`` where ``bucket_id = (ts - 1) // tf_ns``
+    and ``bucket_end_ns = (bucket_id + 1) * tf_ns``.
+
+    Causal flush & timestamp semantics:
+    - **Normal boundary close**: When a sub-bar arrives at ``ts_event % target_tf_ns == 0``,
+      it is folded into its bucket and that bucket closes immediately with
+      ``last_flushed_ts = ts_event``.
+    - **Gap-flush across skipped boundaries**: When a sparse sub-bar stream skips an exact
+      boundary tick (e.g. ``19:59:55 -> 20:00:05``), the incoming ``bucket_id`` strictly
+      exceeds the active unflushed bucket. The prior bucket is causally flushed *before* the
+      new sub-bar is folded into the newer bucket, preserving all symbols from the prior
+      bucket with zero lookahead and setting ``last_flushed_ts = (prev_bucket_id + 1) * tf_ns``
+      (the true UTC close timestamp of the flushed bucket, e.g. ``20:00:00``).
+    - **Multi-bucket boundary jumps**: Use :meth:`ingest_all` to receive every closed
+      ``(bucket_end_ts, closed_bars, closed_aux)`` tuple in chronological order (e.g. when a
+      gap jumps directly from an unflushed bucket onto a later exact boundary such as
+      ``19:59:55 -> 21:00:00``), or :meth:`flush_pending` to flush any bucket whose UTC close
+      is ``<= before_ts`` without ingesting a new sub-bar.
+    - **Duplicate / late protection**: Any sub-bar with ``ts_event <= last_flushed_ts`` (or
+      belonging to a bucket strictly older than the active bucket) is ignored.
     """
 
     def __init__(
@@ -403,6 +422,7 @@ class CausalBarRollup:
         self._sum_streams: frozenset[str] = frozenset(effective_sum)
 
         self._accumulators: dict[str, _BucketAccumulator] = {}
+        self._active_bucket_id: int | None = None
         self._last_flushed_ts: int | None = None
 
     @property
@@ -429,20 +449,79 @@ class CausalBarRollup:
     def sum_streams(self) -> frozenset[str]:
         return self._sum_streams
 
-    def ingest(
+    @property
+    def last_flushed_ts(self) -> int | None:
+        """Exact UTC close timestamp (ns) of the most recently flushed target bucket."""
+        return self._last_flushed_ts
+
+    def _flush_bucket(
+        self,
+        bucket_id: int,
+    ) -> tuple[int, dict[str, BarSnapshot], dict[str, dict[str, float]]] | None:
+        bucket_end_ts = (bucket_id + 1) * self._target_tf_ns
+        self._last_flushed_ts = bucket_end_ts
+        self._active_bucket_id = None
+        closed_bars: dict[str, BarSnapshot] = {}
+        closed_aux: dict[str, dict[str, float]] = {}
+        for sym, acc in self._accumulators.items():
+            if acc.bucket_id != bucket_id:
+                if 0 <= acc.bucket_id < bucket_id:
+                    acc.bucket_id = -1
+                continue
+            rolled_snap, rolled_aux = acc.to_snapshot_and_aux()
+            acc.bucket_id = -1
+            if rolled_snap is not None:
+                closed_bars[sym] = rolled_snap
+                if rolled_aux:
+                    closed_aux[sym] = rolled_aux
+        if not closed_bars:
+            return None
+        return bucket_end_ts, closed_bars, closed_aux
+
+    def flush_pending(
+        self,
+        before_ts: int,
+    ) -> tuple[int, dict[str, BarSnapshot], dict[str, dict[str, float]]] | None:
+        """Causally flush an accumulated target bucket if its UTC close is ``<= before_ts``."""
+        active_bid = self._active_bucket_id
+        if active_bid is None:
+            return None
+        ts = before_ts if type(before_ts) is int else int(before_ts)
+        pending_end_ts = (active_bid + 1) * self._target_tf_ns
+        if ts < pending_end_ts:
+            return None
+        return self._flush_bucket(active_bid)
+
+    def ingest_all(
         self,
         ts_event: int,
         bars: Mapping[str, BarSnapshot],
         aux: Mapping[str, Mapping[str, float]] = _EMPTY_AUX_MAP,
-    ) -> tuple[dict[str, BarSnapshot], dict[str, dict[str, float]]] | None:
-        """Ingest one sub-bar close; emit ``(closed_bars, closed_aux)`` strictly on target close."""
+    ) -> list[tuple[int, dict[str, BarSnapshot], dict[str, dict[str, float]]]]:
+        """Ingest one sub-bar close and return all closed ``(bucket_end_ts, bars, aux)`` tuples.
+
+        Returns 0 items mid-bucket, 1 item on a normal boundary close or a gap-flush past a
+        skipped boundary, or 2 items in chronological order when a gap jumps directly from an
+        unflushed earlier bucket onto a later exact boundary tick.
+        """
         ts = ts_event if type(ts_event) is int else int(ts_event)
         last_flushed = self._last_flushed_ts
         if last_flushed is not None and ts <= last_flushed:
-            return None
+            return []
 
         tf_ns = self._target_tf_ns
         bucket_id = (ts - 1) // tf_ns
+        emitted: list[tuple[int, dict[str, BarSnapshot], dict[str, dict[str, float]]]] = []
+
+        active_bid = self._active_bucket_id
+        if active_bid is not None:
+            if bucket_id < active_bid:
+                return []
+            if bucket_id > active_bid:
+                flushed_prev = self._flush_bucket(active_bid)
+                if flushed_prev is not None:
+                    emitted.append(flushed_prev)
+
         accs = self._accumulators
         sum_streams = self._sum_streams
         has_aux = bool(aux)
@@ -473,25 +552,33 @@ class CausalBarRollup:
                 if acc is not None and acc.bucket_id == bucket_id:
                     acc.update_aux(sym_aux, sum_streams)
 
-        if (ts % tf_ns) != 0:
-            return None
+        if bars:
+            self._active_bucket_id = bucket_id
 
-        self._last_flushed_ts = ts
-        closed_bars: dict[str, BarSnapshot] = {}
-        closed_aux: dict[str, dict[str, float]] = {}
-        for sym, acc in accs.items():
-            if acc.bucket_id != bucket_id:
-                acc.bucket_id = -1
-                continue
-            rolled_snap, rolled_aux = acc.to_snapshot_and_aux()
-            acc.bucket_id = -1
-            if rolled_snap is not None:
-                closed_bars[sym] = rolled_snap
-                if rolled_aux:
-                    closed_aux[sym] = rolled_aux
+        if (ts % tf_ns) == 0:
+            flushed_cur = self._flush_bucket(bucket_id)
+            if flushed_cur is not None:
+                emitted.append(flushed_cur)
 
-        if not closed_bars:
+        return emitted
+
+    def ingest(
+        self,
+        ts_event: int,
+        bars: Mapping[str, BarSnapshot],
+        aux: Mapping[str, Mapping[str, float]] = _EMPTY_AUX_MAP,
+    ) -> tuple[dict[str, BarSnapshot], dict[str, dict[str, float]]] | None:
+        """Ingest one sub-bar close; emit ``(closed_bars, closed_aux)`` on boundary or gap-flush.
+
+        Backwards-compatible single-bucket wrapper around :meth:`ingest_all`. When a gap skips
+        a boundary (e.g. ``19:59:55 -> 20:00:05``), the completed prior bucket is emitted
+        causally while the new sub-bar initializes the next bucket (use :attr:`last_flushed_ts`
+        to inspect the exact UTC close timestamp of the emitted bucket).
+        """
+        emitted = self.ingest_all(ts_event, bars, aux)
+        if not emitted:
             return None
+        _, closed_bars, closed_aux = emitted[-1]
         return closed_bars, closed_aux
 
     def save_state(self) -> dict[str, Any]:
@@ -514,17 +601,23 @@ class CausalBarRollup:
 
     def merge_accumulators(self, raw_accs: Mapping[Any, Any]) -> None:
         """Merge serialized partial bucket accumulators for symbols not already present."""
+        max_bid = self._active_bucket_id
         for sym, raw_acc in raw_accs.items():
             if (
                 isinstance(sym, str)
                 and sym not in self._accumulators
                 and isinstance(raw_acc, Mapping)
             ):
-                self._accumulators[sym] = _BucketAccumulator.from_dict(raw_acc)
+                acc = _BucketAccumulator.from_dict(raw_acc)
+                self._accumulators[sym] = acc
+                if acc.bucket_id >= 0 and (max_bid is None or acc.bucket_id > max_bid):
+                    max_bid = acc.bucket_id
+        self._active_bucket_id = max_bid
 
     def reset(self) -> None:
         """Clear all partial bucket accumulators and flush history."""
         self._accumulators.clear()
+        self._active_bucket_id = None
         self._last_flushed_ts = None
 
 
@@ -1518,54 +1611,54 @@ class CompositePortfolioModel:
 
         for common_excl, rollup, group_sleeves in self._rollup_groups:
             s_bars, s_aux = self._filter_bar_inputs(bars, aux, common_excl)
-            rolled = rollup.ingest(ts, s_bars, s_aux)
-            if rolled is None:
+            emitted = rollup.ingest_all(ts, s_bars, s_aux)
+            if not emitted:
                 continue
-            closed_bars, closed_aux = rolled
-            shared_bars_proxy: Mapping[str, BarSnapshot] | None = None
-            shared_aux_proxy: Mapping[str, Mapping[str, float]] | None = None
-            for rt in group_sleeves:
-                rt_excl = rt.exclude_symbols
-                if rt_excl and rt_excl != common_excl:
-                    rt_bars = {s: b for s, b in closed_bars.items() if s not in rt_excl}
-                    if not rt_bars:
-                        continue
-                    rt_aux = (
-                        {s: a for s, a in closed_aux.items() if s not in rt_excl}
-                        if closed_aux
-                        else {}
-                    )
-                    bars_proxy: Mapping[str, BarSnapshot] = frozendict(rt_bars)
-                    aux_proxy = _freeze_aux(rt_aux)
-                else:
-                    rt_bars, rt_aux = closed_bars, closed_aux
-                    if shared_bars_proxy is None:
-                        shared_bars_proxy = frozendict(closed_bars)
-                        shared_aux_proxy = _freeze_aux(closed_aux)
-                    bars_proxy = shared_bars_proxy
-                    assert shared_aux_proxy is not None
-                    aux_proxy = shared_aux_proxy
-
-                if rt.history_window > 0:
-                    bh = rt.bar_history
-                    hw = rt.history_window
-                    for sym, snap in rt_bars.items():
-                        dq = bh.get(sym)
-                        if dq is None:
-                            dq = deque(maxlen=hw)
-                            bh[sym] = dq
-                        dq.append(
-                            BarHistoryEntry(
-                                ts_event=ts,
-                                bar=snap,
-                                aux=aux_proxy.get(sym, _EMPTY_FLOAT_MAP),
-                            )
+            for bucket_end_ts, closed_bars, closed_aux in emitted:
+                shared_bars_proxy: Mapping[str, BarSnapshot] | None = None
+                shared_aux_proxy: Mapping[str, Mapping[str, float]] | None = None
+                for rt in group_sleeves:
+                    rt_excl = rt.exclude_symbols
+                    if rt_excl and rt_excl != common_excl:
+                        rt_bars = {s: b for s, b in closed_bars.items() if s not in rt_excl}
+                        if not rt_bars:
+                            continue
+                        rt_aux = (
+                            {s: a for s, a in closed_aux.items() if s not in rt_excl}
+                            if closed_aux
+                            else {}
                         )
-                rt.spec.model.on_bar(ts, bars_proxy, aux_proxy)
-                rt.pending_boundary_ts = ts
-                rt.pending_bars = rt_bars
-                rt.pending_aux = rt_aux
-                rt.needs_rebalance = True
+                        bars_proxy: Mapping[str, BarSnapshot] = frozendict(rt_bars)
+                        aux_proxy = _freeze_aux(rt_aux)
+                    else:
+                        rt_bars, rt_aux = closed_bars, closed_aux
+                        if shared_bars_proxy is None:
+                            shared_bars_proxy = frozendict(closed_bars)
+                            shared_aux_proxy = _freeze_aux(closed_aux)
+                        bars_proxy = shared_bars_proxy
+                        assert shared_aux_proxy is not None
+                        aux_proxy = shared_aux_proxy
+
+                    if rt.history_window > 0:
+                        bh = rt.bar_history
+                        hw = rt.history_window
+                        for sym, snap in rt_bars.items():
+                            dq = bh.get(sym)
+                            if dq is None:
+                                dq = deque(maxlen=hw)
+                                bh[sym] = dq
+                            dq.append(
+                                BarHistoryEntry(
+                                    ts_event=bucket_end_ts,
+                                    bar=snap,
+                                    aux=aux_proxy.get(sym, _EMPTY_FLOAT_MAP),
+                                )
+                            )
+                    rt.spec.model.on_bar(bucket_end_ts, bars_proxy, aux_proxy)
+                    rt.pending_boundary_ts = ts
+                    rt.pending_bars = rt_bars
+                    rt.pending_aux = rt_aux
+                    rt.needs_rebalance = True
 
     def target_weights(self, ctx: PortfolioContext) -> Mapping[str, float]:
         """Evaluate due sleeves, apply pause/caps/netting/leverage, and return target weights."""

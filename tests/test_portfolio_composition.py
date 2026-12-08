@@ -891,3 +891,243 @@ def test_per_sleeve_exclude_symbols_and_compiled_strategy_on_save_on_load() -> N
     assert s_b.bar_count == 1
     assert s_b2.bar_count == 1
     assert s_b2.bar_events[0] == s_b.bar_events[0]
+
+
+# --- 6. CausalBarRollup Gap-Flush Across Skipped Boundaries ---
+
+
+def test_causal_bar_rollup_gap_flush_skipped_boundary() -> None:
+    """Sparse 5s stream skipping exact :00:00 boundary (19:59:55 -> 20:00:05) flushes causally."""
+    sec5 = 5 * 1_000_000_000
+    h19 = _T0_NS + 19 * _HOUR_NS
+    h20 = _T0_NS + 20 * _HOUR_NS
+    h21 = _T0_NS + 21 * _HOUR_NS
+
+    rollup = CausalBarRollup("1h", base_timeframe="5s")
+    # Ingest 3 sub-bars inside hour 19: 19:00:05, 19:30:00, 19:59:55 (NO bar at 20:00:00!)
+    assert (
+        rollup.ingest(
+            h19 + sec5,
+            {"BTC": BarSnapshot(100.0, 102.0, 99.0, 101.0, 10.0)},
+            {"BTC": {"quote_vol": 1000.0, "oi": 500.0}},
+        )
+        is None
+    )
+    assert (
+        rollup.ingest(
+            h19 + 30 * _MIN_NS,
+            {"BTC": BarSnapshot(101.0, 108.0, 97.0, 104.0, 20.0)},
+            {"BTC": {"quote_vol": 2000.0, "oi": 520.0}},
+        )
+        is None
+    )
+    assert (
+        rollup.ingest(
+            h20 - sec5,
+            {"BTC": BarSnapshot(104.0, 105.0, 103.0, 104.5, 5.0)},
+            {"BTC": {"quote_vol": 500.0, "oi": 530.0}},
+        )
+        is None
+    )
+    assert rollup.last_flushed_ts is None
+
+    # Next tick skips 20:00:00 and arrives at 20:00:05 with a wildly different price (200.0)
+    flushed = rollup.ingest(
+        h20 + sec5,
+        {"BTC": BarSnapshot(200.0, 210.0, 195.0, 205.0, 50.0)},
+        {"BTC": {"quote_vol": 9999.0, "oi": 999.0}},
+    )
+    assert flushed is not None
+    bars_h19, aux_h19 = flushed
+    # Strictly causal: 20:00:05 bar MUST NOT leak into hour-19 rolled bar!
+    assert rollup.last_flushed_ts == h20
+    assert bars_h19["BTC"] == BarSnapshot(
+        open=100.0,
+        high=108.0,
+        low=97.0,
+        close=104.5,
+        volume=35.0,
+        is_ffilled=False,
+    )
+    assert aux_h19["BTC"]["quote_vol"] == pytest.approx(3500.0)
+    assert aux_h19["BTC"]["oi"] == pytest.approx(530.0)
+
+    # Late / duplicate ticks at or before 20:00:00 are safely ignored
+    assert rollup.ingest(h20, {"BTC": BarSnapshot(1.0, 1.0, 1.0, 1.0, 1.0)}) is None
+    assert rollup.ingest(h20 - sec5, {"BTC": BarSnapshot(1.0, 1.0, 1.0, 1.0, 1.0)}) is None
+
+    # 20:00:10 accumulates into hour 20 together with 20:00:05, then closes cleanly at 21:00:00
+    assert (
+        rollup.ingest(
+            h20 + 2 * sec5,
+            {"BTC": BarSnapshot(205.0, 215.0, 200.0, 212.0, 10.0)},
+            {"BTC": {"quote_vol": 2100.0, "oi": 1010.0}},
+        )
+        is None
+    )
+    flushed_h20 = rollup.ingest(
+        h21,
+        {"BTC": BarSnapshot(212.0, 213.0, 190.0, 208.0, 15.0)},
+        {"BTC": {"quote_vol": 3100.0, "oi": 1020.0}},
+    )
+    assert flushed_h20 is not None
+    assert rollup.last_flushed_ts == h21
+    bars_h20, aux_h20 = flushed_h20
+    assert bars_h20["BTC"] == BarSnapshot(
+        open=200.0,
+        high=215.0,
+        low=190.0,
+        close=208.0,
+        volume=75.0,
+        is_ffilled=False,
+    )
+    assert aux_h20["BTC"]["quote_vol"] == pytest.approx(9999.0 + 2100.0 + 3100.0)
+    assert aux_h20["BTC"]["oi"] == pytest.approx(1020.0)
+
+
+def test_causal_bar_rollup_multi_hour_gap_boundary_jump_and_flush_pending() -> None:
+    """Multi-hour gaps, boundary-to-boundary jumps via ingest_all, and flush_pending()."""
+    sec5 = 5 * 1_000_000_000
+    h19 = _T0_NS + 19 * _HOUR_NS
+    h20 = _T0_NS + 20 * _HOUR_NS
+    h22 = _T0_NS + 22 * _HOUR_NS
+    h23 = _T0_NS + 23 * _HOUR_NS
+    h24 = _T0_NS + 24 * _HOUR_NS
+
+    rollup = CausalBarRollup("1h", base_timeframe="5s")
+    assert rollup.ingest(h19 + sec5, {"BTC": BarSnapshot(10.0, 11.0, 9.0, 10.5, 2.0)}) is None
+
+    # Multi-hour gap (19:00:05 -> 22:00:05): flushes hour 19 with last_flushed_ts == 20:00:00
+    emitted_gap = rollup.ingest_all(h22 + sec5, {"BTC": BarSnapshot(20.0, 22.0, 19.0, 21.0, 3.0)})
+    assert len(emitted_gap) == 1
+    assert emitted_gap[0][0] == h20
+    assert emitted_gap[0][1]["BTC"].close == pytest.approx(10.5)
+    assert rollup.last_flushed_ts == h20
+
+    # Jump from unflushed hour 22 straight onto exact boundary 24:00:00 -> emits BOTH h23 & h24!
+    emitted_two = rollup.ingest_all(h24, {"BTC": BarSnapshot(30.0, 33.0, 29.0, 32.0, 4.0)})
+    assert len(emitted_two) == 2
+    assert emitted_two[0][0] == h23
+    assert emitted_two[0][1]["BTC"].close == pytest.approx(21.0)
+    assert emitted_two[1][0] == h24
+    assert emitted_two[1][1]["BTC"].close == pytest.approx(32.0)
+    assert rollup.last_flushed_ts == h24
+
+    # flush_pending(before_ts): no-op before bucket close, flushes once at/after close
+    assert rollup.ingest(h24 + sec5, {"BTC": BarSnapshot(40.0, 41.0, 39.0, 40.5, 5.0)}) is None
+    assert rollup.flush_pending(h24 + _HOUR_NS - 1) is None
+    pend = rollup.flush_pending(h24 + _HOUR_NS)
+    assert pend is not None
+    assert pend[0] == h24 + _HOUR_NS
+    assert pend[1]["BTC"].close == pytest.approx(40.5)
+    assert rollup.flush_pending(h24 + _HOUR_NS + sec5) is None
+
+
+def test_causal_bar_rollup_gap_flush_partial_symbols_and_save_load_parity() -> None:
+    """Partial symbol presence on gap tick flushes ALL prior-bucket symbols & preserves parity."""
+    sec5 = 5 * 1_000_000_000
+    h19 = _T0_NS + 19 * _HOUR_NS
+    h20 = _T0_NS + 20 * _HOUR_NS
+    h21 = _T0_NS + 21 * _HOUR_NS
+
+    ref = CausalBarRollup("1h", base_timeframe="5s")
+    pre_gap = CausalBarRollup("1h", base_timeframe="5s")
+
+    # Hour 19 has BOTH BTC and ETH
+    for r in (ref, pre_gap):
+        assert (
+            r.ingest(
+                h19 + sec5,
+                {
+                    "BTC": BarSnapshot(100.0, 102.0, 99.0, 101.0, 4.0),
+                    "ETH": BarSnapshot(50.0, 52.0, 49.0, 51.0, 8.0),
+                },
+                {"BTC": {"quote_vol": 400.0}, "ETH": {"quote_vol": 400.0}},
+            )
+            is None
+        )
+
+    # Checkpoint BEFORE the gap -> restore into fresh rollup
+    blob_before = json.dumps(pre_gap.save_state(), allow_nan=False)
+    restored_before = CausalBarRollup("1h", base_timeframe="5s")
+    restored_before.load_state(json.loads(blob_before))
+
+    # At 20:00:05 ONLY ETH arrives (BTC absent!) -> BOTH BTC and ETH from hour 19 must flush!
+    tick_2005 = (
+        h20 + sec5,
+        {"ETH": BarSnapshot(60.0, 62.0, 59.0, 61.0, 2.0)},
+        {"ETH": {"quote_vol": 120.0}},
+    )
+    out_ref = ref.ingest(*tick_2005)
+    out_pre = restored_before.ingest(*tick_2005)
+    assert out_ref is not None
+    assert out_pre == out_ref
+    assert set(out_ref[0]) == {"BTC", "ETH"}
+    assert out_ref[0]["BTC"].close == pytest.approx(101.0)
+    assert out_ref[0]["ETH"].close == pytest.approx(51.0)
+    assert ref.last_flushed_ts == h20
+
+    # Checkpoint RIGHT AFTER the gap -> restore into fresh rollup -> close hour 20 at 21:00:00
+    blob_after = json.dumps(restored_before.save_state(), allow_nan=False)
+    restored_after = CausalBarRollup("1h", base_timeframe="5s")
+    restored_after.load_state(json.loads(blob_after))
+
+    tick_2100 = (
+        h21,
+        {"ETH": BarSnapshot(61.0, 65.0, 60.0, 64.0, 3.0)},
+        {"ETH": {"quote_vol": 190.0}},
+    )
+    end_ref = ref.ingest(*tick_2100)
+    end_after = restored_after.ingest(*tick_2100)
+    assert end_ref is not None
+    assert end_after == end_ref
+    assert set(end_ref[0]) == {"ETH"}  # BTC never traded in hour 20
+    assert end_ref[0]["ETH"].open == pytest.approx(60.0)
+    assert end_ref[0]["ETH"].close == pytest.approx(64.0)
+    assert end_ref[0]["ETH"].volume == pytest.approx(5.0)
+    assert end_ref[1]["ETH"]["quote_vol"] == pytest.approx(310.0)
+
+
+def test_composite_portfolio_model_gap_flush_across_skipped_hour_boundary() -> None:
+    """CompositePortfolioModel delivers gap-flushed 1h bars and rebalances coarser sleeve."""
+    sec5 = 5 * 1_000_000_000
+    h19 = _T0_NS + 19 * _HOUR_NS
+    h20 = _T0_NS + 20 * _HOUR_NS
+
+    sleeve_1h = _StatefulSleeveModel([{"BTCUSDT": 0.40}], history_window=4)
+    comp = CompositePortfolioModel(
+        [SleeveSpec("hourly", sleeve_1h, timeframe="1h")],
+        base_timeframe="5s",
+    )
+
+    # Feed 5s bars in hour 19 up to 19:59:55, skipping 20:00:00
+    comp.on_bar(h19 + sec5, {"BTCUSDT": BarSnapshot(100.0, 102.0, 99.0, 101.0, 5.0)}, {})
+    comp.on_bar(h20 - sec5, {"BTCUSDT": BarSnapshot(101.0, 103.0, 100.0, 102.5, 7.0)}, {})
+    assert sleeve_1h.bar_count == 0
+
+    # Jump to 20:00:05 -> triggers gap-flush of hour 19 with true UTC ts_event == 20:00:00
+    ts_after_gap = h20 + sec5
+    snap_after = BarSnapshot(150.0, 155.0, 149.0, 152.0, 9.0)
+    comp.on_bar(ts_after_gap, {"BTCUSDT": snap_after}, {})
+    assert sleeve_1h.bar_count == 1
+    assert sleeve_1h.bar_events[0][0] == h20
+    assert sleeve_1h.bar_events[0][1]["BTCUSDT"].close == pytest.approx(102.5)
+    assert sleeve_1h.bar_events[0][1]["BTCUSDT"].volume == pytest.approx(12.0)
+
+    ctx = PortfolioContext(
+        ts_event=ts_after_gap,
+        symbols=("BTCUSDT",),
+        close={"BTCUSDT": 152.0},
+        volume={"BTCUSDT": 9.0},
+        aux={"BTCUSDT": {}},
+        positions={"BTCUSDT": 0.0},
+        actual_weights={"BTCUSDT": 0.0},
+        equity=100_000.0,
+        active_mask={"BTCUSDT": True},
+        bars={"BTCUSDT": snap_after},
+        bar_history={},
+    )
+    weights = comp.target_weights(ctx)
+    assert weights == pytest.approx({"BTCUSDT": 0.40})
+    assert len(sleeve_1h.contexts) == 1
+    assert sleeve_1h.contexts[0].bar_history["BTCUSDT"][-1].ts_event == h20

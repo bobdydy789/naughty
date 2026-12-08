@@ -79,12 +79,14 @@ lazy from naughty.expr.validation import (
 )
 lazy from naughty.expr.validation import (
     BarFieldName,
+    FfillLimitInput,
     TimeframeUnit,
     WallDurationInput,
     parse_clock_time_sec,
     parse_timeframe_ns,
     parse_timeframe_spec,
     parse_wall_duration_ns,
+    resolve_ffill_limit,
     resolve_zoneinfo,
     validate_symbol,
 )
@@ -124,6 +126,7 @@ __all__ = [
     "Expr",
     "ExprDType",
     "ExprKey",
+    "FfillLimitInput",
     "HoldConflict",
     "HoldConflictLiteral",
     "HoldExpr",
@@ -167,6 +170,7 @@ __all__ = [
     "register_ta_method",
     "register_ta_methods",
     "require_bool_expr",
+    "resolve_ffill_limit",
     "resolve_zoneinfo",
     "session_range",
     "stale_bars",

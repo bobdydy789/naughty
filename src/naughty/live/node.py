@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal, TypedDict
@@ -26,7 +26,7 @@ from nautilus_trader.adapters.hyperliquid import (
 from nautilus_trader.adapters.sandbox import SandboxExecutionClientFactory
 from nautilus_trader.common import DataActorConfig, Environment
 from nautilus_trader.live import LiveDataEngineConfig, LiveExecutionEngineConfig, LiveNode
-from nautilus_trader.model import InstrumentId, TraderId
+from nautilus_trader.model import BarType, InstrumentId, TraderId
 lazy from nautilus_trader.execution import FeeModel
 lazy from nautilus_trader.infrastructure import PostgresCacheConfig, RedisCacheConfig
 lazy from nautilus_trader.model import (
@@ -38,9 +38,10 @@ lazy from nautilus_trader.model import (
 
 from naughty.adapters.base import is_tradfi_reference_symbol
 from naughty.adapters.hyperliquid import Hyperliquid, canonical_hl_coin
+from naughty.adapters.hyperliquid_ws import SUB_MINUTE_THRESHOLD_NS
 from naughty.adapters.oxarchive import OxArchive
 from naughty.adapters.tradfi import ParquetTradFi, YahooTradFi
-from naughty.expr import CompilationError, parse_timeframe_ns
+from naughty.expr import CompilationError, FfillLimitInput, parse_timeframe_ns
 from naughty.funding import FundingLedgerFSM, floor_hour_ns
 from naughty.live.bridge import (
     _LiveAuxBridgeActor,
@@ -62,7 +63,7 @@ from naughty.live.state import (
     save_strategy_state,
 )
 from naughty.portfolio import model_exclude_symbols
-from naughty.strategy import Strategy, resolve_instrument_map
+from naughty.strategy import StalePositionPolicy, Strategy, resolve_instrument_map
 from naughty.streams import LiveAuxPollerProtocol, WarmupAdapterProtocol
 lazy from naughty.compiler import NaughtyStrategy
 lazy from naughty.compiler.strategy import StrategyLifecycleObserver
@@ -80,7 +81,8 @@ class _PaperKwargs(TypedDict, total=False, closed=True):
     fees: Fees | None
     fee_model: FeeModel | None
     settle_funding: bool
-    ffill_limit: int | None
+    ffill_limit: FfillLimitInput
+    stale_position: StalePositionPolicy
     state_dir: str | Path | None
     run_name: str | None
     max_seconds: float | None
@@ -484,7 +486,8 @@ def _run_node(
     fees: Fees | None = None,
     fee_model: FeeModel | None = None,
     settle_funding: bool = True,
-    ffill_limit: int | None = None,
+    ffill_limit: FfillLimitInput = None,
+    stale_position: StalePositionPolicy = "flatten",
     state_dir: str | Path | None = None,
     run_name: str | None = None,
     max_seconds: float | None = None,
@@ -590,6 +593,8 @@ def _run_node(
             active_aux_pollers_list.append(poller)
             custom_poll_streams_set.update(streams)
     active_aux_pollers = tuple(active_aux_pollers_list)
+    base_tf_ns = parse_timeframe_ns(timeframe)
+    has_htf_bars = any(parse_timeframe_ns(tf) != base_tf_ns for tf in plan.timeframes)
     sub_plan = build_live_subscription_plan(
         plan.required_streams,
         min_resolution=plan.min_resolution,
@@ -597,7 +602,18 @@ def _run_node(
         has_tradfi_adapters=bool(tradfi_adapters),
         has_oxarchive_adapter=ox_adapter is not None,
         custom_aux_poll_streams=frozenset(custom_poll_streams_set),
+        timeframe=timeframe,
+        has_htf_bars=has_htf_bars,
     )
+    # In paper mode on sub-minute timeframes, SandboxExecutionClient does not receive native
+    # exchange bars; ensure L1 quotes flow into Nautilus DataEngine so simulated orders can fill.
+    if (
+        mode == "paper"
+        and sub_plan.synthesize_sub_minute_bars
+        and not sub_plan.quotes
+        and not sub_plan.trades
+    ):
+        sub_plan = replace(sub_plan, quotes=True)
 
     state_root = Path(state_dir) if state_dir is not None else None
     state_path = (state_root / "state.json") if state_root is not None else None
@@ -647,6 +663,7 @@ def _run_node(
             instruments=inst_map,
             timeframe=timeframe,
             ffill_limit=ffill_limit,
+            stale_position=stale_position,
             reference_only=ref_syms,
         )
 
@@ -684,13 +701,33 @@ def _run_node(
                 )
             )
 
-        compiled.naughty_set_subscribed_bar_types(
-            tuple(
-                bt
-                for bt in compiled._subscribe_bar_types
-                if str(bt.instrument_id).endswith(".HYPERLIQUID")
-            )
+        hl_bar_types = tuple(
+            bt
+            for bt in compiled._subscribe_bar_types
+            if str(bt.instrument_id).endswith(".HYPERLIQUID")
         )
+        sub_minute_bar_types: dict[str, BarType] = {}
+        native_bar_types: list[BarType] = []
+        sub_tapes = compiled._tape.sub_tapes
+        bt_to_feed = compiled._bar_type_to_feed
+        for bt in hl_bar_types:
+            feed = bt_to_feed.get(bt)
+            if feed is not None:
+                sub_tf = sub_tapes[feed[0]]
+                if sub_tf.tf_ns < SUB_MINUTE_THRESHOLD_NS:
+                    if sub_tf.tf_ns != base_tf_ns:
+                        raise CompilationError(
+                            f"Unsupported auxiliary sub-minute Hyperliquid timeframe "
+                            f"{sub_tf.timeframe!r} with base timeframe {timeframe!r}; Hyperliquid "
+                            "trades-WS synthesis supports only the base sub-minute timeframe "
+                            "(use CausalBarRollup or >= 1m higher timeframes)."
+                        )
+                    sym = symbol_by_inst_id.get(bt.instrument_id)
+                    if sym is not None:
+                        sub_minute_bar_types[sym] = bt
+                    continue
+            native_bar_types.append(bt)
+        compiled.naughty_set_subscribed_bar_types(tuple(native_bar_types))
 
         warmup_bars_loaded, seeded_aux, seeded_prices = _hydrate_live_warmup(
             compiled,
@@ -794,6 +831,7 @@ def _run_node(
             on_bar_step=effective_on_bar_step,
             max_seconds=max_seconds,
             stop_callback=_safe_stop,
+            sub_minute_bar_types=sub_minute_bar_types,
         )
         bridge.last_aux.update({sym: dict(vals) for sym, vals in seeded_aux.items()})
         bridge.last_prices.update(seeded_prices)
@@ -897,7 +935,8 @@ def paper(
     fees: Fees | None = None,
     fee_model: FeeModel | None = None,
     settle_funding: bool = True,
-    ffill_limit: int | None = None,
+    ffill_limit: FfillLimitInput = None,
+    stale_position: StalePositionPolicy = "flatten",
     state_dir: str | Path | None = None,
     run_name: str | None = None,
     max_seconds: float | None = None,
@@ -941,6 +980,7 @@ def paper(
         fee_model=fee_model,
         settle_funding=settle_funding,
         ffill_limit=ffill_limit,
+        stale_position=stale_position,
         state_dir=state_dir,
         run_name=run_name,
         max_seconds=max_seconds,
@@ -1011,7 +1051,8 @@ def live(
     symbol: str | None = None,
     symbols: Sequence[str] | None = None,
     settle_funding: bool = True,
-    ffill_limit: int | None = None,
+    ffill_limit: FfillLimitInput = None,
+    stale_position: StalePositionPolicy = "flatten",
     state_dir: str | Path | None = None,
     run_name: str | None = None,
     max_seconds: float | None = None,
@@ -1053,6 +1094,7 @@ def live(
         symbols=symbols,
         settle_funding=settle_funding,
         ffill_limit=ffill_limit,
+        stale_position=stale_position,
         state_dir=state_dir,
         run_name=run_name,
         max_seconds=max_seconds,

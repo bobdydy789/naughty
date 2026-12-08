@@ -69,7 +69,14 @@ from naughty.compiler.precompute import (
 from naughty.compiler.rebalancer import RebalancerFSM
 from naughty.compiler.tape import BarFreshness, _compile_tape
 from naughty.compiler.valuation import _PortfolioValuation
-from naughty.expr import CompilationError, ExprDType, InvalidExprError, parse_timeframe_ns
+from naughty.expr import (
+    CompilationError,
+    ExprDType,
+    FfillLimitInput,
+    InvalidExprError,
+    parse_timeframe_ns,
+    resolve_ffill_limit,
+)
 from naughty.portfolio import (
     BarHistoryEntry,
     BarSnapshot,
@@ -80,6 +87,7 @@ from naughty.portfolio import (
 from naughty.strategy import (
     InstrumentsInput,
     MissingBarPolicy,
+    StalePositionPolicy,
     StopCooldown,
     Strategy,
     StrategyMode,
@@ -107,6 +115,7 @@ class NaughtyStrategyConfig(StrategyConfig):
     timeframe: str
     missing_bar: MissingBarPolicy
     ffill_limit: int | None
+    stale_position: StalePositionPolicy
     sync_grace_ms: int
     rebalance_timeout_ms: int
     is_live: bool | None
@@ -116,6 +125,7 @@ class NaughtyStrategyConfig(StrategyConfig):
         timeframe: str = "1h",
         missing_bar: MissingBarPolicy = "ffill",
         ffill_limit: int | None = None,
+        stale_position: StalePositionPolicy = "flatten",
         sync_grace_ms: int = 250,
         rebalance_timeout_ms: int = 5_000,
         is_live: bool | None = None,
@@ -125,7 +135,15 @@ class NaughtyStrategyConfig(StrategyConfig):
         manage_contingent_orders: bool = True,
         manage_gtd_expiry: bool = True,
     ) -> Self:
-        del timeframe, missing_bar, ffill_limit, sync_grace_ms, rebalance_timeout_ms, is_live
+        del (
+            timeframe,
+            missing_bar,
+            ffill_limit,
+            stale_position,
+            sync_grace_ms,
+            rebalance_timeout_ms,
+            is_live,
+        )
         # Upstream NautilusTrader PyO3 stub omits kwargs on StrategyConfig.__new__
         return StrategyConfig.__new__(
             cls,
@@ -141,6 +159,7 @@ class NaughtyStrategyConfig(StrategyConfig):
         timeframe: str = "1h",
         missing_bar: MissingBarPolicy = "ffill",
         ffill_limit: int | None = None,
+        stale_position: StalePositionPolicy = "flatten",
         sync_grace_ms: int = 250,
         rebalance_timeout_ms: int = 5_000,
         is_live: bool | None = None,
@@ -154,6 +173,7 @@ class NaughtyStrategyConfig(StrategyConfig):
         self.timeframe = timeframe
         self.missing_bar = missing_bar
         self.ffill_limit = ffill_limit
+        self.stale_position = stale_position
         self.sync_grace_ms = sync_grace_ms
         self.rebalance_timeout_ms = rebalance_timeout_ms
         self.is_live = is_live
@@ -347,6 +367,7 @@ class NaughtyStrategy(NautilusStrategy):
             diagnostics=self._diagnostics,
             build_ctx_cb=self.naughty_build_portfolio_context,
             timeout_cb=self._on_rebalance_timeout_alert,
+            stale_position=config.stale_position,
         )
 
     # --- Public Introspection & Telemetry Hooks ---
@@ -1323,7 +1344,8 @@ def compile_strategy(
     instruments: InstrumentsInput,
     timeframe: str,
     missing_bar: MissingBarPolicy = "ffill",
-    ffill_limit: int | None = None,
+    ffill_limit: FfillLimitInput = None,
+    stale_position: StalePositionPolicy = "flatten",
     sync_grace_ms: int = 250,
     rebalance_timeout_ms: int = 5_000,
     strategy_id: str | None = None,
@@ -1338,7 +1360,11 @@ def compile_strategy(
         )
     if missing_bar not in ("ffill", "skip"):
         raise InvalidExprError(f"missing_bar must be 'ffill' or 'skip', got {missing_bar!r}.")
-    _require_nonneg_int(ffill_limit, "ffill_limit", allow_none=True)
+    resolved_ffill_limit = resolve_ffill_limit(ffill_limit, timeframe)
+    if stale_position not in ("flatten", "hold"):
+        raise InvalidExprError(
+            f"stale_position must be 'flatten' or 'hold', got {stale_position!r}."
+        )
     _require_nonneg_int(sync_grace_ms, "sync_grace_ms")
     _require_nonneg_int(rebalance_timeout_ms, "rebalance_timeout_ms")
     if is_live is not None and not isinstance(is_live, bool):
@@ -1364,7 +1390,8 @@ def compile_strategy(
     cfg = NaughtyStrategyConfig(
         timeframe=timeframe,
         missing_bar=missing_bar,
-        ffill_limit=ffill_limit,
+        ffill_limit=resolved_ffill_limit,
+        stale_position=stale_position,
         sync_grace_ms=sync_grace_ms,
         rebalance_timeout_ms=rebalance_timeout_ms,
         is_live=is_live,

@@ -17,7 +17,13 @@ import numpy as np
 import polars as pl
 lazy from nautilus_trader.execution import FeeModel
 
-from naughty.expr import InvalidExprError, WallDurationInput, parse_timeframe_ns
+from naughty.expr import (
+    FfillLimitInput,
+    InvalidExprError,
+    WallDurationInput,
+    parse_timeframe_ns,
+    resolve_ffill_limit,
+)
 from naughty.runner.data import (
     BarTimestampAlignment,
     DataInput,
@@ -36,6 +42,7 @@ from naughty.runner.session import (
 from naughty.strategy import (
     InstrumentsInput,
     MissingBarPolicy,
+    StalePositionPolicy,
     Strategy,
     StrategyPlan,
     StrategyTemplate,
@@ -160,6 +167,7 @@ class _SweepSharedConfig:
     capital: float
     missing_bar: MissingBarPolicy
     ffill_limit: int | None
+    stale_position: StalePositionPolicy
     sync_grace_ms: int
     rebalance_timeout_ms: int
     fill_model: Any | None
@@ -243,6 +251,7 @@ def _run_sweep_worker_chunk(
                 timeframe=cfg.dataset.timeframe,
                 missing_bar=cfg.missing_bar,
                 ffill_limit=cfg.ffill_limit,
+                stale_position=cfg.stale_position,
                 sync_grace_ms=cfg.sync_grace_ms,
                 rebalance_timeout_ms=cfg.rebalance_timeout_ms,
                 reference_only=cfg.ref_tuple,
@@ -294,7 +303,8 @@ def run(
     end: TimeBound | None = None,
     duration: WallDurationInput | None = None,
     missing_bar: MissingBarPolicy = "ffill",
-    ffill_limit: int | None = None,
+    ffill_limit: FfillLimitInput = None,
+    stale_position: StalePositionPolicy = "flatten",
     capital: float = 100_000.0,
     venue: str | VenueSpec | None = None,
     fees: Fees | None = None,
@@ -348,6 +358,7 @@ def run(
         timeframe=dataset.timeframe,
         missing_bar=missing_bar,
         ffill_limit=ffill_limit,
+        stale_position=stale_position,
         sync_grace_ms=sync_grace_ms,
         rebalance_timeout_ms=rebalance_timeout_ms,
         reference_only=ref_only,
@@ -379,7 +390,8 @@ def sweep[**P](
     end: TimeBound | None = None,
     duration: WallDurationInput | None = None,
     missing_bar: MissingBarPolicy = "ffill",
-    ffill_limit: int | None = None,
+    ffill_limit: FfillLimitInput = None,
+    stale_position: StalePositionPolicy = "flatten",
     capital: float = 100_000.0,
     venue: str | VenueSpec | None = None,
     fees: Fees | None = None,
@@ -482,7 +494,8 @@ def sweep[**P](
         dataset=dataset,
         capital=validated_capital,
         missing_bar=missing_bar,
-        ffill_limit=ffill_limit,
+        ffill_limit=resolve_ffill_limit(ffill_limit, dataset.timeframe),
+        stale_position=stale_position,
         sync_grace_ms=sync_grace_ms,
         rebalance_timeout_ms=rebalance_timeout_ms,
         fill_model=fill_model,

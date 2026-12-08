@@ -13,7 +13,12 @@ import polars as pl
 
 from naughty.adapters.hyperliquid import build_hl_fee_presets
 from naughty.compiler import BarrierPhase, FlushBatch, _is_timeframe_boundary
-from naughty.expr import CompilationError, parse_timeframe_ns
+from naughty.expr import (
+    CompilationError,
+    FfillLimitInput,
+    parse_timeframe_ns,
+    resolve_ffill_limit,
+)
 from naughty.portfolio import model_history_window
 from naughty.runner.data import (
     BarArraySeries,
@@ -22,7 +27,7 @@ from naughty.runner.data import (
 )
 from naughty.runner.session import execute_nautilus_backtest
 from naughty.runner.venues import resolve_venue_spec
-from naughty.strategy import StrategyMode
+from naughty.strategy import MissingBarPolicy, StalePositionPolicy, StrategyMode
 from naughty.ta import (
     AdxExpr,
     AtrExpr,
@@ -544,6 +549,9 @@ def verify_parity(
     venue: str | VenueSpec | None = None,
     fees: Fees | str | None = None,
     bar_timestamps: BarTimestampAlignment = "close",
+    missing_bar: MissingBarPolicy = "ffill",
+    ffill_limit: FfillLimitInput = None,
+    stale_position: StalePositionPolicy = "flatten",
     atol: float = 1e-9,
 ) -> ParityReport:
     """Verify 3-way replay & checkpoint parity across batch, hydrated, and restarted execution.
@@ -647,10 +655,15 @@ def verify_parity(
     post_warmup_dataset = _slice_prepared_dataset(full_dataset, ts_min=ts_w)
     inst_ids = full_dataset.instrument_id_strs
 
+    resolved_ffill_limit = resolve_ffill_limit(ffill_limit, timeframe)
+
     def _compile_fresh() -> NaughtyStrategy:
         return _clone_strategy_fresh(strategy).compile(
             instruments=inst_ids,
             timeframe=timeframe,
+            missing_bar=missing_bar,
+            ffill_limit=resolved_ffill_limit,
+            stale_position=stale_position,
             reference_only=ref_tuple,
         )
 

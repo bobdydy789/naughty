@@ -3,7 +3,7 @@
 import math
 from decimal import Decimal
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -16,7 +16,10 @@ from nautilus_trader.config import BacktestEngineConfig, LoggerConfig
 from nautilus_trader.execution import DefaultFillModel, MakerTakerFeeModel
 from nautilus_trader.model import (
     AccountType,
+    AggregationSource,
     Bar,
+    BarAggregation,
+    BarSpecification,
     BarType,
     ClientOrderId,
     CryptoPerpetual,
@@ -25,11 +28,13 @@ from nautilus_trader.model import (
     Money,
     OmsType,
     Price,
+    PriceType,
     Quantity,
     Symbol,
     Venue,
 )
 
+import naughty as nt
 from conftest import HOUR_NS as _HOUR_NS
 from conftest import T0_NS as _T0_NS
 from conftest import make_bar_type as _bar_type
@@ -995,3 +1000,177 @@ def test_mode_b_always_close_zero_detects_tiny_qty_below_weight_eps() -> None:
     assert len(submitted) == 1
     assert submitted[0].reduce_only is True
     assert submitted[0].quantity.as_decimal() == Decimal("0.000001")
+
+
+# --- 7. Duration-Based ffill_limit & Stale Open-Position Policy ---
+
+
+def test_resolve_ffill_limit_duration_and_validation() -> None:
+    assert nt.resolve_ffill_limit(None, "1h") is None
+    assert nt.resolve_ffill_limit(0, "1h") == 0
+    assert nt.resolve_ffill_limit(6, "1h") == 6
+    assert nt.resolve_ffill_limit(720, "5s") == 720
+
+    # Duration strings scale cleanly by bar width using exact ceiling division
+    assert nt.resolve_ffill_limit("1h", "5s") == 720
+    assert nt.resolve_ffill_limit("1h", "1m") == 60
+    assert nt.resolve_ffill_limit("1h", "5m") == 12
+    assert nt.resolve_ffill_limit("1h", "1h") == 1
+    assert nt.resolve_ffill_limit("6h", "1h") == 6
+    assert nt.resolve_ffill_limit("30m", "5s") == 360
+    assert nt.resolve_ffill_limit("90s", "1m") == 2  # ceil(90/60) == 2
+    assert nt.resolve_ffill_limit("5s", "1m") == 1  # ceil(5/60) == 1
+    assert nt.resolve_ffill_limit("1h30m", "1h") == 2
+
+    for bad in (-1, True, False, 1.5, "", "0s", "-5m", "10b", "not_a_duration"):
+        with pytest.raises(InvalidExprError, match="ffill_limit"):
+            nt.resolve_ffill_limit(cast("Any", bad), "1h")
+
+
+def test_ffill_limit_duration_string_in_compile_run_sweep_and_parity() -> None:
+    btc = _make_perp("BTCUSDT")
+    alt = _make_perp("ALTUSDT")
+    strat_spec = Strategy("dur_ffill").weights(close * 0.0 + 0.30)
+
+    # compile_strategy resolves duration string identically to int bar count
+    compiled_dur = compile_strategy(
+        strat_spec,
+        instruments=[btc.id, alt.id],
+        timeframe="1h",
+        ffill_limit="2h",
+    )
+    assert compiled_dur._ffill_limit == 2
+
+    with pytest.raises(InvalidExprError, match="stale_position"):
+        compile_strategy(
+            strat_spec,
+            instruments=[btc.id],
+            timeframe="1h",
+            stale_position=cast("Any", "drop"),
+        )
+
+    # nt.run & nt.sweep accept duration ffill_limit="1h" -> ALT expires after streak > 1
+    ts_ms = [(_T0_NS + h * _HOUR_NS) // 1_000_000 for h in range(8)]
+    df_btc = pl.DataFrame(
+        {
+            "timestamp": ts_ms,
+            "open": [100.0] * 8,
+            "high": [101.0] * 8,
+            "low": [99.0] * 8,
+            "close": [100.0] * 8,
+            "volume": [10.0] * 8,
+        }
+    )
+    # ALT present on h=0,1,6,7 (missing h=2,3,4,5)
+    df_alt = pl.DataFrame(
+        {
+            "timestamp": [ts_ms[0], ts_ms[1], ts_ms[6], ts_ms[7]],
+            "open": [50.0] * 4,
+            "high": [51.0] * 4,
+            "low": [49.0] * 4,
+            "close": [50.0] * 4,
+            "volume": [10.0] * 4,
+        }
+    )
+    data = {"BTCUSDT": df_btc, "ALTUSDT": df_alt}
+
+    res_int = nt.run(strat_spec, data=data, timeframe="1h", ffill_limit=1, capital=100_000.0)
+    res_str = nt.run(strat_spec, data=data, timeframe="1h", ffill_limit="1h", capital=100_000.0)
+    assert res_str.final_equity == pytest.approx(res_int.final_equity)
+    assert res_str.metrics["trade_count"] == res_int.metrics["trade_count"]
+
+    @nt.strategy
+    def _tmpl(w: Annotated[float, nt.Choice(0.2, 0.3)] = 0.2) -> Strategy:
+        return Strategy("dur_sweep").weights(close * 0.0 + w)
+
+    sw = nt.sweep(_tmpl, data=data, timeframe="1h", ffill_limit="1h", max_workers=1)
+    assert len(sw.results) == 2
+
+    # verify_parity supports duration ffill_limit and stale_position="hold"
+    report = nt.verify_parity(
+        strat_spec,
+        data=data,
+        timeframe="1h",
+        warmup_bars=2,
+        restart_bar=5,
+        ffill_limit="1h",
+        stale_position="hold",
+    )
+    assert report.passed, report.summary()
+
+
+def test_stale_position_hold_prevents_sparse_alt_mid_hold_churn() -> None:
+    """Sparse-alt quiet gaps hold open positions without churn while blocking stale entries."""
+    btc = _make_perp("BTCUSDT")
+    fogo = _make_perp("FOGOUSDT")
+    quiet_flat = _make_perp("QUIETUSDT")
+    bar_spec_5s = BarSpecification(5, BarAggregation.SECOND, PriceType.LAST)
+    bt_btc = BarType(btc.id, bar_spec_5s, AggregationSource.EXTERNAL)
+    bt_fogo = BarType(fogo.id, bar_spec_5s, AggregationSource.EXTERNAL)
+    bt_quiet = BarType(quiet_flat.id, bar_spec_5s, AggregationSource.EXTERNAL)
+    sec5 = 5 * 1_000_000_000
+
+    # Schedule:
+    # - Steps 0..17: hold short -0.25 FOGO, long +0.40 BTC; QUIET wants +0.25 starting at step 5
+    #   (when QUIET is already stale-expired!).
+    # - Steps 18..19: model closes FOGO to 0.0 (normal hold exit on fresh bar).
+    schedule: list[dict[str, float]] = []
+    for step in range(20):
+        tgt: dict[str, float] = {"BTCUSDT": 0.40}
+        if step < 18:
+            tgt["FOGOUSDT"] = -0.25
+        if step >= 5:
+            tgt["QUIETUSDT"] = 0.25
+        schedule.append(tgt)
+
+    # Bar presence:
+    # - BTC: every 5s bar 0..19
+    # - FOGO: trades at 0, then quiet 1..5 (exceeds 15s=3 bars on step 4,5), trades at 6,
+    #         quiet 7..11 (exceeds again on step 10,11), trades at 12, quiet 13..17, trades at 18,19
+    # - QUIET: trades ONLY at step 0 (flat during 0..4, becomes stale at step 4, stays stale 5..19)
+    bars: list[Bar] = []
+    for step in range(20):
+        ts = _T0_NS + step * sec5
+        bars.append(_make_bar(bt_btc, ts, 100.0))
+        if step in (0, 6, 12, 18, 19):
+            bars.append(_make_bar(bt_fogo, ts, 10.0))
+        if step == 0:
+            bars.append(_make_bar(bt_quiet, ts, 20.0))
+
+    # 1. Default stale_position="flatten" churns FOGO: closes on every quiet gap & reopens on return
+    model_flat = _RecordingModel(weight_schedule=schedule)
+    strat_flat = compile_strategy(
+        Strategy("fogo_flatten").weights(model=model_flat, drift=0.01),
+        instruments=[btc.id, fogo.id, quiet_flat.id],
+        timeframe="5s",
+        missing_bar="ffill",
+        ffill_limit="15s",  # 3 bars on 5s
+        stale_position="flatten",
+    )
+    eng_flat = _run_engine(strat_flat, [btc, fogo, quiet_flat], bars)
+    fogo_orders_flat = [o for o in eng_flat.cache.orders() if o.instrument_id == fogo.id]
+    assert len(fogo_orders_flat) >= 6  # opened + force-closed + reopened + force-closed + ...
+
+    # 2. stale_position="hold": FOGO opens once at step 0, holds through gaps, closes at step 18
+    model_hold = _RecordingModel(weight_schedule=schedule)
+    strat_hold = compile_strategy(
+        Strategy("fogo_hold").weights(model=model_hold, drift=0.01),
+        instruments=[btc.id, fogo.id, quiet_flat.id],
+        timeframe="5s",
+        missing_bar="ffill",
+        ffill_limit="15s",  # 3 bars on 5s
+        stale_position="hold",
+    )
+    eng_hold = _run_engine(strat_hold, [btc, fogo, quiet_flat], bars)
+    fogo_orders_hold = [o for o in eng_hold.cache.orders() if o.instrument_id == fogo.id]
+    quiet_orders_hold = [o for o in eng_hold.cache.orders() if o.instrument_id == quiet_flat.id]
+
+    # Exact 2 orders for FOGO: 1 entry at step 0 + 1 clean exit at step 18 (zero mid-hold churn!)
+    assert len(fogo_orders_hold) == 2
+    assert abs(float(eng_hold.portfolio.net_position(fogo.id))) <= 1e-12
+    # QUIET was flat when its signal fired at step 5 while stale -> entry MUST be blocked!
+    assert len(quiet_orders_hold) == 0
+    # During stale steps (4, 5, 10, 11), FOGO is STILL marked inactive for model/indicator safety
+    for stale_step in (4, 5, 10, 11):
+        assert model_hold.contexts[stale_step].active_mask["FOGOUSDT"] is False
+        assert model_hold.contexts[stale_step].positions["FOGOUSDT"] < 0.0

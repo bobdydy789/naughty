@@ -44,6 +44,14 @@ from naughty.adapters._http import (
     request_with_retry,
 )
 from naughty.adapters.base import BaseAdapter, is_tradfi_reference_symbol, load_env_secret
+from naughty.adapters.hyperliquid_ws import (
+    HYPERLIQUID_MAINNET_WS_URL,
+    HYPERLIQUID_TESTNET_WS_URL,
+    HyperliquidLiveTradeBarStream,
+    HyperliquidTradeBarAggregator,
+    SynthesizedBar,
+    is_sub_minute_timeframe,
+)
 from naughty.expr import bps
 from naughty.runner.venues import PRESET_VENUES, Fees, VenueSpec
 from naughty.streams import AdapterCapabilities, AdapterDataBundle
@@ -95,6 +103,7 @@ HYPERLIQUID_LIVE_STREAMS: frozenset[str] = frozenset(
         "spread",
         "buy_vol",
         "sell_vol",
+        "quote_vol",
         "bid_sz",
         "ask_sz",
         "l1_depth_usd",
@@ -348,6 +357,13 @@ def _hl_info_url(environment: HLEnvironmentLiteral) -> str:
     )
 
 
+def _hl_ws_url(environment: HLEnvironmentLiteral) -> str:
+    env = _normalize_hl_environment(environment)
+    return (
+        HYPERLIQUID_MAINNET_WS_URL if env is HLEnvironment.MAINNET else HYPERLIQUID_TESTNET_WS_URL
+    )
+
+
 def discover_hl_universe(
     *,
     environment: HLEnvironmentLiteral = HLEnvironment.MAINNET,
@@ -556,6 +572,45 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
     @property
     def info_url(self) -> str:
         return _hl_info_url(self.environment)
+
+    @property
+    def ws_url(self) -> str:
+        return _hl_ws_url(self.environment)
+
+    def build_trade_bar_stream(
+        self,
+        symbols: Sequence[str],
+        *,
+        timeframe: str = "5s",
+        ws_url: str | None = None,
+        max_symbols_per_ws: int = 200,
+        ping_interval_secs: float = 25.0,
+        flush_grace_secs: float = 0.15,
+        flush_poll_secs: float = 0.1,
+        reconnect_initial_secs: float = 1.0,
+        reconnect_max_secs: float = 60.0,
+        on_bar: Callable[[SynthesizedBar], None] | None = None,
+        on_status: Callable[[str, dict[str, Any]], None] | None = None,
+        ws_connect: Callable[..., Any] | None = None,
+        clock_ns: Callable[[], int] | None = None,
+    ) -> HyperliquidLiveTradeBarStream:
+        """Build a live Hyperliquid ``trades`` WS bar synthesizer for sub-minute timeframes."""
+        coins = tuple(dict.fromkeys(canonical_hl_coin(s) for s in symbols))
+        return HyperliquidLiveTradeBarStream(
+            coins,
+            timeframe=timeframe,
+            ws_url=ws_url if ws_url is not None else self.ws_url,
+            max_symbols_per_ws=max_symbols_per_ws,
+            ping_interval_secs=ping_interval_secs,
+            flush_grace_secs=flush_grace_secs,
+            flush_poll_secs=flush_poll_secs,
+            reconnect_initial_secs=reconnect_initial_secs,
+            reconnect_max_secs=reconnect_max_secs,
+            on_bar=on_bar,
+            on_status=on_status,
+            ws_connect=ws_connect,
+            clock_ns=clock_ns,
+        )
 
     @property
     def nautilus_environment(self) -> HyperliquidEnvironment:
@@ -1003,16 +1058,22 @@ __all__ = [
     "HYPERLIQUID_LIVE_POLL_STREAMS",
     "HYPERLIQUID_LIVE_STREAMS",
     "HYPERLIQUID_MAINNET_INFO_URL",
+    "HYPERLIQUID_MAINNET_WS_URL",
     "HYPERLIQUID_TESTNET_INFO_URL",
+    "HYPERLIQUID_TESTNET_WS_URL",
     "HLEnvironment",
     "HLEnvironmentLiteral",
     "HLFeePreset",
     "HLFeePresetLiteral",
     "Hyperliquid",
+    "HyperliquidLiveTradeBarStream",
+    "HyperliquidTradeBarAggregator",
+    "SynthesizedBar",
     "build_hl_fee_presets",
     "canonical_hl_coin",
     "discover_hl_universe",
     "fetch_hl_listing_timestamps_ms",
+    "is_sub_minute_timeframe",
     "parse_all_dex_asset_ctx_entry",
     "parse_asset_ctx_entry",
     "resolve_hl_instrument_id",

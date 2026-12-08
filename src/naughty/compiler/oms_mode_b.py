@@ -23,7 +23,14 @@ from naughty.compiler._primitives import (
     _unit_notional,
 )
 from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM, StopCooldownState
-from naughty.strategy import DriftMode, PriceRuleKind, StopRef, Strategy, StrategyPlan
+from naughty.strategy import (
+    DriftMode,
+    PriceRuleKind,
+    StalePositionPolicy,
+    StopRef,
+    Strategy,
+    StrategyPlan,
+)
 lazy from naughty.compiler.precompute import PrecomputedTapeState
 lazy from naughty.compiler.tape import CompiledTape
 lazy from naughty.compiler.valuation import _PortfolioValuation
@@ -92,6 +99,7 @@ class _ModeBExecutor:
         "_rebalancer",
         "_scratch",
         "_spec",
+        "_stale_position",
         "_tape",
         "_timeout_cb",
         "_tradable_inst_ids",
@@ -117,6 +125,7 @@ class _ModeBExecutor:
         diagnostics: dict[str, int],
         build_ctx_cb: Callable[..., PortfolioContext],
         timeout_cb: Callable[[TimeEvent], None],
+        stale_position: StalePositionPolicy = "flatten",
     ) -> None:
         self._host = host
         self._spec = spec
@@ -132,6 +141,7 @@ class _ModeBExecutor:
         self._diagnostics = diagnostics
         self._build_ctx_cb = build_ctx_cb
         self._timeout_cb = timeout_cb
+        self._stale_position: StalePositionPolicy = stale_position
         self._scratch = _ModeBScratch.allocate(len(tradable_symbols))
         self.next_flatten_ns: int | None = None
 
@@ -322,7 +332,7 @@ class _ModeBExecutor:
         w_slot = plan.weights_slot
         for idx, sym in enumerate(self._tradable_symbols):
             if base_stale[idx]:
-                if abs(float(sc.signed_qtys[idx])) > _QTY_EPS:
+                if self._stale_position == "flatten" and abs(float(sc.signed_qtys[idx])) > _QTY_EPS:
                     sc.raw_weights[idx] = 0.0
                     sc.force_flatten[idx] = True
                 else:

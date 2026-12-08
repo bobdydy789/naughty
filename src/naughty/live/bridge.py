@@ -20,13 +20,27 @@ from nautilus_trader.adapters.hyperliquid import (
     HyperliquidOpenInterest,
 )
 from nautilus_trader.common import DataActor, DataActorConfig
-from nautilus_trader.model import AggressorSide, CustomData, DataType, InstrumentId
+from nautilus_trader.model import (
+    AggressorSide,
+    Bar,
+    BarType,
+    CustomData,
+    DataType,
+    InstrumentId,
+    Price,
+    Quantity,
+)
 lazy from nautilus_trader.trading import StrategyConfig as NautilusStrategyConfig
 
 from naughty.adapters.hyperliquid import (
     Hyperliquid,
     canonical_hl_coin,
     parse_all_dex_asset_ctx_entry,
+)
+from naughty.adapters.hyperliquid_ws import (
+    HyperliquidLiveTradeBarStream,
+    SynthesizedBar,
+    is_sub_minute_timeframe,
 )
 from naughty.adapters.tradfi import ParquetTradFi, YahooTradFi
 from naughty.expr import parse_timeframe_ns
@@ -141,6 +155,7 @@ class LiveSubscriptionPlan:
     poll_tradfi: bool = False
     liquidations: bool = False
     poll_custom_aux: bool = False
+    synthesize_sub_minute_bars: bool = False
 
     @property
     def needs_poller_thread(self) -> bool:
@@ -155,12 +170,20 @@ def build_live_subscription_plan(
     has_tradfi_adapters: bool = False,
     has_oxarchive_adapter: bool = False,
     custom_aux_poll_streams: frozenset[str] = frozenset(),
+    timeframe: str | None = None,
+    has_htf_bars: bool = False,
 ) -> LiveSubscriptionPlan:
     """Derive the minimal set of live subscriptions from static strategy capabilities."""
     is_tick = str(min_resolution).strip().lower() == "tick"
+    synth_sub_min = timeframe is not None and is_sub_minute_timeframe(timeframe)
+    needs_trade_flow = bool(required_streams & _TRADE_STREAMS)
+    # Sub-minute trade-bar synthesis already computes exact USD buy_vol/sell_vol/quote_vol
+    # for the base timeframe, so avoid opening a duplicate native trades WS unless tick
+    # resolution or HTF bars require native trade-flow aggregation.
+    subscribe_trades = is_tick or (needs_trade_flow and (not synth_sub_min or has_htf_bars))
     return LiveSubscriptionPlan(
         quotes=is_tick or bool(required_streams & _QUOTE_STREAMS),
-        trades=is_tick or bool(required_streams & _TRADE_STREAMS),
+        trades=subscribe_trades,
         mark_prices=bool(required_streams & _MARK_PRICE_STREAMS),
         index_prices=bool(required_streams & _INDEX_PRICE_STREAMS),
         funding_rates=bool(settle_funding) or ("funding" in required_streams),
@@ -169,6 +192,7 @@ def build_live_subscription_plan(
         poll_tradfi=bool(has_tradfi_adapters),
         liquidations=bool(required_streams & _LIQUIDATION_STREAMS) and bool(has_oxarchive_adapter),
         poll_custom_aux=bool(required_streams & custom_aux_poll_streams),
+        synthesize_sub_minute_bars=synth_sub_min,
     )
 
 
@@ -324,6 +348,11 @@ class _LiveAuxBridgeActor(DataActor):
         self._liq_buckets: dict[str, dict[int, tuple[float, float]]] = {}
         self._htf_liq_buckets: dict[tuple[str, str], dict[int, tuple[float, float]]] = {}
         self._liq_stream: OxArchiveLiveLiquidationStream | None = None
+        self._sub_minute_bar_types: dict[str, BarType] = {}
+        self._sub_minute_bar_type_set: frozenset[BarType] = frozenset()
+        self._trade_bar_stream: HyperliquidLiveTradeBarStream | None = None
+        self._trade_bar_timer_name: str | None = None
+        self._trade_bar_stream_factory: Callable[..., Any] | None = None
 
         self._poll_queue: _CoalescingPollBuffer = _CoalescingPollBuffer()
         self._stop_event = threading.Event()
@@ -362,6 +391,8 @@ class _LiveAuxBridgeActor(DataActor):
         on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
         max_seconds: float | None = None,
         stop_callback: Callable[[], None] | None = None,
+        sub_minute_bar_types: Mapping[str, BarType] | None = None,
+        trade_bar_stream_factory: Callable[..., Any] | None = None,
     ) -> None:
         del state_path  # Retained for backward compatibility with callers/tests.
         self._compiled = compiled_strategy
@@ -402,6 +433,11 @@ class _LiveAuxBridgeActor(DataActor):
         self._stop_callback = stop_callback
         self._max_seconds_alert_name = None
         self._shutdown_done = False
+        self._sub_minute_bar_types = dict(sub_minute_bar_types) if sub_minute_bar_types else {}
+        self._sub_minute_bar_type_set = frozenset(self._sub_minute_bar_types.values())
+        self._trade_bar_stream = None
+        self._trade_bar_timer_name = None
+        self._trade_bar_stream_factory = trade_bar_stream_factory
 
         eff_required_streams: frozenset[str] | None = (
             frozenset(required_streams) if required_streams is not None else None
@@ -420,24 +456,6 @@ class _LiveAuxBridgeActor(DataActor):
             *(entry.streams for entry in self._custom_aux_pollers)
         )
 
-        if subscription_plan is not None:
-            self._sub_plan = subscription_plan
-        elif plan_obj is not None:
-            self._sub_plan = build_live_subscription_plan(
-                eff_required_streams or frozenset(),
-                min_resolution=getattr(plan_obj, "min_resolution", "bar"),
-                settle_funding=funding_ledger is not None,
-                has_tradfi_adapters=bool(tradfi_adapters),
-                has_oxarchive_adapter=ox_adapter is not None,
-                custom_aux_poll_streams=custom_poll_streams,
-            )
-        else:
-            self._sub_plan = replace(
-                _DEFAULT_FULL_SUB_PLAN,
-                poll_tradfi=bool(tradfi_adapters),
-                poll_custom_aux=bool(self._custom_aux_pollers),
-            )
-
         self._subscribe_bar_types = tuple(getattr(compiled_strategy, "_subscribe_bar_types", ()))
         self._bar_type_to_tf = {}
         sub_tapes = getattr(getattr(compiled_strategy, "_tape", None), "sub_tapes", ())
@@ -454,6 +472,27 @@ class _LiveAuxBridgeActor(DataActor):
                 for bt, (tf_idx, _sym_idx) in bt_to_feed.items()
                 if 0 <= int(tf_idx) < len(sub_tapes)
             }
+
+        if subscription_plan is not None:
+            self._sub_plan = subscription_plan
+        elif plan_obj is not None:
+            self._sub_plan = build_live_subscription_plan(
+                eff_required_streams or frozenset(),
+                min_resolution=getattr(plan_obj, "min_resolution", "bar"),
+                settle_funding=funding_ledger is not None,
+                has_tradfi_adapters=bool(tradfi_adapters),
+                has_oxarchive_adapter=ox_adapter is not None,
+                custom_aux_poll_streams=custom_poll_streams,
+                timeframe=timeframe,
+                has_htf_bars=bool(self._htf_tf_specs),
+            )
+        else:
+            self._sub_plan = replace(
+                _DEFAULT_FULL_SUB_PLAN,
+                poll_tradfi=bool(tradfi_adapters),
+                poll_custom_aux=bool(self._custom_aux_pollers),
+                synthesize_sub_minute_bars=is_sub_minute_timeframe(timeframe),
+            )
 
     def _log_sampled(self, count: int, event: str, **fields: Any) -> None:
         if count <= _LOG_SAMPLE_INITIAL or count % _LOG_SAMPLE_EVERY == 0:
@@ -825,9 +864,89 @@ class _LiveAuxBridgeActor(DataActor):
                     ),
                 )
                 self._liq_stream.start()
+            if self._sub_plan.synthesize_sub_minute_bars and self._sub_minute_bar_types:
+                factory = self._trade_bar_stream_factory or (
+                    self._hl.build_trade_bar_stream if self._hl is not None else None
+                )
+                if factory is not None:
+                    synth_coins = list(
+                        dict.fromkeys(canonical_hl_coin(s) for s in self._sub_minute_bar_types)
+                    )
+                    self._trade_bar_stream = factory(
+                        synth_coins,
+                        timeframe=self._timeframe,
+                        on_status=lambda conn_name, msg: self._logger.log(
+                            "hl_trades_bar_ws", conn=conn_name, **msg
+                        ),
+                    )
+                if self._trade_bar_stream is not None:
+                    self._trade_bar_stream.start()
+                    timer_name = f"naughty-synth-bars-{self._trader_id}"
+                    poll_ns = max(50_000_000, min(250_000_000, self._tf_ns // 4))
+                    with contextlib.suppress(RuntimeError):
+                        self.clock.set_timer_ns(
+                            name=timer_name,
+                            interval_ns=poll_ns,
+                            callback=self._on_synth_bar_timer,
+                        )
+                        self._trade_bar_timer_name = timer_name
         except BaseException:
             self.shutdown(reason="start_failure")
             raise
+
+    def _build_nautilus_bar(self, bar_type: BarType, sbar: SynthesizedBar) -> Bar:
+        inst: Any = None
+        with contextlib.suppress(Exception):
+            inst = self.cache.instrument(bar_type.instrument_id)
+        if inst is not None:
+            return Bar(
+                bar_type,
+                inst.make_price(sbar.open),
+                inst.make_price(sbar.high),
+                inst.make_price(sbar.low),
+                inst.make_price(sbar.close),
+                inst.make_qty(sbar.volume),
+                sbar.ts_event,
+                sbar.ts_event,
+            )
+        return Bar(
+            bar_type,
+            Price(sbar.open, 8),
+            Price(sbar.high, 8),
+            Price(sbar.low, 8),
+            Price(sbar.close, 8),
+            Quantity(sbar.volume, 8),
+            sbar.ts_event,
+            sbar.ts_event,
+        )
+
+    def drain_synthesized_bars(self) -> int:
+        """Drain closed sub-minute trade-synthesized bars and dispatch them causally."""
+        stream = self._trade_bar_stream
+        if stream is None:
+            return 0
+        bars = stream.drain()
+        if not bars:
+            return 0
+        dispatched = 0
+        for sbar in bars:
+            sym = self._coin_to_symbol.get(sbar.coin)
+            if sym is None:
+                continue
+            bt = self._sub_minute_bar_types.get(sym)
+            if bt is None:
+                continue
+            self._emit_aux(sym, sbar.aux_dict(), ts_event=sbar.ts_event)
+            nbar = self._build_nautilus_bar(bt, sbar)
+            self.on_bar(nbar)
+            if self._compiled is not None:
+                self._compiled.on_bar(nbar)
+            dispatched += 1
+        return dispatched
+
+    def _on_synth_bar_timer(self, _event: Any) -> None:
+        if not self._shutdown_done:
+            self.drain_synthesized_bars()
 
     def _on_max_seconds_alert(self, _event: Any) -> None:
         self._max_seconds_alert_name = None
@@ -1021,7 +1140,8 @@ class _LiveAuxBridgeActor(DataActor):
             is_buy=trade.aggressor_side == AggressorSide.BUY,
         )
         self.last_prices[sym] = px
-        self._emit_aux(sym, {"buy_vol": cur_buy, "sell_vol": cur_sell}, ts_event=ts_ns)
+        if sym not in self._sub_minute_bar_types:
+            self._emit_aux(sym, {"buy_vol": cur_buy, "sell_vol": cur_sell}, ts_event=ts_ns)
         self._log_sampled(
             self.trades_received,
             "trade",
@@ -1135,7 +1255,8 @@ class _LiveAuxBridgeActor(DataActor):
         self._last_bar_ts_seen = max(self._last_bar_ts_seen, bar_ts)
         self._bar_step_seen_syms.add(sym)
 
-        if self._sub_plan.trades:
+        is_synth_bar = bar_type in self._sub_minute_bar_type_set
+        if self._sub_plan.trades and not is_synth_bar:
             b_buy, b_sell = self._flow_buckets.get(sym, {}).get(bar_ts, (0.0, 0.0))
             self._emit_aux(sym, {"buy_vol": b_buy, "sell_vol": b_sell}, ts_event=bar_ts)
         if self._sub_plan.liquidations:
@@ -1172,6 +1293,15 @@ class _LiveAuxBridgeActor(DataActor):
             self._max_seconds_alert_name = None
             with contextlib.suppress(Exception):
                 self.clock.cancel_timer(alert_name)
+        if (timer_name := self._trade_bar_timer_name) is not None:
+            self._trade_bar_timer_name = None
+            with contextlib.suppress(Exception):
+                self.clock.cancel_timer(timer_name)
+        if self._trade_bar_stream is not None:
+            try:
+                self._trade_bar_stream.stop()
+            except Exception as exc:
+                self._logger.log("trade_bar_stream_stop_warning", reason=reason, error=str(exc))
         if self._liq_stream is not None:
             try:
                 self._liq_stream.stop()
