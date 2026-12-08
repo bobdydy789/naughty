@@ -35,6 +35,8 @@ from naughty.cs import CsExpr, CsOp, eval_cs_op
 from naughty.expr import (
     ARITHMETIC_BINARY_OPS,
     BarField,
+    BarStateExpr,
+    BarStateKind,
     BinaryExpr,
     BinaryOp,
     ClipExpr,
@@ -156,6 +158,49 @@ class _BarFieldExec:
     def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
         del bbuf
         fbuf[self.slot_id, :] = _NAN
+
+
+@dataclass(slots=True)
+class _BarStateExec:
+    slot_id: int
+    is_stale: bool
+    num_tradable: int
+    missing_streak_tf: np.ndarray
+    active_age_tf: np.ndarray
+    sym_idx: int | None = None
+
+    def step(
+        self,
+        fbuf: np.ndarray,
+        bbuf: np.ndarray,
+        ohlcv_tf: np.ndarray,
+        step_active_tf: np.ndarray,
+    ) -> None:
+        del bbuf
+        if self.is_stale:
+            if self.sym_idx is not None:
+                si = self.sym_idx
+                val = (
+                    float(self.missing_streak_tf[si])
+                    if (bool(step_active_tf[si]) and _isfinite(float(ohlcv_tf[si, 3])))
+                    else _NAN
+                )
+                fbuf[self.slot_id, :] = val
+            else:
+                u = self.num_tradable
+                valid = step_active_tf[:u] & np.isfinite(ohlcv_tf[:u, 3])
+                fbuf[self.slot_id, :u] = np.where(
+                    valid, self.missing_streak_tf[:u].astype(np.float64), _NAN
+                )
+        elif self.sym_idx is not None:
+            fbuf[self.slot_id, :] = float(self.active_age_tf[self.sym_idx])
+        else:
+            u = self.num_tradable
+            fbuf[self.slot_id, :u] = self.active_age_tf[:u].astype(np.float64)
+
+    def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
+        del bbuf
+        fbuf[self.slot_id, :] = _NAN if self.is_stale else 0.0
 
 
 @dataclass(slots=True)
@@ -747,6 +792,8 @@ class _CsExec:
     universe_where_slot: int | None
     apply_universe_where: bool
     num_tradable: int
+    factor_slot_id: int | None = None
+    where_slot_id: int | None = None
 
     def step(
         self,
@@ -757,12 +804,13 @@ class _CsExec:
     ) -> None:
         del ohlcv_tf
         u = self.num_tradable
-        active_mask = step_active_tf[:u]
+        mask = step_active_tf[:u]
         if self.apply_universe_where and self.universe_where_slot is not None:
-            mask = active_mask & bbuf[self.universe_where_slot, :u]
-        else:
-            mask = active_mask
-        res = eval_cs_op(self.node, fbuf[self.src_slot_id, :u], universe_mask=mask)
+            mask = mask & bbuf[self.universe_where_slot, :u]
+        if self.where_slot_id is not None:
+            mask = mask & bbuf[self.where_slot_id, :u]
+        fac = fbuf[self.factor_slot_id, :u] if self.factor_slot_id is not None else None
+        res = eval_cs_op(self.node, fbuf[self.src_slot_id, :u], universe_mask=mask, factor=fac)
         if self.node.op in (CsOp.TOP, CsOp.BOTTOM):
             bbuf[self.slot_id, :u] = res
         else:
@@ -1060,24 +1108,53 @@ class CompiledTape:
     missing_streak: np.ndarray
     bar_is_ffilled: np.ndarray
     stale_expired: np.ndarray
+    active_age: np.ndarray
     ts_box: np.ndarray
 
     def reset(self) -> None:
         self.fbuf.fill(_NAN)
         self.bbuf.fill(False)
         self.ohlcv.fill(_NAN)
-        self.prev_close.fill(_NAN)
-        self.has_init_bar.fill(False)
         self.step_active.fill(False)
-        self.missing_streak.fill(0)
-        self.bar_is_ffilled.fill(False)
-        self.stale_expired.fill(False)
+        self.reset_bar_state()
         self.ts_box[0] = 0
         for sub in self.sub_tapes:
             for cex in sub.const_executors:
                 cex.reset(self.fbuf, self.bbuf)
             for ex in sub.executors:
                 ex.reset(self.fbuf, self.bbuf)
+
+    def snapshot_bar_state(
+        self,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return defensive copies of causal bar-freshness and active-age arrays."""
+        return (
+            self.prev_close.copy(),
+            self.has_init_bar.copy(),
+            self.missing_streak.copy(),
+            self.stale_expired.copy(),
+            self.active_age.copy(),
+        )
+
+    def reset_bar_state(self) -> None:
+        """Reset causal bar-freshness and active-age arrays prior to checkpoint replay."""
+        self.prev_close.fill(_NAN)
+        self.has_init_bar.fill(False)
+        self.missing_streak.fill(0)
+        self.bar_is_ffilled.fill(False)
+        self.stale_expired.fill(False)
+        self.active_age.fill(0)
+
+    def restore_bar_state(
+        self,
+        snap: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    ) -> None:
+        """Restore causal bar-freshness and active-age arrays from ``snapshot_bar_state``."""
+        self.prev_close[...] = snap[0]
+        self.has_init_bar[...] = snap[1]
+        self.missing_streak[...] = snap[2]
+        self.stale_expired[...] = snap[3]
+        self.active_age[...] = snap[4]
 
     def _load_1d_list(self, raw: object, target: np.ndarray, cast_fn: Callable[[Any], Any]) -> bool:
         if not isinstance(raw, list) or len(raw) != target.shape[0]:
@@ -1218,6 +1295,8 @@ def _build_slot_executor(
     sym_to_idx: dict[str, int],
     aux_name_to_col: dict[str, int],
     ts_box: np.ndarray,
+    missing_streak_tf: np.ndarray,
+    active_age_tf: np.ndarray,
     num_tradable: int,
     width: int,
     multi_buffers: dict[int, np.ndarray],
@@ -1267,6 +1346,16 @@ def _build_slot_executor(
                 col_idx=_resolve_field_col(expr, aux_name_to_col),
                 num_tradable=num_tradable,
                 sym_idx=sym_to_idx[expr.symbol] if expr.symbol is not None else None,
+            )
+
+        case BarStateExpr(kind=bs_kind, symbol=bs_sym):
+            return _BarStateExec(
+                slot_id=sid,
+                is_stale=(bs_kind is BarStateKind.STALE_BARS),
+                num_tradable=num_tradable,
+                missing_streak_tf=missing_streak_tf,
+                active_age_tf=active_age_tf,
+                sym_idx=sym_to_idx[bs_sym] if bs_sym is not None else None,
             )
 
         case SessionClockExpr():
@@ -1427,6 +1516,12 @@ def _build_slot_executor(
             )
 
         case CsExpr():
+            fac_sid = slot.child_slots[1] if expr.factor is not None else None
+            where_sid = (
+                slot.child_slots[2 if expr.factor is not None else 1]
+                if expr.where is not None
+                else None
+            )
             return _CsExec(
                 slot_id=sid,
                 src_slot_id=slot.child_slots[0],
@@ -1434,6 +1529,8 @@ def _build_slot_executor(
                 universe_where_slot=plan.universe_where_slot,
                 apply_universe_where=(slot.tf_scope == plan.base_timeframe),
                 num_tradable=num_tradable,
+                factor_slot_id=fac_sid,
+                where_slot_id=where_sid,
             )
 
         case MultiOutputRoot():
@@ -1483,7 +1580,9 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
     missing_streak = np.zeros((num_tfs, num_all_syms), dtype=np.int64)
     bar_is_ffilled = np.zeros((num_tfs, num_all_syms), dtype=np.bool_)
     stale_expired = np.zeros((num_tfs, num_all_syms), dtype=np.bool_)
+    active_age = np.zeros((num_tfs, num_all_syms), dtype=np.int64)
     ts_box = np.zeros(1, dtype=np.int64)
+    tf_to_idx = {tf: i for i, tf in enumerate(plan.timeframes)}
 
     multi_buffers: dict[int, np.ndarray] = {}
     hold_execs: dict[int, _HoldExec] = {}
@@ -1498,7 +1597,8 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
 
     for slot in plan.slots:
         tf_key = slot.tf_scope if slot.tf_scope is not None else plan.base_timeframe
-        if isinstance(slot.expr, BarField | StreamField):
+        tf_i = tf_to_idx[tf_key]
+        if isinstance(slot.expr, BarField | StreamField | BarStateExpr):
             if slot.expr.symbol is not None:
                 sym_sets_by_tf[tf_key].add(sym_to_idx[slot.expr.symbol])
             else:
@@ -1509,6 +1609,8 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
             sym_to_idx=sym_to_idx,
             aux_name_to_col=aux_name_to_col,
             ts_box=ts_box,
+            missing_streak_tf=missing_streak[tf_i],
+            active_age_tf=active_age[tf_i],
             num_tradable=num_tradable,
             width=width,
             multi_buffers=multi_buffers,
@@ -1574,5 +1676,6 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
         missing_streak=missing_streak,
         bar_is_ffilled=bar_is_ffilled,
         stale_expired=stale_expired,
+        active_age=active_age,
         ts_box=ts_box,
     )

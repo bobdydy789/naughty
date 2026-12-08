@@ -57,6 +57,7 @@ def save_strategy_state(
         "has_init_bar": tape.has_init_bar.tolist(),
         "missing_streak": tape.missing_streak.tolist(),
         "stale_expired": tape.stale_expired.tolist(),
+        "active_age": tape.active_age.tolist(),
         **tape.dump_stateful_slots(),
         "lifecycles": {
             sym: lfsm.ctx.to_dict() for sym, lfsm in zip(tradable_symbols, lifecycles, strict=True)
@@ -102,6 +103,7 @@ def load_strategy_state(
     _load_2d_array(payload.get("has_init_bar"), tape.has_init_bar, bool)
     _load_2d_array(payload.get("missing_streak"), tape.missing_streak, int)
     _load_2d_array(payload.get("stale_expired"), tape.stale_expired, bool)
+    _load_2d_array(payload.get("active_age"), tape.active_age, int)
 
     tape.load_stateful_slots(payload)
     sync_timeframe_bridges(tape)

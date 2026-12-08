@@ -922,6 +922,41 @@ class StreamField(_SymbolLeafExpr):
         return self if self.symbol is not None else type(self)(self.name, symbol=symbol)
 
 
+class BarStateKind(StrEnum):
+    """Per-bar freshness / active-age leaf kinds evaluated directly from tape bar state."""
+
+    STALE_BARS = "stale_bars"
+    ACTIVE_AGE = "active_age"
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class BarStateExpr(_SymbolLeafExpr):
+    """Strictly causal per-bar freshness or active-age leaf expression (``Expr[float]``)."""
+
+    kind: BarStateKind
+    symbol: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.kind, BarStateKind):
+            raise InvalidExprError(f"Expected BarStateKind, got {self.kind!r}.")
+        if self.symbol is not None:
+            validate_symbol(self.symbol)
+
+    def rebind_symbol(self, symbol: str) -> Self:
+        validate_symbol(symbol)
+        return self if self.symbol is not None else type(self)(self.kind, symbol=symbol)
+
+
+def stale_bars(symbol: str | None = None) -> BarStateExpr:
+    """Consecutive forward-filled bars (``0.0`` fresh, ``1.0+`` ffilled, ``NaN`` stale/absent)."""
+    return BarStateExpr(BarStateKind.STALE_BARS, symbol=symbol)
+
+
+def active_age(symbol: str | None = None) -> BarStateExpr:
+    """Contiguous count (``1.0, 2.0, ...``) of finite active bars; resets to ``0.0`` on gaps."""
+    return BarStateExpr(BarStateKind.ACTIVE_AGE, symbol=symbol)
+
+
 def stream(name: str, symbol: str | None = None) -> BarField | StreamField:
     """Reference any named OHLCV or auxiliary float64 stream (e.g. ``nt.stream('oi')``)."""
     _validate_stream_name(name, "stream() name")
@@ -1415,6 +1450,8 @@ __all__ = [
     "LOGICAL_BINARY_OPS",
     "ORDERED_COMPARISON_OPS",
     "BarField",
+    "BarStateExpr",
+    "BarStateKind",
     "BinaryExpr",
     "BinaryOp",
     "ClipExpr",
@@ -1437,6 +1474,7 @@ __all__ = [
     "ValueWhenExpr",
     "WhenBuilder",
     "WhenExpr",
+    "active_age",
     "all_of",
     "any_of",
     "as_expr",
@@ -1453,6 +1491,7 @@ __all__ = [
     "register_ta_methods",
     "require_bool_expr",
     "require_float_expr",
+    "stale_bars",
     "stream",
     "value_when",
     "volume",

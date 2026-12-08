@@ -9,7 +9,12 @@ from math import isfinite as _isfinite
 from typing import Any, Final, Literal, Protocol, runtime_checkable
 
 from naughty.expr import InvalidExprError, parse_timeframe_ns, validate_symbol
-from naughty.expr.validation import require_bool_flag, require_finite_number
+from naughty.expr.validation import (
+    require_bool_flag,
+    require_finite_number,
+    require_int_ge,
+    require_positive_finite_float,
+)
 from naughty.streams import AUX_RESAMPLE_AGG
 
 logger = logging.getLogger(__name__)
@@ -21,6 +26,7 @@ _EMPTY_AUX_MAP: Final[frozendict[str, frozendict[str, float]]] = frozendict()
 _EMPTY_BAR_MAP: Final[frozendict[str, BarSnapshot]] = frozendict()
 _EMPTY_HISTORY_MAP: Final[frozendict[str, tuple[BarHistoryEntry, ...]]] = frozendict()
 _VALID_CAP_MODES: Final[frozenset[str]] = frozenset({"sleeve_gross", "net"})
+_DAY_NS: Final[int] = 86_400_000_000_000
 
 
 def _encode_opt_float(value: float) -> float | None:
@@ -549,6 +555,459 @@ class SleeveSpec:
         require_bool_flag(self.enabled, "SleeveSpec.enabled")
 
 
+@runtime_checkable
+class SleeveAllocator(Protocol):
+    """Strictly-causal dynamic sleeve scale allocator for ``CompositePortfolioModel``."""
+
+    def update_step(
+        self,
+        ts_event: int,
+        sleeve_returns: Mapping[str, float],
+        *,
+        sleeve_weights: Mapping[str, Mapping[str, float]] = ...,
+    ) -> None: ...
+
+    def sleeve_scales(
+        self,
+        ts_event: int,
+        sleeve_names: Sequence[str],
+        base_scales: Mapping[str, float],
+    ) -> Mapping[str, float]: ...
+
+    def save_state(self) -> dict[str, Any]: ...
+
+    def load_state(self, state: Mapping[str, Any]) -> None: ...
+
+    def reset(self) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class EwmaVolTargetConfig:
+    """Immutable configuration for reactive EWMA covariance vol-targeting sleeve allocation."""
+
+    target_vol: float = 0.15
+    sleeve_mix: Mapping[str, float] = field(default_factory=lambda: _EMPTY_FLOAT_MAP)
+    fast_halflife_days: float = 10.0
+    slow_halflife_days: float = 40.0
+    winsor_sigma: float | None = 3.0
+    min_days: int = 5
+    annualization_days: float = 365.0
+    min_scale: float = 0.0
+    max_scale: float = 3.0
+    max_total_scale: float | None = None
+    min_vol_floor: float = 1e-4
+
+    def __post_init__(self) -> None:
+        tv = require_positive_finite_float(self.target_vol, "EwmaVolTargetConfig.target_vol")
+        f_hl = require_positive_finite_float(
+            self.fast_halflife_days, "EwmaVolTargetConfig.fast_halflife_days"
+        )
+        s_hl = require_positive_finite_float(
+            self.slow_halflife_days, "EwmaVolTargetConfig.slow_halflife_days"
+        )
+        if s_hl < f_hl:
+            raise InvalidExprError(
+                f"EwmaVolTargetConfig.slow_halflife_days ({s_hl}) must be >= "
+                f"fast_halflife_days ({f_hl})."
+            )
+        ws = (
+            None
+            if self.winsor_sigma is None
+            else require_positive_finite_float(
+                self.winsor_sigma, "EwmaVolTargetConfig.winsor_sigma"
+            )
+        )
+        md = require_int_ge(self.min_days, "EwmaVolTargetConfig.min_days", 1)
+        ann = require_positive_finite_float(
+            self.annualization_days, "EwmaVolTargetConfig.annualization_days"
+        )
+        min_s = _validate_non_neg_float(self.min_scale, "EwmaVolTargetConfig.min_scale")
+        max_s = require_positive_finite_float(self.max_scale, "EwmaVolTargetConfig.max_scale")
+        if max_s < min_s:
+            raise InvalidExprError(
+                f"EwmaVolTargetConfig.max_scale ({max_s}) must be >= min_scale ({min_s})."
+            )
+        max_tot = (
+            None
+            if self.max_total_scale is None
+            else require_positive_finite_float(
+                self.max_total_scale, "EwmaVolTargetConfig.max_total_scale"
+            )
+        )
+        v_floor = require_positive_finite_float(
+            self.min_vol_floor, "EwmaVolTargetConfig.min_vol_floor"
+        )
+
+        if not isinstance(self.sleeve_mix, Mapping):
+            raise InvalidExprError(
+                "EwmaVolTargetConfig.sleeve_mix must be a Mapping[str, float], "
+                f"got {type(self.sleeve_mix).__name__!r}."
+            )
+        cleaned_mix: dict[str, float] = {}
+        for name, raw_w in self.sleeve_mix.items():
+            if not isinstance(name, str) or not name or name != name.strip():
+                raise InvalidExprError(
+                    f"EwmaVolTargetConfig.sleeve_mix key must be a non-empty trimmed string, "
+                    f"got {name!r}."
+                )
+            cleaned_mix[name] = _validate_non_neg_float(
+                raw_w, f"EwmaVolTargetConfig.sleeve_mix[{name!r}]"
+            )
+        if cleaned_mix and sum(cleaned_mix.values()) <= 0.0:
+            raise InvalidExprError(
+                "EwmaVolTargetConfig.sleeve_mix must have at least one positive weight."
+            )
+
+        object.__setattr__(self, "target_vol", tv)
+        object.__setattr__(
+            self, "sleeve_mix", frozendict(cleaned_mix) if cleaned_mix else _EMPTY_FLOAT_MAP
+        )
+        object.__setattr__(self, "fast_halflife_days", f_hl)
+        object.__setattr__(self, "slow_halflife_days", s_hl)
+        object.__setattr__(self, "winsor_sigma", ws)
+        object.__setattr__(self, "min_days", md)
+        object.__setattr__(self, "annualization_days", ann)
+        object.__setattr__(self, "min_scale", min_s)
+        object.__setattr__(self, "max_scale", max_s)
+        object.__setattr__(self, "max_total_scale", max_tot)
+        object.__setattr__(self, "min_vol_floor", v_floor)
+
+
+class EwmaVolTargetAllocator:
+    """Strictly-causal reactive EWMA covariance vol-targeting sleeve allocator.
+
+    Aggregates intraday sleeve returns into completed UTC days ``(day_end - 1d, day_end]``,
+    winsorizes each completed daily return at ``±winsor_sigma`` times the prior reactive
+    daily volatility, updates bias-corrected fast and slow EWMA second moments, and combines
+    ``max(ewma_fast, ewma_slow)`` per-sleeve volatility with ``ewma_slow`` inter-sleeve
+    correlations to target ``target_vol`` under the ``sleeve_mix`` risk budget.
+    """
+
+    def __init__(
+        self,
+        config: EwmaVolTargetConfig | None = None,
+        *,
+        target_vol: float = 0.15,
+        sleeve_mix: Mapping[str, float] = _EMPTY_FLOAT_MAP,
+        fast_halflife_days: float = 10.0,
+        slow_halflife_days: float = 40.0,
+        winsor_sigma: float | None = 3.0,
+        min_days: int = 5,
+        annualization_days: float = 365.0,
+        min_scale: float = 0.0,
+        max_scale: float = 3.0,
+        max_total_scale: float | None = None,
+        min_vol_floor: float = 1e-4,
+    ) -> None:
+        if config is not None:
+            if not isinstance(config, EwmaVolTargetConfig):
+                raise InvalidExprError(
+                    "EwmaVolTargetAllocator config must be an EwmaVolTargetConfig, "
+                    f"got {type(config).__name__!r}."
+                )
+            cfg = config
+        else:
+            cfg = EwmaVolTargetConfig(
+                target_vol=target_vol,
+                sleeve_mix=sleeve_mix,
+                fast_halflife_days=fast_halflife_days,
+                slow_halflife_days=slow_halflife_days,
+                winsor_sigma=winsor_sigma,
+                min_days=min_days,
+                annualization_days=annualization_days,
+                min_scale=min_scale,
+                max_scale=max_scale,
+                max_total_scale=max_total_scale,
+                min_vol_floor=min_vol_floor,
+            )
+        self._config: EwmaVolTargetConfig = cfg
+        self._alpha_fast: float = 1.0 - math.pow(2.0, -1.0 / cfg.fast_halflife_days)
+        self._alpha_slow: float = 1.0 - math.pow(2.0, -1.0 / cfg.slow_halflife_days)
+        self._ann_sqrt: float = math.sqrt(cfg.annualization_days)
+        self._daily_vol_floor: float = cfg.min_vol_floor / self._ann_sqrt
+
+        self._completed_days: int = 0
+        self._last_ts: int | None = None
+        self._cur_day_id: int | None = None
+        self._cur_day_gross: dict[str, float] = {}
+        self._w_fast: float = 0.0
+        self._w_slow: float = 0.0
+        self._s_fast: dict[str, float] = {}
+        self._s_slow: dict[str, dict[str, float]] = {}
+        self._tracked_sleeves: list[str] = []
+
+    @property
+    def config(self) -> EwmaVolTargetConfig:
+        return self._config
+
+    @property
+    def completed_days(self) -> int:
+        return self._completed_days
+
+    def _ensure_sleeves(self, names: Collection[str]) -> None:
+        added = False
+        for name in names:
+            if name not in self._s_fast:
+                self._s_fast[name] = 0.0
+                row = self._s_slow.setdefault(name, {})
+                for existing in self._tracked_sleeves:
+                    row.setdefault(existing, 0.0)
+                    self._s_slow.setdefault(existing, {}).setdefault(name, 0.0)
+                row.setdefault(name, 0.0)
+                self._tracked_sleeves.append(name)
+                added = True
+        if added:
+            self._tracked_sleeves.sort()
+
+    def _prior_daily_vol(self, name: str) -> float:
+        vf = (self._s_fast.get(name, 0.0) / self._w_fast) if self._w_fast > 0.0 else 0.0
+        vs = (
+            (self._s_slow.get(name, {}).get(name, 0.0) / self._w_slow)
+            if self._w_slow > 0.0
+            else 0.0
+        )
+        return math.sqrt(max(vf, vs, 0.0))
+
+    def _finalize_day(self) -> None:
+        if self._cur_day_id is None:
+            return
+        sleeves = self._tracked_sleeves
+        ws = self._config.winsor_sigma
+        can_winsor = self._completed_days >= 1 and ws is not None
+
+        r_win: dict[str, float] = {}
+        for s in sleeves:
+            raw_r = self._cur_day_gross.get(s, 1.0) - 1.0
+            if not _isfinite(raw_r):
+                raw_r = 0.0
+            if can_winsor:
+                assert ws is not None
+                p_vol = self._prior_daily_vol(s)
+                if p_vol > 1e-12:
+                    lim = ws * p_vol
+                    raw_r = max(-lim, min(lim, raw_r))
+            r_win[s] = raw_r
+
+        af = self._alpha_fast
+        bf = 1.0 - af
+        as_ = self._alpha_slow
+        bs = 1.0 - as_
+        self._w_fast = bf * self._w_fast + af
+        self._w_slow = bs * self._w_slow + as_
+
+        for s in sleeves:
+            rs = r_win[s]
+            self._s_fast[s] = bf * self._s_fast.get(s, 0.0) + af * (rs * rs)
+            row_s = self._s_slow.setdefault(s, {})
+            for t in sleeves:
+                rt = r_win[t]
+                row_s[t] = bs * row_s.get(t, 0.0) + as_ * (rs * rt)
+
+        self._completed_days += 1
+        self._cur_day_id = None
+        self._cur_day_gross.clear()
+
+    def update_step(
+        self,
+        ts_event: int,
+        sleeve_returns: Mapping[str, float],
+        *,
+        sleeve_weights: Mapping[str, Mapping[str, float]] = _EMPTY_AUX_MAP,
+    ) -> None:
+        """Ingest one strictly-causal bar return vector; update EWMA on completed UTC days."""
+        del sleeve_weights
+        ts = ts_event if type(ts_event) is int else int(ts_event)
+        if self._last_ts is not None and ts <= self._last_ts:
+            return
+
+        day_id = (ts - 1) // _DAY_NS
+        if self._cur_day_id is not None and day_id > self._cur_day_id:
+            self._finalize_day()
+
+        if sleeve_returns:
+            self._ensure_sleeves(sleeve_returns.keys())
+
+        self._cur_day_id = day_id
+        for s, raw_r in sleeve_returns.items():
+            r = raw_r if type(raw_r) is float else float(raw_r)
+            if _isfinite(r):
+                prev_g = self._cur_day_gross.get(s, 1.0)
+                self._cur_day_gross[s] = prev_g * max(1e-9, 1.0 + r)
+
+        self._last_ts = ts
+        if (ts % _DAY_NS) == 0:
+            self._finalize_day()
+
+    def annualized_vols(self) -> dict[str, float]:
+        """Return reactive annualized per-sleeve volatilities ``max(fast, slow, floor)``."""
+        if self._completed_days == 0 or self._w_fast <= 0.0 or self._w_slow <= 0.0:
+            return {}
+        out: dict[str, float] = {}
+        for s in self._tracked_sleeves:
+            d_vol = max(self._prior_daily_vol(s), self._daily_vol_floor)
+            out[s] = d_vol * self._ann_sqrt
+        return out
+
+    def correlation_matrix(self) -> dict[str, dict[str, float]]:
+        """Return slow EWMA inter-sleeve correlation matrix from completed UTC days."""
+        if self._completed_days == 0 or self._w_slow <= 0.0:
+            return {}
+        sleeves = self._tracked_sleeves
+        stds = {
+            s: math.sqrt(max(0.0, self._s_slow.get(s, {}).get(s, 0.0) / self._w_slow))
+            for s in sleeves
+        }
+        out: dict[str, dict[str, float]] = {}
+        for s in sleeves:
+            row_out: dict[str, float] = {}
+            s_std = stds[s]
+            row_s = self._s_slow.get(s, {})
+            for t in sleeves:
+                if s == t:
+                    row_out[t] = 1.0
+                else:
+                    denom = s_std * stds[t]
+                    if denom > 0.0:
+                        cov = row_s.get(t, 0.0) / self._w_slow
+                        row_out[t] = max(-1.0, min(1.0, cov / denom))
+                    else:
+                        row_out[t] = 0.0
+            out[s] = row_out
+        return out
+
+    def sleeve_scales(
+        self,
+        ts_event: int,
+        sleeve_names: Sequence[str],
+        base_scales: Mapping[str, float],
+    ) -> Mapping[str, float]:
+        """Return vol-targeted sleeve multipliers using prior completed UTC days only."""
+        del ts_event
+        cfg = self._config
+        if self._completed_days < cfg.min_days or self._w_fast <= 0.0 or self._w_slow <= 0.0:
+            return {name: float(base_scales.get(name, 1.0)) for name in sleeve_names}
+
+        eligible = [name for name in sleeve_names if float(base_scales.get(name, 1.0)) > 0.0]
+        if not eligible:
+            return dict.fromkeys(sleeve_names, 0.0)
+
+        mix = cfg.sleeve_mix
+        raw_budgets = (
+            {name: float(mix.get(name, 0.0)) for name in eligible}
+            if mix
+            else dict.fromkeys(eligible, 1.0)
+        )
+        budget_sum = sum(raw_budgets.values())
+        if budget_sum <= 0.0:
+            return dict.fromkeys(sleeve_names, 0.0)
+
+        active_names = [name for name in eligible if raw_budgets[name] > 0.0]
+        budgets = [raw_budgets[name] / budget_sum for name in active_names]
+        n_act = len(active_names)
+
+        ann_vols: list[float] = []
+        slow_stds: list[float] = []
+        for name in active_names:
+            d_vol = max(self._prior_daily_vol(name), self._daily_vol_floor)
+            ann_vols.append(d_vol * self._ann_sqrt)
+            vs = max(0.0, self._s_slow.get(name, {}).get(name, 0.0) / self._w_slow)
+            slow_stds.append(math.sqrt(vs))
+
+        port_var = 0.0
+        for i in range(n_act):
+            mi = budgets[i]
+            port_var += mi * mi
+            row_i = self._s_slow.get(active_names[i], {})
+            std_i = slow_stds[i]
+            for j in range(i + 1, n_act):
+                denom = std_i * slow_stds[j]
+                if denom > 0.0:
+                    cov_ij = row_i.get(active_names[j], 0.0) / self._w_slow
+                    rho = max(-1.0, min(1.0, cov_ij / denom))
+                else:
+                    rho = 0.0
+                port_var += 2.0 * mi * budgets[j] * rho
+
+        port_unit_vol = max(math.sqrt(max(0.0, port_var)), 1e-6)
+        div_mult = cfg.target_vol / port_unit_vol
+
+        out: dict[str, float] = dict.fromkeys(sleeve_names, 0.0)
+        for i, name in enumerate(active_names):
+            raw_scale = div_mult * (budgets[i] / ann_vols[i])
+            if not _isfinite(raw_scale):
+                raw_scale = cfg.min_scale
+            out[name] = max(cfg.min_scale, min(cfg.max_scale, raw_scale))
+
+        if cfg.max_total_scale is not None:
+            tot = sum(out.values())
+            if tot > cfg.max_total_scale and tot > 0.0:
+                shrink = cfg.max_total_scale / tot
+                out = {name: val * shrink for name, val in out.items()}
+        return out
+
+    def save_state(self) -> dict[str, Any]:
+        """Serialize allocator EWMA covariance and partial UTC-day state (strict JSON-safe)."""
+        return {
+            "version": 1,
+            "completed_days": self._completed_days,
+            "last_ts": self._last_ts,
+            "cur_day_id": self._cur_day_id,
+            "cur_day_gross": _encode_finite_float_map(self._cur_day_gross),
+            "w_fast": float(self._w_fast) if _isfinite(self._w_fast) else 0.0,
+            "w_slow": float(self._w_slow) if _isfinite(self._w_slow) else 0.0,
+            "s_fast": _encode_finite_float_map(self._s_fast),
+            "s_slow": {
+                s: _encode_finite_float_map(self._s_slow.get(s, {})) for s in self._tracked_sleeves
+            },
+            "sleeves": list(self._tracked_sleeves),
+        }
+
+    def load_state(self, state: Mapping[str, Any]) -> None:
+        """Restore allocator EWMA covariance and partial UTC-day state from ``save_state()``."""
+        self.reset()
+        cd = _decode_opt_int(state.get("completed_days"))
+        self._completed_days = max(0, cd) if cd is not None else 0
+        self._last_ts = _decode_opt_int(state.get("last_ts"))
+        self._cur_day_id = _decode_opt_int(state.get("cur_day_id"))
+        self._cur_day_gross.update(_decode_finite_float_map(state.get("cur_day_gross")))
+        self._w_fast = max(0.0, _decode_opt_float(state.get("w_fast"), 0.0))
+        self._w_slow = max(0.0, _decode_opt_float(state.get("w_slow"), 0.0))
+
+        raw_sleeves = state.get("sleeves")
+        names: set[str] = set()
+        if isinstance(raw_sleeves, list):
+            names.update(s for s in raw_sleeves if isinstance(s, str) and s)
+        raw_sf = _decode_finite_float_map(state.get("s_fast"))
+        names.update(raw_sf.keys())
+        raw_ss = state.get("s_slow")
+        if isinstance(raw_ss, Mapping):
+            names.update(k for k in raw_ss if isinstance(k, str) and k)
+
+        if names:
+            self._ensure_sleeves(names)
+            for s, v in raw_sf.items():
+                self._s_fast[s] = max(0.0, v)
+            if isinstance(raw_ss, Mapping):
+                for s, row_raw in raw_ss.items():
+                    if isinstance(s, str) and s in self._s_slow and isinstance(row_raw, Mapping):
+                        decoded_row = _decode_finite_float_map(row_raw)
+                        for t, v in decoded_row.items():
+                            if t in self._s_fast:
+                                self._s_slow[s][t] = v
+
+    def reset(self) -> None:
+        """Reset all EWMA covariance statistics and intraday accumulators."""
+        self._completed_days = 0
+        self._last_ts = None
+        self._cur_day_id = None
+        self._cur_day_gross.clear()
+        self._w_fast = 0.0
+        self._w_slow = 0.0
+        self._s_fast.clear()
+        self._s_slow.clear()
+        self._tracked_sleeves.clear()
+
+
 @dataclass(slots=True)
 class _SleeveRuntime:
     """Mutable per-sleeve runtime state owned by ``CompositePortfolioModel``."""
@@ -679,11 +1138,18 @@ class CompositePortfolioModel:
         max_gross_leverage: float | None = None,
         cap_mode: CapModeLiteral = "sleeve_gross",
         exclude_symbols: Collection[str] = (),
+        allocator: SleeveAllocator | None = None,
     ) -> None:
         if isinstance(sleeves, str | bytes) or not isinstance(sleeves, Sequence) or not sleeves:
             raise InvalidExprError(
                 "CompositePortfolioModel requires a non-empty sequence of SleeveSpec."
             )
+        if allocator is not None and not isinstance(allocator, SleeveAllocator):
+            raise InvalidExprError(
+                "CompositePortfolioModel allocator must implement SleeveAllocator, "
+                f"got {type(allocator).__name__!r}."
+            )
+        self._allocator: SleeveAllocator | None = allocator
         self._base_timeframe: str = base_timeframe
         self._base_tf_ns: int = parse_timeframe_ns(base_timeframe)
 
@@ -725,6 +1191,17 @@ class CompositePortfolioModel:
         self._active_weight_sleeves: tuple[_SleeveRuntime, ...] = tuple(
             rt for rt in runtimes if rt.spec.enabled and rt.spec.weight_scale != 0.0
         )
+        self._enabled_sleeve_names: tuple[str, ...] = tuple(
+            rt.spec.name for rt in self._enabled_sleeves
+        )
+        self._base_sleeve_scales: frozendict[str, float] = frozendict(
+            {rt.spec.name: rt.spec.weight_scale for rt in self._enabled_sleeves}
+        )
+        self._alloc_started: bool = False
+        self._alloc_prev_closes: dict[str, float] = {}
+        self._alloc_last_ts: int | None = None
+        self._latest_effective_scales: dict[str, float] = dict(self._base_sleeve_scales)
+        self._cached_effective_scales: dict[str, float] | None = None
         self._paused: bool = False
         self._weights_version: int = 0
         self._cached_weights_version: int = -1
@@ -842,6 +1319,15 @@ class CompositePortfolioModel:
     @property
     def max_gross_leverage(self) -> float | None:
         return self._max_gross_leverage
+
+    @property
+    def allocator(self) -> SleeveAllocator | None:
+        return self._allocator
+
+    @property
+    def latest_sleeve_scales(self) -> Mapping[str, float]:
+        """Read-only telemetry view of each enabled sleeve's latest effective weight scale."""
+        return frozendict(self._latest_effective_scales)
 
     @property
     def paused(self) -> bool:
@@ -998,6 +1484,34 @@ class CompositePortfolioModel:
     ) -> None:
         """Advance all enabled sleeves causally; roll up coarser sleeves onto UTC boundaries."""
         ts = ts_event if type(ts_event) is int else int(ts_event)
+        if self._allocator is not None:
+            if self._alloc_started and (self._alloc_last_ts is None or ts > self._alloc_last_ts):
+                prev_c = self._alloc_prev_closes
+                sleeve_rets: dict[str, float] = {}
+                sleeve_w: dict[str, Mapping[str, float]] = {}
+                for rt in self._enabled_sleeves:
+                    lw = rt.latest_weights
+                    ret = 0.0
+                    if lw and prev_c:
+                        for sym, w_val in lw.items():
+                            p0 = prev_c.get(sym)
+                            snap = bars.get(sym)
+                            if (
+                                p0 is not None
+                                and p0 > 0.0
+                                and snap is not None
+                                and _isfinite(snap.close)
+                                and snap.close > 0.0
+                            ):
+                                ret += w_val * ((snap.close - p0) / p0)
+                    sleeve_rets[rt.spec.name] = ret
+                    sleeve_w[rt.spec.name] = frozendict(lw) if lw else _EMPTY_FLOAT_MAP
+                self._allocator.update_step(ts, sleeve_rets, sleeve_weights=sleeve_w)
+                self._alloc_last_ts = ts
+            for sym, snap in bars.items():
+                if _isfinite(snap.close) and snap.close > 0.0:
+                    self._alloc_prev_closes[sym] = snap.close
+
         for rt in self._base_enabled_sleeves:
             s_bars, s_aux = self._filter_bar_inputs(bars, aux, rt.exclude_symbols)
             rt.spec.model.on_bar(ts, s_bars, s_aux)
@@ -1067,25 +1581,44 @@ class CompositePortfolioModel:
                 self._update_sleeve_weights(rt, raw_w)
                 rt.needs_rebalance = False
 
+        if self._allocator is not None:
+            if not self._alloc_started and any(rt.latest_weights for rt in self._enabled_sleeves):
+                self._alloc_started = True
+            raw_scales = self._allocator.sleeve_scales(
+                ts, self._enabled_sleeve_names, self._base_sleeve_scales
+            )
+            eff_scales: dict[str, float] | None = {}
+            for name in self._enabled_sleeve_names:
+                raw_s = raw_scales.get(name, 0.0)
+                f_s = raw_s if type(raw_s) is float else float(raw_s)
+                eff_scales[name] = f_s if (_isfinite(f_s) and f_s > 0.0) else 0.0
+            self._latest_effective_scales = eff_scales
+        else:
+            eff_scales = None
+
         active_mask = ctx.active_mask
         if (
             self._cached_weights_version == self._weights_version
             and self._cached_net_weights is not None
             and self._cached_active_mask is not None
             and active_mask == self._cached_active_mask
+            and (eff_scales is None or eff_scales == self._cached_effective_scales)
         ):
             return dict(self._cached_net_weights)
 
-        net_weights = self._aggregate_and_cap_weights(active_mask)
+        net_weights = self._aggregate_and_cap_weights(active_mask, effective_scales=eff_scales)
 
         self._cached_weights_version = self._weights_version
         self._cached_active_mask = frozendict(active_mask)
+        self._cached_effective_scales = dict(eff_scales) if eff_scales is not None else None
         self._cached_net_weights = net_weights
         return dict(net_weights)
 
     def _aggregate_and_cap_weights(
         self,
         active_mask: Mapping[str, bool],
+        *,
+        effective_scales: Mapping[str, float] | None = None,
     ) -> dict[str, float]:
         long_by_sym: dict[str, float] = {}
         short_by_sym: dict[str, float] = {}
@@ -1095,7 +1628,13 @@ class CompositePortfolioModel:
             lw = rt.latest_weights
             if not lw:
                 continue
-            scale = rt.spec.weight_scale
+            scale = (
+                effective_scales.get(rt.spec.name, 0.0)
+                if effective_scales is not None
+                else rt.spec.weight_scale
+            )
+            if scale == 0.0:
+                continue
             for sym, raw_w in lw.items():
                 if not active_mask_get(sym, True):
                     continue
@@ -1142,14 +1681,20 @@ class CompositePortfolioModel:
         return net_weights
 
     def save_state(self) -> dict[str, Any]:
-        """Serialize composite pause state, all sleeves, rollups, and cached sleeve weights."""
-        return {
+        """Serialize composite pause state, all sleeves, rollups, allocator, and cached weights."""
+        out: dict[str, Any] = {
             "paused": self._paused,
             "sleeves": {rt.spec.name: rt.save_state() for rt in self._sleeves},
         }
+        if self._allocator is not None:
+            out["allocator"] = self._allocator.save_state()
+            out["alloc_started"] = self._alloc_started
+            out["alloc_prev_closes"] = _encode_finite_float_map(self._alloc_prev_closes)
+            out["alloc_last_ts"] = self._alloc_last_ts
+        return out
 
     def load_state(self, state: Mapping[str, Any]) -> None:
-        """Restore composite state, sleeve models, rollups, and cached sleeve weights."""
+        """Restore composite state, sleeve models, rollups, allocator, and cached weights."""
         self.reset()
         self._paused = bool(state.get("paused", False))
         raw_sleeves = state.get("sleeves")
@@ -1174,17 +1719,32 @@ class CompositePortfolioModel:
                         raw_accs = raw_rollup.get("accumulators")
                         if isinstance(raw_accs, Mapping):
                             rt.rollup.merge_accumulators(raw_accs)
+        if self._allocator is not None:
+            raw_alloc = state.get("allocator")
+            if isinstance(raw_alloc, Mapping):
+                self._allocator.load_state(raw_alloc)
+            self._alloc_started = bool(state.get("alloc_started", False))
+            self._alloc_prev_closes.update(_decode_finite_float_map(state.get("alloc_prev_closes")))
+            self._alloc_last_ts = _decode_opt_int(state.get("alloc_last_ts"))
         self._weights_version += 1
         self._cached_net_weights = None
+        self._cached_effective_scales = None
 
     def reset(self) -> None:
-        """Reset pause gate, all sleeve models, rollups, rolling histories, and cached weights."""
+        """Reset pause gate, all sleeve models, rollups, allocator, histories, and caches."""
         self._paused = False
         for rt in self._sleeves:
             rt.reset()
+        if self._allocator is not None:
+            self._allocator.reset()
+        self._alloc_started = False
+        self._alloc_prev_closes.clear()
+        self._alloc_last_ts = None
+        self._latest_effective_scales = dict(self._base_sleeve_scales)
         self._weights_version += 1
         self._cached_weights_version = -1
         self._cached_active_mask = None
+        self._cached_effective_scales = None
         self._cached_net_weights = None
 
 
@@ -1194,8 +1754,11 @@ __all__ = [
     "CapModeLiteral",
     "CausalBarRollup",
     "CompositePortfolioModel",
+    "EwmaVolTargetAllocator",
+    "EwmaVolTargetConfig",
     "PortfolioContext",
     "PortfolioModel",
+    "SleeveAllocator",
     "SleeveSpec",
     "model_exclude_symbols",
     "model_history_window",

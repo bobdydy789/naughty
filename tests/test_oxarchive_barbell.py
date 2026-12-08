@@ -63,6 +63,7 @@ BARBELL_LAST_STREAMS = frozenset(
         "mid_px",
         "impact_bid",
         "impact_ask",
+        "impact_spread_bps",
         "liq_long_24h_usd",
         "liq_short_24h_usd",
         "vwap_breadth_pct",

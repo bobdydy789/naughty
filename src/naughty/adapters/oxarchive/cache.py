@@ -1,18 +1,47 @@
 """Local Parquet / legacy NQ cache discovery and session loading for 0xArchive."""
 
+import json
 import math
+import os
 import re
-from datetime import date
+import urllib.parse
+from datetime import UTC, date, datetime, timedelta
 from typing import Final
+lazy from collections.abc import Iterable, Mapping, Sequence
 lazy from pathlib import Path
 
 import numpy as np
 import polars as pl
 
+from naughty.adapters._http import atomic_write_file
 from naughty.adapters.base import coerce_date, weeknight_session_close_ms
 from naughty.adapters.hyperliquid import canonical_hl_coin
 
 LEGACY_BOOK_SCALE: Final[float] = 1000.0
+CONSOLIDATED_1H_BARS_FILE: Final[str] = "hl_1h_all.parquet"
+CONSOLIDATED_FUNDING_FILE: Final[str] = "hl_funding_all.parquet"
+CONSOLIDATED_OI_IMPACT_FILE: Final[str] = "hl_oi_impact_1h.parquet"
+_HOUR_NS: Final[int] = 3_600_000_000_000
+_MIN_NS: Final[int] = 60_000_000_000
+_CACHE_COVERAGE_KEY: Final[str] = "naughty_stream_coverage"
+_OHLCV_COVERAGE_KEY: Final[str] = "__ohlcv__"
+_BASE_BAR_COLS: Final[frozenset[str]] = frozenset(
+    {"ts_event", "open", "high", "low", "close", "volume"}
+)
+_CONSOLIDATED_OI_STREAMS: Final[frozenset[str]] = frozenset(
+    {
+        "oi",
+        "oi_one_side_usd",
+        "mark_px",
+        "oracle_px",
+        "mid_px",
+        "impact_bid",
+        "impact_ask",
+        "impact_spread_bps",
+        "spread",
+        "premium",
+    }
+)
 _DATE_RE: Final[re.Pattern[str]] = re.compile(r"(\d{8})")
 _FLOW_COLUMN_SPECS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
     ("buy_vol", ("buy_vol", "buy")),
@@ -475,10 +504,693 @@ def load_local_1m_sessions(
     return combined
 
 
+def atomic_write_parquet(
+    path: Path,
+    df: pl.DataFrame,
+    *,
+    metadata: Mapping[str, str] | None = None,
+) -> None:
+    """Atomically write ``df`` to ``path`` via unique temp sibling + ``fsync`` + ``replace``."""
+    meta = dict(metadata) if metadata is not None else None
+
+    def _write(tmp: Path) -> None:
+        with tmp.open("wb") as fh:
+            df.write_parquet(fh, metadata=meta)
+            fh.flush()
+            os.fsync(fh.fileno())
+
+    atomic_write_file(path, _write)
+
+
+def _merge_intervals(
+    intervals: Iterable[tuple[int, int]],
+    *,
+    step_ns: int,
+) -> list[tuple[int, int]]:
+    valid = sorted((int(lo), int(hi)) for lo, hi in intervals if int(lo) <= int(hi))
+    if not valid:
+        return []
+    merged: list[tuple[int, int]] = [valid[0]]
+    for lo, hi in valid[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi + step_ns:
+            merged[-1] = (prev_lo, max(prev_hi, hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _intersect_interval_lists(
+    a: Sequence[tuple[int, int]],
+    b: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    i = j = 0
+    while i < len(a) and j < len(b):
+        lo = max(a[i][0], b[j][0])
+        hi = min(a[i][1], b[j][1])
+        if lo <= hi:
+            out.append((lo, hi))
+        if a[i][1] < b[j][1]:
+            i += 1
+        else:
+            j += 1
+    return out
+
+
+def _parse_coverage_metadata(path: Path) -> dict[str, list[tuple[int, int]]]:
+    try:
+        raw_meta = pl.read_parquet_metadata(path)
+        encoded = raw_meta.get(_CACHE_COVERAGE_KEY)
+        loaded = json.loads(encoded) if encoded else None
+    except Exception:
+        return {}
+    if not isinstance(loaded, dict):
+        return {}
+    parsed: dict[str, list[tuple[int, int]]] = {}
+    for k, raw_spans in loaded.items():
+        if not isinstance(raw_spans, list):
+            continue
+        spans = [
+            (int(span[0]), int(span[1]))
+            for span in raw_spans
+            if isinstance(span, list) and len(span) == 2 and int(span[0]) <= int(span[1])
+        ]
+        if spans:
+            parsed[str(k)] = sorted(spans)
+    return parsed
+
+
+def _cache_symbol_filename(symbol: str) -> str:
+    return urllib.parse.quote(canonical_hl_coin(symbol), safe="")
+
+
+def symbol_bar_cache_path(cache_dir: Path, symbol: str, *, interval: str) -> Path:
+    """Return the per-symbol persistent Parquet cache path for REST-fetched bars."""
+    iv = interval.strip().lower()
+    return cache_dir / f"bars_{iv}_cache" / f"{_cache_symbol_filename(symbol)}.parquet"
+
+
+def read_symbol_bar_cache_with_coverage(
+    cache_dir: Path | None,
+    symbol: str,
+    *,
+    interval: str,
+) -> tuple[pl.DataFrame | None, dict[str, list[tuple[int, int]]]]:
+    """Read a per-symbol persistent bar Parquet cache and its per-stream coverage map."""
+    if cache_dir is None:
+        return None, {}
+    path = symbol_bar_cache_path(cache_dir, symbol, interval=interval)
+    if not path.is_file():
+        return None, {}
+    try:
+        df = pl.read_parquet(path)
+    except Exception:
+        return None, {}
+    if df.is_empty() or "ts_event" not in df.columns:
+        return None, {}
+    if not df["ts_event"].is_sorted():
+        df = df.sort("ts_event", maintain_order=True)
+    if df["ts_event"].n_unique() < df.height:
+        df = df.unique(subset=["ts_event"], keep="last", maintain_order=True)
+    return df, _parse_coverage_metadata(path)
+
+
+def read_symbol_bar_cache(
+    cache_dir: Path | None,
+    symbol: str,
+    *,
+    interval: str,
+) -> pl.DataFrame | None:
+    """Read a per-symbol persistent bar Parquet cache if present and non-empty."""
+    df, _ = read_symbol_bar_cache_with_coverage(cache_dir, symbol, interval=interval)
+    return df
+
+
+def plan_symbol_cache_fetch(
+    cached: pl.DataFrame | None,
+    coverage: Mapping[str, list[tuple[int, int]]],
+    *,
+    req_lo_ns: int,
+    req_hi_ns: int,
+    bar_ms: int,
+    required_cols: set[str],
+) -> tuple[int, int] | None:
+    """Return ``None`` on a 100% cache hit, or ``(fetch_start_ms, fetch_end_ms)`` on a miss."""
+    bar_ns = bar_ms * 1_000_000
+    start_aligned = (req_lo_ns // 1_000_000) - bar_ms
+    end_aligned = req_hi_ns // 1_000_000
+    if cached is None or cached.is_empty() or not required_cols.issubset(set(cached.columns)):
+        return start_aligned, end_aligned
+
+    keys = (_OHLCV_COVERAGE_KEY, *sorted(required_cols))
+    if all(k in coverage for k in keys):
+        common: list[tuple[int, int]] = list(coverage[keys[0]])
+        for k in keys[1:]:
+            common = _intersect_interval_lists(common, coverage[k])
+            if not common:
+                return start_aligned, end_aligned
+    else:
+        # Fallback for Parquet files written without coverage metadata: require contiguous slice
+        # and guard against NaN-padded columns that are finite elsewhere in the cache.
+        sliced = cached.filter(
+            (pl.col("ts_event") >= req_lo_ns) & (pl.col("ts_event") <= req_hi_ns)
+        )
+        if sliced.is_empty():
+            return start_aligned, end_aligned
+        for col in required_cols:
+            if int(sliced[col].is_finite().sum()) == 0 and int(cached[col].is_finite().sum()) > 0:
+                return start_aligned, end_aligned
+        s_min = int(sliced["ts_event"][0])
+        s_max = int(sliced["ts_event"][-1])
+        if sliced.height != ((s_max - s_min) // bar_ns) + 1:
+            return start_aligned, end_aligned
+        common = [(s_min, s_max)]
+
+    for lo, hi in common:
+        if lo <= req_lo_ns and hi >= req_hi_ns:
+            return None
+    for lo, hi in common:
+        if lo <= req_lo_ns <= hi < req_hi_ns:
+            return hi // 1_000_000, end_aligned
+    for lo, hi in common:
+        if req_lo_ns < lo <= req_hi_ns <= hi:
+            head_end_ms = (lo // 1_000_000) - bar_ms
+            if head_end_ms > start_aligned:
+                return start_aligned, head_end_ms
+    return start_aligned, end_aligned
+
+
+def merge_cached_bars(existing: pl.DataFrame | None, fresh: pl.DataFrame) -> pl.DataFrame:
+    """Losslessly merge ``fresh`` bars into ``existing`` by ``ts_event`` (fresh finite wins)."""
+    if fresh.is_empty():
+        return existing if existing is not None else fresh
+    clean_fresh = fresh.sort("ts_event", maintain_order=True).unique(
+        subset=["ts_event"], keep="last", maintain_order=True
+    )
+    if existing is None or existing.is_empty():
+        return clean_fresh
+    clean_existing = existing.sort("ts_event", maintain_order=True).unique(
+        subset=["ts_event"], keep="last", maintain_order=True
+    )
+
+    existing_cols = set(clean_existing.columns)
+    fresh_cols = set(clean_fresh.columns)
+    suffix = "_naughty_fresh"
+    joined = clean_existing.join(
+        clean_fresh,
+        on="ts_event",
+        how="full",
+        coalesce=True,
+        suffix=suffix,
+    )
+
+    ordered_cols = list(dict.fromkeys(["ts_event", *clean_existing.columns, *clean_fresh.columns]))
+    select_exprs: list[pl.Expr] = [pl.col("ts_event").cast(pl.Int64)]
+    for col in ordered_cols:
+        if col == "ts_event":
+            continue
+        if col in existing_cols and col in fresh_cols:
+            old_c = pl.col(col).cast(pl.Float64)
+            new_c = pl.col(f"{col}{suffix}").cast(pl.Float64)
+            select_exprs.append(
+                pl.when(new_c.is_finite())
+                .then(new_c)
+                .otherwise(old_c)
+                .fill_null(math.nan)
+                .alias(col)
+            )
+        else:
+            select_exprs.append(pl.col(col).cast(pl.Float64).fill_null(math.nan).alias(col))
+
+    return joined.select(select_exprs).sort("ts_event", maintain_order=True)
+
+
+def write_symbol_bar_cache(
+    cache_dir: Path,
+    symbol: str,
+    df: pl.DataFrame,
+    *,
+    interval: str,
+    covered_streams: frozenset[str] = frozenset(),
+) -> pl.DataFrame:
+    """Merge ``df`` into the per-symbol Parquet cache and persist atomically with coverage."""
+    existing, cov_map = read_symbol_bar_cache_with_coverage(cache_dir, symbol, interval=interval)
+    merged = merge_cached_bars(existing, df)
+    if not merged.is_empty() and not df.is_empty():
+        step_ns = _HOUR_NS if interval.strip().lower() == "1h" else _MIN_NS
+        df_sorted = df if df["ts_event"].is_sorted() else df.sort("ts_event", maintain_order=True)
+        span = (int(df_sorted["ts_event"][0]), int(df_sorted["ts_event"][-1]))
+        fresh_aux = (set(df.columns) - _BASE_BAR_COLS) | set(covered_streams)
+        updated_cov: dict[str, list[tuple[int, int]]] = {k: list(v) for k, v in cov_map.items()}
+        for key in (_OHLCV_COVERAGE_KEY, *sorted(fresh_aux)):
+            updated_cov[key] = _merge_intervals([*updated_cov.get(key, ()), span], step_ns=step_ns)
+        meta = {
+            _CACHE_COVERAGE_KEY: json.dumps(
+                {k: [[lo, hi] for lo, hi in spans] for k, spans in sorted(updated_cov.items())},
+                separators=(",", ":"),
+            )
+        }
+        atomic_write_parquet(
+            symbol_bar_cache_path(cache_dir, symbol, interval=interval), merged, metadata=meta
+        )
+    return merged
+
+
+def has_consolidated_1h_cache(cache_dir: Path | None) -> bool:
+    """Return ``True`` when ``cache_dir`` contains a consolidated ``hl_1h_all.parquet`` archive."""
+    return cache_dir is not None and (cache_dir / CONSOLIDATED_1H_BARS_FILE).is_file()
+
+
+def discover_consolidated_1h_symbols(cache_dir: Path | None) -> list[str]:
+    """Return sorted unique symbols present in a consolidated ``hl_1h_all.parquet`` archive."""
+    if cache_dir is None or not (bars_path := cache_dir / CONSOLIDATED_1H_BARS_FILE).is_file():
+        return []
+    schema = pl.read_parquet_schema(bars_path)
+    sym_col = "sym" if "sym" in schema else ("symbol" if "symbol" in schema else None)
+    if sym_col is None:
+        return []
+    raw_syms = (
+        pl.scan_parquet(bars_path)
+        .select(pl.col(sym_col).cast(pl.String).drop_nulls().unique().sort())
+        .collect()[sym_col]
+        .to_list()
+    )
+    return [s for s in raw_syms if s]
+
+
+def _ts_col_to_utc_ns(dt: pl.DataType, col: str) -> pl.Expr:
+    c = pl.col(col)
+    if isinstance(dt, pl.Datetime):
+        utc = (
+            c.dt.convert_time_zone("UTC")
+            if dt.time_zone is not None
+            else c.dt.replace_time_zone("UTC")
+        )
+        return utc.dt.epoch("ns").cast(pl.Int64)
+    if dt.is_integer():
+        ci = c.cast(pl.Int64)
+        return (
+            pl.when(ci.abs() >= 10_000_000_000_000_000)
+            .then(ci)
+            .when(ci.abs() >= 10_000_000_000_000)
+            .then(ci * 1_000)
+            .when(ci.abs() >= 10_000_000_000)
+            .then(ci * 1_000_000)
+            .otherwise(ci * 1_000_000_000)
+        )
+    return (
+        c.cast(pl.String)
+        .str.to_datetime(time_unit="ns", time_zone="UTC", strict=False)
+        .dt.epoch("ns")
+        .cast(pl.Int64)
+    )
+
+
+def _parse_utc_bound_ns(raw: str | date | datetime, *, is_end: bool) -> int:
+    """Parse UTC date/datetime bound to close-aligned nanoseconds for 1h bars."""
+    if isinstance(raw, datetime):
+        dt = raw.astimezone(UTC) if raw.tzinfo is not None else raw.replace(tzinfo=UTC)
+        return round(dt.timestamp() * 1_000_000_000)
+
+    day_only: date | None = None
+    if isinstance(raw, date):
+        day_only = raw
+    else:
+        text = raw.strip()
+        if (len(text) == 10 and text[4] == "-" and text[7] == "-") or (
+            len(text) == 8 and text.isdigit()
+        ):
+            day_only = coerce_date(text)
+        else:
+            if text.endswith("Z"):
+                text = text[:-1] + "+00:00"
+            dt = datetime.fromisoformat(text)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            return round(dt.astimezone(UTC).timestamp() * 1_000_000_000)
+
+    base = datetime(day_only.year, day_only.month, day_only.day, tzinfo=UTC)
+    shifted = base + (timedelta(days=1) if is_end else timedelta(hours=1))
+    return round(shifted.timestamp() * 1_000_000_000)
+
+
+def _pick_first_col(schema: dict[str, pl.DataType], *candidates: str) -> str | None:
+    for cand in candidates:
+        if cand in schema:
+            return cand
+    return None
+
+
+def load_consolidated_1h_cache(
+    cache_dir: Path | None,
+    *,
+    symbols: Sequence[str] | None = None,
+    required_streams: frozenset[str] = frozenset(),
+    start: str | date | datetime | None = None,
+    end: str | date | datetime | None = None,
+    trailing_hours: int | None = None,
+) -> dict[str, pl.DataFrame]:
+    """Load causally close-aligned 1h frames from multi-symbol consolidated Parquet archives.
+
+    Reads ``hl_1h_all.parquet`` plus optional ``hl_funding_all.parquet`` and
+    ``hl_oi_impact_1h.parquet`` under ``cache_dir``:
+    - Bars & OI/impact ``t`` (open timestamp) are shifted strictly by ``+1h`` to bar close
+      ``ts_event`` (UTC nanoseconds) for zero lookahead.
+    - Funding ``t`` (settlement timestamp) is deduplicated last-write-wins on ``(sym, ts_event)``
+      and left-joined directly onto ``ts_event``.
+    - Derives ``quote_vol``, ``mid_px``, ``impact_bid``, ``impact_ask``, ``impact_spread_bps``
+      (plus standard OHLCV/OI/funding/spread columns).
+    """
+    if cache_dir is None or not (bars_path := cache_dir / CONSOLIDATED_1H_BARS_FILE).is_file():
+        return {}
+
+    def _want(stream: str) -> bool:
+        return not required_streams or stream in required_streams
+
+    bars_schema = dict(pl.read_parquet_schema(bars_path))
+    sym_col = _pick_first_col(bars_schema, "sym", "symbol")
+    ts_col = _pick_first_col(bars_schema, "t", "timestamp", "ts_event")
+    if sym_col is None or ts_col is None or "close" not in bars_schema:
+        return {}
+
+    coin_to_requested: dict[str, list[str]] | None = None
+    allow_coins: list[str] | None = None
+    if symbols is not None:
+        coin_to_requested = {}
+        for s in symbols:
+            coin = canonical_hl_coin(s)
+            coin_to_requested.setdefault(coin, [])
+            if s not in coin_to_requested[coin]:
+                coin_to_requested[coin].append(s)
+        allow_coins = sorted(coin_to_requested)
+        if not allow_coins:
+            return {}
+
+    start_ns = _parse_utc_bound_ns(start, is_end=False) if start is not None else None
+    end_ns = _parse_utc_bound_ns(end, is_end=True) if end is not None else None
+    if start_ns is not None and end_ns is not None and start_ns > end_ns:
+        return {}
+
+    qv_col = _pick_first_col(bars_schema, "quote_vol", "quote_volume", "qv")
+    vol_col = _pick_first_col(bars_schema, "volume", "v")
+    read_cols = [
+        sym_col,
+        ts_col,
+        "close",
+        *(c for c in ("open", "high", "low") if c in bars_schema),
+        *([vol_col] if vol_col is not None else ()),
+        *([qv_col] if qv_col is not None else ()),
+    ]
+    lf_bars = pl.scan_parquet(bars_path).select(list(dict.fromkeys(read_cols)))
+    if allow_coins is not None:
+        lf_bars = lf_bars.filter(pl.col(sym_col).is_in(allow_coins))
+
+    raw_ts_ns = _ts_col_to_utc_ns(bars_schema[ts_col], ts_col)
+    ts_close_ns = raw_ts_ns if ts_col == "ts_event" else (raw_ts_ns + _HOUR_NS)
+    close_expr = pl.col("close").cast(pl.Float64, strict=False)
+    open_expr = (
+        pl.when((o := pl.col("open").cast(pl.Float64, strict=False)).is_finite() & (o > 0.0))
+        .then(o)
+        .otherwise(close_expr)
+        if "open" in bars_schema
+        else close_expr
+    )
+    high_expr = (
+        pl.when((h := pl.col("high").cast(pl.Float64, strict=False)).is_finite() & (h > 0.0))
+        .then(pl.max_horizontal(h, open_expr, close_expr))
+        .otherwise(pl.max_horizontal(open_expr, close_expr))
+        if "high" in bars_schema
+        else close_expr
+    )
+    low_expr = (
+        pl.when((lo := pl.col("low").cast(pl.Float64, strict=False)).is_finite() & (lo > 0.0))
+        .then(pl.min_horizontal(lo, open_expr, close_expr))
+        .otherwise(pl.min_horizontal(open_expr, close_expr))
+        if "low" in bars_schema
+        else close_expr
+    )
+
+    if qv_col is not None:
+        qv_raw = pl.col(qv_col).cast(pl.Float64, strict=False)
+        qv_expr = pl.when(qv_raw.is_finite() & (qv_raw >= 0.0)).then(qv_raw).otherwise(0.0)
+    elif vol_col is not None:
+        v_raw = pl.col(vol_col).cast(pl.Float64, strict=False)
+        qv_expr = (
+            pl.when(v_raw.is_finite() & (v_raw >= 0.0)).then(v_raw * close_expr).otherwise(0.0)
+        )
+    else:
+        qv_expr = pl.lit(0.0, dtype=pl.Float64)
+
+    if vol_col is not None:
+        v_raw = pl.col(vol_col).cast(pl.Float64, strict=False)
+        vol_expr = pl.when(v_raw.is_finite() & (v_raw >= 0.0)).then(v_raw).otherwise(0.0)
+    else:
+        vol_expr = qv_expr / close_expr
+
+    lf_bars = lf_bars.select(
+        pl.col(sym_col).cast(pl.String).alias("_sym"),
+        ts_close_ns.alias("ts_event"),
+        open_expr.alias("open"),
+        high_expr.alias("high"),
+        low_expr.alias("low"),
+        close_expr.alias("close"),
+        vol_expr.alias("volume"),
+        qv_expr.alias("quote_vol"),
+    ).filter(
+        pl.col("_sym").is_not_null()
+        & pl.col("ts_event").is_not_null()
+        & pl.col("close").is_finite()
+        & (pl.col("close") > 0.0)
+    )
+    if start_ns is not None:
+        lf_bars = lf_bars.filter(pl.col("ts_event") >= start_ns)
+    if end_ns is not None:
+        lf_bars = lf_bars.filter(pl.col("ts_event") <= end_ns)
+
+    bars_df = (
+        lf_bars.collect()
+        .unique(subset=["_sym", "ts_event"], keep="last", maintain_order=True)
+        .sort(["_sym", "ts_event"])
+    )
+    if bars_df.is_empty():
+        return {}
+
+    if trailing_hours is not None and trailing_hours > 0:
+        max_ts_raw = bars_df["ts_event"].max()
+        if isinstance(max_ts_raw, int):
+            cutoff_ns = max_ts_raw - (int(trailing_hours) - 1) * _HOUR_NS
+            bars_df = bars_df.filter(pl.col("ts_event") >= cutoff_ns)
+            if bars_df.is_empty():
+                return {}
+
+    min_ts_raw = bars_df["ts_event"].min()
+    max_ts_raw = bars_df["ts_event"].max()
+    min_ts_i = int(min_ts_raw) if isinstance(min_ts_raw, int) else None
+    max_ts_i = int(max_ts_raw) if isinstance(max_ts_raw, int) else None
+
+    keep_aux: list[str] = []
+    if _want("quote_vol"):
+        keep_aux.append("quote_vol")
+
+    fund_path = cache_dir / CONSOLIDATED_FUNDING_FILE
+    if fund_path.is_file():
+        f_schema = dict(pl.read_parquet_schema(fund_path))
+        f_sym = _pick_first_col(f_schema, "sym", "symbol")
+        f_ts = _pick_first_col(f_schema, "t", "timestamp", "ts_event")
+        f_rate = _pick_first_col(f_schema, "rate", "funding", "funding_rate")
+        if f_sym is not None and f_ts is not None and f_rate is not None:
+            f_cols = [f_sym, f_ts, f_rate]
+            has_f_prem = "premium" in f_schema and _want("premium")
+            if has_f_prem:
+                f_cols.append("premium")
+            lf_fund = pl.scan_parquet(fund_path).select(f_cols)
+            if allow_coins is not None:
+                lf_fund = lf_fund.filter(pl.col(f_sym).is_in(allow_coins))
+            f_exprs: list[pl.Expr] = [
+                pl.col(f_sym).cast(pl.String).alias("_sym"),
+                _ts_col_to_utc_ns(f_schema[f_ts], f_ts).alias("ts_event"),
+                pl.col(f_rate).cast(pl.Float64, strict=False).alias("funding"),
+            ]
+            if has_f_prem:
+                f_exprs.append(pl.col("premium").cast(pl.Float64, strict=False).alias("premium"))
+            lf_fund = lf_fund.select(f_exprs).filter(
+                pl.col("_sym").is_not_null()
+                & pl.col("ts_event").is_not_null()
+                & pl.col("funding").is_finite()
+            )
+            if min_ts_i is not None:
+                lf_fund = lf_fund.filter(pl.col("ts_event") >= min_ts_i)
+            if max_ts_i is not None:
+                lf_fund = lf_fund.filter(pl.col("ts_event") <= max_ts_i)
+            fund_df = lf_fund.collect().unique(
+                subset=["_sym", "ts_event"], keep="last", maintain_order=True
+            )
+            bars_df = bars_df.join(fund_df, on=["_sym", "ts_event"], how="left").with_columns(
+                pl.col("funding").fill_null(0.0),
+                *([pl.col("premium").fill_null(math.nan)] if has_f_prem else []),
+            )
+            keep_aux.append("funding")
+            if has_f_prem:
+                keep_aux.append("premium")
+
+    oi_path = cache_dir / CONSOLIDATED_OI_IMPACT_FILE
+    if oi_path.is_file() and (
+        not required_streams or bool(required_streams & _CONSOLIDATED_OI_STREAMS)
+    ):
+        o_schema = dict(pl.read_parquet_schema(oi_path))
+        o_sym = _pick_first_col(o_schema, "sym", "symbol")
+        o_ts = _pick_first_col(o_schema, "t", "timestamp", "ts_event")
+        if o_sym is not None and o_ts is not None:
+            oi_col = _pick_first_col(o_schema, "oi", "open_interest")
+            mk_col = _pick_first_col(o_schema, "mark_px", "mark_price", "mark")
+            or_col = _pick_first_col(o_schema, "oracle_px", "oracle_price", "oracle")
+            mid_col = _pick_first_col(o_schema, "mid_px", "mid_price", "mid")
+            ib_col = _pick_first_col(o_schema, "impact_bid", "impact_bid_price")
+            ia_col = _pick_first_col(o_schema, "impact_ask", "impact_ask_price")
+
+            o_read = [
+                c
+                for c in (o_sym, o_ts, oi_col, mk_col, or_col, mid_col, ib_col, ia_col)
+                if c is not None
+            ]
+            lf_oi = pl.scan_parquet(oi_path).select(list(dict.fromkeys(o_read)))
+            if allow_coins is not None:
+                lf_oi = lf_oi.filter(pl.col(o_sym).is_in(allow_coins))
+            o_raw_ns = _ts_col_to_utc_ns(o_schema[o_ts], o_ts)
+            o_close_ns = o_raw_ns if o_ts == "ts_event" else (o_raw_ns + _HOUR_NS)
+
+            def _f64_or_nan(col_name: str | None) -> pl.Expr:
+                if col_name is None:
+                    return pl.lit(math.nan, dtype=pl.Float64)
+                c = pl.col(col_name).cast(pl.Float64, strict=False)
+                return pl.when(c.is_finite()).then(c).otherwise(math.nan)
+
+            oi_e = _f64_or_nan(oi_col)
+            mk_e = _f64_or_nan(mk_col)
+            or_e = _f64_or_nan(or_col)
+            mid_e = _f64_or_nan(mid_col)
+            ib_e = _f64_or_nan(ib_col)
+            ia_e = _f64_or_nan(ia_col)
+            valid_impact = ib_e.is_finite() & ia_e.is_finite() & (ib_e > 0.0) & (ia_e >= ib_e)
+            ref_e = (
+                pl.when(mid_e.is_finite() & (mid_e > 0.0))
+                .then(mid_e)
+                .when(mk_e.is_finite() & (mk_e > 0.0))
+                .then(mk_e)
+                .otherwise(0.5 * (ib_e + ia_e))
+            )
+
+            oi_select: list[pl.Expr] = [
+                pl.col(o_sym).cast(pl.String).alias("_sym"),
+                o_close_ns.alias("ts_event"),
+            ]
+            added_oi_cols: list[str] = []
+            for target_name, col_present, expr in (
+                ("oi", oi_col is not None, oi_e),
+                (
+                    "oi_one_side_usd",
+                    oi_col is not None and mk_col is not None,
+                    pl.when(oi_e.is_finite() & (oi_e > 0.0) & mk_e.is_finite() & (mk_e > 0.0))
+                    .then(oi_e * 0.5 * mk_e)
+                    .otherwise(0.0),
+                ),
+                ("mark_px", mk_col is not None, mk_e),
+                ("oracle_px", or_col is not None, or_e),
+                ("mid_px", mid_col is not None, mid_e),
+                ("impact_bid", ib_col is not None, ib_e),
+                ("impact_ask", ia_col is not None, ia_e),
+                (
+                    "impact_spread_bps",
+                    ib_col is not None and ia_col is not None,
+                    pl.when(valid_impact & ref_e.is_finite() & (ref_e > 0.0))
+                    .then((ia_e - ib_e) / ref_e * 1e4)
+                    .otherwise(math.nan),
+                ),
+                (
+                    "spread",
+                    ib_col is not None and ia_col is not None,
+                    pl.when(valid_impact).then(ia_e - ib_e).otherwise(math.nan),
+                ),
+                (
+                    "premium",
+                    "premium" not in keep_aux and mk_col is not None and or_col is not None,
+                    pl.when(mk_e.is_finite() & or_e.is_finite() & (or_e > 0.0))
+                    .then((mk_e - or_e) / or_e)
+                    .otherwise(math.nan),
+                ),
+            ):
+                if col_present and _want(target_name):
+                    oi_select.append(expr.alias(target_name))
+                    added_oi_cols.append(target_name)
+
+            if added_oi_cols:
+                lf_oi = lf_oi.select(oi_select).filter(
+                    pl.col("_sym").is_not_null() & pl.col("ts_event").is_not_null()
+                )
+                if min_ts_i is not None:
+                    lf_oi = lf_oi.filter(pl.col("ts_event") >= min_ts_i)
+                if max_ts_i is not None:
+                    lf_oi = lf_oi.filter(pl.col("ts_event") <= max_ts_i)
+                oi_df = lf_oi.collect().unique(
+                    subset=["_sym", "ts_event"], keep="last", maintain_order=True
+                )
+                bars_df = bars_df.join(oi_df, on=["_sym", "ts_event"], how="left").with_columns(
+                    [pl.col(c).fill_null(math.nan) for c in added_oi_cols]
+                )
+                keep_aux.extend(added_oi_cols)
+
+    if "venue_is_hip3" in required_streams:
+        bars_df = bars_df.with_columns(
+            pl.when(pl.col("_sym").str.contains(":", literal=True))
+            .then(1.0)
+            .otherwise(0.0)
+            .alias("venue_is_hip3")
+        )
+        keep_aux.append("venue_is_hip3")
+
+    final_cols = [
+        "_sym",
+        "ts_event",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        *dict.fromkeys(keep_aux),
+    ]
+    bars_df = bars_df.select(final_cols)
+
+    partitions = bars_df.partition_by("_sym", as_dict=True, maintain_order=True)
+    out: dict[str, pl.DataFrame] = {}
+    for key_tuple, sub_df in partitions.items():
+        coin = str(key_tuple[0])
+        clean_sub = sub_df.drop("_sym")
+        if coin_to_requested is not None:
+            for req_sym in coin_to_requested.get(coin, (coin,)):
+                out[req_sym] = clean_sub
+        else:
+            out[coin] = clean_sub
+    return out
+
+
 __all__ = [
+    "CONSOLIDATED_1H_BARS_FILE",
+    "CONSOLIDATED_FUNDING_FILE",
+    "CONSOLIDATED_OI_IMPACT_FILE",
     "LEGACY_BOOK_SCALE",
     "_extract_date_from_name",
     "_load_one_session_polars",
     "_resolve_local_dirs",
+    "atomic_write_parquet",
+    "discover_consolidated_1h_symbols",
+    "has_consolidated_1h_cache",
+    "load_consolidated_1h_cache",
     "load_local_1m_sessions",
+    "merge_cached_bars",
+    "plan_symbol_cache_fetch",
+    "read_symbol_bar_cache",
+    "read_symbol_bar_cache_with_coverage",
+    "symbol_bar_cache_path",
+    "write_symbol_bar_cache",
 ]

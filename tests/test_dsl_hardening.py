@@ -281,8 +281,8 @@ def test_package_contracts_version_and_strategy_shadowing_preserved() -> None:
     assert callable(nt.strategy) and nt.strategy is strategy
     strategy_pkg = importlib.import_module("naughty.strategy")
     assert strategy_pkg.Strategy is Strategy
-    assert len(nt.__all__) == 146
-    assert len(expr.__all__) == 66
+    assert len(nt.__all__) == 156
+    assert len(expr.__all__) == 70
     assert len(ta.__all__) == 83
     assert len(cs.__all__) == 5
     assert len(streams.__all__) == 28

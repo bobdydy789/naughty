@@ -627,6 +627,7 @@ class NaughtyStrategy(NautilusStrategy):
         streak_tf = tape.missing_streak[tf_idx]
         ffilled_tf = tape.bar_is_ffilled[tf_idx]
         stale_tf = tape.stale_expired[tf_idx]
+        age_tf = tape.active_age[tf_idx]
         ohlcv_tf.fill(_NAN)
         active_tf.fill(False)
         ffilled_tf.fill(False)
@@ -649,16 +650,20 @@ class NaughtyStrategy(NautilusStrategy):
                 next_streak = int(streak_tf[sym_i]) + 1
                 streak_tf[sym_i] = next_streak
                 if is_skip:
+                    age_tf[sym_i] = 0
                     continue
                 if ffill_lim is not None and next_streak > ffill_lim:
                     stale_tf[sym_i] = True
+                    age_tf[sym_i] = 0
                     continue
                 ohlcv_tf[sym_i, :4] = float(prev_c_tf[sym_i])
                 ohlcv_tf[sym_i, 4] = 0.0
                 active_tf[sym_i] = True
                 ffilled_tf[sym_i] = True
+                age_tf[sym_i] += 1
             else:
                 streak_tf[sym_i] = 0
+                age_tf[sym_i] = 0
                 continue
             if has_aux:
                 populate_aux_for_step(

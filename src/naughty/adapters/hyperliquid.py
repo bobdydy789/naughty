@@ -22,7 +22,7 @@ from dataclasses import replace
 from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 import httpx
 from nautilus_trader.adapters.hyperliquid import (
@@ -76,6 +76,15 @@ HL_PRIVATE_KEY_ENV_NAMES: tuple[str, ...] = (
     "HYPERLIQUID_PRIVATE_KEY",
 )
 
+HYPERLIQUID_LIVE_POLL_STREAMS: Final[frozenset[str]] = frozenset(
+    {
+        "mid_px",
+        "impact_bid",
+        "impact_ask",
+        "impact_spread_bps",
+    }
+)
+
 HYPERLIQUID_LIVE_STREAMS: frozenset[str] = frozenset(
     {
         "oi",
@@ -89,6 +98,7 @@ HYPERLIQUID_LIVE_STREAMS: frozenset[str] = frozenset(
         "bid_sz",
         "ask_sz",
         "l1_depth_usd",
+        *HYPERLIQUID_LIVE_POLL_STREAMS,
     }
 )
 
@@ -99,6 +109,7 @@ _ASSET_CTX_FIELDS: tuple[tuple[str, str], ...] = (
     ("funding", "funding"),
     ("oraclePx", "oracle_px"),
     ("markPx", "mark_px"),
+    ("midPx", "mid_px"),
 )
 
 _WS_ALL_DEX_CTX_FIELDS: tuple[tuple[str, str], ...] = (
@@ -107,6 +118,13 @@ _WS_ALL_DEX_CTX_FIELDS: tuple[tuple[str, str], ...] = (
     ("funding_rate", "funding"),
     ("oracle_price", "oracle_px"),
     ("mark_price", "mark_px"),
+    ("mid_price", "mid_px"),
+    ("mid_px", "mid_px"),
+    ("midPx", "mid_px"),
+    ("impact_bid_price", "impact_bid"),
+    ("impact_ask_price", "impact_ask"),
+    ("impact_bid", "impact_bid"),
+    ("impact_ask", "impact_ask"),
 )
 
 _DEFAULT_HL_RETRY = RetryPolicy(
@@ -166,24 +184,69 @@ def _run_coro_sync[T](coro_factory: Callable[[], Coroutine[Any, Any, T]]) -> T:
         return pool.submit(lambda: asyncio.run(coro_factory())).result()
 
 
+def _parse_finite_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        fv = float(raw)
+    except TypeError, ValueError:
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+_POSITIVE_ONLY_CTX_STREAMS: Final[frozenset[str]] = frozenset(
+    {"mid_px", "impact_bid", "impact_ask"}
+)
+
+
 def _parse_ctx_fields(
     ctx: Mapping[str, Any], fields: tuple[tuple[str, str], ...]
 ) -> dict[str, float]:
     out: dict[str, float] = {}
     for src, dest in fields:
-        raw = ctx.get(src)
-        if raw is None or isinstance(raw, bool):
+        if dest in out:
             continue
-        try:
-            fv = float(raw)
-        except TypeError, ValueError:
+        fv = _parse_finite_float(ctx.get(src))
+        if fv is None:
             continue
-        if math.isfinite(fv):
-            out[dest] = fv
+        if dest in _POSITIVE_ONLY_CTX_STREAMS and fv <= 0.0:
+            continue
+        out[dest] = fv
     if "premium" not in out and "mark_px" in out and (oracle := out.get("oracle_px", 0.0)) > 0.0:
         prem = (out["mark_px"] - oracle) / oracle
         if math.isfinite(prem):
             out["premium"] = prem
+
+    raw_impact = ctx.get("impactPxs")
+    if raw_impact is None:
+        raw_impact = ctx.get("impact_pxs")
+    if (
+        isinstance(raw_impact, Sequence)
+        and not isinstance(raw_impact, (str, bytes))
+        and len(raw_impact) >= 2
+    ):
+        bid = _parse_finite_float(raw_impact[0])
+        ask = _parse_finite_float(raw_impact[1])
+        if "impact_bid" not in out and bid is not None and bid > 0.0:
+            out["impact_bid"] = bid
+        if "impact_ask" not in out and ask is not None and ask > 0.0:
+            out["impact_ask"] = ask
+
+    imp_bid = out.get("impact_bid")
+    imp_ask = out.get("impact_ask")
+    if imp_bid is not None and imp_ask is not None and imp_bid > 0.0 and imp_ask >= imp_bid:
+        mid_v = out.get("mid_px")
+        mark_v = out.get("mark_px")
+        if mid_v is not None and mid_v > 0.0:
+            ref = mid_v
+        elif mark_v is not None and mark_v > 0.0:
+            ref = mark_v
+        else:
+            ref = 0.5 * (imp_bid + imp_ask)
+        if ref > 0.0:
+            sp_bps = (imp_ask - imp_bid) / ref * 1e4
+            if math.isfinite(sp_bps):
+                out["impact_spread_bps"] = sp_bps
     return out
 
 
@@ -627,6 +690,114 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         with _hl_http_client(client, timeout=timeout, transport=transport) as http:
             yield http
 
+    def fetch_all_asset_ctxs(
+        self,
+        *,
+        dex: str | None = None,
+        include_hip3: bool = False,
+        timeout: float = 6.0,
+        transport: httpx.BaseTransport | None = None,
+        client: httpx.Client | None = None,
+    ) -> dict[str, dict[str, float]]:
+        """Fetch parsed asset contexts for ALL active coins in one ``metaAndAssetCtxs`` POST."""
+        dexes: list[str | None]
+        if dex is not None:
+            dexes = [dex.strip() or None]
+        elif self.hip3 and self.dex:
+            dexes = [None, self.dex] if include_hip3 else [self.dex]
+        else:
+            dexes = [None]
+            if include_hip3 and (hip3_dex := (self.dex or "xyz")):
+                dexes.append(hip3_dex)
+
+        out: dict[str, dict[str, float]] = {}
+        with self._resolve_http(timeout=timeout, client=client, transport=transport) as http:
+            for dex_name in dexes:
+                for info, ctx in _iter_meta_and_asset_ctxs(
+                    http,
+                    self.info_url,
+                    dex=dex_name,
+                    timeout=timeout,
+                    policy=self._retry_policy,
+                    sleeper=self._sleeper,
+                ):
+                    if bool(info.get("isDelisted", False)):
+                        continue
+                    name = str(info.get("name", "")).strip()
+                    if not name:
+                        continue
+                    parsed = parse_asset_ctx_entry(ctx)
+                    if parsed:
+                        out[name] = parsed
+        return out
+
+    def live_poll_streams(self) -> frozenset[str]:
+        """Return auxiliary streams supported by Hyperliquid's bulk REST live aux poller."""
+        return HYPERLIQUID_LIVE_POLL_STREAMS
+
+    def live_poll_interval_secs(self, required_streams: frozenset[str]) -> float:
+        """Return REST aux polling cadence in seconds for ``LiveAuxPollerProtocol``."""
+        del required_streams
+        return self.poll_asset_ctx_secs
+
+    def poll_live_aux(
+        self,
+        symbols: Sequence[str],
+        required_streams: frozenset[str],
+        *,
+        now_ms: int | None = None,
+    ) -> dict[str, dict[str, float]]:
+        """Poll bulk ``metaAndAssetCtxs`` in 1 POST for all core coins (1 per dex for HIP-3).
+
+        Implements ``LiveAuxPollerProtocol`` so polling 200+ coins' ``mid_px``, ``impact_bid``,
+        ``impact_ask``, and ``impact_spread_bps`` uses a single HTTP request.
+        """
+        del now_ms
+        active = required_streams & HYPERLIQUID_LIVE_POLL_STREAMS
+        if not active or not symbols:
+            return {}
+
+        wanted_by_coin: dict[str, list[str]] = {}
+        dexes: list[str | None] = []
+        seen_dexes: set[str | None] = set()
+        for raw in symbols:
+            sym = str(raw)
+            if not self.can_provide_symbol(sym):
+                continue
+            coin = canonical_hl_coin(sym)
+            wanted_by_coin.setdefault(coin, [])
+            if sym not in wanted_by_coin[coin]:
+                wanted_by_coin[coin].append(sym)
+            dex_key: str | None = (
+                coin.split(":", 1)[0]
+                if ":" in coin
+                else (self.dex if (self.hip3 and self.dex) else None)
+            )
+            if dex_key not in seen_dexes:
+                seen_dexes.add(dex_key)
+                dexes.append(dex_key)
+
+        if not wanted_by_coin:
+            return {}
+
+        all_ctxs: dict[str, dict[str, float]] = {}
+        for dex_key in dexes:
+            all_ctxs.update(self.fetch_all_asset_ctxs(dex="" if dex_key is None else dex_key))
+
+        out: dict[str, dict[str, float]] = {}
+        for coin, orig_syms in wanted_by_coin.items():
+            parsed = all_ctxs.get(coin)
+            if not parsed:
+                continue
+            filtered = {
+                k: float(v) for k, v in parsed.items() if k in required_streams and math.isfinite(v)
+            }
+            if not filtered:
+                continue
+            for sym in orig_syms:
+                out[sym] = dict(filtered)
+        return out
+
     def fetch_asset_ctxs(
         self,
         symbols: Sequence[str],
@@ -829,6 +1000,7 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
 
 __all__ = [
     "HL_PRIVATE_KEY_ENV_NAMES",
+    "HYPERLIQUID_LIVE_POLL_STREAMS",
     "HYPERLIQUID_LIVE_STREAMS",
     "HYPERLIQUID_MAINNET_INFO_URL",
     "HYPERLIQUID_TESTNET_INFO_URL",

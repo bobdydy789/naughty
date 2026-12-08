@@ -1,11 +1,12 @@
 """Capability-driven 0xArchive historical & live-warmup adapter facade."""
 
+import contextlib
 import logging
 import math
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
-lazy from collections.abc import Callable, Sequence
+from typing import Any, Literal
+lazy from collections.abc import Callable, Mapping, Sequence
 
 import polars as pl
 from nautilus_trader.model import InstrumentId, QuoteTick, TradeTick
@@ -22,7 +23,7 @@ from naughty.adapters.base import (
     synthesize_ticks_from_bars,
     timeframe_to_ns,
 )
-from naughty.adapters.hyperliquid import resolve_hl_instrument_id
+from naughty.adapters.hyperliquid import canonical_hl_coin, resolve_hl_instrument_id
 from naughty.adapters.oxarchive.books import (
     BOOK_MAX_STALE_MS,
     compute_downstream_fuel,
@@ -30,10 +31,20 @@ from naughty.adapters.oxarchive.books import (
     parse_liq_book_snapshot,
     parse_trigger_book_snapshot,
 )
-from naughty.adapters.oxarchive.cache import load_local_1m_sessions
+from naughty.adapters.oxarchive.cache import (
+    discover_consolidated_1h_symbols,
+    has_consolidated_1h_cache,
+    load_consolidated_1h_cache,
+    load_local_1m_sessions,
+    plan_symbol_cache_fetch,
+    read_symbol_bar_cache,
+    read_symbol_bar_cache_with_coverage,
+    write_symbol_bar_cache,
+)
 from naughty.adapters.oxarchive.client import (
     _BAR_15M_MS,
     _HOUR_MS,
+    _HOUR_NS,
     _LIQ_24H_STREAMS,
     _MAJ_LIQ_15M_STREAMS,
     _OI_EXT_STREAMS,
@@ -52,6 +63,8 @@ from naughty.adapters.oxarchive.client import (
     _parse_liq_vol_pair,
     _row_ts_ms,
     _safe_nonneg_float,
+    can_use_1h_fast_path,
+    compute_impact_spread_bps,
     parse_oi_current_scalars,
     parse_position_summary_scalars,
     parse_vwap_breadth_scalar,
@@ -61,6 +74,38 @@ from naughty.streams import AdapterCapabilities, AdapterDataBundle
 lazy from naughty.strategy import StrategyPlan
 
 logger = logging.getLogger("naughty.adapters.oxarchive")
+
+
+def _backtest_day_bounds_ms(
+    start: str,
+    end: str,
+    *,
+    symbol: str,
+    legacy_nq_dir: Path | None,
+) -> tuple[int, int]:
+    """Compute half-open ``[t0_ms, t1_ms)`` UTC ms bounds for inclusive ``[start, end]`` days.
+
+    Preserves ``America/New_York`` day bounds strictly for HIP-3 (``":" in symbol``) or legacy
+    NQ sessions (``legacy_nq_dir is not None``); uses UTC day bounds for 24/7 crypto perps.
+    """
+    d0 = coerce_date(start)
+    d1 = coerce_date(end)
+    tz = NY_TZ if (":" in symbol or legacy_nq_dir is not None) else UTC
+    t0_ms = int(datetime(d0.year, d0.month, d0.day, tzinfo=tz).astimezone(UTC).timestamp() * 1000)
+    t1_ms = int(
+        (datetime(d1.year, d1.month, d1.day, tzinfo=tz) + timedelta(days=1))
+        .astimezone(UTC)
+        .timestamp()
+        * 1000
+    )
+    return t0_ms, t1_ms
+
+
+def _required_cache_cols(required_streams: frozenset[str]) -> set[str]:
+    cols = set(required_streams)
+    if "liq_buy_usd" in cols or "liq_sell_usd" in cols:
+        cols.update(("liq_buy_usd", "liq_sell_usd"))
+    return cols
 
 
 class OxArchive(BaseAdapter):
@@ -289,6 +334,15 @@ class OxArchive(BaseAdapter):
                     for k, v in oi_scalars.items():
                         if k in required_streams and math.isfinite(v):
                             sym_out[k] = v
+                    if "impact_spread_bps" in active:
+                        sp_bps = compute_impact_spread_bps(
+                            oi_scalars.get("impact_bid", math.nan),
+                            oi_scalars.get("impact_ask", math.nan),
+                            mid_px=oi_scalars.get("mid_px", math.nan),
+                            mark_px=oi_scalars.get("mark_px", math.nan),
+                        )
+                        if math.isfinite(sp_bps):
+                            sym_out["impact_spread_bps"] = sp_bps
 
                 if need_pos:
                     raw_pos = _safe(
@@ -503,6 +557,22 @@ class OxArchive(BaseAdapter):
             end=end,
         )
 
+    def _read_valid_bar_cache(
+        self,
+        symbol: str,
+        *,
+        interval: Literal["1m", "1h"],
+        required_streams: frozenset[str],
+    ) -> pl.DataFrame | None:
+        cached = read_symbol_bar_cache(self._cache_dir, symbol, interval=interval)
+        if (
+            cached is not None
+            and not cached.is_empty()
+            and _required_cache_cols(required_streams).issubset(set(cached.columns))
+        ):
+            return cached
+        return None
+
     def _load_local_warmup(
         self,
         symbol: str,
@@ -510,11 +580,141 @@ class OxArchive(BaseAdapter):
         lookback_minutes: int,
         timeframe: str,
         required_streams: frozenset[str],
+        use_1h_fast: bool = False,
+        consolidated_fallback: dict[str, pl.DataFrame] | None = None,
     ) -> pl.DataFrame | None:
+        if use_1h_fast:
+            lookback_hours = max(1, math.ceil(lookback_minutes / 60))
+            if consolidated_fallback is not None and symbol in consolidated_fallback:
+                c_df = consolidated_fallback[symbol]
+                if not c_df.is_empty():
+                    return resample_enriched_bars(
+                        c_df.tail(lookback_hours), timeframe, source_timeframe="1h"
+                    )
+            elif has_consolidated_1h_cache(self._cache_dir):
+                cons = load_consolidated_1h_cache(
+                    self._cache_dir,
+                    symbols=[symbol],
+                    required_streams=required_streams,
+                    trailing_hours=lookback_hours,
+                )
+                if symbol in cons and not cons[symbol].is_empty():
+                    return resample_enriched_bars(
+                        cons[symbol].tail(lookback_hours), timeframe, source_timeframe="1h"
+                    )
+            if (
+                cached_1h := self._read_valid_bar_cache(
+                    symbol, interval="1h", required_streams=required_streams
+                )
+            ) is not None:
+                return resample_enriched_bars(
+                    cached_1h.tail(lookback_hours), timeframe, source_timeframe="1h"
+                )
+        elif (
+            cached_1m := self._read_valid_bar_cache(
+                symbol, interval="1m", required_streams=required_streams
+            )
+        ) is not None:
+            return resample_enriched_bars(cached_1m.tail(lookback_minutes), timeframe)
+
         local = self._load_local_1m(symbol=symbol, required_streams=required_streams)
         if local is not None and not local.is_empty():
             return resample_enriched_bars(local.tail(lookback_minutes), timeframe)
         return None
+
+    def _window_cache_plan(
+        self,
+        symbol: str,
+        start_ms: int,
+        end_ms: int,
+        *,
+        interval: Literal["1m", "1h"],
+        required_streams: frozenset[str],
+    ) -> tuple[pl.DataFrame | None, tuple[int, int] | None, int, int]:
+        """Inspect persistent per-symbol cache and plan any missing REST window.
+
+        Returns ``(cached_df, fetch_range, req_lo_ns, req_hi_ns)``. When ``fetch_range is None``
+        and ``cached_df is not None``, the request is a 100% local cache hit requiring zero HTTP.
+        """
+        bar_ms = _HOUR_MS if interval == "1h" else 60_000
+        lo_ms, hi_ms = int(start_ms), int(end_ms)
+        if hi_ms <= lo_ms:
+            return None, None, 0, -1
+        start_aligned = (lo_ms // bar_ms) * bar_ms
+        raw_bars = (hi_ms - start_aligned) // bar_ms
+        if interval == "1h" and raw_bars <= 0:
+            return None, None, 0, -1
+        n_bars = max(1, raw_bars)
+        end_aligned = start_aligned + n_bars * bar_ms
+        req_lo_ns = (start_aligned + bar_ms) * 1_000_000
+        req_hi_ns = end_aligned * 1_000_000
+
+        cached, coverage = read_symbol_bar_cache_with_coverage(
+            self._cache_dir, symbol, interval=interval
+        )
+        need_cols = _required_cache_cols(required_streams)
+        fetch_range = plan_symbol_cache_fetch(
+            cached,
+            coverage,
+            req_lo_ns=req_lo_ns,
+            req_hi_ns=req_hi_ns,
+            bar_ms=bar_ms,
+            required_cols=need_cols,
+        )
+        if fetch_range is None and cached is not None:
+            return (
+                cached.filter(
+                    (pl.col("ts_event") >= req_lo_ns) & (pl.col("ts_event") <= req_hi_ns)
+                ),
+                None,
+                req_lo_ns,
+                req_hi_ns,
+            )
+        return cached, fetch_range, req_lo_ns, req_hi_ns
+
+    def _fetch_and_persist_window(
+        self,
+        client: OxArchiveClient,
+        symbol: str,
+        fetch_range: tuple[int, int],
+        *,
+        interval: Literal["1m", "1h"],
+        required_streams: frozenset[str],
+        req_lo_ns: int,
+        req_hi_ns: int,
+        cached_df: pl.DataFrame | None = None,
+        breadth_rows: Sequence[Mapping[str, Any]] | None = None,
+    ) -> pl.DataFrame:
+        fresh = client.fetch_enriched_window(
+            symbol,
+            fetch_range[0],
+            fetch_range[1],
+            required_streams=required_streams,
+            breadth_rows=breadth_rows,
+            interval=interval,
+        )
+        if fresh.is_empty():
+            if (
+                cached_df is not None
+                and not cached_df.is_empty()
+                and _required_cache_cols(required_streams).issubset(set(cached_df.columns))
+            ):
+                return cached_df.filter(
+                    (pl.col("ts_event") >= req_lo_ns) & (pl.col("ts_event") <= req_hi_ns)
+                )
+            return fresh
+        if self._cache_dir is not None:
+            merged = write_symbol_bar_cache(
+                self._cache_dir,
+                symbol,
+                fresh,
+                interval=interval,
+                covered_streams=frozenset(_required_cache_cols(required_streams)),
+            )
+            return merged.filter(
+                (pl.col("ts_event") >= req_lo_ns) & (pl.col("ts_event") <= req_hi_ns)
+            )
+        return fresh
 
     def hydrate_warmup(
         self,
@@ -526,37 +726,66 @@ class OxArchive(BaseAdapter):
     ) -> pl.DataFrame:
         """Fetch recent causal bars + aux streams for immediate live/paper indicator warmup.
 
-        Prefers live 0xArchive REST if credentials are available, falling back to the tail
-        of any configured local cache if offline.
+        Uses the native ``>=1h`` server-side fast path when ``timeframe >= 1h`` and no
+        sub-hourly/L1 streams are requested. Reuses persistent Parquet cache under
+        ``cache_dir`` when up to date, incrementally fetching only missing bars via REST
+        and falling back to local cache if offline.
         """
         eff_minutes = max(1, int(lookback_minutes))
+        use_1h_fast = can_use_1h_fast_path(
+            timeframe, min_resolution="bar", required_streams=required_streams
+        )
+        interval: Literal["1m", "1h"] = "1h" if use_1h_fast else "1m"
         now_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
-        start_ms = now_ms - eff_minutes * 60_000
-        try:
-            with self._build_client() as client:
-                loaded_secret = client._api_key
-                df_1m = client.fetch_enriched_window(
+        if use_1h_fast:
+            lookback_hours = max(1, math.ceil(eff_minutes / 60))
+            end_ms = (now_ms // _HOUR_MS) * _HOUR_MS
+            start_ms = end_ms - lookback_hours * _HOUR_MS
+        else:
+            end_ms = now_ms
+            start_ms = now_ms - eff_minutes * 60_000
+
+        cached_df, fetch_range, req_lo_ns, req_hi_ns = self._window_cache_plan(
+            symbol,
+            start_ms,
+            end_ms,
+            interval=interval,
+            required_streams=required_streams,
+        )
+        if fetch_range is None and cached_df is not None and not cached_df.is_empty():
+            return resample_enriched_bars(cached_df, timeframe, source_timeframe=interval)
+
+        if fetch_range is not None:
+            try:
+                with self._build_client() as client:
+                    loaded_secret = client._api_key
+                    df_src = self._fetch_and_persist_window(
+                        client,
+                        symbol,
+                        fetch_range,
+                        interval=interval,
+                        required_streams=required_streams,
+                        req_lo_ns=req_lo_ns,
+                        req_hi_ns=req_hi_ns,
+                        cached_df=cached_df,
+                    )
+                if not df_src.is_empty():
+                    return resample_enriched_bars(df_src, timeframe, source_timeframe=interval)
+            except Exception as exc:
+                logger.warning(
+                    "OxArchive.hydrate_warmup REST failed for %s (%s); falling back to local cache",
                     symbol,
-                    start_ms,
-                    now_ms,
-                    required_streams=required_streams,
+                    self._redact_error(exc, secret=locals().get("loaded_secret")),
                 )
-            if not df_1m.is_empty():
-                return resample_enriched_bars(df_1m, timeframe)
-        except Exception as exc:
-            logger.warning(
-                "OxArchive.hydrate_warmup REST failed for %s (%s); falling back to local cache",
-                symbol,
-                self._redact_error(exc, secret=locals().get("loaded_secret")),
-            )
-            cached = self._load_local_warmup(
-                symbol,
-                lookback_minutes=eff_minutes,
-                timeframe=timeframe,
-                required_streams=required_streams,
-            )
-            if cached is not None:
-                return cached
+                cached = self._load_local_warmup(
+                    symbol,
+                    lookback_minutes=eff_minutes,
+                    timeframe=timeframe,
+                    required_streams=required_streams,
+                    use_1h_fast=use_1h_fast,
+                )
+                if cached is not None:
+                    return cached
         return pl.DataFrame()
 
     def hydrate_warmup_bulk(
@@ -569,8 +798,10 @@ class OxArchive(BaseAdapter):
     ) -> dict[str, pl.DataFrame]:
         """Hydrate multiple symbols cleanly for ``WarmupAdapterProtocol`` using one pooled client.
 
-        Shares a single venue-wide ``vwap_breadth_pct`` history fetch across all symbols when
-        requested, and isolates per-symbol REST failures with local-cache fallback.
+        Automatically uses the native ``>=1h`` fast path when ``timeframe >= 1h`` and no
+        sub-hourly/L1 streams are requested, reuses persistent Parquet cache under
+        ``cache_dir``, shares a single venue-wide ``vwap_breadth_pct`` fetch across all
+        symbols when requested, and isolates per-symbol REST failures with cache fallback.
         """
         unique_syms = tuple(
             dict.fromkeys(s for raw in symbols if self.can_provide_symbol(s := str(raw)))
@@ -579,11 +810,59 @@ class OxArchive(BaseAdapter):
             return {}
 
         tf_ns = timeframe_to_ns(timeframe)
+        use_1h_fast = can_use_1h_fast_path(
+            timeframe, min_resolution="bar", required_streams=required_streams
+        )
+        interval: Literal["1m", "1h"] = "1h" if use_1h_fast else "1m"
         lookback_minutes = max(1, math.ceil((max(1, int(lookback_bars)) * tf_ns) / 60_000_000_000))
         now_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
-        start_ms = now_ms - lookback_minutes * 60_000
+        lookback_hours = (
+            max(1, math.ceil((max(1, int(lookback_bars)) * tf_ns) / _HOUR_NS)) if use_1h_fast else 0
+        )
+        if use_1h_fast:
+            end_ms = (now_ms // _HOUR_MS) * _HOUR_MS
+            start_ms = end_ms - lookback_hours * _HOUR_MS
+        else:
+            end_ms = now_ms
+            start_ms = now_ms - lookback_minutes * 60_000
 
         frames: dict[str, pl.DataFrame] = {}
+        pending: list[tuple[str, pl.DataFrame | None, tuple[int, int], int, int]] = []
+        for sym in unique_syms:
+            cached_df, fetch_range, req_lo_ns, req_hi_ns = self._window_cache_plan(
+                sym,
+                start_ms,
+                end_ms,
+                interval=interval,
+                required_streams=required_streams,
+            )
+            if fetch_range is None and cached_df is not None and not cached_df.is_empty():
+                frames[sym] = resample_enriched_bars(
+                    cached_df, timeframe, source_timeframe=interval
+                )
+            elif fetch_range is not None:
+                pending.append((sym, cached_df, fetch_range, req_lo_ns, req_hi_ns))
+
+        if not pending:
+            return frames
+
+        consolidated_fallback: dict[str, pl.DataFrame] | None = None
+
+        def _get_consolidated_fallback() -> dict[str, pl.DataFrame]:
+            nonlocal consolidated_fallback
+            if consolidated_fallback is None:
+                consolidated_fallback = (
+                    load_consolidated_1h_cache(
+                        self._cache_dir,
+                        symbols=[s for s, _, _, _, _ in pending],
+                        required_streams=required_streams,
+                        trailing_hours=lookback_hours,
+                    )
+                    if use_1h_fast and has_consolidated_1h_cache(self._cache_dir)
+                    else {}
+                )
+            return consolidated_fallback
+
         try:
             client = self._build_client()
         except Exception as exc:
@@ -591,13 +870,16 @@ class OxArchive(BaseAdapter):
                 "OxArchive.hydrate_warmup_bulk client init failed (%s); falling back to cache",
                 self._redact_error(exc),
             )
-            for sym in unique_syms:
+            cons_fb = _get_consolidated_fallback()
+            for sym, _, _, _, _ in pending:
                 if (
                     cached := self._load_local_warmup(
                         sym,
                         lookback_minutes=lookback_minutes,
                         timeframe=timeframe,
                         required_streams=required_streams,
+                        use_1h_fast=use_1h_fast,
+                        consolidated_fallback=cons_fb,
                     )
                 ) is not None:
                     frames[sym] = cached
@@ -608,7 +890,7 @@ class OxArchive(BaseAdapter):
             if "vwap_breadth_pct" in required_streams:
                 try:
                     shared_breadth = client.fetch_vwap_breadth_history(
-                        start_ms - _HOUR_MS, now_ms, interval="15m"
+                        start_ms - _HOUR_MS, end_ms, interval="15m"
                     )
                 except Exception as exc:
                     logger.warning(
@@ -617,17 +899,23 @@ class OxArchive(BaseAdapter):
                     )
                     shared_breadth = []
 
-            for sym in unique_syms:
+            for sym, cached_df, fetch_range, req_lo_ns, req_hi_ns in pending:
                 try:
-                    df_1m = client.fetch_enriched_window(
+                    df_src = self._fetch_and_persist_window(
+                        client,
                         sym,
-                        start_ms,
-                        now_ms,
+                        fetch_range,
+                        interval=interval,
                         required_streams=required_streams,
+                        req_lo_ns=req_lo_ns,
+                        req_hi_ns=req_hi_ns,
+                        cached_df=cached_df,
                         breadth_rows=shared_breadth,
                     )
-                    if not df_1m.is_empty():
-                        frames[sym] = resample_enriched_bars(df_1m, timeframe)
+                    if not df_src.is_empty():
+                        frames[sym] = resample_enriched_bars(
+                            df_src, timeframe, source_timeframe=interval
+                        )
                         continue
                 except Exception as exc:
                     logger.warning(
@@ -642,6 +930,8 @@ class OxArchive(BaseAdapter):
                         lookback_minutes=lookback_minutes,
                         timeframe=timeframe,
                         required_streams=required_streams,
+                        use_1h_fast=use_1h_fast,
+                        consolidated_fallback=_get_consolidated_fallback(),
                     )
                 ) is not None:
                     frames[sym] = cached
@@ -660,6 +950,11 @@ class OxArchive(BaseAdapter):
             getattr(plan, "required_streams", frozenset()) or frozenset()
         )
         min_resolution: str = str(getattr(plan, "min_resolution", "bar") or "bar")
+        tf_clean = timeframe.strip().lower()
+
+        consolidated_catalog: set[str] = set()
+        if has_consolidated_1h_cache(self._cache_dir):
+            consolidated_catalog = set(discover_consolidated_1h_symbols(self._cache_dir))
 
         candidate_syms: list[str]
         if symbols is not None:
@@ -669,6 +964,13 @@ class OxArchive(BaseAdapter):
                 getattr(plan, "traded_symbols", ()) or getattr(plan, "tradable_symbols", ()) or ()
             )
             candidate_syms = [s for s in traded if self.can_provide_symbol(s)]
+            if not candidate_syms:
+                if self._symbols is not None:
+                    candidate_syms = sorted(s for s in self._symbols if self.can_provide_symbol(s))
+                elif consolidated_catalog:
+                    candidate_syms = [
+                        s for s in sorted(consolidated_catalog) if self.can_provide_symbol(s)
+                    ]
             if not candidate_syms:
                 candidate_syms = ["xyz:XYZ100"]
 
@@ -685,49 +987,117 @@ class OxArchive(BaseAdapter):
             if min_resolution == "tick"
             else required_streams
         )
+        use_1h_fast = can_use_1h_fast_path(
+            tf_clean, min_resolution=min_resolution, required_streams=load_streams
+        )
+        rest_interval: Literal["1m", "1h"] = "1h" if use_1h_fast else "1m"
 
-        for sym in candidate_syms:
-            df_1m = self._load_local_1m(
-                symbol=sym,
+        consolidated_frames: dict[str, pl.DataFrame] = {}
+        if use_1h_fast and consolidated_catalog:
+            consolidated_frames = load_consolidated_1h_cache(
+                self._cache_dir,
+                symbols=candidate_syms,
                 required_streams=load_streams,
                 start=start,
                 end=end,
             )
-            if df_1m is None and start is not None and end is not None:
-                d0 = coerce_date(start)
-                d1 = coerce_date(end)
-                t0_ms = int(
-                    datetime(d0.year, d0.month, d0.day, tzinfo=NY_TZ).astimezone(UTC).timestamp()
-                    * 1000
-                )
-                t1_ms = int(
-                    (datetime(d1.year, d1.month, d1.day, tzinfo=NY_TZ) + timedelta(days=1))
-                    .astimezone(UTC)
-                    .timestamp()
-                    * 1000
-                )
-                with self._build_client() as client:
-                    df_1m = client.fetch_enriched_window(
-                        sym, t0_ms, t1_ms, required_streams=load_streams
+
+        with contextlib.ExitStack() as stack:
+            rest_client: OxArchiveClient | None = None
+
+            def _get_client() -> OxArchiveClient:
+                nonlocal rest_client
+                if rest_client is None:
+                    rest_client = stack.enter_context(self._build_client())
+                return rest_client
+
+            def _load_window_src(sym: str) -> tuple[pl.DataFrame | None, Literal["1m", "1h"]]:
+                if sym in consolidated_frames:
+                    return consolidated_frames[sym], "1h"
+                if use_1h_fast and canonical_hl_coin(sym) in consolidated_catalog:
+                    # Symbol exists in the consolidated local archive but has no bars in
+                    # [start, end] (e.g., listed after end or delisted before start).
+                    return None, "1h"
+                if use_1h_fast and start is None and end is None:
+                    if (
+                        cached_1h := self._read_valid_bar_cache(
+                            sym, interval="1h", required_streams=load_streams
+                        )
+                    ) is not None:
+                        return cached_1h, "1h"
+                    return (
+                        self._load_local_1m(
+                            symbol=sym, required_streams=load_streams, start=start, end=end
+                        ),
+                        "1m",
+                    )
+                if start is None or end is None:
+                    return (
+                        self._load_local_1m(
+                            symbol=sym, required_streams=load_streams, start=start, end=end
+                        ),
+                        "1m",
                     )
 
-            if df_1m is None or df_1m.is_empty():
-                continue
+                if not use_1h_fast:
+                    local_1m = self._load_local_1m(
+                        symbol=sym, required_streams=load_streams, start=start, end=end
+                    )
+                    if local_1m is not None and not local_1m.is_empty():
+                        return local_1m, "1m"
 
-            tf_clean = timeframe.strip().lower()
-            df_tf = resample_enriched_bars(df_1m, tf_clean)
-            bars[sym] = {tf_clean: df_tf}
-            inst_id_str = resolve_hl_instrument_id(sym, hip3=":" in sym)
-            instruments[sym] = inst_id_str
-
-            if min_resolution == "tick":
-                # Keep tick stream bounded & strictly aligned to the resampled bars.
-                ticks[sym] = synthesize_ticks_from_bars(
-                    df_tf,
-                    InstrumentId.from_str(inst_id_str),
-                    price_precision=2,
-                    size_precision=4,
+                t0_ms, t1_ms = _backtest_day_bounds_ms(
+                    start, end, symbol=sym, legacy_nq_dir=self._legacy_nq_dir
                 )
+                cached_df, fetch_range, req_lo_ns, req_hi_ns = self._window_cache_plan(
+                    sym,
+                    t0_ms,
+                    t1_ms,
+                    interval=rest_interval,
+                    required_streams=load_streams,
+                )
+                if fetch_range is None and cached_df is not None and not cached_df.is_empty():
+                    return cached_df, rest_interval
+                if use_1h_fast:
+                    local_1m = self._load_local_1m(
+                        symbol=sym, required_streams=load_streams, start=start, end=end
+                    )
+                    if local_1m is not None and not local_1m.is_empty():
+                        return local_1m, "1m"
+                if fetch_range is not None:
+                    return (
+                        self._fetch_and_persist_window(
+                            _get_client(),
+                            sym,
+                            fetch_range,
+                            interval=rest_interval,
+                            required_streams=load_streams,
+                            req_lo_ns=req_lo_ns,
+                            req_hi_ns=req_hi_ns,
+                            cached_df=cached_df,
+                        ),
+                        rest_interval,
+                    )
+                return None, rest_interval
+
+            for sym in candidate_syms:
+                df_src, src_tf = _load_window_src(sym)
+                if df_src is None or df_src.is_empty():
+                    continue
+
+                df_tf = resample_enriched_bars(df_src, tf_clean, source_timeframe=src_tf)
+                bars[sym] = {tf_clean: df_tf}
+                inst_id_str = resolve_hl_instrument_id(sym, hip3=":" in sym)
+                instruments[sym] = inst_id_str
+
+                if min_resolution == "tick":
+                    # Keep tick stream bounded & strictly aligned to the resampled bars.
+                    ticks[sym] = synthesize_ticks_from_bars(
+                        df_tf,
+                        InstrumentId.from_str(inst_id_str),
+                        price_precision=2,
+                        size_precision=4,
+                    )
 
         if not bars:
             return None

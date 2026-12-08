@@ -54,6 +54,7 @@ AUX_RESAMPLE_AGG: Final[frozendict[str, AuxAggLiteral]] = frozendict(
         "mid_px": "last",
         "impact_bid": "last",
         "impact_ask": "last",
+        "impact_spread_bps": "last",
         "liq_long_24h_usd": "last",
         "liq_short_24h_usd": "last",
         "vwap_breadth_pct": "last",

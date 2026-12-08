@@ -10,6 +10,7 @@ lazy import hashlib
 lazy import importlib
 lazy import importlib.resources
 lazy import importlib.util
+lazy import inspect
 lazy import json
 lazy import math
 lazy import shlex
@@ -22,6 +23,8 @@ lazy from importlib.resources.abc import Traversable
 lazy from pathlib import Path
 lazy from types import ModuleType
 lazy from typing import Any, Final, TextIO
+
+lazy from nautilus_trader.execution import FeeModel
 
 lazy import naughty as nt
 lazy from naughty.adapters.hyperliquid import resolve_hl_instrument_id
@@ -49,6 +52,7 @@ lazy from naughty.strategy import Strategy, StrategyTemplate
 type _SubParsersAction = argparse._SubParsersAction[argparse.ArgumentParser]
 type _CommandHandler = Callable[[argparse.Namespace], int]
 type _Strategy = Strategy
+type _FeeModel = FeeModel
 
 _DEFAULT_PROJECT_FOLDER: Final[str] = "naughty-project"
 _CONVENTIONAL_STRATEGY_NAMES: Final[tuple[str, ...]] = (
@@ -104,6 +108,7 @@ class LoadedTarget:
     default_symbols: tuple[str, ...] | None = None
     default_data: Any = None
     load_data_fn: Callable[[], Any] | None = None
+    fee_model: _FeeModel | None = None
 
 
 def _use_color(stream: TextIO) -> bool:
@@ -590,6 +595,93 @@ def _str_attr(module: ModuleType, name: str) -> str | None:
     return val if isinstance(val, str) and val.strip() else None
 
 
+def _invoke_build_fee_model(
+    factory: Callable[..., Any],
+    *,
+    strategy: Strategy,
+    params: Mapping[str, Any],
+) -> Any:
+    try:
+        sig = inspect.signature(factory)
+    except TypeError, ValueError:
+        return factory()
+
+    pos_args: list[Any] = []
+    kw_args: dict[str, Any] = {}
+    has_var_kw = False
+    for name, param in sig.parameters.items():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            has_var_kw = True
+        elif name == "strategy":
+            if param.kind is inspect.Parameter.POSITIONAL_ONLY:
+                pos_args.append(strategy)
+            elif param.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            ):
+                kw_args["strategy"] = strategy
+        elif name in params and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            kw_args[name] = params[name]
+    if has_var_kw:
+        for key, val in params.items():
+            if key not in kw_args:
+                kw_args[key] = val
+    return factory(*pos_args, **kw_args)
+
+
+def _discover_fee_model(
+    module: ModuleType,
+    strategy: Strategy,
+    params: Mapping[str, Any],
+) -> FeeModel | None:
+    raw_factory = getattr(module, "build_fee_model", None)
+    raw_model = getattr(module, "FEE_MODEL", None)
+    if raw_factory is None and raw_model is None:
+        return None
+
+    if raw_factory is not None:
+        if not callable(raw_factory):
+            raise CliError(
+                f"Module attribute 'build_fee_model' must be callable, "
+                f"got {type(raw_factory).__name__!r}.",
+                hint="Define `def build_fee_model(strategy, **params) -> FeeModel | None`.",
+                exit_code=2,
+            )
+        try:
+            built = _invoke_build_fee_model(raw_factory, strategy=strategy, params=params)
+        except TypeError as exc:
+            raise CliError(
+                f"Failed to invoke 'build_fee_model': {exc}",
+                hint=(
+                    "Accept optional `strategy` and/or `**params` in `build_fee_model(...)`, "
+                    "returning a Nautilus `FeeModel` or `None`."
+                ),
+                exit_code=2,
+            ) from exc
+        if built is None:
+            return None
+        if not isinstance(built, FeeModel):
+            raise CliError(
+                f"build_fee_model() returned {type(built).__name__!r}; "
+                "expected Nautilus FeeModel or None.",
+                hint="Return a `FeeModel` (such as `nt.TieredFeeModel`) or `None`.",
+                exit_code=2,
+            )
+        return built
+
+    if not isinstance(raw_model, FeeModel):
+        raise CliError(
+            f"Module attribute 'FEE_MODEL' must be a Nautilus FeeModel instance, "
+            f"got {type(raw_model).__name__!r}.",
+            hint="Set `FEE_MODEL = nt.TieredFeeModel(...)` or another Nautilus `FeeModel`.",
+            exit_code=2,
+        )
+    return raw_model
+
+
 def _load_strategy_target(target: str, params: Mapping[str, Any]) -> LoadedTarget:
     path_or_mod, attr_name = _split_target_spec(target)
     module = _import_target_module(path_or_mod)
@@ -610,6 +702,7 @@ def _load_strategy_target(target: str, params: Mapping[str, Any]) -> LoadedTarge
         default_symbols=default_syms,
         default_data=getattr(module, "DATA", None),
         load_data_fn=raw_loader if callable(raw_loader) else None,
+        fee_model=_discover_fee_model(module, strat, params),
     )
 
 
@@ -694,6 +787,7 @@ def _cmd_backtest(args: argparse.Namespace) -> int:
         duration=args.duration,
         capital=capital,
         venue=args.venue,
+        fee_model=loaded.fee_model,
     )
     tearsheet_path = res.tearsheet(args.tearsheet) if args.tearsheet else None
 
@@ -1082,6 +1176,7 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
                 announce=not bool(args.no_announce or args.json or args.quiet),
                 **common_kwargs,
                 capital=capital,
+                fee_model=loaded.fee_model,
                 trader_id=args.trader_id or "NAUGHTY-SIGNAL",
                 stop_event=stop_event,
             )
@@ -1090,6 +1185,7 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
                 loaded.strategy,
                 **common_kwargs,
                 capital=capital,
+                fee_model=loaded.fee_model,
                 trader_id=args.trader_id or "NAUGHTY-PAPER",
                 stop_event=stop_event,
             )

@@ -6,7 +6,7 @@ import threading
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from typing import Any, Final
+from typing import Any, Final, Literal
 lazy from pathlib import Path
 
 import httpx
@@ -27,6 +27,7 @@ from naughty.adapters.base import (
     package_version,
     parse_liquidation_row,
     parse_ts_ms,
+    timeframe_to_ns,
 )
 from naughty.adapters.oxarchive.books import (
     BOOK_MAX_STALE_MS,
@@ -69,6 +70,7 @@ _EXTENDED_AUX_ORDER: Final[tuple[str, ...]] = (
     "mid_px",
     "impact_bid",
     "impact_ask",
+    "impact_spread_bps",
     "liq_long_24h_usd",
     "liq_short_24h_usd",
     "of_limit_placed",
@@ -94,7 +96,7 @@ _POS_STREAMS: Final[frozenset[str]] = frozenset(
     {"pos_long_entry", "pos_short_entry", "pos_long_t10", "pos_short_t10", "pos_degraded"}
 )
 _OI_EXT_STREAMS: Final[frozenset[str]] = frozenset(
-    {"oi_one_side_usd", "mid_px", "impact_bid", "impact_ask"}
+    {"oi_one_side_usd", "mid_px", "impact_bid", "impact_ask", "impact_spread_bps"}
 )
 _LIQ_24H_STREAMS: Final[frozenset[str]] = frozenset({"liq_long_24h_usd", "liq_short_24h_usd"})
 _MAJ_LIQ_15M_STREAMS: Final[frozenset[str]] = frozenset(
@@ -111,12 +113,20 @@ _S3_SKEW_STREAMS: Final[frozenset[str]] = frozenset({"s3_trigger_skew_2pct"})
 
 _BAR_15M_MS: Final[int] = 900_000
 _HOUR_MS: Final[int] = 3_600_000
+_HOUR_NS: Final[int] = 3_600_000_000_000
 _DAY_MS: Final[int] = 86_400_000
 _POS_MAX_STALE_MS: Final[int] = 2 * _HOUR_MS
 _BREADTH_MAX_STALE_MS: Final[int] = _HOUR_MS
 
 _RAW_TICK_L1_STREAMS: Final[frozenset[str]] = frozenset(
     {"bid_sz", "ask_sz", "l1_depth_usd", "buy_vol", "sell_vol"}
+)
+_SUBHOURLY_ONLY_STREAMS: Final[frozenset[str]] = (
+    _RAW_TICK_L1_STREAMS
+    | _ORDER_FLOW_ALL_STREAMS
+    | _MAJ_LIQ_15M_STREAMS
+    | _S2_FUEL_STREAMS
+    | _S3_SKEW_STREAMS
 )
 _DEFAULT_RAW_WINDOW_STREAMS: Final[frozenset[str]] = OXARCHIVE_STREAMS - frozenset(
     {"force_cancels"}
@@ -161,16 +171,66 @@ _ORDER_FLOW_KEY_MAP: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
 )
 _OI_BID_KEYS: Final[tuple[str, ...]] = ("impact_bid_price", "impact_bid", "bid_price")
 _OI_ASK_KEYS: Final[tuple[str, ...]] = ("impact_ask_price", "impact_ask", "ask_price")
+_OI_MID_KEYS: Final[tuple[str, ...]] = ("mid_price", "mid_px", "mid")
+_OI_MARK_KEYS: Final[tuple[str, ...]] = ("mark_price", "mark", "mark_px")
 _OI_SPREAD_COLS: Final[tuple[str, ...]] = (*_OI_BID_KEYS, *_OI_ASK_KEYS, "spread")
+_OI_IMPACT_SPREAD_COLS: Final[tuple[str, ...]] = (
+    *_OI_BID_KEYS,
+    *_OI_ASK_KEYS,
+    *_OI_MID_KEYS,
+    *_OI_MARK_KEYS,
+)
 _OI_ONE_SIDE_COLS: Final[tuple[str, ...]] = (
     "open_interest_one_side_usd",
     "oi_one_side_usd",
     "open_interest",
     "oi",
-    "mark_price",
-    "mark",
-    "mark_px",
+    *_OI_MARK_KEYS,
 )
+
+
+def can_use_1h_fast_path(
+    timeframe: str,
+    *,
+    min_resolution: str = "bar",
+    required_streams: frozenset[str] = frozenset(),
+) -> bool:
+    """Return ``True`` when the native ``>=1h`` server-side fast path is sound and lossless."""
+    return (
+        str(min_resolution).strip().lower() == "bar"
+        and timeframe_to_ns(timeframe) >= _HOUR_NS
+        and not (required_streams & _SUBHOURLY_ONLY_STREAMS)
+    )
+
+
+def compute_impact_spread_bps(
+    impact_bid: float,
+    impact_ask: float,
+    *,
+    mid_px: float = math.nan,
+    mark_px: float = math.nan,
+) -> float:
+    """Compute round-trip L2 impact spread in bps: ``(ask - bid) / ref * 1e4``.
+
+    Reference price ``ref`` prefers ``mid_px > 0``, else ``mark_px > 0``, else ``0.5*(bid+ask)``.
+    """
+    if not (
+        math.isfinite(impact_bid)
+        and math.isfinite(impact_ask)
+        and impact_bid > 0.0
+        and impact_ask >= impact_bid
+    ):
+        return math.nan
+    if math.isfinite(mid_px) and mid_px > 0.0:
+        ref = mid_px
+    elif math.isfinite(mark_px) and mark_px > 0.0:
+        ref = mark_px
+    else:
+        ref = 0.5 * (impact_bid + impact_ask)
+    if not (math.isfinite(ref) and ref > 0.0):
+        return math.nan
+    spread_bps = (impact_ask - impact_bid) / ref * 1e4
+    return spread_bps if math.isfinite(spread_bps) else math.nan
 
 
 def _sanitize_scalar_cell(val: Any) -> int | float | str | None:
@@ -292,6 +352,32 @@ def _pl_oi_spread_expr(df: pl.DataFrame) -> pl.Expr:
         pl.when(imp_bid.is_finite() & imp_ask.is_finite() & (imp_bid > 0.0) & (imp_ask >= imp_bid))
         .then(imp_ask - imp_bid)
         .otherwise(valid_fb)
+    )
+
+
+def _pl_impact_spread_bps_expr(df: pl.DataFrame) -> pl.Expr:
+    imp_bid = _pl_coalesce_float(df, *_OI_BID_KEYS)
+    imp_ask = _pl_coalesce_float(df, *_OI_ASK_KEYS)
+    mid = _pl_coalesce_float(df, *_OI_MID_KEYS)
+    mk = _pl_coalesce_float(df, *_OI_MARK_KEYS)
+    ref = (
+        pl.when(mid.is_finite() & (mid > 0.0))
+        .then(mid)
+        .when(mk.is_finite() & (mk > 0.0))
+        .then(mk)
+        .otherwise(0.5 * (imp_bid + imp_ask))
+    )
+    return (
+        pl.when(
+            imp_bid.is_finite()
+            & imp_ask.is_finite()
+            & ref.is_finite()
+            & (imp_bid > 0.0)
+            & (imp_ask >= imp_bid)
+            & (ref > 0.0)
+        )
+        .then((imp_ask - imp_bid) / ref * 1e4)
+        .otherwise(math.nan)
     )
 
 
@@ -445,22 +531,24 @@ def parse_vwap_breadth_scalar(
     return val if math.isfinite(val) else None
 
 
-def _aggregate_candles_1m(
+def _aggregate_candles(
     candle_rows: Sequence[Mapping[str, Any]],
     start_aligned: int,
-    n_minutes: int,
+    n_bars: int,
+    *,
+    bar_ms: int = 60_000,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Bucket server-side 1m candle rows onto ``[start_aligned, start_aligned + n_minutes*60s)``."""
-    open_px = np.full(n_minutes, np.nan, dtype=np.float64)
-    high = np.full(n_minutes, np.nan, dtype=np.float64)
-    low = np.full(n_minutes, np.nan, dtype=np.float64)
-    close = np.full(n_minutes, np.nan, dtype=np.float64)
-    volume = np.zeros(n_minutes, dtype=np.float64)
-    quote_vol = np.zeros(n_minutes, dtype=np.float64)
-    if not candle_rows or n_minutes <= 0:
+    """Bucket server-side candle rows onto ``[start_aligned, start_aligned + n_bars*bar_ms)``."""
+    open_px = np.full(n_bars, np.nan, dtype=np.float64)
+    high = np.full(n_bars, np.nan, dtype=np.float64)
+    low = np.full(n_bars, np.nan, dtype=np.float64)
+    close = np.full(n_bars, np.nan, dtype=np.float64)
+    volume = np.zeros(n_bars, dtype=np.float64)
+    quote_vol = np.zeros(n_bars, dtype=np.float64)
+    if not candle_rows or n_bars <= 0:
         return open_px, high, low, close, volume, quote_vol
 
-    end_aligned = start_aligned + n_minutes * 60_000
+    end_aligned = start_aligned + n_bars * bar_ms
     df = _rows_to_polars(candle_rows, _CANDLE_1M_COLS)
     if df.is_empty():
         return open_px, high, low, close, volume, quote_vol
@@ -500,7 +588,7 @@ def _aggregate_candles_1m(
     cleaned = (
         parsed.select(
             pl.col("_tms"),
-            ((pl.col("_tms") - start_aligned) // 60_000).alias("_idx"),
+            ((pl.col("_tms") - start_aligned) // bar_ms).alias("_idx"),
             o_expr.alias("_o"),
             pl.when(pl.col("_h_raw").is_finite() & (pl.col("_h_raw") > 0.0))
             .then(pl.max_horizontal("_h_raw", o_expr, "_c"))
@@ -540,22 +628,23 @@ def _aggregate_candles_1m(
     return open_px, high, low, close, volume, quote_vol
 
 
-def _aggregate_nonneg_1m_buckets(
+def _aggregate_nonneg_buckets(
     rows: Sequence[Mapping[str, Any]],
     start_aligned: int,
-    n_minutes: int,
+    n_bars: int,
     *field_key_groups: tuple[str, ...],
+    bar_ms: int = 60_000,
 ) -> tuple[np.ndarray, ...]:
-    """Bucket server-side 1m additive non-negative fields onto ``[start_aligned, end_aligned)``."""
-    outs = tuple(np.zeros(n_minutes, dtype=np.float64) for _ in field_key_groups)
-    if not rows or n_minutes <= 0:
+    """Bucket server-side additive non-negative fields onto ``[start_aligned, end_aligned)``."""
+    outs = tuple(np.zeros(n_bars, dtype=np.float64) for _ in field_key_groups)
+    if not rows or n_bars <= 0:
         return outs
 
     df = _rows_to_polars(rows, (*_TS_KEYS, *(*grp for grp in field_key_groups)))
     if df.is_empty():
         return outs
 
-    end_aligned = start_aligned + n_minutes * 60_000
+    end_aligned = start_aligned + n_bars * bar_ms
     col_names = [f"_v{i}" for i in range(len(field_key_groups))]
     val_exprs = [
         pl.when((raw := _pl_coalesce_float(df, *grp)).is_finite() & (raw >= 0.0))
@@ -573,7 +662,7 @@ def _aggregate_nonneg_1m_buckets(
         )
         .sort("_tms", maintain_order=True)
         .unique(subset=["_tms"], keep="last", maintain_order=True)
-        .with_columns(((pl.col("_tms") - start_aligned) // 60_000).alias("_idx"))
+        .with_columns(((pl.col("_tms") - start_aligned) // bar_ms).alias("_idx"))
     )
     if parsed.is_empty():
         return outs
@@ -921,6 +1010,12 @@ class OxArchiveClient:
     ) -> list[dict[str, Any]]:
         return self._fetch_symbol_range("openinterest", symbol, start_ms, end_ms)
 
+    def fetch_open_interest_1h(
+        self, symbol: str, start_ms: int, end_ms: int
+    ) -> list[dict[str, Any]]:
+        """Fetch hourly OI/mark/oracle/impact snapshots via server-side ``interval=1h``."""
+        return self._fetch_symbol_range("openinterest", symbol, start_ms, end_ms, interval="1h")
+
     def fetch_open_interest_current(self, symbol: str) -> dict[str, Any] | None:
         """Fetch current OI/basis/impact BBO snapshot via ``/openinterest/{sym}/current``."""
         res = self.get_json(self._symbol_path("openinterest", symbol, "/current"))
@@ -946,9 +1041,27 @@ class OxArchiveClient:
         """Fetch hourly ``:00`` funding snapshots via server-side ``interval=1h``."""
         return self._fetch_symbol_range("funding", symbol, start_ms, end_ms, interval="1h")
 
+    def fetch_candles(
+        self,
+        symbol: str,
+        start_ms: int,
+        end_ms: int,
+        *,
+        interval: str = "1m",
+        limit: int = 1000,
+    ) -> list[dict[str, Any]]:
+        """Fetch server-side OHLCV candles via ``/candles/{sym}?interval=<interval>``."""
+        return self._fetch_symbol_range(
+            "candles", symbol, start_ms, end_ms, interval=interval, limit=limit
+        )
+
     def fetch_candles_1m(self, symbol: str, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
         """Fetch server-side 1-minute OHLCV candles via ``/candles/{sym}?interval=1m``."""
-        return self._fetch_symbol_range("candles", symbol, start_ms, end_ms, interval="1m")
+        return self.fetch_candles(symbol, start_ms, end_ms, interval="1m")
+
+    def fetch_candles_1h(self, symbol: str, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
+        """Fetch server-side 1-hour OHLCV candles via ``/candles/{sym}?interval=1h``."""
+        return self.fetch_candles(symbol, start_ms, end_ms, interval="1h")
 
     def fetch_liquidation_volume(
         self,
@@ -1112,6 +1225,25 @@ class OxArchiveClient:
         ticks.sort(key=lambda t: t.ts_ms)
         return ticks
 
+    def fetch_enriched_window_1h(
+        self,
+        symbol: str,
+        start_ms: int,
+        end_ms: int,
+        *,
+        required_streams: frozenset[str] = frozenset(),
+        breadth_rows: Sequence[Mapping[str, Any]] | None = None,
+    ) -> pl.DataFrame:
+        """Fetch causal 1h OHLCV and compatible aux streams via server-side ``interval=1h``."""
+        return self.fetch_enriched_window(
+            symbol,
+            start_ms,
+            end_ms,
+            required_streams=required_streams,
+            breadth_rows=breadth_rows,
+            interval="1h",
+        )
+
     def fetch_enriched_window(
         self,
         symbol: str,
@@ -1120,40 +1252,65 @@ class OxArchiveClient:
         *,
         required_streams: frozenset[str] = _DEFAULT_RAW_WINDOW_STREAMS,
         breadth_rows: Sequence[Mapping[str, Any]] | None = None,
+        interval: Literal["1m", "1h"] = "1m",
     ) -> pl.DataFrame:
-        """Fetch causal 1m OHLCV and requested auxiliary streams into a Polars DataFrame.
+        """Fetch causal 1m or 1h OHLCV and requested auxiliary streams into a Polars DataFrame.
 
-        When ``required_streams`` does NOT require L1 book sizes (``bid_sz``, ``ask_sz``,
-        ``l1_depth_usd``) or aggressive taker volume split (``buy_vol``, ``sell_vol``),
-        uses 0xArchive's fast server-side 1m endpoints (``/candles?interval=1m``,
-        ``/liquidations/{sym}/volume``, ``/orders/{sym}/flow?interval=1m``,
-        ``/openinterest``, ``/funding``, and on-demand extended barbell endpoints).
-        Otherwise preserves the full raw tick ``/trades`` + ``depth=1`` ``/orderbook/history``
+        When ``interval == "1h"``, uses 0xArchive's native hourly server-side endpoints
+        (``/candles?interval=1h``, ``/openinterest?interval=1h``, ``/funding?interval=1h``,
+        ``/liquidations/{sym}/volume?interval=1h``) with strict close-timestamp alignment
+        (zero lookahead) instead of fetching 60x more 1m bars.
+
+        When ``interval == "1m"`` and ``required_streams`` does NOT require L1 book sizes
+        (``bid_sz``, ``ask_sz``, ``l1_depth_usd``) or aggressive taker volume split
+        (``buy_vol``, ``sell_vol``), uses 0xArchive's fast server-side 1m endpoints;
+        otherwise preserves the full raw tick ``/trades`` + ``depth=1`` ``/orderbook/history``
         reconstruction path.
         """
+        if interval not in ("1m", "1h"):
+            raise ValueError(f"interval must be '1m' or '1h', got {interval!r}")
+        is_1h = interval == "1h"
+        if is_1h and (bad := sorted(required_streams & _SUBHOURLY_ONLY_STREAMS)):
+            raise ValueError(
+                f"1h fast path does not support sub-hourly/L1 streams: {bad}. "
+                "Use interval='1m' for these streams."
+            )
+
         lo_ms, hi_ms = int(start_ms), int(end_ms)
         if hi_ms <= lo_ms:
             return _empty_enriched_frame(required_streams)
 
-        start_aligned = (lo_ms // 60_000) * 60_000
-        n_minutes = max(1, (hi_ms - start_aligned) // 60_000)
-        end_aligned = start_aligned + n_minutes * 60_000
+        bar_ms = _HOUR_MS if is_1h else 60_000
+        start_aligned = (lo_ms // bar_ms) * bar_ms
+        raw_bars = (hi_ms - start_aligned) // bar_ms
+        if is_1h and raw_bars <= 0:
+            return _empty_enriched_frame(required_streams)
+        n_bars = max(1, raw_bars)
+        end_aligned = start_aligned + n_bars * bar_ms
         bucket_end_ms = end_aligned - 1
-        boundaries_ms = start_aligned + (np.arange(1, n_minutes + 1, dtype=np.int64) * 60_000)
+        boundaries_ms = start_aligned + (np.arange(1, n_bars + 1, dtype=np.int64) * bar_ms)
 
         ohlcv: (
             tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None
         ) = None
         aux_cols: dict[str, np.ndarray] = {}
 
-        if not (required_streams & _RAW_TICK_L1_STREAMS):
+        if is_1h:
+            candle_rows = self.fetch_candles_1h(symbol, start_aligned, bucket_end_ms)
+            if not candle_rows:
+                return _empty_enriched_frame(required_streams)
+            cand_ohlcv = _aggregate_candles(candle_rows, start_aligned, n_bars, bar_ms=_HOUR_MS)
+            if not bool(np.any(np.isfinite(cand_ohlcv[3]) & (cand_ohlcv[3] > 0.0))):
+                return _empty_enriched_frame(required_streams)
+            ohlcv = cand_ohlcv
+        elif not (required_streams & _RAW_TICK_L1_STREAMS):
             candle_rows = self.fetch_candles_1m(symbol, start_aligned, bucket_end_ms)
             if candle_rows:
-                cand_ohlcv = _aggregate_candles_1m(candle_rows, start_aligned, n_minutes)
+                cand_ohlcv = _aggregate_candles(candle_rows, start_aligned, n_bars)
                 if bool(np.any(np.isfinite(cand_ohlcv[3]) & (cand_ohlcv[3] > 0.0))):
                     ohlcv = cand_ohlcv
 
-        used_fast_1m = ohlcv is not None
+        used_fast_candles = ohlcv is not None
         if ohlcv is None:
             ob_rows = self.fetch_orderbook_l1_raw(symbol, start_aligned, end_aligned)
             bid_px, ask_px, bid_sz, ask_sz, _cov = align_l1_orderbook_causal(ob_rows, boundaries_ms)
@@ -1164,11 +1321,11 @@ class OxArchiveClient:
                 trades_raw, start_aligned, end_aligned, require_crossed=True
             )
             high, low, buy_vol, sell_vol, volume = aggregate_trades_to_1m(
-                trades_df, start_aligned, n_minutes, close
+                trades_df, start_aligned, n_bars, close
             )
             open_px = np.empty_like(close)
             open_px[0] = close[0]
-            if n_minutes > 1:
+            if n_bars > 1:
                 open_px[1:] = close[:-1]
             quote_vol = np.where(np.isfinite(close) & (close > 0.0), volume * close, 0.0)
             ohlcv = (open_px, high, low, close, volume, quote_vol)
@@ -1199,7 +1356,7 @@ class OxArchiveClient:
             aux_cols["quote_vol"] = quote_vol
         if "venue_is_hip3" in required_streams:
             aux_cols["venue_is_hip3"] = np.full(
-                n_minutes, 1.0 if ":" in symbol else 0.0, dtype=np.float64
+                n_bars, 1.0 if ":" in symbol else 0.0, dtype=np.float64
             )
 
         def _populate_aligned(
@@ -1207,23 +1364,30 @@ class OxArchiveClient:
             specs: Sequence[tuple[str, tuple[str, ...]]],
             *,
             pre_seed_ms: int = 600_000,
+            end_fetch_ms: int = end_aligned,
+            bucket_close_ms: int | None = None,
             include_oi_spread: bool = False,
             include_oi_one_side: bool = False,
+            include_impact_spread_bps: bool = False,
         ) -> None:
             active = [(name, keys) for name, keys in specs if name in required_streams]
             want_oi_spread = include_oi_spread and ("spread" in required_streams)
             want_oi_one_side = include_oi_one_side and ("oi_one_side_usd" in required_streams)
-            if not active and not want_oi_spread and not want_oi_one_side:
+            want_impact_bps = include_impact_spread_bps and (
+                "impact_spread_bps" in required_streams
+            )
+            if not active and not want_oi_spread and not want_oi_one_side and not want_impact_bps:
                 return
             target_names = (
                 [name for name, _ in active]
                 + (["spread"] if want_oi_spread else [])
                 + (["oi_one_side_usd"] if want_oi_one_side else [])
+                + (["impact_spread_bps"] if want_impact_bps else [])
             )
             for name in target_names:
-                aux_cols[name] = np.full(n_minutes, np.nan, dtype=np.float64)
+                aux_cols[name] = np.full(n_bars, np.nan, dtype=np.float64)
 
-            rows = fetch_fn(symbol, start_aligned - pre_seed_ms, end_aligned)
+            rows = fetch_fn(symbol, start_aligned - pre_seed_ms, end_fetch_ms)
             if not rows:
                 return
             proj_cols = [
@@ -1231,24 +1395,34 @@ class OxArchiveClient:
                 *(*keys for _, keys in active),
                 *(_OI_SPREAD_COLS if want_oi_spread else ()),
                 *(_OI_ONE_SIDE_COLS if want_oi_one_side else ()),
+                *(_OI_IMPACT_SPREAD_COLS if want_impact_bps else ()),
             ]
             df = _rows_to_polars(rows, proj_cols)
             if df.is_empty():
                 return
+            ts_expr = _pl_ts_ms_expr(df)
+            if bucket_close_ms is not None:
+                # Server-side bucketed 1h snapshots stamp open time [HH:00, HH+1:00);
+                # advance strictly to bucket close HH+1:00 so future hours can never leak.
+                ts_expr = ((ts_expr // bucket_close_ms) + 1) * bucket_close_ms
             select_exprs: list[pl.Expr] = [
-                _pl_ts_ms_expr(df).alias("_tms"),
+                ts_expr.alias("_tms"),
                 *(_pl_coalesce_float(df, *keys).alias(name) for name, keys in active),
             ]
             if want_oi_spread:
                 select_exprs.append(_pl_oi_spread_expr(df).alias("spread"))
             if want_oi_one_side:
                 select_exprs.append(_pl_oi_one_side_usd_expr(df).alias("oi_one_side_usd"))
+            if want_impact_bps:
+                select_exprs.append(_pl_impact_spread_bps_expr(df).alias("impact_spread_bps"))
 
             parsed = (
                 df.select(select_exprs)
                 .filter(pl.col("_tms").is_not_null())
                 .sort("_tms", maintain_order=True)
             )
+            if bucket_close_ms is not None and parsed.height > 1:
+                parsed = parsed.unique(subset=["_tms"], keep="last", maintain_order=True)
             if parsed.is_empty():
                 return
 
@@ -1262,7 +1436,7 @@ class OxArchiveClient:
                     aux_cols[name][valid_mask] = vals[valid_idx]
 
         _populate_aligned(
-            self.fetch_open_interest_raw,
+            self.fetch_open_interest_1h if is_1h else self.fetch_open_interest_raw,
             (
                 ("oi", ("open_interest", "oi")),
                 ("oracle_px", ("oracle_price", "oracle", "oracle_px")),
@@ -1271,21 +1445,27 @@ class OxArchiveClient:
                 ("impact_bid", ("impact_bid_price", "impact_bid")),
                 ("impact_ask", ("impact_ask_price", "impact_ask")),
             ),
-            include_oi_spread=used_fast_1m,
+            pre_seed_ms=2 * _HOUR_MS if is_1h else 600_000,
+            end_fetch_ms=bucket_end_ms if is_1h else end_aligned,
+            bucket_close_ms=_HOUR_MS if is_1h else None,
+            include_oi_spread=used_fast_candles,
             include_oi_one_side=True,
+            include_impact_spread_bps=True,
         )
         _populate_aligned(
-            self.fetch_funding_raw,
+            self.fetch_funding_1h if is_1h else self.fetch_funding_raw,
             (
                 ("premium", ("premium",)),
                 ("funding", ("funding_rate", "funding")),
             ),
-            pre_seed_ms=3_600_000,
+            pre_seed_ms=2 * _HOUR_MS if is_1h else 3_600_000,
+            end_fetch_ms=bucket_end_ms if is_1h else end_aligned,
+            bucket_close_ms=_HOUR_MS if is_1h else None,
         )
 
         if pos_req := [name for name in _POS_STREAMS if name in required_streams]:
             for name in pos_req:
-                aux_cols[name] = np.full(n_minutes, np.nan, dtype=np.float64)
+                aux_cols[name] = np.full(n_bars, np.nan, dtype=np.float64)
             pos_rows = self.fetch_positions_summary_history(
                 symbol, start_aligned - 2 * _POS_MAX_STALE_MS, end_aligned
             )
@@ -1313,16 +1493,21 @@ class OxArchiveClient:
                         aux_cols[name][valid_pos] = col_vals[v_idx]
 
         if "liq_buy_usd" in required_streams or "liq_sell_usd" in required_streams:
-            if used_fast_1m:
-                liq_vol_rows = self.fetch_liquidation_volume_1m(
-                    symbol, start_aligned, bucket_end_ms
+            if used_fast_candles:
+                liq_vol_rows = self.fetch_liquidation_volume(
+                    symbol, start_aligned, bucket_end_ms, interval="1h" if is_1h else "1m"
                 )
-                liq_buy, liq_sell = _aggregate_nonneg_1m_buckets(
-                    liq_vol_rows, start_aligned, n_minutes, _LIQ_BUY_KEYS, _LIQ_SELL_KEYS
+                liq_buy, liq_sell = _aggregate_nonneg_buckets(
+                    liq_vol_rows,
+                    start_aligned,
+                    n_bars,
+                    _LIQ_BUY_KEYS,
+                    _LIQ_SELL_KEYS,
+                    bar_ms=bar_ms,
                 )
             else:
                 liq_rows = self.fetch_liquidations_raw(symbol, start_aligned, bucket_end_ms)
-                liq_buy, liq_sell = aggregate_liquidations_1m(liq_rows, start_aligned, n_minutes)
+                liq_buy, liq_sell = aggregate_liquidations_1m(liq_rows, start_aligned, n_bars)
             aux_cols["liq_buy_usd"] = liq_buy
             aux_cols["liq_sell_usd"] = liq_sell
 
@@ -1336,31 +1521,33 @@ class OxArchiveClient:
             if "liq_short_24h_usd" in required_streams:
                 aux_cols["liq_short_24h_usd"] = liq_s24
 
-        if required_streams & _MAJ_LIQ_15M_STREAMS:
+        if not is_1h and (required_streams & _MAJ_LIQ_15M_STREAMS):
             liq_15m_rows = self.fetch_liquidation_volume(
                 symbol, start_aligned - _BAR_15M_MS, bucket_end_ms, interval="15m"
             )
-            maj_l15, maj_s15 = _align_15m_liq_causal(liq_15m_rows, start_aligned, n_minutes)
+            maj_l15, maj_s15 = _align_15m_liq_causal(liq_15m_rows, start_aligned, n_bars)
             if "maj_liq_long_15m_usd" in required_streams:
                 aux_cols["maj_liq_long_15m_usd"] = maj_l15
             if "maj_liq_short_15m_usd" in required_streams:
                 aux_cols["maj_liq_short_15m_usd"] = maj_s15
 
-        if flow_specs := [
-            (name, keys) for name, keys in _ORDER_FLOW_KEY_MAP if name in required_streams
-        ]:
+        if not is_1h and (
+            flow_specs := [
+                (name, keys) for name, keys in _ORDER_FLOW_KEY_MAP if name in required_streams
+            ]
+        ):
             flow_rows = self.fetch_order_flow_1m(symbol, start_aligned, bucket_end_ms)
-            bucketed = _aggregate_nonneg_1m_buckets(
+            bucketed = _aggregate_nonneg_buckets(
                 flow_rows,
                 start_aligned,
-                n_minutes,
+                n_bars,
                 *(keys for _, keys in flow_specs),
             )
             for (name, _), arr in zip(flow_specs, bucketed, strict=True):
                 aux_cols[name] = arr
 
         if "vwap_breadth_pct" in required_streams:
-            aux_cols["vwap_breadth_pct"] = np.full(n_minutes, np.nan, dtype=np.float64)
+            aux_cols["vwap_breadth_pct"] = np.full(n_bars, np.nan, dtype=np.float64)
             b_rows = (
                 breadth_rows
                 if breadth_rows is not None
@@ -1385,8 +1572,8 @@ class OxArchiveClient:
                     )
                     aux_cols["vwap_breadth_pct"][valid_b] = b_vals[b_idx]
 
-        want_fuel = bool(required_streams & _S2_FUEL_STREAMS)
-        want_skew = bool(required_streams & _S3_SKEW_STREAMS)
+        want_fuel = not is_1h and bool(required_streams & _S2_FUEL_STREAMS)
+        want_skew = not is_1h and bool(required_streams & _S3_SKEW_STREAMS)
         if want_fuel or want_skew:
             liq_snaps = (
                 [
@@ -1447,6 +1634,8 @@ __all__ = [
     "OXARCHIVE_STREAMS",
     "OXARCHIVE_VERSION",
     "OxArchiveClient",
+    "can_use_1h_fast_path",
+    "compute_impact_spread_bps",
     "parse_oi_current_scalars",
     "parse_position_summary_scalars",
     "parse_vwap_breadth_scalar",

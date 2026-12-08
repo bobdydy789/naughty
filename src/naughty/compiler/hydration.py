@@ -116,10 +116,30 @@ def _write_ohlcv_row(
     if math.isfinite(c_v):
         tape.prev_close[tf_idx, sym_i] = c_v
         tape.has_init_bar[tf_idx, sym_i] = True
+        tape.active_age[tf_idx, sym_i] += 1
+    else:
+        tape.active_age[tf_idx, sym_i] = 0
     if clear_missing:
         tape.missing_streak[tf_idx, sym_i] = 0
         tape.bar_is_ffilled[tf_idx, sym_i] = False
         tape.stale_expired[tf_idx, sym_i] = False
+
+
+def _prepare_checkpoint_restore(
+    tape: CompiledTape,
+    loaded_from_state: bool,
+) -> Callable[[], None] | None:
+    if not loaded_from_state:
+        return None
+    saved_state = tape.dump_stateful_slots()
+    saved_bar_state = tape.snapshot_bar_state()
+    tape.reset_bar_state()
+
+    def _restore() -> None:
+        tape.load_stateful_slots(saved_state)
+        tape.restore_bar_state(saved_bar_state)
+
+    return _restore
 
 
 def hydrate_frames(
@@ -192,7 +212,8 @@ def hydrate_frames(
         return 0
 
     events.sort()
-    saved_state = tape.dump_stateful_slots() if loaded_from_state else None
+    restore_checkpoint = _prepare_checkpoint_restore(tape, loaded_from_state)
+
     max_ts_by_tf_sym: dict[tuple[int, int], int] = {}
     latest_finite_aux_by_sym: dict[int, dict[int, float]] = {}
     max_tradable_ts = -1
@@ -240,6 +261,9 @@ def hydrate_frames(
 
     if not cross_sectional:
         for ts_ev, _neg_tf_ns, tf_idx, sym_i, l_idx, row_i in events:
+            if restore_checkpoint is not None and ts_ev > loaded_last_flushed_ts:
+                restore_checkpoint()
+                restore_checkpoint = None
             tape.ohlcv[tf_idx][sym_i, :] = math.nan
             _write_fresh_row(tf_idx, sym_i, l_idx, row_i, ts_ev, clear_missing=True)
             active_tf = tape.step_active[tf_idx]
@@ -251,6 +275,9 @@ def hydrate_frames(
         pos = 0
         while pos < n_events:
             ts_ev, _neg_tf_ns, tf_idx, _sym_i, _l_idx, _r_i = events[pos]
+            if restore_checkpoint is not None and ts_ev > loaded_last_flushed_ts:
+                restore_checkpoint()
+                restore_checkpoint = None
             present_by_sym: dict[int, tuple[int, int]] = {}
             while pos < n_events and events[pos][0] == ts_ev and events[pos][2] == tf_idx:
                 _, _, _, e_sym, e_list_idx, e_row_i = events[pos]
@@ -265,6 +292,7 @@ def hydrate_frames(
             streak_tf = tape.missing_streak[tf_idx]
             ffilled_tf = tape.bar_is_ffilled[tf_idx]
             stale_tf = tape.stale_expired[tf_idx]
+            age_tf = tape.active_age[tf_idx]
 
             ohlcv_tf.fill(math.nan)
             active_tf.fill(False)
@@ -291,15 +319,17 @@ def hydrate_frames(
                         ohlcv_tf[sym_i, 4] = 0.0
                         active_tf[sym_i] = True
                         ffilled_tf[sym_i] = True
+                        age_tf[sym_i] += 1
                     case BarFreshness.STALE_EXPIRED:
                         stale_tf[sym_i] = True
+                        age_tf[sym_i] = 0
                     case BarFreshness.UNINITIALIZED | BarFreshness.SKIPPED:
-                        pass
+                        age_tf[sym_i] = 0
 
             _step_and_notify(tf_idx, ts_ev)
 
-    if saved_state is not None:
-        tape.load_stateful_slots(saved_state)
+    if restore_checkpoint is not None:
+        restore_checkpoint()
 
     for sym_i, aux_vals in latest_finite_aux_by_sym.items():
         if aux_vals:
@@ -418,7 +448,8 @@ def ingest_historical_warmup_bars(
 ) -> None:
     if not bars:
         return
-    saved_state = tape.dump_stateful_slots() if loaded_from_state else None
+    restore_checkpoint = _prepare_checkpoint_restore(tape, loaded_from_state)
+
     sorted_bars = sorted(bars, key=lambda b: int(b.ts_event))
     pending_model_ts: int | None = None
     pending_model_bars: dict[str, BarSnapshot] = {}
@@ -459,6 +490,9 @@ def ingest_historical_warmup_bars(
             continue
         if pending_model_ts is not None and bar_ts != pending_model_ts:
             _flush_pending_model()
+        if restore_checkpoint is not None and bar_ts > loaded_last_flushed_ts:
+            restore_checkpoint()
+            restore_checkpoint = None
         ohlcv_tf = tape.ohlcv[tf_idx]
         active_tf = tape.step_active[tf_idx]
         _write_ohlcv_row(
@@ -493,6 +527,6 @@ def ingest_historical_warmup_bars(
             sym_aux = extract_sym_aux(tape, ohlcv_tf, sym_idx)
             pending_model_aux[sym] = frozendict(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP
     _flush_pending_model()
-    if saved_state is not None:
-        tape.load_stateful_slots(saved_state)
+    if restore_checkpoint is not None:
+        restore_checkpoint()
     sync_timeframe_bridges(tape)

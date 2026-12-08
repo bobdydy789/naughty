@@ -107,6 +107,7 @@ def _resolve_fee_model(dataset: _PreparedDataset, fee_model: FeeModel | None) ->
             stop_slip_offset=venue_spec.fees.stop_slip_offset,
             spread_series_by_inst=spread_series_by_inst,
             quote_tick_insts=frozenset(quote_tick_insts),
+            max_spread_bps=venue_spec.fees.max_spread_bps,
         )
     return MakerTakerFeeModel(
         Decimal(str(venue_spec.fees.maker)),

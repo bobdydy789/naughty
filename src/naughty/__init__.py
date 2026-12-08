@@ -29,6 +29,8 @@ lazy from naughty.compiler import (
     compile_strategy,
 )
 lazy from naughty.expr import (
+    BarStateExpr,
+    BarStateKind,
     CompilationError,
     CooldownExpr,
     Expr,
@@ -42,6 +44,7 @@ lazy from naughty.expr import (
     StreamField,
     ValueWhenExpr,
     WallDurationInput,
+    active_age,
     all_of,
     any_of,
     bps,
@@ -55,6 +58,7 @@ lazy from naughty.expr import (
     open_,
     parse_wall_duration_ns,
     session_range,
+    stale_bars,
     stream,
     value_when,
     volume,
@@ -94,8 +98,11 @@ lazy from naughty.portfolio import (
     BarSnapshot,
     CausalBarRollup,
     CompositePortfolioModel,
+    EwmaVolTargetAllocator,
+    EwmaVolTargetConfig,
     PortfolioContext,
     PortfolioModel,
+    SleeveAllocator,
     SleeveSpec,
 )
 lazy from naughty.runner import (
@@ -103,7 +110,10 @@ lazy from naughty.runner import (
     AssetClass,
     BacktestResult,
     Fees,
+    FeeTierMode,
     SweepResult,
+    TieredFeeConfig,
+    TieredFeeModel,
     VenueSpec,
     run,
     sweep,
@@ -188,7 +198,7 @@ sys.modules[__name__].__class__ = _NaughtyModule
 try:
     __version__: str = _pkg_version("naughty")
 except PackageNotFoundError:
-    __version__ = "0.6.2"
+    __version__ = "0.6.3"
 
 __all__ = [
     "BINANCE_FEE_PRESETS",
@@ -203,6 +213,8 @@ __all__ = [
     "BarFreshness",
     "BarHistoryEntry",
     "BarSnapshot",
+    "BarStateExpr",
+    "BarStateKind",
     "Binance",
     "BinanceClientConfigs",
     "BinanceMarket",
@@ -216,8 +228,11 @@ __all__ = [
     "DurationKind",
     "DurationSpec",
     "EntryConflictPolicy",
+    "EwmaVolTargetAllocator",
+    "EwmaVolTargetConfig",
     "Expr",
     "ExprDType",
+    "FeeTierMode",
     "Fees",
     "FundingLedgerFSM",
     "FundingLedgerPhase",
@@ -261,6 +276,7 @@ __all__ = [
     "SignalFeedProtocol",
     "SizeKind",
     "SizeSpec",
+    "SleeveAllocator",
     "SleeveSpec",
     "SlotSpec",
     "StateDirLock",
@@ -272,6 +288,8 @@ __all__ = [
     "StrategyTemplate",
     "StreamField",
     "SweepResult",
+    "TieredFeeConfig",
+    "TieredFeeModel",
     "TradFi",
     "TradeGwSignalFeed",
     "ValueWhenExpr",
@@ -281,6 +299,7 @@ __all__ = [
     "WeightsSpec",
     "YahooTradFi",
     "__version__",
+    "active_age",
     "adapters",
     "all_of",
     "any_of",
@@ -327,6 +346,7 @@ __all__ = [
     "session_range",
     "signal_feed",
     "spread",
+    "stale_bars",
     "strategy",
     "stream",
     "streams",

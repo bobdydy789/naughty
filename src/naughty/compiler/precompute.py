@@ -29,6 +29,8 @@ from naughty.compiler.tape import CompiledTape, _write_slot
 from naughty.cs import CsExpr, eval_cs_op_2d
 from naughty.expr import (
     BarField,
+    BarStateExpr,
+    BarStateKind,
     BinaryExpr,
     ClipExpr,
     CompilationError,
@@ -92,6 +94,7 @@ class PrecompFinalSync:
     has_init_bar: np.ndarray
     missing_streak: np.ndarray
     stale_expired: np.ndarray
+    active_age: np.ndarray
     hold: dict[int, np.ndarray]
     cooldown: dict[int, tuple[np.ndarray, np.ndarray, list[bool]]]
     value_when: dict[int, np.ndarray]
@@ -185,11 +188,14 @@ class _TfFrameBundle:
     active_2d: list[np.ndarray]
     ffilled_2d: list[np.ndarray]
     stale_2d: list[np.ndarray]
+    stale_bars_2d: list[np.ndarray]
+    active_age_2d: list[np.ndarray]
     base_prev_close_2d: np.ndarray | None
     final_prev_close: np.ndarray
     final_has_init: np.ndarray
     final_streak: np.ndarray
     final_stale: np.ndarray
+    final_active_age: np.ndarray
 
 
 def _build_flush_schedule(
@@ -293,12 +299,15 @@ def _build_tf_ohlcv_frames(
     tf_active_2d: list[np.ndarray] = []
     tf_ffilled_2d: list[np.ndarray] = []
     tf_stale_2d: list[np.ndarray] = []
+    tf_stale_bars_2d: list[np.ndarray] = []
+    tf_active_age_2d: list[np.ndarray] = []
     base_prev_close_2d: np.ndarray | None = None
 
     final_prev_close = np.full((num_tfs, num_all_syms), _NAN, dtype=np.float64)
     final_has_init = np.zeros((num_tfs, num_all_syms), dtype=np.bool_)
     final_streak = np.zeros((num_tfs, num_all_syms), dtype=np.int64)
     final_stale = np.zeros((num_tfs, num_all_syms), dtype=np.bool_)
+    final_active_age = np.zeros((num_tfs, num_all_syms), dtype=np.int64)
 
     is_skip = missing_bar == "skip"
     all_flush_ts = schedule.all_flush_ts
@@ -326,11 +335,14 @@ def _build_tf_ohlcv_frames(
                 active_2d,
                 ffilled_2d,
                 stale_2d,
+                stale_bars_2d,
+                active_age_2d,
                 prev_c_2d,
                 f_pc,
                 f_hi,
                 f_st,
                 f_se,
+                f_age,
             ) = cached_frame
         else:
             has_any_bar = np.zeros(n_flush, dtype=np.bool_)
@@ -364,6 +376,8 @@ def _build_tf_ohlcv_frames(
             active_2d = np.zeros((t_tf, num_all_syms), dtype=np.bool_)
             ffilled_2d = np.zeros((t_tf, num_all_syms), dtype=np.bool_)
             stale_2d = np.zeros((t_tf, num_all_syms), dtype=np.bool_)
+            stale_bars_2d = np.full((t_tf, num_all_syms), _NAN, dtype=np.float64)
+            active_age_2d = np.zeros((t_tf, num_all_syms), dtype=np.float64)
             prev_c_2d: np.ndarray | None = None
             has_any_gap_in_base = False
 
@@ -371,6 +385,7 @@ def _build_tf_ohlcv_frames(
             f_hi = np.zeros(num_all_syms, dtype=np.bool_)
             f_st = np.zeros(num_all_syms, dtype=np.int64)
             f_se = np.zeros(num_all_syms, dtype=np.bool_)
+            f_age = np.zeros(num_all_syms, dtype=np.int64)
 
             for sym_i in sub.sym_indices:
                 entry = schedule.feed_data.get((tf_i, sym_i))
@@ -389,10 +404,28 @@ def _build_tf_ohlcv_frames(
                             if col_i is not None:
                                 ohlcv_3d[:, sym_i, col_i] = arr
                     active_2d[:, sym_i] = True
-                    fin_c = np.flatnonzero(np.isfinite(fc))
-                    if fin_c.size > 0:
-                        f_pc[sym_i] = float(fc[int(fin_c[-1])])
-                        f_hi[sym_i] = True
+                    fin_mask = np.isfinite(fc)
+                    if bool(np.all(fin_mask)):
+                        stale_bars_2d[:, sym_i] = 0.0
+                        active_age_2d[:, sym_i] = np.arange(1, t_tf + 1, dtype=np.float64)
+                        if t_tf > 0:
+                            f_pc[sym_i] = float(fc[-1])
+                            f_hi[sym_i] = True
+                            f_age[sym_i] = t_tf
+                    else:
+                        stale_bars_2d[:, sym_i] = np.where(fin_mask, 0.0, _NAN)
+                        age = 0
+                        for t in range(t_tf):
+                            if bool(fin_mask[t]):
+                                age += 1
+                                active_age_2d[t, sym_i] = float(age)
+                            else:
+                                age = 0
+                        f_age[sym_i] = age
+                        fin_c = np.flatnonzero(fin_mask)
+                        if fin_c.size > 0:
+                            f_pc[sym_i] = float(fc[int(fin_c[-1])])
+                            f_hi[sym_i] = True
                 else:
                     if tf_i == base_tf_idx and prev_c_2d is None:
                         prev_c_2d = np.full((t_tf, num_all_syms), _NAN, dtype=np.float64)
@@ -412,6 +445,7 @@ def _build_tf_ohlcv_frames(
                     p_close = _NAN
                     has_init = False
                     streak = 0
+                    age = 0
                     for t in range(t_tf):
                         ri = int(present[t])
                         if ri >= 0:
@@ -427,22 +461,35 @@ def _build_tf_ohlcv_frames(
                             if _isfinite(cv):
                                 p_close = cv
                                 has_init = True
+                                age += 1
+                                stale_bars_2d[t, sym_i] = 0.0
+                                active_age_2d[t, sym_i] = float(age)
+                            else:
+                                age = 0
                             active_2d[t, sym_i] = True
                         elif has_init:
                             streak += 1
-                            if not is_skip:
-                                if ffill_limit is not None and streak > ffill_limit:
-                                    stale_2d[t, sym_i] = True
-                                else:
-                                    ohlcv_3d[t, sym_i, :4] = p_close
-                                    ohlcv_3d[t, sym_i, 4] = 0.0
-                                    active_2d[t, sym_i] = True
-                                    ffilled_2d[t, sym_i] = True
+                            if is_skip:
+                                age = 0
+                            elif ffill_limit is not None and streak > ffill_limit:
+                                stale_2d[t, sym_i] = True
+                                age = 0
+                            else:
+                                ohlcv_3d[t, sym_i, :4] = p_close
+                                ohlcv_3d[t, sym_i, 4] = 0.0
+                                active_2d[t, sym_i] = True
+                                ffilled_2d[t, sym_i] = True
+                                age += 1
+                                stale_bars_2d[t, sym_i] = float(streak)
+                                active_age_2d[t, sym_i] = float(age)
+                        else:
+                            age = 0
                         if prev_c_2d is not None:
                             prev_c_2d[t, sym_i] = p_close
                     f_pc[sym_i] = p_close
                     f_hi[sym_i] = has_init
                     f_st[sym_i] = streak
+                    f_age[sym_i] = age
                     if t_tf > 0:
                         f_se[sym_i] = bool(stale_2d[t_tf - 1, sym_i])
 
@@ -458,11 +505,14 @@ def _build_tf_ohlcv_frames(
                     active_2d,
                     ffilled_2d,
                     stale_2d,
+                    stale_bars_2d,
+                    active_age_2d,
                     prev_c_2d,
                     f_pc,
                     f_hi,
                     f_st,
                     f_se,
+                    f_age,
                 )
 
         tf_ts_grids.append(tf_step_ts)
@@ -470,12 +520,15 @@ def _build_tf_ohlcv_frames(
         tf_active_2d.append(active_2d)
         tf_ffilled_2d.append(ffilled_2d)
         tf_stale_2d.append(stale_2d)
+        tf_stale_bars_2d.append(stale_bars_2d)
+        tf_active_age_2d.append(active_age_2d)
         if tf_i == base_tf_idx:
             base_prev_close_2d = prev_c_2d
         final_prev_close[tf_i] = f_pc
         final_has_init[tf_i] = f_hi
         final_streak[tf_i] = f_st
         final_stale[tf_i] = f_se
+        final_active_age[tf_i] = f_age
 
     return _TfFrameBundle(
         ts_grids=tf_ts_grids,
@@ -483,11 +536,14 @@ def _build_tf_ohlcv_frames(
         active_2d=tf_active_2d,
         ffilled_2d=tf_ffilled_2d,
         stale_2d=tf_stale_2d,
+        stale_bars_2d=tf_stale_bars_2d,
+        active_age_2d=tf_active_age_2d,
         base_prev_close_2d=base_prev_close_2d,
         final_prev_close=final_prev_close,
         final_has_init=final_has_init,
         final_streak=final_streak,
         final_stale=final_stale,
+        final_active_age=final_active_age,
     )
 
 
@@ -1007,6 +1063,18 @@ def _eval_all_slots(
                 else:
                     slot_vals[sid] = ohlcv_tf[:, :num_tradable, col_i]
                 continue
+            if isinstance(expr, BarStateExpr):
+                src_2d = (
+                    frames.stale_bars_2d[tf_i]
+                    if expr.kind is BarStateKind.STALE_BARS
+                    else frames.active_age_2d[tf_i]
+                )
+                if expr.symbol is not None:
+                    si = sym_to_idx[expr.symbol]
+                    slot_vals[sid] = src_2d[:, si : si + 1]
+                else:
+                    slot_vals[sid] = src_2d[:, :num_tradable]
+                continue
             if isinstance(expr, OutputFieldExpr | SessionRangeFieldExpr):
                 f_idx = expr.root.output_fields().index(expr.field_name)
                 slot_vals[sid] = multi_slot_vals[slot.child_slots[0]][f_idx]
@@ -1176,7 +1244,17 @@ def _eval_single_slot(
         mask_2d = active_tf[:, :num_tradable]
         if tf_key == plan.base_timeframe and uni_where_slot is not None:
             mask_2d = mask_2d & np.broadcast_to(slot_vals[uni_where_slot], (t_tf, num_tradable))
-        return np.asarray(eval_cs_op_2d(expr, src_arr, mask_2d))
+        if expr.where is not None:
+            w_idx = 2 if expr.factor is not None else 1
+            mask_2d = mask_2d & np.broadcast_to(
+                slot_vals[slot.child_slots[w_idx]], (t_tf, num_tradable)
+            )
+        fac_2d = (
+            np.broadcast_to(slot_vals[slot.child_slots[1]], (t_tf, num_tradable))
+            if expr.factor is not None
+            else None
+        )
+        return np.asarray(eval_cs_op_2d(expr, src_arr, mask_2d, factor_2d=fac_2d))
 
     ref_indices = tuple(sorted(sym_to_idx[s] for s in expr.referenced_symbols()))
     l_act = _lane_active_2d(active_tf, t_tf, lanes, sym_idx, ref_indices, is_vec)
@@ -1451,6 +1529,7 @@ def precompute_backtest_tape(
             has_init_bar=frames.final_has_init,
             missing_streak=frames.final_streak,
             stale_expired=frames.final_stale,
+            active_age=frames.final_active_age,
             hold=hold_final,
             cooldown=cooldown_final,
             value_when=value_when_final,
@@ -1470,6 +1549,7 @@ def sync_precomp_final_state_to_tape(state: PrecomputedTapeState, tape: Compiled
     tape.has_init_bar[...] = sync.has_init_bar
     tape.missing_streak[...] = sync.missing_streak
     tape.stale_expired[...] = sync.stale_expired
+    tape.active_age[...] = sync.active_age
     for sid, latches in sync.hold.items():
         ex = tape.hold_execs.get(sid)
         if ex is not None:

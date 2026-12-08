@@ -9,7 +9,7 @@ from typing import Any, Final, assert_never
 lazy import numpy as np
 
 from naughty.expr import Expr, ExprDType, InvalidExprError, register_cs_factory
-from naughty.expr.ast import require_float_expr
+from naughty.expr.ast import require_bool_expr, require_float_expr
 from naughty.expr.validation import (
     require_bool_flag,
     require_int_ge,
@@ -20,6 +20,9 @@ _RANK_CACHE_MAX_M: Final[int] = 4096
 _WATERFILL_EPS: Final[float] = 1e-15
 _SMALL_SORT_THRESHOLD: Final[int] = 64
 _SMALL_TOP_K_THRESHOLD: Final[int] = 24
+_NEUTRALIZE_COLLINEAR_EPS: Final[float] = 1e-13
+_NEUTRALIZE_MAX_PROJ_ITERS: Final[int] = 64
+_NEUTRALIZE_MAX_GROSS_ITERS: Final[int] = 64
 
 
 class CsOp(StrEnum):
@@ -34,6 +37,7 @@ class CsOp(StrEnum):
     SCALE = "scale"
     SUM = "sum"
     MEAN = "mean"
+    NEUTRALIZE = "neutralize"
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -45,8 +49,10 @@ class CsExpr[T: (float, bool)](Expr[T]):
     pct: bool = True
     p: float = 0.0
     k: int = 1
-    gross: float = 1.0
+    gross: float | None = 1.0
     max_abs: float | None = None
+    factor: Expr[float] | None = None
+    where: Expr[bool] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.op, CsOp):
@@ -61,12 +67,32 @@ class CsExpr[T: (float, bool)](Expr[T]):
             raise InvalidExprError(f"winsorize(p) requires 0.0 <= p < 0.5, got {self.p!r}.")
 
         require_int_ge(self.k, f"{self.op.value}(k)", 1)
-        gross = require_positive_finite_float(self.gross, "scale(gross)")
+        if self.op is CsOp.SCALE:
+            gross_val: float | None = require_positive_finite_float(self.gross, "scale(gross)")
+        elif self.op is CsOp.NEUTRALIZE:
+            gross_val = (
+                None
+                if self.gross is None
+                else require_positive_finite_float(self.gross, "neutralize(gross)")
+            )
+        else:
+            if self.gross is not None:
+                require_positive_finite_float(self.gross, "scale(gross)")
+            gross_val = 1.0
+
         max_abs = (
             None
             if self.max_abs is None
-            else require_positive_finite_float(self.max_abs, "scale(max_abs)")
+            else require_positive_finite_float(self.max_abs, f"{self.op.value}(max_abs)")
         )
+
+        if self.op is CsOp.NEUTRALIZE:
+            require_float_expr(self.factor, "neutralize(factor)")
+        elif self.factor is not None:
+            require_float_expr(self.factor, f"Cross-sectional op {self.op.value!r} factor")
+
+        if self.where is not None:
+            require_bool_expr(self.where, f"Cross-sectional op {self.op.value!r} where")
 
         # Canonicalize unused operator parameters for structural CSE equivalence.
         object.__setattr__(self, "pct", self.pct if self.op is CsOp.RANK else True)
@@ -74,8 +100,11 @@ class CsExpr[T: (float, bool)](Expr[T]):
             self, "p", (0.0 if fp == 0.0 else fp) if self.op is CsOp.WINSORIZE else 0.0
         )
         object.__setattr__(self, "k", self.k if self.op in (CsOp.TOP, CsOp.BOTTOM) else 1)
-        object.__setattr__(self, "gross", gross if self.op is CsOp.SCALE else 1.0)
-        object.__setattr__(self, "max_abs", max_abs if self.op is CsOp.SCALE else None)
+        object.__setattr__(self, "gross", gross_val)
+        object.__setattr__(
+            self, "max_abs", max_abs if self.op in (CsOp.SCALE, CsOp.NEUTRALIZE) else None
+        )
+        object.__setattr__(self, "factor", self.factor if self.op is CsOp.NEUTRALIZE else None)
 
     @property
     def dtype(self) -> ExprDType:
@@ -85,6 +114,12 @@ class CsExpr[T: (float, bool)](Expr[T]):
         return True
 
     def children(self) -> tuple[Expr[Any], ...]:
+        if self.factor is not None:
+            if self.where is not None:
+                return (self.operand, self.factor, self.where)
+            return (self.operand, self.factor)
+        if self.where is not None:
+            return (self.operand, self.where)
         return (self.operand,)
 
 
@@ -97,41 +132,65 @@ class CrossSection:
     def __post_init__(self) -> None:
         require_float_expr(self.expr, "CrossSection")
 
-    def rank(self, pct: bool = True) -> CsExpr[float]:
+    def rank(self, pct: bool = True, *, where: Expr[bool] | None = None) -> CsExpr[float]:
         """Cross-sectional average-tie rank in ``[0.0, 1.0]`` (``pct=True``) or ``[1..N]``."""
-        return CsExpr(CsOp.RANK, self.expr, pct=pct)
+        return CsExpr(CsOp.RANK, self.expr, pct=pct, where=where)
 
-    def zscore(self) -> CsExpr[float]:
+    def zscore(self, *, where: Expr[bool] | None = None) -> CsExpr[float]:
         """Cross-sectional standardized z-score (``ddof=1``; ``0.0`` when variance is zero)."""
-        return CsExpr(CsOp.ZSCORE, self.expr)
+        return CsExpr(CsOp.ZSCORE, self.expr, where=where)
 
-    def demean(self) -> CsExpr[float]:
+    def demean(self, *, where: Expr[bool] | None = None) -> CsExpr[float]:
         """Subtract cross-sectional mean across active valid instruments (dollar-neutralize)."""
-        return CsExpr(CsOp.DEMEAN, self.expr)
+        return CsExpr(CsOp.DEMEAN, self.expr, where=where)
 
-    def winsorize(self, p: float = 0.05) -> CsExpr[float]:
+    def winsorize(self, p: float = 0.05, *, where: Expr[bool] | None = None) -> CsExpr[float]:
         """Clamp active cross-section to quantiles ``[p, 1 - p]`` (``0.0 <= p < 0.5``)."""
-        return CsExpr(CsOp.WINSORIZE, self.expr, p=p)
+        return CsExpr(CsOp.WINSORIZE, self.expr, p=p, where=where)
 
-    def top(self, k: int) -> CsExpr[bool]:
+    def top(self, k: int, *, where: Expr[bool] | None = None) -> CsExpr[bool]:
         """Boolean mask selecting the ``min(k, valid_count)`` highest-valued active instruments."""
-        return CsExpr(CsOp.TOP, self.expr, k=k)
+        return CsExpr(CsOp.TOP, self.expr, k=k, where=where)
 
-    def bottom(self, k: int) -> CsExpr[bool]:
+    def bottom(self, k: int, *, where: Expr[bool] | None = None) -> CsExpr[bool]:
         """Boolean mask selecting the ``min(k, valid_count)`` lowest-valued active instruments."""
-        return CsExpr(CsOp.BOTTOM, self.expr, k=k)
+        return CsExpr(CsOp.BOTTOM, self.expr, k=k, where=where)
 
-    def scale(self, gross: float = 1.0, max_abs: float | None = None) -> CsExpr[float]:
+    def scale(
+        self,
+        gross: float = 1.0,
+        max_abs: float | None = None,
+        *,
+        where: Expr[bool] | None = None,
+    ) -> CsExpr[float]:
         """Scale weights to ``sum(|w|) == gross`` with optional cap ``|w_i| <= max_abs``."""
-        return CsExpr(CsOp.SCALE, self.expr, gross=gross, max_abs=max_abs)
+        return CsExpr(CsOp.SCALE, self.expr, gross=gross, max_abs=max_abs, where=where)
 
-    def sum(self) -> CsExpr[float]:
+    def sum(self, *, where: Expr[bool] | None = None) -> CsExpr[float]:
         """Universe-wide cross-sectional sum across active valid instruments (``NaN`` if none)."""
-        return CsExpr(CsOp.SUM, self.expr)
+        return CsExpr(CsOp.SUM, self.expr, where=where)
 
-    def mean(self) -> CsExpr[float]:
+    def mean(self, *, where: Expr[bool] | None = None) -> CsExpr[float]:
         """Universe-wide cross-sectional mean across active valid instruments (``NaN`` if none)."""
-        return CsExpr(CsOp.MEAN, self.expr)
+        return CsExpr(CsOp.MEAN, self.expr, where=where)
+
+    def neutralize(
+        self,
+        factor: Expr[float],
+        *,
+        gross: float | None = None,
+        max_abs: float | None = None,
+        where: Expr[bool] | None = None,
+    ) -> CsExpr[float]:
+        """Project out ``factor`` (``dot(w, factor) == 0``) with optional cap and gross target."""
+        return CsExpr(
+            CsOp.NEUTRALIZE,
+            self.expr,
+            gross=gross,
+            max_abs=max_abs,
+            factor=factor,
+            where=where,
+        )
 
 
 @lru_cache(maxsize=256)
@@ -298,6 +357,213 @@ def _top_bottom_indices_1d(active: np.ndarray, take: int, *, is_top: bool) -> np
     return ties if strict.shape[0] == 0 else np.concatenate((strict, ties))
 
 
+def _unit_factor_1d(factor: np.ndarray) -> tuple[np.ndarray | None, float]:
+    """Return ``(unit_factor, l2_norm)`` over non-empty finite 1D ``factor`` without overflow."""
+    max_f = float(np.maximum.reduce(np.abs(factor)))
+    if max_f == 0.0 or not math.isfinite(max_f):
+        return None, 0.0
+    scaled = factor / max_f
+    norm_s = math.sqrt(float(np.dot(scaled, scaled)))
+    if norm_s == 0.0 or not math.isfinite(norm_s):
+        return None, 0.0
+    return scaled / norm_s, max_f * norm_s
+
+
+def _project_neutral_unconstrained_1d(active: np.ndarray, u: np.ndarray) -> np.ndarray:
+    """Two-pass Gram-Schmidt orthogonal projection of ``active`` onto ``dot(w, u) == 0``."""
+    m = active.shape[0]
+    max_x = float(np.maximum.reduce(np.abs(active)))
+    if max_x == 0.0 or not math.isfinite(max_x):
+        return np.zeros(m, dtype=np.float64)
+    x_s = active / max_x
+    w_s = x_s - float(np.dot(u, x_s)) * u
+    w_s -= float(np.dot(u, w_s)) * u
+    if float(np.maximum.reduce(np.abs(w_s))) <= _NEUTRALIZE_COLLINEAR_EPS:
+        return np.zeros(m, dtype=np.float64)
+    out = w_s * max_x
+    return out if bool(np.all(np.isfinite(out))) else np.zeros(m, dtype=np.float64)
+
+
+def _project_neutral_capped_1d(
+    y: np.ndarray,
+    u: np.ndarray,
+    cap: float,
+    f_norm: float,
+) -> np.ndarray:
+    """Exact Euclidean projection of ``y`` onto ``{w : dot(u, w) == 0, |w_i| <= cap}``."""
+    lam = float(np.dot(u, y))
+    if not math.isfinite(lam):
+        lam = 0.0
+    w = np.clip(y - lam * u, -cap, cap)
+    r = float(np.dot(u, w))
+    tol = 1e-14 * min(1.0, 1.0 / max(1.0, f_norm))
+    if abs(r) <= tol:
+        return w
+
+    nz = u != 0.0
+    u_nz = u[nz]
+    y_nz = y[nz]
+    abs_u_nz = np.abs(u_nz)
+    q = y_nz / u_nz
+    step = cap / abs_u_nz
+    kink_lo = q - step
+    kink_hi = q + step
+    fin_lo = kink_lo[np.isfinite(kink_lo)]
+    fin_hi = kink_hi[np.isfinite(kink_hi)]
+    if fin_lo.size > 0 and fin_hi.size > 0:
+        lo = float(np.minimum.reduce(fin_lo))
+        hi = float(np.maximum.reduce(fin_hi))
+    else:
+        lo = lam - max(1.0, abs(lam), cap)
+        hi = lam + max(1.0, abs(lam), cap)
+
+    # Guarantee phi(lo) >= 0 >= phi(hi) even under extreme scaling
+    span = max(1.0, abs(hi - lo), cap)
+    while float(np.dot(u, np.clip(y - lo * u, -cap, cap))) < 0.0:
+        lo -= span
+        span *= 2.0
+        if not math.isfinite(lo):
+            return np.zeros(y.shape[0], dtype=np.float64)
+    span = max(1.0, abs(hi - lo), cap)
+    while float(np.dot(u, np.clip(y - hi * u, -cap, cap))) > 0.0:
+        hi += span
+        span *= 2.0
+        if not math.isfinite(hi):
+            return np.zeros(y.shape[0], dtype=np.float64)
+
+    if r > 0.0 and lam > lo:
+        lo = lam
+    elif r < 0.0 and lam < hi:
+        hi = lam
+
+    for _ in range(_NEUTRALIZE_MAX_PROJ_ITERS):
+        raw = y - lam * u
+        w = np.clip(raw, -cap, cap)
+        r = float(np.dot(u, w))
+        if abs(r) <= tol:
+            return w
+        if r > 0.0:
+            lo = lam
+        else:
+            hi = lam
+        inward = (
+            ((raw > -cap) & (raw < cap))
+            | ((raw == cap) & ((r * u) > 0.0))
+            | ((raw == -cap) & ((r * u) < 0.0))
+        )
+        u_in = u[inward]
+        slope = float(np.dot(u_in, u_in)) if u_in.size > 0 else 0.0
+        if slope > 0.0:
+            cand = lam + r / slope
+            lam_next = cand if (lo < cand < hi) else 0.5 * (lo + hi)
+        else:
+            lam_next = 0.5 * (lo + hi)
+        if lam_next == lam or lam_next <= lo or lam_next >= hi:
+            lam_next = 0.5 * (lo + hi)
+            if lam_next in (lam, lo, hi):
+                break
+        lam = lam_next
+
+    w = np.clip(y - lam * u, -cap, cap)
+    # Polish residual directly on free weights to avoid cancellation when ||y|| >> cap
+    for _ in range(3):
+        r = float(np.dot(u, w))
+        if abs(r) <= tol:
+            break
+        free = (w > -cap) & (w < cap)
+        if not bool(np.any(free)):
+            break
+        u_f = u[free]
+        slope = float(np.dot(u_f, u_f))
+        if slope <= 0.0:
+            break
+        w[free] = np.clip(w[free] - (r / slope) * u_f, -cap, cap)
+    return w
+
+
+def _neutralize_1d(
+    active: np.ndarray,
+    factor: np.ndarray,
+    *,
+    gross: float | None,
+    max_abs: float | None,
+) -> np.ndarray:
+    """Project ``factor`` out of ``active`` with optional ``max_abs`` cap and ``gross`` target."""
+    m = active.shape[0]
+    u, f_norm = _unit_factor_1d(factor)
+    if u is None:
+        if gross is not None:
+            return _scale_waterfill_1d(active, gross=gross, max_abs=max_abs)
+        if max_abs is not None:
+            return active.clip(-max_abs, max_abs)
+        return active.copy()
+
+    x0 = _project_neutral_unconstrained_1d(active, u)
+    if gross is None:
+        if max_abs is None or float(np.maximum.reduce(np.abs(x0))) <= max_abs:
+            return x0
+        return _project_neutral_capped_1d(x0, u, max_abs, f_norm)
+
+    l1 = float(np.add.reduce(np.abs(x0)))
+    if l1 == 0.0 or not math.isfinite(l1):
+        return np.zeros(m, dtype=np.float64)
+
+    alpha_0 = gross / l1
+    w0 = x0 * alpha_0
+    if max_abs is None or float(np.maximum.reduce(np.abs(w0))) <= max_abs:
+        return w0
+
+    cap = max_abs
+    gross_tol = 1e-12 * max(1.0, gross)
+    w_lo = _project_neutral_capped_1d(w0, u, cap, f_norm)
+    g_lo = float(np.add.reduce(np.abs(w_lo)))
+    if abs(g_lo - gross) <= gross_tol:
+        return w_lo
+
+    if g_lo > gross:
+        alpha_lo = 0.0
+        alpha_hi = alpha_0
+        w_hi = w_lo
+    else:
+        alpha_lo = alpha_0
+        alpha_hi = alpha_0 * 2.0
+        prev_g = g_lo
+        w_hi = w_lo
+        g_hi = g_lo
+        for _ in range(_NEUTRALIZE_MAX_GROSS_ITERS):
+            w_hi = _project_neutral_capped_1d(x0 * alpha_hi, u, cap, f_norm)
+            g_hi = float(np.add.reduce(np.abs(w_hi)))
+            if g_hi >= gross - gross_tol:
+                break
+            if abs(g_hi - prev_g) <= 1e-14 * max(1.0, g_hi) and alpha_hi > alpha_0 * 1e6:
+                return w_hi
+            alpha_lo = alpha_hi
+            w_lo = w_hi
+            prev_g = g_hi
+            alpha_hi *= 2.0
+            if not math.isfinite(alpha_hi):
+                return w_hi
+        if g_hi < gross - gross_tol:
+            return w_hi
+        if abs(g_hi - gross) <= gross_tol:
+            return w_hi
+
+    w_mid = w_hi
+    for _ in range(_NEUTRALIZE_MAX_GROSS_ITERS):
+        mid = 0.5 * (alpha_lo + alpha_hi)
+        if mid in (alpha_lo, alpha_hi):
+            break
+        w_mid = _project_neutral_capped_1d(x0 * mid, u, cap, f_norm)
+        g_mid = float(np.add.reduce(np.abs(w_mid)))
+        if abs(g_mid - gross) <= gross_tol:
+            return w_mid
+        if g_mid < gross:
+            alpha_lo = mid
+        else:
+            alpha_hi = mid
+    return w_mid
+
+
 def _is_valid_obj_scalar(val: object) -> bool:
     if val is None:
         return False
@@ -366,12 +632,14 @@ def eval_cs_op(
     node: CsExpr[Any],
     values: np.ndarray,
     universe_mask: np.ndarray | None = None,
+    *,
+    factor: np.ndarray | None = None,
 ) -> np.ndarray:
     """Evaluate a ``CsExpr`` over 1D ``values`` masked by ``universe_mask & np.isfinite(values)``.
 
     Excluded instruments receive:
     - ``np.nan`` on ``~valid`` for per-instrument float transforms
-      (``rank``, ``zscore``, ``demean``, ``winsorize``)
+      (``rank``, ``zscore``, ``demean``, ``winsorize``, ``neutralize``)
     - ``False`` on ``~valid`` for boolean selectors (``top``, ``bottom``)
     - ``0.0`` on ``~valid`` for portfolio weight normalization (``scale``)
     - For universe-wide reductions (``sum``, ``mean``): ``np.nan`` everywhere when zero active
@@ -381,9 +649,21 @@ def eval_cs_op(
     """
     vals, valid_arr, mask_arr = _prepare_cs_inputs(values, universe_mask, ndim=1)
     n_total = vals.shape[0]
+    op = node.op
+
+    fac_arr: np.ndarray | None = None
+    if op is CsOp.NEUTRALIZE:
+        if factor is None:
+            raise ValueError("eval_cs_op(NEUTRALIZE) requires a 1D factor array.")
+        fac_arr = _coerce_float64(factor)
+        if fac_arr.shape != vals.shape:
+            raise ValueError(
+                f"factor shape {fac_arr.shape} does not match values shape {vals.shape}."
+            )
+        valid_arr = valid_arr & np.isfinite(fac_arr)
+
     n_valid = int(np.count_nonzero(valid_arr))
     valid = None if n_valid == n_total else valid_arr
-    op = node.op
 
     if op in (CsOp.TOP, CsOp.BOTTOM):
         if n_valid == 0:
@@ -398,6 +678,7 @@ def eval_cs_op(
 
     with np.errstate(over="ignore", invalid="ignore"):
         if op is CsOp.SCALE:
+            assert node.gross is not None
             if n_valid == 0:
                 return np.zeros(n_total, dtype=np.float64)
             if valid is None:
@@ -433,6 +714,10 @@ def eval_cs_op(
                 res = _zscore_1d(active)
             case CsOp.WINSORIZE:
                 res = _winsorize_1d(active, node.p)
+            case CsOp.NEUTRALIZE:
+                assert fac_arr is not None
+                active_fac = fac_arr if valid is None else fac_arr[valid]
+                res = _neutralize_1d(active, active_fac, gross=node.gross, max_abs=node.max_abs)
             case _ as unreachable:
                 assert_never(unreachable)
 
@@ -616,10 +901,66 @@ def _aggregate_2d(
     return np.where(mask, row_agg[:, None], math.nan)
 
 
+def _neutralize_2d(
+    vals: np.ndarray,
+    fac: np.ndarray,
+    valid: np.ndarray,
+    *,
+    gross: float | None,
+    max_abs: float | None,
+) -> np.ndarray:
+    """Vectorized 2D factor neutralization matching row-wise ``_neutralize_1d``."""
+    t_len, n_cols = vals.shape
+    out = np.full((t_len, n_cols), math.nan, dtype=np.float64)
+    counts = valid.sum(axis=1)
+    has_valid = counts > 0
+    if not bool(has_valid.any()):
+        return out
+
+    x_c = np.where(valid, vals, 0.0)
+    f_c = np.where(valid, fac, 0.0)
+    max_f = np.abs(f_c).max(axis=1)
+    has_f = has_valid & (max_f > 0.0) & np.isfinite(max_f)
+    safe_mf = np.where(has_f, max_f, 1.0)
+    fs = np.where(has_f[:, None], f_c / safe_mf[:, None], 0.0)
+    norm_s = np.sqrt((fs * fs).sum(axis=1))
+    good_f = has_f & (norm_s > 0.0) & np.isfinite(norm_s)
+    u = np.where(good_f[:, None], fs / np.where(good_f, norm_s, 1.0)[:, None], 0.0)
+
+    max_x = np.abs(x_c).max(axis=1)
+    has_x = has_valid & (max_x > 0.0) & np.isfinite(max_x)
+    safe_mx = np.where(has_x, max_x, 1.0)
+    xs = np.where(has_x[:, None], x_c / safe_mx[:, None], 0.0)
+    # Two-pass Gram-Schmidt orthogonal projection along axis=1
+    proj1 = (u * xs).sum(axis=1)
+    ws = xs - proj1[:, None] * u
+    proj2 = (u * ws).sum(axis=1)
+    ws = ws - proj2[:, None] * u
+    collinear = good_f & (np.abs(ws).max(axis=1) <= _NEUTRALIZE_COLLINEAR_EPS)
+    w = np.where((has_x & (~collinear))[:, None], ws * safe_mx[:, None], 0.0)
+    w = np.where(np.isfinite(w), w, 0.0)
+
+    if gross is not None:
+        l1 = np.abs(w).sum(axis=1)
+        ok_l1 = (l1 > 0.0) & np.isfinite(l1)
+        w = np.where(ok_l1[:, None], w * (gross / np.where(ok_l1, l1, 1.0))[:, None], 0.0)
+
+    out = np.where(valid, w, math.nan)
+    if max_abs is not None:
+        needs_cap = has_valid & (np.abs(w).max(axis=1) > max_abs)
+        if bool(needs_cap.any()):
+            for r in np.flatnonzero(needs_cap):
+                rv = valid[r]
+                out[r, rv] = _neutralize_1d(vals[r, rv], fac[r, rv], gross=gross, max_abs=max_abs)
+    return out
+
+
 def eval_cs_op_2d(
     node: CsExpr[Any],
     values_2d: np.ndarray,
     mask_2d: np.ndarray | None = None,
+    *,
+    factor_2d: np.ndarray | None = None,
 ) -> np.ndarray:
     """Evaluate a ``CsExpr`` vectorized across 2D ``(T, N)`` array along axis=1.
 
@@ -629,6 +970,18 @@ def eval_cs_op_2d(
     vals, valid, mask = _prepare_cs_inputs(values_2d, mask_2d, ndim=2)
     t_len, n_cols = vals.shape
     op = node.op
+
+    fac: np.ndarray | None = None
+    if op is CsOp.NEUTRALIZE:
+        if factor_2d is None:
+            raise ValueError("eval_cs_op_2d(NEUTRALIZE) requires a 2D factor_2d array.")
+        fac = _coerce_float64(factor_2d)
+        if fac.shape != vals.shape:
+            raise ValueError(
+                f"factor_2d shape {fac.shape} does not match values_2d shape {vals.shape}."
+            )
+        valid = valid & np.isfinite(fac)
+
     if t_len == 0 or n_cols == 0:
         dtype = np.bool_ if op in (CsOp.TOP, CsOp.BOTTOM) else np.float64
         return np.empty((t_len, n_cols), dtype=dtype)
@@ -638,6 +991,7 @@ def eval_cs_op_2d(
             case CsOp.TOP | CsOp.BOTTOM:
                 return _top_bottom_2d(vals, valid, node.k, is_top=op is CsOp.TOP)
             case CsOp.SCALE:
+                assert node.gross is not None
                 return _scale_waterfill_2d(vals, valid, gross=node.gross, max_abs=node.max_abs)
             case CsOp.DEMEAN:
                 return _demean_2d(vals, valid)
@@ -649,6 +1003,9 @@ def eval_cs_op_2d(
                 return _winsorize_2d(vals, valid, node.p)
             case CsOp.SUM | CsOp.MEAN:
                 return _aggregate_2d(vals, valid, mask, is_mean=op is CsOp.MEAN)
+            case CsOp.NEUTRALIZE:
+                assert fac is not None
+                return _neutralize_2d(vals, fac, valid, gross=node.gross, max_abs=node.max_abs)
             case _ as unreachable:
                 assert_never(unreachable)
 

@@ -265,7 +265,7 @@ def _is_picklable(obj: Any) -> bool:
         return True
     try:
         pickle.dumps(obj)
-    except TypeError, AttributeError, pickle.PicklingError:
+    except TypeError, AttributeError, pickle.PickleError:
         return False
     return True
 
@@ -400,6 +400,8 @@ def sweep[**P](
     ):
         raise InvalidExprError(f"max_workers must be an integer >= 1 or None, got {max_workers!r}.")
     validated_capital = _validate_capital(capital)
+    if fee_model is not None and not isinstance(fee_model, FeeModel):
+        raise InvalidExprError(f"fee_model must be a Nautilus FeeModel, got {type(fee_model)!r}.")
     _validate_window_and_tf(timeframe, bar_timestamps, start, end, duration)
 
     grid = template.expand_grid(where=where)
