@@ -1,14 +1,13 @@
 """Immutable, statically typed 5D expression AST and scoped CSE primitives."""
 
-from __future__ import annotations
-
 import importlib
 import math
 import sys
 from dataclasses import dataclass, field, fields
 from enum import StrEnum
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Literal, NoReturn, Self, cast, overload
+from typing import Any, Literal, NoReturn, Self, cast, overload
+lazy from collections.abc import Callable, Mapping
 
 from naughty.expr.errors import InvalidExprError
 from naughty.expr.validation import (
@@ -18,12 +17,8 @@ from naughty.expr.validation import (
     require_int_ge,
     validate_symbol,
 )
-
-if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
-
-    from naughty.cs import CrossSection
-    from naughty.ta import BBandsOutput, MacdOutput
+lazy from naughty.cs import CrossSection
+lazy from naughty.ta import BBandsOutput, MacdOutput
 
 type CrossDirection = Literal["above", "below"]
 type HoldConflictLiteral = Literal["exit", "enter"]
@@ -497,7 +492,7 @@ class Expr[T: (float, bool)](metaclass=_ExprMeta):
         self._require_float(name)
         fn = _TA_DISPATCH.get(name)
         if fn is None:
-            _try_import_optional("naughty.ta")
+            _try_import_optional("naughty.ta.builders")
             fn = _TA_DISPATCH.get(name)
         if fn is None:
             raise NotImplementedError(
@@ -1215,7 +1210,7 @@ class WhenExpr[T: (float, bool)](Expr[T]):
         return self.otherwise_val.dtype
 
     def children(self) -> tuple[Expr[Any], ...]:
-        return (*(e for pair in self.branches for e in pair), self.otherwise_val)
+        return (*(*pair for pair in self.branches), self.otherwise_val)
 
 
 @dataclass(frozen=True, slots=True)

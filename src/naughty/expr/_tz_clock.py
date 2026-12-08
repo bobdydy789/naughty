@@ -1,18 +1,14 @@
 """Shared DST-aware timezone offset, safe-range, and weekday helpers for session AST nodes."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from functools import lru_cache
-from typing import TYPE_CHECKING, Final, TypeGuard
+from typing import Final, TypeGuard
+lazy from zoneinfo import ZoneInfo
 
-import numpy as np
+lazy import numpy as np
 
 from naughty.expr.errors import InvalidExprError
-
-if TYPE_CHECKING:
-    from zoneinfo import ZoneInfo
 
 _NS_PER_SEC: Final[int] = 1_000_000_000
 _SAFE_NS_UPPER: Final[int] = 4_600_000_000_000_000_000  # ~year 2115 (exact float64 whole-sec ns)

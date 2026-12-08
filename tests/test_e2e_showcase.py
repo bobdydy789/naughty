@@ -1,7 +1,5 @@
 """End-to-end integration tests exercising the full naughty DSL, adapters, compiler, and runner."""
 
-from __future__ import annotations
-
 import gc
 import math
 from datetime import UTC, datetime, timedelta

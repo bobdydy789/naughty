@@ -21,36 +21,34 @@ Design invariants:
     and requires an explicit ``confirm_live=True`` safety flag.
 """
 
-from __future__ import annotations
+lazy from nautilus_trader.live import LiveNode as LiveNode
 
-from nautilus_trader.live import LiveNode as LiveNode
-
-from naughty.live.bridge import (
+lazy from naughty.live.bridge import (
     LiveSubscriptionPlan,
     build_live_subscription_plan,
 )
-from naughty.live.bridge import (
+lazy from naughty.live.bridge import (
     _CoalescingPollBuffer as _CoalescingPollBuffer,
 )
-from naughty.live.bridge import (
+lazy from naughty.live.bridge import (
     _LiveAuxBridgeActor as _LiveAuxBridgeActor,
 )
-from naughty.live.bridge import (
+lazy from naughty.live.bridge import (
     _LiveAuxBridgeStrategy as _LiveAuxBridgeStrategy,
 )
-from naughty.live.bridge import (
+lazy from naughty.live.bridge import (
     _PollPayloadKind as _PollPayloadKind,
 )
-from naughty.live.bridge import (
+lazy from naughty.live.bridge import (
     _PollQueueItem as _PollQueueItem,
 )
-from naughty.live.feed import (
+lazy from naughty.live.feed import (
     ExecStyleLiteral,
     SignalFeedProtocol,
     TargetModeLiteral,
     TradeGwSignalFeed,
 )
-from naughty.live.ledger import (
+lazy from naughty.live.ledger import (
     LEDGER_FILENAME,
     LEDGER_SCHEMA_VERSION,
     EquitySnapshotRecord,
@@ -65,7 +63,7 @@ from naughty.live.ledger import (
     SessionMetaRecord,
     TradeRecord,
 )
-from naughty.live.node import (
+lazy from naughty.live.node import (
     CacheDatabaseConfig,
     LiveModeLiteral,
     LiveResult,
@@ -73,9 +71,9 @@ from naughty.live.node import (
     paper,
     signal_feed,
 )
-from naughty.live.node import _build_live_instrument_map as _build_live_instrument_map
-from naughty.live.parity import ParityReport, verify_parity
-from naughty.live.report import (
+lazy from naughty.live.node import _build_live_instrument_map as _build_live_instrument_map
+lazy from naughty.live.parity import ParityReport, verify_parity
+lazy from naughty.live.report import (
     CellAlign,
     ReportSection,
     RunReportData,
@@ -89,7 +87,7 @@ from naughty.live.report import (
     supports_unicode,
     use_color,
 )
-from naughty.live.service import (
+lazy from naughty.live.service import (
     RUN_MANIFEST_FILENAME,
     CommandResult,
     CommandRunner,
@@ -118,17 +116,17 @@ from naughty.live.service import (
     stop_run,
     unit_name_for_run,
 )
-from naughty.live.state import (
+lazy from naughty.live.state import (
     StateDirLock,
     StateDirLockError,
     load_live_state,
     load_strategy_state,
     save_strategy_state,
 )
-from naughty.live.state import (
+lazy from naughty.live.state import (
     _atomic_write_json as _atomic_write_json,
 )
-from naughty.live.state import (
+lazy from naughty.live.state import (
     _JsonlEventLogger as _JsonlEventLogger,
 )
 

@@ -1,7 +1,5 @@
 """Unit and numerical parity tests for naughty.ta AST nodes, CSE structs, UDFs, and evaluators."""
 
-from __future__ import annotations
-
 import math
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast

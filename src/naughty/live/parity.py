@@ -1,31 +1,28 @@
 """3-way replay & checkpoint parity verification across batch, hydrated, and restarted runs."""
 
-from __future__ import annotations
-
 import copy
 import logging
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
+lazy from collections.abc import Sequence
 
 import numpy as np
 import polars as pl
 
 from naughty.adapters.hyperliquid import build_hl_fee_presets
-from naughty.compiler import BarrierPhase, FlushBatch, NaughtyStrategy, _is_timeframe_boundary
+from naughty.compiler import BarrierPhase, FlushBatch, _is_timeframe_boundary
 from naughty.expr import CompilationError, parse_timeframe_ns
 from naughty.portfolio import model_history_window
 from naughty.runner.data import (
     BarArraySeries,
-    BarTimestampAlignment,
     _prepare_dataset,
-    _PreparedDataset,
     _validate_bar_timestamps,
 )
 from naughty.runner.session import execute_nautilus_backtest
-from naughty.runner.venues import Fees, VenueSpec, resolve_venue_spec
-from naughty.strategy import Strategy, StrategyMode, StrategyPlan
+from naughty.runner.venues import resolve_venue_spec
+from naughty.strategy import StrategyMode
 from naughty.ta import (
     AdxExpr,
     AtrExpr,
@@ -39,6 +36,10 @@ from naughty.ta import (
     RmaExpr,
     RsiExpr,
 )
+lazy from naughty.compiler import NaughtyStrategy
+lazy from naughty.runner.data import BarTimestampAlignment, _PreparedDataset
+lazy from naughty.runner.venues import Fees, VenueSpec
+lazy from naughty.strategy import Strategy, StrategyPlan
 
 logger = logging.getLogger(__name__)
 

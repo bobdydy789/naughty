@@ -11,8 +11,6 @@ Supports both standard Hyperliquid perps and HIP-3 perpetuals (e.g. ``xyz:XYZ100
   ``HyperliquidExecutionClient`` with safe env-based key handling.
 """
 
-from __future__ import annotations
-
 import asyncio
 import json
 import math
@@ -24,7 +22,7 @@ from dataclasses import replace
 from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 import httpx
 from nautilus_trader.adapters.hyperliquid import (
@@ -49,9 +47,7 @@ from naughty.adapters.base import BaseAdapter, is_tradfi_reference_symbol, load_
 from naughty.expr import bps
 from naughty.runner.venues import PRESET_VENUES, Fees, VenueSpec
 from naughty.streams import AdapterCapabilities, AdapterDataBundle
-
-if TYPE_CHECKING:
-    from naughty.strategy import StrategyPlan
+lazy from naughty.strategy import StrategyPlan
 
 
 class HLEnvironment(StrEnum):
@@ -378,7 +374,7 @@ def fetch_hl_listing_timestamps_ms(
     cached: dict[str, int] = {}
     if path is not None and path.is_file():
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw = json.loads(path.read_text())
             if isinstance(raw, Mapping):
                 cached = {str(k): int(v) for k, v in raw.items()}
         except OSError, TypeError, ValueError:

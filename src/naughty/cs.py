@@ -1,14 +1,12 @@
 """NaN-safe, universe-masked cross-sectional AST nodes and 1D/2D NumPy kernels."""
 
-from __future__ import annotations
-
 import math
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import lru_cache
 from typing import Any, Final, assert_never
 
-import numpy as np
+lazy import numpy as np
 
 from naughty.expr import Expr, ExprDType, InvalidExprError, register_cs_factory
 from naughty.expr.ast import require_float_expr

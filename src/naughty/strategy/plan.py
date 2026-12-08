@@ -1,13 +1,11 @@
 """Instrument alias resolution and flat-slot CSE IR (``SlotSpec``, ``StrategyPlan``)."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Final
+from typing import Any, Final
 
-from nautilus_trader.model import InstrumentId
+lazy from nautilus_trader.model import InstrumentId
 
 from naughty.expr import (
     CompilationError,
@@ -20,10 +18,8 @@ from naughty.expr import (
     validate_symbol,
 )
 from naughty.strategy.specs import EntryConflictPolicy
-
-if TYPE_CHECKING:
-    from naughty.strategy.specs import InstrumentsInput, PriceRule, StrategyMode
-    from naughty.streams import ResolutionLiteral
+lazy from naughty.strategy.specs import InstrumentsInput, PriceRule, StrategyMode
+lazy from naughty.streams import ResolutionLiteral
 
 
 @lru_cache(maxsize=4096)

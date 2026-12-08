@@ -1,7 +1,5 @@
 """Tests for v0.5.0 systemd --user service, stop, report tables, ANSI widths, and CSV/JSON."""
 
-from __future__ import annotations
-
 import fcntl
 import io
 import json
@@ -23,6 +21,7 @@ from naughty.live.report import (
     render_table,
     strip_ansi,
     supports_unicode,
+    use_color,
 )
 from naughty.live.service import (
     RUN_MANIFEST_FILENAME,
@@ -704,3 +703,14 @@ def test_cli_report_sections_limit_duration_color_json_and_csv(
     assert (
         "┌" not in ascii_out and "+" in ascii_out and (state_dir / RUN_MANIFEST_FILENAME).is_file()
     )
+
+    # PYTHON_COLORS overrides NO_COLOR / FORCE_COLOR in report.use_color
+    stream = _EncodingStream(encoding="utf-8", tty=True)
+    for var in ("PYTHON_COLORS", "NO_COLOR", "FORCE_COLOR"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("PYTHON_COLORS", "0")
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    assert use_color(stream) is False
+    monkeypatch.setenv("PYTHON_COLORS", "1")
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert use_color(_EncodingStream(encoding="utf-8", tty=False)) is True

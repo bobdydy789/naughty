@@ -1,8 +1,6 @@
 """Pluggable data, venue, and execution adapters for naughty."""
 
-from __future__ import annotations
-
-from naughty.adapters.base import (
+lazy from naughty.adapters.base import (
     AdapterAuthError,
     AdapterCapabilities,
     AdapterDataBundle,
@@ -20,7 +18,7 @@ from naughty.adapters.base import (
     resample_enriched_bars,
     synthesize_ticks_from_bars,
 )
-from naughty.adapters.binance import (
+lazy from naughty.adapters.binance import (
     BINANCE_FEE_PRESETS,
     BINANCE_PERP_STREAMS,
     Binance,
@@ -34,7 +32,7 @@ from naughty.adapters.binance import (
     canonical_binance_symbol,
     resolve_binance_instrument_id,
 )
-from naughty.adapters.hyperliquid import (
+lazy from naughty.adapters.hyperliquid import (
     HYPERLIQUID_LIVE_STREAMS,
     HLEnvironment,
     HLFeePreset,
@@ -45,7 +43,7 @@ from naughty.adapters.hyperliquid import (
     fetch_hl_listing_timestamps_ms,
     resolve_hl_instrument_id,
 )
-from naughty.adapters.oxarchive import (
+lazy from naughty.adapters.oxarchive import (
     OXARCHIVE_LIVE_STREAMS,
     OXARCHIVE_STREAMS,
     OXARCHIVE_WS_URL,
@@ -53,7 +51,7 @@ from naughty.adapters.oxarchive import (
     OxArchiveClient,
     OxArchiveLiveLiquidationStream,
 )
-from naughty.adapters.tradfi import (
+lazy from naughty.adapters.tradfi import (
     ParquetTradFi,
     TradFi,
     YahooTradFi,

@@ -4,19 +4,19 @@ Provides ``nt.paper()``, ``nt.signal_feed()``, and ``nt.live()`` runners on top 
 NautilusTrader v2 ``LiveNode``.
 """
 
-from __future__ import annotations
-
 import contextlib
 import logging
 import math
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import Any, Final, Literal, TypedDict
+lazy from collections.abc import Callable, Sequence
+lazy from typing import Unpack
 
 from nautilus_trader.adapters.hyperliquid import (
     HYPERLIQUID,
@@ -27,6 +27,14 @@ from nautilus_trader.adapters.sandbox import SandboxExecutionClientFactory
 from nautilus_trader.common import DataActorConfig, Environment
 from nautilus_trader.live import LiveDataEngineConfig, LiveExecutionEngineConfig, LiveNode
 from nautilus_trader.model import InstrumentId, TraderId
+lazy from nautilus_trader.execution import FeeModel
+lazy from nautilus_trader.infrastructure import PostgresCacheConfig, RedisCacheConfig
+lazy from nautilus_trader.model import (
+    OrderFilled,
+    PositionChanged,
+    PositionClosed,
+    PositionOpened,
+)
 
 from naughty.adapters.base import is_tradfi_reference_symbol
 from naughty.adapters.hyperliquid import Hyperliquid, canonical_hl_coin
@@ -54,51 +62,40 @@ from naughty.live.state import (
     save_strategy_state,
 )
 from naughty.portfolio import model_exclude_symbols
-from naughty.strategy import InstrumentsInput, Strategy, StrategyPlan, resolve_instrument_map
+from naughty.strategy import Strategy, resolve_instrument_map
 from naughty.streams import WarmupAdapterProtocol
+lazy from naughty.compiler import NaughtyStrategy
+lazy from naughty.compiler.strategy import StrategyLifecycleObserver
+lazy from naughty.live.feed import ExecStyleLiteral, SignalFeedProtocol
+lazy from naughty.runner.venues import Fees
+lazy from naughty.strategy import InstrumentsInput, StrategyPlan
 
-if TYPE_CHECKING:
-    from typing import TypedDict, Unpack
 
-    from nautilus_trader.execution import FeeModel
-    from nautilus_trader.infrastructure import PostgresCacheConfig, RedisCacheConfig
-    from nautilus_trader.model import (
-        OrderFilled,
-        PositionChanged,
-        PositionClosed,
-        PositionOpened,
-    )
-
-    from naughty.compiler import NaughtyStrategy
-    from naughty.compiler.strategy import StrategyLifecycleObserver
-    from naughty.live.feed import ExecStyleLiteral, SignalFeedProtocol
-    from naughty.runner.venues import Fees
-
-    class _PaperKwargs(TypedDict, total=False):
-        timeframe: str
-        instruments: InstrumentsInput | None
-        symbol: str | None
-        symbols: Sequence[str] | None
-        capital: float
-        fees: Fees | None
-        fee_model: FeeModel | None
-        settle_funding: bool
-        ffill_limit: int | None
-        state_dir: str | Path | None
-        run_name: str | None
-        max_seconds: float | None
-        hydrate_warmup: bool
-        warmup_minutes: int
-        warmup_bars: int | None
-        trader_id: str
-        timeout_connection_secs: int
-        stop_event: threading.Event | None
-        on_bar_step: Callable[[int, Mapping[str, float]], None] | None
-        stale_stream_recovery: bool | None
-        cache_database_config: CacheDatabaseConfig | None
-        data_engine_config: LiveDataEngineConfig | None
-        exec_engine_config: LiveExecutionEngineConfig | None
-        _manifest_target: str | None
+class _PaperKwargs(TypedDict, total=False, closed=True):
+    timeframe: str
+    instruments: InstrumentsInput | None
+    symbol: str | None
+    symbols: Sequence[str] | None
+    capital: float
+    fees: Fees | None
+    fee_model: FeeModel | None
+    settle_funding: bool
+    ffill_limit: int | None
+    state_dir: str | Path | None
+    run_name: str | None
+    max_seconds: float | None
+    hydrate_warmup: bool
+    warmup_minutes: int
+    warmup_bars: int | None
+    trader_id: str
+    timeout_connection_secs: int
+    stop_event: threading.Event | None
+    on_bar_step: Callable[[int, Mapping[str, float]], None] | None
+    stale_stream_recovery: bool | None
+    cache_database_config: CacheDatabaseConfig | None
+    data_engine_config: LiveDataEngineConfig | None
+    exec_engine_config: LiveExecutionEngineConfig | None
+    _manifest_target: str | None
 
 
 logger = logging.getLogger(__name__)

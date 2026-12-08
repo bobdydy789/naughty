@@ -1,11 +1,10 @@
 """Portfolio mark-to-market valuation, runtime instrument/venue caches, and context building."""
 
-from __future__ import annotations
-
 from math import isfinite as _isfinite
 from math import nan as _NAN
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import Any
+lazy from collections import deque
+lazy from collections.abc import Mapping
 
 from nautilus_trader.model import (
     Currency,
@@ -16,6 +15,7 @@ from nautilus_trader.model import (
     PriceType,
     Venue,
 )
+lazy import numpy as np
 
 from naughty.compiler._primitives import (
     _EMPTY_FLOAT_MAP,
@@ -27,15 +27,8 @@ from naughty.compiler._primitives import (
     _VenueEquityMeta,
 )
 from naughty.portfolio import BarHistoryEntry, BarSnapshot, PortfolioContext
-
-if TYPE_CHECKING:
-    from collections import deque
-    from collections.abc import Mapping
-
-    import numpy as np
-
-    from naughty.compiler.precompute import PrecomputedTapeState
-    from naughty.compiler.tape import CompiledTape
+lazy from naughty.compiler.precompute import PrecomputedTapeState
+lazy from naughty.compiler.tape import CompiledTape
 
 
 class _PortfolioValuation:
@@ -283,8 +276,8 @@ class _PortfolioValuation:
         precomp: PrecomputedTapeState,
         equity: float,
         last_model_bar_ts: int,
-        last_model_bars: dict[str, BarSnapshot],
-        last_model_aux: dict[str, Mapping[str, float]],
+        last_model_bars: Mapping[str, BarSnapshot],
+        last_model_aux: Mapping[str, Mapping[str, float]],
         bar_history: dict[str, deque[BarHistoryEntry]],
         model_history_window: int,
         signed_qtys: np.ndarray | None = None,
@@ -341,26 +334,26 @@ class _PortfolioValuation:
                     for sname, col_i in aux_cols.items()
                     if _isfinite(val := float(ohlcv_base[idx, col_i]))
                 }
-                aux_map[sym] = MappingProxyType(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP
+                aux_map[sym] = frozendict(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP
             else:
                 aux_map[sym] = _EMPTY_FLOAT_MAP
 
         hist_proxy: Mapping[str, tuple[BarHistoryEntry, ...]] = (
-            MappingProxyType({sym: tuple(bar_history[sym]) for sym in self._tradable_symbols})
+            frozendict({sym: tuple(bar_history[sym]) for sym in self._tradable_symbols})
             if model_history_window > 0
             else _EMPTY_HISTORY_MAP
         )
         return PortfolioContext(
             ts_event=ts_event,
             symbols=self._tradable_symbols,
-            close=MappingProxyType(close_map),
-            volume=MappingProxyType(vol_map),
-            aux=MappingProxyType(aux_map),
-            positions=MappingProxyType(pos_map),
-            actual_weights=MappingProxyType(act_w_map),
+            close=frozendict(close_map),
+            volume=frozendict(vol_map),
+            aux=frozendict(aux_map),
+            positions=frozendict(pos_map),
+            actual_weights=frozendict(act_w_map),
             equity=equity,
-            active_mask=MappingProxyType(active_map),
-            bars=MappingProxyType(bars_map),
+            active_mask=frozendict(active_map),
+            bars=frozendict(bars_map),
             bar_history=hist_proxy,
         )
 

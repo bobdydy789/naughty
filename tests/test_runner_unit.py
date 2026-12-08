@@ -1,7 +1,5 @@
 """Unit and engine-integration tests for naughty.runner."""
 
-from __future__ import annotations
-
 import math
 import pickle
 import subprocess

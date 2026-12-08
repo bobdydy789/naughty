@@ -1,7 +1,5 @@
 """Thread-safe live 0xArchive WebSocket liquidation stream with symbol chunking & reconnect."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import json
@@ -185,6 +183,8 @@ class OxArchiveLiveLiquidationStream:
 
     @staticmethod
     def _redact_error(exc: BaseException, key: str) -> str:
+        if isinstance(exc, BaseExceptionGroup) and len(exc.exceptions) == 1:
+            exc = exc.exceptions[0]
         msg = repr(exc)
         if key:
             msg = msg.replace(key, "<redacted>")
@@ -250,8 +250,8 @@ class OxArchiveLiveLiquidationStream:
                                     return
                                 await conn.send(json.dumps({"op": "ping"}))
 
-                        pinger = asyncio.create_task(_ping(ws))
-                        try:
+                        async with asyncio.TaskGroup() as conn_tg:
+                            conn_tg.create_task(_ping(ws))
                             while not self._stop_event.is_set():
                                 try:
                                     raw_msg = await asyncio.wait_for(ws.recv(), timeout=0.5)
@@ -287,10 +287,7 @@ class OxArchiveLiveLiquidationStream:
                                     and self._on_status is not None
                                 ):
                                     self._on_status(conn_name, dict(msg))
-                        finally:
-                            pinger.cancel()
-                            with contextlib.suppress(asyncio.CancelledError):
-                                await pinger
+                            conn_tg.cancel()
                 except asyncio.CancelledError:
                     if self._stop_event.is_set():
                         return
@@ -316,9 +313,9 @@ class OxArchiveLiveLiquidationStream:
                     await asyncio.sleep(backoff + jitter)
                     backoff = min(backoff * 2.0, self._reconnect_max_secs)
 
-        await asyncio.gather(
-            *(_one_conn(group, f"oxa-{idx}") for idx, group in enumerate(self.chunks))
-        )
+        async with asyncio.TaskGroup() as stream_tg:
+            for idx, group in enumerate(self.chunks):
+                stream_tg.create_task(_one_conn(group, f"oxa-{idx}"))
 
 
 __all__ = [

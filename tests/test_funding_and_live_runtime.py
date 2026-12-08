@@ -1,7 +1,5 @@
 """Tests for PerpFundingModule, FundingLedgerFSM, custom FeeModel, and live/paper runtime."""
 
-from __future__ import annotations
-
 import json
 import math
 import subprocess

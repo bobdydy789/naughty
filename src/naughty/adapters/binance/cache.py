@@ -1,12 +1,13 @@
 """Thread-safe local Parquet + metadata cache sync and interval coverage for Binance Vision."""
 
-from __future__ import annotations
-
 import json
 import re
 import threading
+from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Final
+from typing import Any, Final
+lazy from collections.abc import Callable, Sequence
+lazy from pathlib import Path
 
 import polars as pl
 
@@ -18,11 +19,7 @@ from naughty.adapters.binance.parsers import (
     extract_csv_from_zip,
 )
 
-if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
-    from pathlib import Path
-
-_VALID_BINANCE_SYMBOL_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Z0-9_]+$")
+_VALID_BINANCE_SYMBOL_RE: Final[re.Pattern[str]] = re.compile(r"[A-Z0-9_]+")
 
 _CACHE_LOCKS_GUARD = threading.Lock()
 _CACHE_LOCKS: dict[Path, threading.Lock] = {}
@@ -30,7 +27,7 @@ _CACHE_LOCKS: dict[Path, threading.Lock] = {}
 
 def validate_binance_symbol_token(sym_upper: str) -> str:
     """Validate that a canonicalized Binance symbol contains only ``[A-Z0-9_]``."""
-    if not sym_upper or not _VALID_BINANCE_SYMBOL_RE.match(sym_upper):
+    if not sym_upper or not _VALID_BINANCE_SYMBOL_RE.fullmatch(sym_upper):
         raise ValueError(
             f"Invalid Binance symbol {sym_upper!r}: "
             "expected non-empty ASCII alphanumerics/underscores."
@@ -57,10 +54,10 @@ def read_meta(meta_path: Path) -> dict[str, Any]:
     if not meta_path.is_file():
         return {}
     try:
-        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        raw = json.loads(meta_path.read_text())
     except OSError, ValueError:
         return {}
-    return dict(raw) if isinstance(raw, dict) else {}
+    return dict(raw) if isinstance(raw, Mapping) else {}
 
 
 def _parse_entry_date(raw: object) -> date | None:

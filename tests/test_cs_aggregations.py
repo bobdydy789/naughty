@@ -1,7 +1,5 @@
 """Unit, parity, and end-to-end integration tests for `.cs.sum()` and `.cs.mean()`."""
 
-from __future__ import annotations
-
 import decimal
 import warnings
 from datetime import UTC, datetime, timedelta

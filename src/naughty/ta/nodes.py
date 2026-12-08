@@ -1,12 +1,10 @@
 """Technical analysis AST nodes, multi-output CSE structs, and @indicator UDFs."""
 
-from __future__ import annotations
-
 import inspect
-from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, ClassVar, Literal, NamedTuple, cast
+lazy from collections.abc import Callable, Mapping
 
 from naughty.expr import (
     BarField,

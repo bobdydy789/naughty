@@ -1,7 +1,5 @@
 """Regression tests for runtime, live, portfolio, and funding P0/P1/P2 hardening."""
 
-from __future__ import annotations
-
 import json
 import logging
 import os

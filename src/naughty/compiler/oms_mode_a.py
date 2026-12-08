@@ -1,12 +1,12 @@
 """Mode A discrete-trade OMS execution, dynamic targets, scale-out, and fill protection."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from decimal import Decimal
+from math import fmax as _fmax
+from math import fmin as _fmin
 from math import isfinite as _isfinite
 from math import nan as _NAN
-from typing import TYPE_CHECKING, Any, Protocol, TypeGuard
+from typing import Any, Final, Protocol, TypeGuard
 
 from nautilus_trader.core import UUID4
 from nautilus_trader.model import (
@@ -62,11 +62,9 @@ from naughty.strategy import (
     StrategyPlan,
 )
 from naughty.strategy.specs import EntryConflictPolicy, _pick_directional
-
-if TYPE_CHECKING:
-    from naughty.compiler.precompute import PrecomputedTapeState
-    from naughty.compiler.tape import CompiledTape
-    from naughty.compiler.valuation import _PortfolioValuation
+lazy from naughty.compiler.precompute import PrecomputedTapeState
+lazy from naughty.compiler.tape import CompiledTape
+lazy from naughty.compiler.valuation import _PortfolioValuation
 
 
 class _StrategyOmsHost(Protocol):
@@ -122,10 +120,12 @@ class _SideRiskBindings:
     so_runner_slot: int | None
 
 
-_CLOSE_DIAG_KEY: dict[LifecycleActionKind, str] = {
-    LifecycleActionKind.CLOSE_MAX_HOLD: "max_hold_exits",
-    LifecycleActionKind.CLOSE_SESSION_FLATTEN: "session_flattens",
-}
+_CLOSE_DIAG_KEY: Final[frozendict[LifecycleActionKind, str]] = frozendict(
+    {
+        LifecycleActionKind.CLOSE_MAX_HOLD: "max_hold_exits",
+        LifecycleActionKind.CLOSE_SESSION_FLATTEN: "session_flattens",
+    }
+)
 
 
 def _build_side_risk(spec: Strategy, plan: StrategyPlan, *, is_long: bool) -> _SideRiskBindings:
@@ -1506,7 +1506,9 @@ class _ModeAExecutor:
                     idx, tape=self._tape, precomp=precomp, cache=self._host.cache
                 )
                 ref_px = (
-                    max(anchor_px, cur_m) if ctx.side is OrderSide.BUY else min(anchor_px, cur_m)
+                    _fmax(anchor_px, cur_m)
+                    if ctx.side is OrderSide.BUY
+                    else _fmin(anchor_px, cur_m)
                 )
                 if not _isfinite(ref_px) or ref_px <= 0.0:
                     ref_px = anchor_px

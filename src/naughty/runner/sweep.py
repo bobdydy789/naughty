@@ -1,7 +1,5 @@
 """Top-level public backtest (``run``) and multiprocessing parameter-grid ``sweep`` APIs."""
 
-from __future__ import annotations
-
 import atexit
 import logging
 import os
@@ -11,10 +9,13 @@ from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Final
+from typing import Any, Final
+lazy from collections.abc import Callable, Sequence
+lazy from types import SimpleNamespace
 
 import numpy as np
 import polars as pl
+lazy from nautilus_trader.execution import FeeModel
 
 from naughty.expr import InvalidExprError, WallDurationInput, parse_timeframe_ns
 from naughty.runner.data import (
@@ -39,14 +40,7 @@ from naughty.strategy import (
     StrategyPlan,
     StrategyTemplate,
 )
-
-if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
-    from types import SimpleNamespace
-
-    from nautilus_trader.execution import FeeModel
-
-    from naughty.runner.venues import Fees, VenueSpec
+lazy from naughty.runner.venues import Fees, VenueSpec
 
 logger = logging.getLogger(__name__)
 
@@ -506,7 +500,7 @@ def sweep[**P](
     ):
         eff_workers = 1
     else:
-        cpu_cnt = os.cpu_count() or 1
+        cpu_cnt = os.process_cpu_count() or 1
         eff_workers = min(max_workers if max_workers is not None else cpu_cnt, n_tasks)
 
     if eff_workers > 1:
@@ -534,7 +528,7 @@ def sweep[**P](
             shutdown_sweep_pool()
             chunk_outputs = list(_get_sweep_pool(eff_workers).map(_run_sweep_worker_chunk, chunks))
 
-        by_idx = {orig_idx: res for chunk_res in chunk_outputs for orig_idx, res in chunk_res}
+        by_idx = dict(*chunk_res for chunk_res in chunk_outputs)
         results = tuple(by_idx[i] for i in range(n_tasks))
 
     return SweepResult(template_name=template.name, results=results)

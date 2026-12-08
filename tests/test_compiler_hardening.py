@@ -1,7 +1,5 @@
 """Regression tests for compiler subpackage hardening (P0/P1/P2 fixes)."""
 
-from __future__ import annotations
-
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import SimpleNamespace

@@ -8,8 +8,6 @@ Design invariants:
   exposed in ``__repr__`` or error messages.
 """
 
-from __future__ import annotations
-
 import importlib.metadata
 import math
 import os
@@ -20,8 +18,9 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import Any, Final, Literal
 from zoneinfo import ZoneInfo
+lazy from collections.abc import Iterable, Mapping, Sequence
 
 import numpy as np
 import polars as pl
@@ -44,11 +43,7 @@ from naughty.streams import (
     AuxStreamUpdate,
     ResolutionLiteral,
 )
-
-if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
-
-    from naughty.strategy import StrategyPlan
+lazy from naughty.strategy import StrategyPlan
 
 NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
 MAX_ALLOWED_RPS: Final[float] = 42.0
@@ -151,7 +146,7 @@ def load_env_secret(
     candidate = env_file if env_file is not None else (Path.home() / ".env")
     if candidate.is_file():
         name_set = set(env_names)
-        for raw_line in candidate.read_text(encoding="utf-8").splitlines():
+        for raw_line in candidate.read_text().splitlines():
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue

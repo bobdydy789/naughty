@@ -1,7 +1,5 @@
 """Mode A per-symbol OMS lifecycle state machine."""
 
-from __future__ import annotations
-
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field

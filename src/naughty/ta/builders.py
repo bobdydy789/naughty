@@ -1,9 +1,7 @@
 """Public technical-analysis builder functions and ``Expr`` method registration."""
 
-from __future__ import annotations
-
 import math
-from typing import Any, overload
+from typing import overload
 
 from naughty.expr import (
     Expr,
@@ -51,7 +49,7 @@ from naughty.ta.nodes import (
     _require_param_pos_float,
 )
 
-_UNSET: Any = object()
+_UNSET = sentinel("_UNSET")
 
 
 def _resolve_source_and_int(
@@ -359,7 +357,7 @@ def bbands(
     ma: BBandsMaLiteral = "sma",
 ) -> BBandsOutput: ...
 def bbands(
-    source_or_period: Expr[float] | int = _UNSET,
+    source_or_period: Expr[float] | int | _UNSET = _UNSET,
     period_or_k: int | float | None = None,
     k_arg: float | None = None,
     /,
@@ -429,7 +427,7 @@ def macd(
     signal: int = 9,
 ) -> MacdOutput: ...
 def macd(
-    source_or_fast: Expr[float] | int = _UNSET,
+    source_or_fast: Expr[float] | int | _UNSET = _UNSET,
     fast_or_slow: int | None = None,
     slow_or_signal: int | None = None,
     signal_arg: int | None = None,

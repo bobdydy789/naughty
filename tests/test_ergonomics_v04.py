@@ -1,7 +1,5 @@
 """Tests for naughty v0.4.0 ergonomics: bar_timestamps parity, holiday clocks, masked stats."""
 
-from __future__ import annotations
-
 import math
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, cast

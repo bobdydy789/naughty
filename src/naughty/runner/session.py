@@ -1,13 +1,11 @@
 """Reusable BacktestEngine session management and compiled strategy execution."""
 
-from __future__ import annotations
-
 import logging
 import math
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from operator import attrgetter
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 from nautilus_trader.analysis import CAGR, CalmarRatio, MaxDrawdown
@@ -23,6 +21,7 @@ from nautilus_trader.model import (
     OmsType,
     Venue,
 )
+lazy from nautilus_trader.trading import Strategy as NautilusStrategy
 
 from naughty.expr import InvalidExprError, parse_timeframe_ns
 from naughty.funding import (
@@ -42,9 +41,6 @@ from naughty.runner.venues import (
     _SpreadSlipFeeModel,
     build_synthetic_instrument,
 )
-
-if TYPE_CHECKING:
-    from nautilus_trader.trading import Strategy as NautilusStrategy
 
 logger = logging.getLogger(__name__)
 
@@ -340,12 +336,12 @@ class _ReusableBacktestSession:
             all_bars = bar_groups[0][1]
         elif bar_groups:
             bar_groups.sort(key=lambda item: item[0])
-            all_bars = [b for _, chunk in bar_groups for b in chunk]
+            all_bars = [*chunk for _, chunk in bar_groups]
             all_bars.sort(key=attrgetter("ts_event"))
         else:
             all_bars = []
 
-        all_ticks = [t for ticks in dataset.ticks_by_symbol.values() for t in ticks]
+        all_ticks = [*ticks for ticks in dataset.ticks_by_symbol.values()]
         if all_ticks:
             all_ticks.sort(key=attrgetter("ts_event"))
 
@@ -531,8 +527,8 @@ class _ReusableBacktestSession:
         watched_col_fn = getattr(nautilus_strategy, "naughty_watched_columns", None)
         if callable(watched_col_fn):
             raw_cols = watched_col_fn()
-            if isinstance(raw_cols, dict):
-                watched_columns = raw_cols
+            if isinstance(raw_cols, Mapping):
+                watched_columns = dict(raw_cols)
         if watched_columns is None:
             watched_fn = getattr(nautilus_strategy, "naughty_watched_records", None)
             watched_records = list(watched_fn()) if callable(watched_fn) else []

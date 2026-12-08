@@ -1,7 +1,5 @@
 """Unit and BacktestEngine tests for PortfolioModel, hybrid drift, and ffill_limit."""
 
-from __future__ import annotations
-
 import math
 from decimal import Decimal
 from types import SimpleNamespace

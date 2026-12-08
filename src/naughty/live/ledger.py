@@ -11,8 +11,6 @@ Design invariants:
 - Zero overhead in backtests: ``NaughtyStrategy`` invokes the observer only when attached.
 """
 
-from __future__ import annotations
-
 import contextlib
 import csv
 import json
@@ -22,21 +20,19 @@ import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Self
+from typing import Any, Final, Self
+lazy from collections.abc import Mapping, Sequence
 
-if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+lazy from nautilus_trader.model import (
+    InstrumentId,
+    OrderFilled,
+    PositionChanged,
+    PositionClosed,
+    PositionOpened,
+)
 
-    from nautilus_trader.model import (
-        InstrumentId,
-        OrderFilled,
-        PositionChanged,
-        PositionClosed,
-        PositionOpened,
-    )
-
-    from naughty.compiler.strategy import NaughtyStrategy
-    from naughty.funding import FundingLedgerFSM, FundingSettlementRecord
+lazy from naughty.compiler.strategy import NaughtyStrategy
+lazy from naughty.funding import FundingLedgerFSM, FundingSettlementRecord
 
 LEDGER_FILENAME: Final[str] = "ledger.db"
 LEDGER_SCHEMA_VERSION: Final[int] = 1
@@ -1555,7 +1551,7 @@ class LiveLedgerReader:
         written: dict[str, Path] = {}
         for stem, fieldnames, rows in exports:
             csv_path = target_dir / f"{stem}.csv"
-            with csv_path.open("w", encoding="utf-8", newline="") as fh:
+            with csv_path.open("w", newline="") as fh:
                 writer = csv.DictWriter(fh, fieldnames=fieldnames)
                 writer.writeheader()
                 writer.writerows(rows)

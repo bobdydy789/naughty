@@ -1,12 +1,12 @@
 """DST-aware causal intraday session range AST nodes and builder."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
+from typing import Any, Final, Literal, NamedTuple
+lazy from collections.abc import Sequence
+lazy from zoneinfo import ZoneInfo
 
-import numpy as np
+lazy import numpy as np
 
 from naughty.expr._tz_clock import (
     _ALL_WEEKDAYS_MASK,
@@ -29,10 +29,6 @@ from naughty.expr.ast import (
 )
 from naughty.expr.errors import InvalidExprError
 from naughty.expr.validation import parse_clock_time_sec, resolve_zoneinfo
-
-if TYPE_CHECKING:
-    from collections.abc import Sequence
-    from zoneinfo import ZoneInfo
 
 type SessionRangeFieldLiteral = Literal["high", "low", "mid", "width"]
 

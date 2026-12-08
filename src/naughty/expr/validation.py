@@ -1,13 +1,11 @@
 """Shared DSL validation, timeframe parsing, clock-time parsing, and timezone helpers."""
 
-from __future__ import annotations
-
 import math
 import re
 from datetime import timedelta
 from functools import lru_cache
 from typing import Final, Literal, cast
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+lazy from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from naughty.expr.errors import InvalidExprError
 
@@ -17,18 +15,20 @@ type WallDurationInput = str | timedelta
 
 OHLCV_BAR_FIELDS: Final[frozenset[str]] = frozenset({"open", "high", "low", "close", "volume"})
 
-_TIMEFRAME_RE: Final[re.Pattern[str]] = re.compile(r"^([1-9][0-9]*)([smhdw])$")
-_WALL_DURATION_FULL_RE: Final[re.Pattern[str]] = re.compile(r"^(?:[0-9]+[smhdw])+$")
+_TIMEFRAME_RE: Final[re.Pattern[str]] = re.compile(r"([1-9][0-9]*)([smhdw])")
+_WALL_DURATION_FULL_RE: Final[re.Pattern[str]] = re.compile(r"(?:[0-9]+[smhdw])+")
 _WALL_DURATION_PART_RE: Final[re.Pattern[str]] = re.compile(r"([0-9]+)([smhdw])")
-_CLOCK_TIME_RE: Final[re.Pattern[str]] = re.compile(r"^([0-9]{1,2}):([0-9]{2})(?::([0-9]{2}))?$")
+_CLOCK_TIME_RE: Final[re.Pattern[str]] = re.compile(r"([0-9]{1,2}):([0-9]{2})(?::([0-9]{2}))?")
 
-UNIT_NS: Final[dict[str, int]] = {
-    "s": 1_000_000_000,
-    "m": 60 * 1_000_000_000,
-    "h": 3_600 * 1_000_000_000,
-    "d": 86_400 * 1_000_000_000,
-    "w": 7 * 86_400 * 1_000_000_000,
-}
+UNIT_NS: Final[frozendict[str, int]] = frozendict(
+    {
+        "s": 1_000_000_000,
+        "m": 60 * 1_000_000_000,
+        "h": 3_600 * 1_000_000_000,
+        "d": 86_400 * 1_000_000_000,
+        "w": 7 * 86_400 * 1_000_000_000,
+    }
+)
 
 
 def validate_symbol(symbol: str) -> str:
@@ -42,7 +42,7 @@ def validate_symbol(symbol: str) -> str:
 
 @lru_cache(maxsize=512)
 def _parse_timeframe_spec_cached(tf: str) -> tuple[int, TimeframeUnit]:
-    match = _TIMEFRAME_RE.match(tf)
+    match = _TIMEFRAME_RE.fullmatch(tf)
     if match is None:
         raise InvalidExprError(
             f"Invalid timeframe {tf!r}; expected positive integer + unit in "
@@ -75,7 +75,7 @@ def parse_timeframe_ns(tf: str) -> int:
 
 @lru_cache(maxsize=512)
 def _parse_wall_duration_str_ns(raw: str) -> int:
-    if not raw or _WALL_DURATION_FULL_RE.match(raw) is None:
+    if not raw or _WALL_DURATION_FULL_RE.fullmatch(raw) is None:
         raise InvalidExprError(
             f"Invalid wall-clock duration {raw!r}; expected positive components with units "
             "in {'s','m','h','d','w'} (e.g. '30m', '24h', '7d', '1d12h', '2h30m')."
@@ -131,7 +131,7 @@ def resolve_zoneinfo(tz: str) -> ZoneInfo:
 
 @lru_cache(maxsize=1024)
 def _parse_clock_time_sec_cached(raw: str) -> tuple[str, int]:
-    match = _CLOCK_TIME_RE.match(raw.strip())
+    match = _CLOCK_TIME_RE.fullmatch(raw.strip())
     if match is None:
         raise InvalidExprError(
             f"Invalid clock time {raw!r}; expected 'HH:MM' or 'HH:MM:SS' (24-hour clock)."

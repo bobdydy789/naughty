@@ -1,7 +1,5 @@
 """BacktestResult, SweepResult, performance metrics, and tearsheet generation."""
 
-from __future__ import annotations
-
 import logging
 import math
 from collections.abc import Iterator, Mapping, Sequence
@@ -32,20 +30,22 @@ _DEFAULT_DIAGNOSTIC_KEYS: Final[tuple[str, ...]] = (
     "conflict_skips",
     "late_bars",
 )
-_TRADES_SCHEMA: Final[dict[str, Any]] = {
-    "position_id": pl.String,
-    "instrument_id": pl.String,
-    "side": pl.String,
-    "qty": pl.Float64,
-    "avg_px_open": pl.Float64,
-    "avg_px_close": pl.Float64,
-    "realized_pnl": pl.Float64,
-    "commission": pl.Float64,
-    "ts_opened": pl.Int64,
-    "ts_closed": pl.Int64,
-    "duration_ns": pl.Int64,
-    "is_closed": pl.Boolean,
-}
+_TRADES_SCHEMA: Final[frozendict[str, Any]] = frozendict(
+    {
+        "position_id": pl.String,
+        "instrument_id": pl.String,
+        "side": pl.String,
+        "qty": pl.Float64,
+        "avg_px_open": pl.Float64,
+        "avg_px_close": pl.Float64,
+        "realized_pnl": pl.Float64,
+        "commission": pl.Float64,
+        "ts_opened": pl.Int64,
+        "ts_closed": pl.Int64,
+        "duration_ns": pl.Int64,
+        "is_closed": pl.Boolean,
+    }
+)
 _SWEEP_METRIC_COLS: Final[tuple[str, ...]] = (
     "total_return",
     "cagr",
@@ -97,7 +97,7 @@ class BacktestResult:
     )
     _equity_raw: tuple[np.ndarray, np.ndarray, np.ndarray] | None = field(default=None, repr=False)
     _trades_raw: dict[str, list[Any]] | None = field(default=None, repr=False)
-    _watched_raw: dict[str, list[Any]] | list[dict[str, Any]] | None = field(
+    _watched_raw: Mapping[str, list[Any]] | list[dict[str, Any]] | None = field(
         default=None, repr=False
     )
 
@@ -149,9 +149,11 @@ class BacktestResult:
         if self._watched_df is not None:
             return self._watched_df
         raw = self._watched_raw
-        has_rows = bool(raw.get("ts_event")) if isinstance(raw, dict) else bool(raw)
+        has_rows = bool(raw.get("ts_event")) if isinstance(raw, Mapping) else bool(raw)
         df = (
-            pl.DataFrame(raw).sort(["ts_event", "symbol"])
+            pl.DataFrame(dict(raw) if isinstance(raw, Mapping) else raw).sort(
+                ["ts_event", "symbol"]
+            )
             if has_rows
             else pl.DataFrame(schema={"ts_event": pl.Int64, "symbol": pl.String})
         )

@@ -1,9 +1,7 @@
 """Technical analysis AST nodes, multi-output CSE structs, UDFs, and streaming evaluators."""
 
-from __future__ import annotations
-
-from naughty.expr import close, high, low, open_, volume
-from naughty.ta.builders import (
+lazy from naughty.expr import close, high, low, open_, volume
+lazy from naughty.ta.builders import (
     adx,
     atr,
     bbands,
@@ -35,7 +33,7 @@ from naughty.ta.builders import (
     wma,
     zscore,
 )
-from naughty.ta.masked import (
+lazy from naughty.ta.masked import (
     masked_max,
     masked_mean,
     masked_min,
@@ -43,7 +41,7 @@ from naughty.ta.masked import (
     masked_sum,
     weekday_mask,
 )
-from naughty.ta.nodes import (
+lazy from naughty.ta.nodes import (
     AdxExpr,
     AtrExpr,
     AtrMethodLiteral,
@@ -80,7 +78,7 @@ from naughty.ta.nodes import (
     WmaExpr,
     indicator,
 )
-from naughty.ta.streaming import (
+lazy from naughty.ta.streaming import (
     RingBuffer,
     StreamingAdx,
     StreamingEwma,

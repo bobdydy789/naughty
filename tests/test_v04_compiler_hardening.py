@@ -1,7 +1,5 @@
 """Regression tests for v0.4 compiler hardening: hydration, reconcile, OCO races, precompute."""
 
-from __future__ import annotations
-
 import math
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace

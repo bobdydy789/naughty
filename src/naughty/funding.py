@@ -10,8 +10,6 @@ Provides two complementary components:
   snapshot attribution when delayed ``:00`` funding arrives after a rebalance.
 """
 
-from __future__ import annotations
-
 import json
 import logging
 import math
@@ -19,11 +17,11 @@ from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from typing import Final, TypedDict
+from typing import Final, ReadOnly, TypedDict
 
-import numpy as np
 from nautilus_trader.backtest import SimulationModule, SimulationModuleContext
 from nautilus_trader.model import Bar, Currency, InstrumentId, Money
+lazy import numpy as np
 
 logger = logging.getLogger(__name__)
 
@@ -33,30 +31,30 @@ _MAX_TS_NS: Final[int] = 1 << 62
 _DEFAULT_MAX_RECORDS: Final[int] = 10_000
 
 
-class PendingPositionSnapshotDict(TypedDict):
-    cutoff_ns: int
-    quantities: dict[str, float]
+class PendingPositionSnapshotDict(TypedDict, closed=True):
+    cutoff_ns: ReadOnly[int]
+    quantities: ReadOnly[dict[str, float]]
 
 
-class FundingSettlementRecordDict(TypedDict):
-    seq: int
-    ts_event: int
-    symbol: str
-    rate: float
-    signed_qty: float
-    mark_price: float
-    cashflow: float
-    attributed_via_snapshot: bool
+class FundingSettlementRecordDict(TypedDict, closed=True):
+    seq: ReadOnly[int]
+    ts_event: ReadOnly[int]
+    symbol: ReadOnly[str]
+    rate: ReadOnly[float]
+    signed_qty: ReadOnly[float]
+    mark_price: ReadOnly[float]
+    cashflow: ReadOnly[float]
+    attributed_via_snapshot: ReadOnly[bool]
 
 
-class FundingLedgerSnapshotDict(TypedDict):
-    version: int
-    phase: str
-    watermark_ns: int
-    settlement_seq: int
-    cumulative_funding: float
-    pending_snapshots: list[PendingPositionSnapshotDict]
-    settled_ts_by_symbol: dict[str, int]
+class FundingLedgerSnapshotDict(TypedDict, closed=True):
+    version: ReadOnly[int]
+    phase: ReadOnly[str]
+    watermark_ns: ReadOnly[int]
+    settlement_seq: ReadOnly[int]
+    cumulative_funding: ReadOnly[float]
+    pending_snapshots: ReadOnly[list[PendingPositionSnapshotDict]]
+    settled_ts_by_symbol: ReadOnly[dict[str, int]]
 
 
 def _compute_funding_cashflow(
@@ -226,7 +224,7 @@ class _PendingVenueAdjustment:
 
     ts_ns: int
     amount: float
-    inst_deltas: tuple[tuple[str, float], ...]
+    inst_deltas: frozendict[str, float]
     event_count: int
 
 
@@ -551,7 +549,7 @@ class PerpFundingModule(SimulationModule):
                 _PendingVenueAdjustment(
                     ts_ns=ts_now,
                     amount=quantized,
-                    inst_deltas=tuple(ccy_inst_deltas.get(ccy, {}).items()),
+                    inst_deltas=frozendict(ccy_inst_deltas.get(ccy, {})),
                     event_count=ccy_counts.get(ccy, 0),
                 )
             )
@@ -576,7 +574,7 @@ class PerpFundingModule(SimulationModule):
                 batch_pnl += pending_adj.amount
                 batch_ts = pending_adj.ts_ns
                 self._settlement_count += pending_adj.event_count
-                for iid_str, delta in pending_adj.inst_deltas:
+                for iid_str, delta in pending_adj.inst_deltas.items():
                     self._funding_by_instrument[iid_str] = (
                         self._funding_by_instrument.get(iid_str, 0.0) + delta
                     )
@@ -618,25 +616,30 @@ class PendingPositionSnapshot:
     """Immutable pre-rebalance signed position snapshot for delayed ``:00`` attribution."""
 
     cutoff_ns: int
-    quantities: tuple[tuple[str, float], ...]
+    quantities: frozendict[str, float]
 
     def qty_for(self, symbol: str) -> float:
-        return next((qty for sym, qty in self.quantities if sym == symbol), 0.0)
+        return self.quantities.get(symbol, 0.0)
 
     def symbols(self) -> tuple[str, ...]:
-        return tuple(sym for sym, _ in self.quantities)
+        return tuple(self.quantities)
 
     def to_dict(self) -> PendingPositionSnapshotDict:
         return {
             "cutoff_ns": int(self.cutoff_ns),
-            "quantities": {sym: float(qty) for sym, qty in self.quantities},
+            "quantities": {sym: float(qty) for sym, qty in self.quantities.items()},
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> PendingPositionSnapshot:
         raw_qty = data.get("quantities", {})
-        pairs = _clean_nonzero_qty_pairs(raw_qty) if isinstance(raw_qty, Mapping) else ()
-        return cls(cutoff_ns=_coerce_num(data["cutoff_ns"], int, "cutoff_ns"), quantities=pairs)
+        quantities = (
+            _clean_nonzero_quantities(raw_qty) if isinstance(raw_qty, Mapping) else frozendict()
+        )
+        return cls(
+            cutoff_ns=_coerce_num(data["cutoff_ns"], int, "cutoff_ns"),
+            quantities=quantities,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -719,10 +722,10 @@ class FundingLedgerSnapshot:
     settlement_seq: int = 0
     cumulative_funding: float = 0.0
     pending_snapshots: tuple[PendingPositionSnapshot, ...] = ()
-    settled_ts_by_symbol: tuple[tuple[str, int], ...] = ()
+    settled_ts_by_symbol: frozendict[str, int] = frozendict()
 
     def settled_ts_for(self, symbol: str) -> int:
-        return next((ts for sym, ts in self.settled_ts_by_symbol if sym == symbol), -1)
+        return self.settled_ts_by_symbol.get(symbol, -1)
 
     def to_dict(self) -> FundingLedgerSnapshotDict:
         return {
@@ -732,7 +735,7 @@ class FundingLedgerSnapshot:
             "settlement_seq": int(self.settlement_seq),
             "cumulative_funding": float(self.cumulative_funding),
             "pending_snapshots": [snap.to_dict() for snap in self.pending_snapshots],
-            "settled_ts_by_symbol": {sym: int(ts) for sym, ts in self.settled_ts_by_symbol},
+            "settled_ts_by_symbol": {sym: int(ts) for sym, ts in self.settled_ts_by_symbol.items()},
         }
 
     @classmethod
@@ -753,11 +756,16 @@ class FundingLedgerSnapshot:
             else ()
         )
         raw_settled = data.get("settled_ts_by_symbol", {})
-        settled_pairs: list[tuple[str, int]] = []
-        if isinstance(raw_settled, Mapping):
-            settled_pairs = sorted(
-                (str(sym), _coerce_num(ts, int, "settled_ts")) for sym, ts in raw_settled.items()
+        settled: frozendict[str, int] = (
+            frozendict(
+                sorted(
+                    (str(sym), _coerce_num(ts, int, "settled_ts"))
+                    for sym, ts in raw_settled.items()
+                )
             )
+            if isinstance(raw_settled, Mapping)
+            else frozendict()
+        )
         cum_f = _coerce_num(data.get("cumulative_funding", 0.0), float, "cumulative_funding")
         if not math.isfinite(cum_f):
             raise ValueError(f"Non-finite cumulative_funding in ledger state: {cum_f!r}.")
@@ -767,7 +775,7 @@ class FundingLedgerSnapshot:
             settlement_seq=_coerce_num(data.get("settlement_seq", 0), int, "settlement_seq"),
             cumulative_funding=cum_f,
             pending_snapshots=snaps,
-            settled_ts_by_symbol=tuple(settled_pairs),
+            settled_ts_by_symbol=settled,
         )
 
 
@@ -782,8 +790,8 @@ def _has_nonzero_qty(qty_map: Mapping[str, float]) -> bool:
     return any(math.isfinite(q := float(v)) and q != 0.0 for v in qty_map.values())
 
 
-def _clean_nonzero_qty_pairs[K](qty_map: Mapping[K, object]) -> tuple[tuple[str, float], ...]:
-    return tuple(
+def _clean_nonzero_quantities[K](qty_map: Mapping[K, object]) -> frozendict[str, float]:
+    return frozendict(
         (str(sym), q_f)
         for sym, raw_q in sorted(qty_map.items(), key=lambda kv: str(kv[0]))
         if not isinstance(raw_q, bool)
@@ -794,15 +802,13 @@ def _clean_nonzero_qty_pairs[K](qty_map: Mapping[K, object]) -> tuple[tuple[str,
 
 
 def _upsert_settled_ts(
-    settled: tuple[tuple[str, int], ...],
+    settled: frozendict[str, int],
     symbol: str,
     ts_event: int,
-) -> tuple[tuple[tuple[str, int], ...], dict[str, int]]:
-    mapping = dict(settled)
-    if ts_event > mapping.get(symbol, -1):
-        mapping[symbol] = ts_event
-        return tuple(sorted(mapping.items())), mapping
-    return settled, mapping
+) -> frozendict[str, int]:
+    if ts_event > settled.get(symbol, -1):
+        return settled | {symbol: ts_event}
+    return settled
 
 
 def _prune_settled_snapshots(
@@ -815,7 +821,7 @@ def _prune_settled_snapshots(
         for snap in snapshots
         if snap.quantities
         and snap.cutoff_ns > watermark_ns
-        and not all(settled_map.get(sym, -1) >= snap.cutoff_ns for sym, _ in snap.quantities)
+        and not all(settled_map.get(sym, -1) >= snap.cutoff_ns for sym in snap.quantities)
     )
 
 
@@ -828,18 +834,17 @@ def _handle_rebalance_cutoff(
     event: RebalanceCutoffEvent,
 ) -> tuple[FundingLedgerSnapshot, None]:
     cutoff_ns = int(event.cutoff_ns)
-    clean_pairs = _clean_nonzero_qty_pairs(event.pre_rebalance_qty)
-    settled_map = dict(state.settled_ts_by_symbol)
+    clean_quantities = _clean_nonzero_quantities(event.pre_rebalance_qty)
 
     # Keep only symbols that have not yet settled through cutoff_ns.
-    unsettled_pairs = tuple(
-        (sym, qty) for sym, qty in clean_pairs if settled_map.get(sym, -1) < cutoff_ns
+    unsettled = frozendict(
+        (sym, qty)
+        for sym, qty in clean_quantities.items()
+        if state.settled_ts_by_symbol.get(sym, -1) < cutoff_ns
     )
     filtered_existing = [s for s in state.pending_snapshots if s.cutoff_ns != cutoff_ns]
-    if unsettled_pairs and cutoff_ns > state.watermark_ns:
-        filtered_existing.append(
-            PendingPositionSnapshot(cutoff_ns=cutoff_ns, quantities=unsettled_pairs)
-        )
+    if unsettled and cutoff_ns > state.watermark_ns:
+        filtered_existing.append(PendingPositionSnapshot(cutoff_ns=cutoff_ns, quantities=unsettled))
     filtered_existing.sort(key=lambda s: s.cutoff_ns)
     new_snaps = tuple(filtered_existing)
     return (
@@ -887,8 +892,8 @@ def _handle_funding_settlement(
         raw_q = float(event.current_qty.get(sym, 0.0))
         signed_qty = raw_q if math.isfinite(raw_q) else 0.0
 
-    new_settled, settled_map = _upsert_settled_ts(state.settled_ts_by_symbol, sym, ts_event)
-    new_snaps = _prune_settled_snapshots(state.pending_snapshots, settled_map, state.watermark_ns)
+    new_settled = _upsert_settled_ts(state.settled_ts_by_symbol, sym, ts_event)
+    new_snaps = _prune_settled_snapshots(state.pending_snapshots, new_settled, state.watermark_ns)
     new_phase = _phase_for(new_snaps)
 
     if signed_qty == 0.0:
@@ -954,7 +959,7 @@ def _handle_advance_clock(
         safe_ns = min(safe_ns, state.pending_snapshots[0].cutoff_ns - 1)
     new_wm = max(state.watermark_ns, safe_ns)
     new_snaps = (
-        _prune_settled_snapshots(state.pending_snapshots, dict(state.settled_ts_by_symbol), new_wm)
+        _prune_settled_snapshots(state.pending_snapshots, state.settled_ts_by_symbol, new_wm)
         if state.pending_snapshots
         else ()
     )

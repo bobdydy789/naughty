@@ -1,14 +1,11 @@
 """Parameterized sweep domains (``Range``, ``Choice``) and ``@strategy`` template decorator."""
 
-from __future__ import annotations
-
 import inspect
 import itertools
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import (
-    TYPE_CHECKING,
     Annotated,
     Any,
     cast,
@@ -17,14 +14,12 @@ from typing import (
     get_type_hints,
     overload,
 )
+lazy from collections.abc import Callable
 
 from naughty.expr import InvalidExprError
 from naughty.expr.validation import require_finite_number
 from naughty.strategy.builder import Strategy
 from naughty.strategy.specs import _validate_strategy_name
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 
 @dataclass(frozen=True, slots=True)

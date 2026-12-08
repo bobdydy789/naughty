@@ -1,15 +1,13 @@
 """Typed order, duration, price rule, sizing, risk, and mode specification value objects."""
 
-from __future__ import annotations
-
 import math
 import re
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Final, Literal
+lazy from collections.abc import Mapping, Sequence
 
-from nautilus_trader.model import InstrumentId
+lazy from nautilus_trader.model import InstrumentId
 
 from naughty.expr import (
     Expr,
@@ -31,7 +29,7 @@ from naughty.expr.validation import (
     require_finite_number,
     require_int_ge,
 )
-from naughty.portfolio import (
+lazy from naughty.portfolio import (
     PortfolioModel,
     model_exclude_symbols,
     model_history_window,
@@ -50,8 +48,8 @@ type MissingBarPolicy = Literal["ffill", "skip"]
 type ResolutionModeLiteral = Literal["auto", "bar", "tick"]
 type InstrumentsInput = Mapping[str, str | InstrumentId] | Sequence[str | InstrumentId]
 
-_DURATION_RE: Final[re.Pattern[str]] = re.compile(r"^([0-9]+)(b|ms|s|m|h|d|w)$")
-_WALL_DURATION_NS: Final[dict[str, int]] = {"ms": 1_000_000, **UNIT_NS}
+_DURATION_RE: Final[re.Pattern[str]] = re.compile(r"([0-9]+)(b|ms|s|m|h|d|w)")
+_WALL_DURATION_NS: Final[frozendict[str, int]] = frozendict({"ms": 1_000_000, **UNIT_NS})
 
 
 def _require_type[T](val: object, cls: type[T], label: str | None = None) -> T:
@@ -170,7 +168,7 @@ def parse_duration(spec: str) -> DurationSpec:
     """Parse ``'<N>b'`` (``N >= 1``) or ``'<N><ms|s|m|h|d|w>'`` into a ``DurationSpec``."""
     if not isinstance(spec, str):
         raise InvalidExprError(f"Duration literal must be a string, got {type(spec).__name__!r}.")
-    match = _DURATION_RE.match(spec)
+    match = _DURATION_RE.fullmatch(spec)
     if match is None:
         raise InvalidExprError(
             f"Invalid duration {spec!r}; expected '<N>b' or '<N><ms|s|m|h|d|w>' "

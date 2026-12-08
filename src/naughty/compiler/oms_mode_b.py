@@ -1,14 +1,14 @@
 """Mode B portfolio emergency-stop & two-phase sell-before-buy rebalancer executor."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from math import isfinite as _isfinite
 from math import nan as _NAN
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
+lazy from collections.abc import Callable, Mapping
 
 import numpy as np
 from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide, StrategyId
+lazy from nautilus_trader.common import TimeEvent
 
 from naughty.compiler._primitives import (
     _QTY_EPS,
@@ -23,16 +23,10 @@ from naughty.compiler._primitives import (
 )
 from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM, StopCooldownState
 from naughty.strategy import DriftMode, PriceRuleKind, StopRef, Strategy, StrategyPlan
-
-if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
-
-    from nautilus_trader.common import TimeEvent
-
-    from naughty.compiler.precompute import PrecomputedTapeState
-    from naughty.compiler.tape import CompiledTape
-    from naughty.compiler.valuation import _PortfolioValuation
-    from naughty.portfolio import PortfolioContext, PortfolioModel
+lazy from naughty.compiler.precompute import PrecomputedTapeState
+lazy from naughty.compiler.tape import CompiledTape
+lazy from naughty.compiler.valuation import _PortfolioValuation
+lazy from naughty.portfolio import PortfolioContext, PortfolioModel
 
 
 class _ModeBHost(Protocol):

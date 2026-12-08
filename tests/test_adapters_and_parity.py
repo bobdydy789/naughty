@@ -1,7 +1,5 @@
 """Tests for pluggable adapters (base, Hyperliquid, 0xArchive, TradFi) and 188-night parity."""
 
-from __future__ import annotations
-
 import json
 import os
 from datetime import UTC, date, datetime, timedelta

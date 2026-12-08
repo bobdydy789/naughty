@@ -1,7 +1,5 @@
 """Tests for the trade-gw desired-position WebSocket signal feed and live/paper wiring."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import json

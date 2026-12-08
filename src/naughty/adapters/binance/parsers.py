@@ -1,16 +1,15 @@
 """Pure Binance Vision S3 XML, klines/funding CSV parsing, alignment, and resampling helpers."""
 
-from __future__ import annotations
-
 import calendar
 import io
 import math
 import re
 import xml.etree.ElementTree as ET
 import zipfile
-import zlib
+from compression import zlib
 from datetime import UTC, date, datetime
-from typing import TYPE_CHECKING, Final, Literal
+from typing import Final, Literal
+lazy from collections.abc import Sequence
 
 import numpy as np
 import polars as pl
@@ -24,9 +23,6 @@ from naughty.adapters.base import (
     timeframe_to_ns,
 )
 
-if TYPE_CHECKING:
-    from collections.abc import Sequence
-
 _ONE_MIN_NS: Final[int] = 60_000_000_000
 _FIVE_MIN_NS: Final[int] = 5 * _ONE_MIN_NS
 _EPOCH_UTC: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
@@ -36,20 +32,24 @@ _EPOCH_MS_CUTOFF: Final[int] = 100_000_000_000_000
 _EPOCH_US_CUTOFF: Final[int] = 100_000_000_000_000_000
 
 _ARCHIVE_DATE_RE: Final[re.Pattern[str]] = re.compile(r"(\d{4})-(\d{2})(?:-(\d{2}))?\.zip$")
-_DATE_ONLY_RE: Final[re.Pattern[str]] = re.compile(r"^(?:\d{4}-\d{2}-\d{2}|\d{8})$")
+_DATE_ONLY_RE: Final[re.Pattern[str]] = re.compile(r"\d{4}-\d{2}-\d{2}|\d{8}")
 
-_KLINE_SCHEMA: Final[dict[str, pl.DataType]] = {
-    "ts_event": pl.Int64(),
-    "open": pl.Float64(),
-    "high": pl.Float64(),
-    "low": pl.Float64(),
-    "close": pl.Float64(),
-    "volume": pl.Float64(),
-}
-_FUNDING_SCHEMA: Final[dict[str, pl.DataType]] = {
-    "ts_event": pl.Int64(),
-    "funding_rate": pl.Float64(),
-}
+_KLINE_SCHEMA: Final[frozendict[str, pl.DataType]] = frozendict(
+    {
+        "ts_event": pl.Int64(),
+        "open": pl.Float64(),
+        "high": pl.Float64(),
+        "low": pl.Float64(),
+        "close": pl.Float64(),
+        "volume": pl.Float64(),
+    }
+)
+_FUNDING_SCHEMA: Final[frozendict[str, pl.DataType]] = frozendict(
+    {
+        "ts_event": pl.Int64(),
+        "funding_rate": pl.Float64(),
+    }
+)
 
 type _CsvColSpec = tuple[tuple[str, ...], int, pl.DataType]
 
@@ -125,7 +125,7 @@ def parse_bound_utc_ns(
         raw = str(value).strip()
         if not raw:
             raise ValueError(f"Invalid {bound} bound: empty string.")
-        if _DATE_ONLY_RE.match(raw):
+        if _DATE_ONLY_RE.fullmatch(raw):
             resolved = coerce_date(raw)
         else:
             iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw

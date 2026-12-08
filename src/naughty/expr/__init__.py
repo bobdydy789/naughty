@@ -1,10 +1,12 @@
 """Immutable, statically typed 5D expression AST and scoped CSE primitives."""
 
-from __future__ import annotations
-
-from naughty.expr.ast import (
-    _CS_FACTORY,
-    _TA_DISPATCH,
+lazy from naughty.expr.ast import (
+    _CS_FACTORY as _CS_FACTORY,
+)
+lazy from naughty.expr.ast import (
+    _TA_DISPATCH as _TA_DISPATCH,
+)
+lazy from naughty.expr.ast import (
     ARITHMETIC_BINARY_OPS,
     COMPARISON_BINARY_OPS,
     EQUALITY_COMPARISON_OPS,
@@ -48,24 +50,30 @@ from naughty.expr.ast import (
     register_ta_method,
     register_ta_methods,
     require_bool_expr,
-    require_float_expr,
     stream,
     value_when,
     volume,
     when,
 )
-from naughty.expr.clock import SessionClockExpr, in_session
-from naughty.expr.errors import CompilationError, InvalidExprError, NaughtyError
-from naughty.expr.session import (
+lazy from naughty.expr.ast import (
+    require_float_expr as require_float_expr,
+)
+lazy from naughty.expr.clock import SessionClockExpr, in_session
+lazy from naughty.expr.errors import CompilationError, InvalidExprError, NaughtyError
+lazy from naughty.expr.session import (
     SessionRangeFieldExpr,
     SessionRangeFieldLiteral,
     SessionRangeNode,
     SessionRangeOutput,
     session_range,
 )
-from naughty.expr.validation import (
-    OHLCV_BAR_FIELDS,
-    UNIT_NS,
+lazy from naughty.expr.validation import (
+    OHLCV_BAR_FIELDS as OHLCV_BAR_FIELDS,
+)
+lazy from naughty.expr.validation import (
+    UNIT_NS as UNIT_NS,
+)
+lazy from naughty.expr.validation import (
     BarFieldName,
     TimeframeUnit,
     WallDurationInput,
@@ -73,13 +81,23 @@ from naughty.expr.validation import (
     parse_timeframe_ns,
     parse_timeframe_spec,
     parse_wall_duration_ns,
-    require_bool_flag,
-    require_ddof,
-    require_finite_number,
-    require_int_ge,
-    require_positive_finite_float,
     resolve_zoneinfo,
     validate_symbol,
+)
+lazy from naughty.expr.validation import (
+    require_bool_flag as require_bool_flag,
+)
+lazy from naughty.expr.validation import (
+    require_ddof as require_ddof,
+)
+lazy from naughty.expr.validation import (
+    require_finite_number as require_finite_number,
+)
+lazy from naughty.expr.validation import (
+    require_int_ge as require_int_ge,
+)
+lazy from naughty.expr.validation import (
+    require_positive_finite_float as require_positive_finite_float,
 )
 
 __all__ = [
@@ -150,17 +168,3 @@ __all__ = [
     "volume",
     "when",
 ]
-
-# Re-export package-internal helpers for sibling modules and compatibility
-_INTERNAL_REEXPORTS = (
-    OHLCV_BAR_FIELDS,
-    UNIT_NS,
-    _CS_FACTORY,
-    _TA_DISPATCH,
-    require_bool_flag,
-    require_ddof,
-    require_finite_number,
-    require_float_expr,
-    require_int_ge,
-    require_positive_finite_float,
-)

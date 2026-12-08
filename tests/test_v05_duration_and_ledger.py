@@ -1,7 +1,5 @@
 """Tests for v0.5.0 wall-clock duration parser, backtest anchoring, and SQLite WAL ledger."""
 
-from __future__ import annotations
-
 import csv
 import importlib
 import sqlite3

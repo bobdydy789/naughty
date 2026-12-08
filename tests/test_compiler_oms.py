@@ -1,7 +1,5 @@
 """End-to-end compiler, flat-slot tape, sync barrier, and Nautilus v2 OMS tests."""
 
-from __future__ import annotations
-
 import math
 from decimal import Decimal
 from typing import Any, cast

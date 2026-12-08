@@ -1,12 +1,11 @@
 """Mode B two-phase sell-before-buy portfolio rebalancer & stop-cooldown FSM."""
 
-from __future__ import annotations
-
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING
+
+lazy from nautilus_trader.model import ClientOrderId
 
 from naughty.compiler._primitives import (
     _QTY_EPS,
@@ -16,9 +15,6 @@ from naughty.compiler._primitives import (
     _parse_cid,
 )
 from naughty.strategy import StopCooldown
-
-if TYPE_CHECKING:
-    from nautilus_trader.model import ClientOrderId
 
 
 class RebalancePhase(StrEnum):

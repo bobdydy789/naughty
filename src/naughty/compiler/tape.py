@@ -1,16 +1,16 @@
 """Pre-compiled flat-slot execution tape (zero per-bar AST recursion)."""
 
-from __future__ import annotations
-
 import math
 import operator
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
+from math import fmax as _fmax
+from math import fmin as _fmin
 from math import isfinite as _isfinite
 from math import isnan as _isnan
 from math import nan as _NAN
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import Any, Final, Protocol
 
 import numpy as np
 
@@ -62,9 +62,7 @@ from naughty.ta import (
     RingBuffer,
     UdfExpr,
 )
-
-if TYPE_CHECKING:
-    from naughty.strategy import SlotSpec, StrategyPlan
+lazy from naughty.strategy import SlotSpec, StrategyPlan
 
 
 class _SlotExecutor(Protocol):
@@ -228,32 +226,38 @@ def _safe_scalar_ne(a: float, b: float) -> bool:
     return _isfinite(a) and _isfinite(b) and (a != b)
 
 
-_SCALAR_UNARY_OPS: Final[dict[UnaryOp, Callable[[Any], Any]]] = {
-    UnaryOp.NEG: operator.neg,
-    UnaryOp.ABS: abs,
-    UnaryOp.LOG: _safe_scalar_log,
-    UnaryOp.NOT: operator.not_,
-    UnaryOp.AS_FLOAT: _scalar_as_float,
-}
-_SCALAR_BOOL_BINOPS: Final[dict[BinaryOp, Callable[[bool, bool], bool]]] = {
-    BinaryOp.EQ: operator.is_,
-    BinaryOp.NE: operator.is_not,
-    BinaryOp.AND: operator.and_,
-    BinaryOp.OR: operator.or_,
-}
-_SCALAR_FLOAT_BINOPS: Final[dict[BinaryOp, Callable[[float, float], float | bool]]] = {
-    BinaryOp.ADD: operator.add,
-    BinaryOp.SUB: operator.sub,
-    BinaryOp.MUL: operator.mul,
-    BinaryOp.DIV: _safe_scalar_div,
-    BinaryOp.POW: _safe_scalar_pow,
-    BinaryOp.LT: operator.lt,
-    BinaryOp.LE: operator.le,
-    BinaryOp.GT: operator.gt,
-    BinaryOp.GE: operator.ge,
-    BinaryOp.EQ: operator.eq,
-    BinaryOp.NE: _safe_scalar_ne,
-}
+_SCALAR_UNARY_OPS: Final[frozendict[UnaryOp, Callable[[Any], Any]]] = frozendict(
+    {
+        UnaryOp.NEG: operator.neg,
+        UnaryOp.ABS: abs,
+        UnaryOp.LOG: _safe_scalar_log,
+        UnaryOp.NOT: operator.not_,
+        UnaryOp.AS_FLOAT: _scalar_as_float,
+    }
+)
+_SCALAR_BOOL_BINOPS: Final[frozendict[BinaryOp, Callable[[bool, bool], bool]]] = frozendict(
+    {
+        BinaryOp.EQ: operator.is_,
+        BinaryOp.NE: operator.is_not,
+        BinaryOp.AND: operator.and_,
+        BinaryOp.OR: operator.or_,
+    }
+)
+_SCALAR_FLOAT_BINOPS: Final[Mapping[BinaryOp, Callable[[float, float], float | bool]]] = frozendict(
+    {
+        BinaryOp.ADD: operator.add,
+        BinaryOp.SUB: operator.sub,
+        BinaryOp.MUL: operator.mul,
+        BinaryOp.DIV: _safe_scalar_div,
+        BinaryOp.POW: _safe_scalar_pow,
+        BinaryOp.LT: operator.lt,
+        BinaryOp.LE: operator.le,
+        BinaryOp.GT: operator.gt,
+        BinaryOp.GE: operator.ge,
+        BinaryOp.EQ: operator.eq,
+        BinaryOp.NE: _safe_scalar_ne,
+    }
+)
 
 
 @dataclass(slots=True)
@@ -713,13 +717,15 @@ class _SessionRangeExec:
             lv = float(fbuf[self.low_slot_id, idx])
             if _isfinite(hv):
                 rh = float(self.running_high[idx])
-                if _isnan(rh) or hv > rh:
-                    self.running_high[idx] = hv
+                new_rh = _fmax(rh, hv)
+                if new_rh != rh:
+                    self.running_high[idx] = new_rh
                     changed = True
             if _isfinite(lv):
                 rl = float(self.running_low[idx])
-                if _isnan(rl) or lv < rl:
-                    self.running_low[idx] = lv
+                new_rl = _fmin(rl, lv)
+                if new_rl != rl:
+                    self.running_low[idx] = new_rl
                     changed = True
             if changed:
                 self._write_lane(fbuf, idx)

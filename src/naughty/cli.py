@@ -1,42 +1,42 @@
 """Command-line interface for ``naughty`` (init, backtest, run, stop, report)."""
 
-from __future__ import annotations
-
 import argparse
 import contextlib
-import hashlib
-import importlib
-import importlib.resources
-import importlib.util
-import json
-import math
 import os
 import re
-import shlex
-import signal
 import sys
-import threading
-import traceback
-from collections.abc import Mapping
-from dataclasses import asdict, dataclass
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, TextIO
+from dataclasses import dataclass
+lazy import hashlib
+lazy import importlib
+lazy import importlib.resources
+lazy import importlib.util
+lazy import json
+lazy import math
+lazy import shlex
+lazy import signal
+lazy import threading
+lazy import traceback
+lazy from collections.abc import Callable, Generator, Mapping, Sequence
+lazy from dataclasses import asdict
+lazy from importlib.resources.abc import Traversable
+lazy from pathlib import Path
+lazy from types import ModuleType
+lazy from typing import Any, Final, TextIO
 
-import naughty as nt
-from naughty.adapters.hyperliquid import resolve_hl_instrument_id
-from naughty.expr import InvalidExprError, NaughtyError, parse_wall_duration_ns
-from naughty.live.ledger import LEDGER_FILENAME
-from naughty.live.report import (
+lazy import naughty as nt
+lazy from naughty.adapters.hyperliquid import resolve_hl_instrument_id
+lazy from naughty.expr import InvalidExprError, NaughtyError, parse_wall_duration_ns
+lazy from naughty.live.ledger import LEDGER_FILENAME
+lazy from naughty.live.report import (
     ReportSection,
     build_run_report,
     format_run_report,
     report_to_json_payload,
 )
-from naughty.live.service import (
+lazy from naughty.live.service import (
     CommandRunner,
     ServiceError,
     build_service_exec_start,
-    default_command_runner,
     default_run_name,
     default_runs_root,
     install_and_start_service,
@@ -44,15 +44,11 @@ from naughty.live.service import (
     sanitize_run_name,
     stop_run,
 )
-from naughty.strategy import Strategy, StrategyTemplate
-
-if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Sequence
-    from importlib.resources.abc import Traversable
-    from types import ModuleType
+lazy from naughty.strategy import Strategy, StrategyTemplate
 
 type _SubParsersAction = argparse._SubParsersAction[argparse.ArgumentParser]
 type _CommandHandler = Callable[[argparse.Namespace], int]
+type _Strategy = Strategy
 
 _DEFAULT_PROJECT_FOLDER: Final[str] = "naughty-project"
 _CONVENTIONAL_STRATEGY_NAMES: Final[tuple[str, ...]] = (
@@ -63,9 +59,11 @@ _CONVENTIONAL_STRATEGY_NAMES: Final[tuple[str, ...]] = (
     "build_strategy",
 )
 _DATA_FILE_SUFFIXES: Final[frozenset[str]] = frozenset({".parquet", ".pq", ".csv"})
-_LITERAL_PARAMS: Final[dict[str, Any]] = {"true": True, "false": False, "none": None}
+_LITERAL_PARAMS: Final[frozendict[str, Any]] = frozendict(
+    {"true": True, "false": False, "none": None}
+)
 _SLUG_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
-_SERVICE_COMMAND_RUNNER: CommandRunner = default_command_runner
+_SERVICE_COMMAND_RUNNER: CommandRunner | None = None
 
 _ANSI_RESET: Final[str] = "\033[0m"
 _ANSI_BOLD: Final[str] = "\033[1m"
@@ -98,7 +96,7 @@ class CliError(Exception):
 class LoadedTarget:
     """Resolved strategy plus optional module-level defaults discovered by the CLI."""
 
-    strategy: Strategy
+    strategy: _Strategy
     module_name: str
     attr_name: str
     default_timeframe: str | None = None
@@ -109,7 +107,11 @@ class LoadedTarget:
 
 
 def _use_color(stream: TextIO) -> bool:
-    """Respect ``NO_COLOR``, ``FORCE_COLOR``, ``TERM=dumb``, and TTY status (clig.dev)."""
+    """Respect ``PYTHON_COLORS``, ``NO_COLOR``, ``FORCE_COLOR``, ``TERM=dumb``, and TTY status."""
+    if (py_colors := os.environ.get("PYTHON_COLORS")) == "0":
+        return False
+    if py_colors == "1":
+        return True
     if os.environ.get("NO_COLOR"):
         return False
     if os.environ.get("FORCE_COLOR"):
@@ -248,7 +250,7 @@ def _scaffold_project(
             src_node = project_src.joinpath(*src_rel.split("/"))
             if not src_node.is_file():
                 raise CliError(f"Bundled template file is missing: {src_rel}", hint=reinstall_hint)
-            text = src_node.read_text(encoding="utf-8")
+            text = src_node.read_text()
             if should_render:
                 for key, val in replacements.items():
                     text = text.replace(f"{{{{{key}}}}}", val)
@@ -639,7 +641,7 @@ def _resolve_cli_data(raw_data: str | None, loaded: LoadedTarget) -> Any:
             files = sorted(
                 p
                 for p in data_path.iterdir()
-                if p.is_file() and p.suffix.lower() in _DATA_FILE_SUFFIXES
+                if p.info.is_file() and p.suffix.lower() in _DATA_FILE_SUFFIXES
             )
             if not files:
                 raise CliError(
@@ -1208,10 +1210,10 @@ def _add_subparser(
     if with_target:
         parser.add_argument(
             "target",
-            help="Strategy target: path/to/strategy.py[:attr] or package.module[:attr].",
+            help="Strategy target: `path/to/strategy.py[:attr]` or `package.module[:attr]`.",
         )
-        parser.add_argument("-t", "--timeframe", help="Bar timeframe (e.g. 1m, 3m, 1h).")
-        parser.add_argument("-s", "--symbol", help="Primary traded symbol (e.g. BTC).")
+        parser.add_argument("-t", "--timeframe", help="Bar timeframe (e.g. `1m`, `3m`, `1h`).")
+        parser.add_argument("-s", "--symbol", help="Primary traded symbol (e.g. `BTC`).")
         parser.add_argument(
             "--symbols",
             action="append",
@@ -1221,7 +1223,7 @@ def _add_subparser(
             "--param",
             action="append",
             metavar="KEY=VALUE",
-            help="Override a @nt.strategy parameter (repeatable).",
+            help="Override a `@nt.strategy` parameter (repeatable).",
         )
     if handler is not None:
         parser.add_argument("-q", "--quiet", action="store_true", help="Suppress human output.")
@@ -1230,7 +1232,7 @@ def _add_subparser(
             "--debug",
             action="store_true",
             default=argparse.SUPPRESS,
-            help="Show full Python tracebacks on errors (or set NAUGHTY_DEBUG=1).",
+            help="Show full Python tracebacks on errors (or set `NAUGHTY_DEBUG=1`).",
         )
         parser.set_defaults(handler=handler)
     return parser
@@ -1239,21 +1241,26 @@ def _add_subparser(
 def _add_live_session_flags(parser: argparse.ArgumentParser, default_trader_id: str) -> None:
     parser.add_argument(
         "--name",
-        help="Managed run slug (default: sanitized <strategy>-<mode>); implies default state dir.",
+        help=(
+            "Managed run slug (default: sanitized `<strategy>-<mode>`); implies default state dir."
+        ),
     )
     parser.add_argument(
         "--state-dir",
-        help="Directory for ledger.db, run.json, state.json, strategy_state.json, events.jsonl.",
+        help=(
+            "Directory for `ledger.db`, `run.json`, `state.json`, "
+            "`strategy_state.json`, and `events.jsonl`."
+        ),
     )
     parser.add_argument(
         "--service",
         action="store_true",
-        help="Install, enable, and start a systemd --user unit (naughty-<name>.service).",
+        help="Install, enable, and start a `systemd --user` unit (`naughty-<name>.service`).",
     )
     parser.add_argument(
         "--env-file",
         metavar="PATH",
-        help="Optional EnvironmentFile= path for --service (recommended for live secrets).",
+        help="Optional `EnvironmentFile=` path for `--service` (recommended for live secrets).",
     )
     parser.add_argument(
         "--max-seconds", type=float, help="Optional session duration limit in seconds."
@@ -1267,13 +1274,13 @@ def _add_live_session_flags(parser: argparse.ArgumentParser, default_trader_id: 
         "--warmup-minutes",
         type=int,
         default=90,
-        help="Lookback minutes for warmup hydration (default: 90).",
+        help="Lookback minutes for warmup hydration (default: `90`).",
     )
     parser.add_argument(
         "--warmup-bars", type=int, help="Explicit warmup bar count override for hydration."
     )
     parser.add_argument(
-        "--trader-id", help=f"Custom Nautilus TraderId (default: {default_trader_id})."
+        "--trader-id", help=f"Custom Nautilus TraderId (default: `{default_trader_id}`)."
     )
     parser.add_argument(
         "--no-settle-funding",
@@ -1288,15 +1295,15 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Declarative quantitative trading DSL CLI for NautilusTrader.",
         epilog=(
             "Examples:\n"
-            "  naughty init my-quant-project\n"
-            "  naughty init --skill-only\n"
-            "  naughty backtest strategies/ema_cross.py\n"
-            "  naughty backtest strategies/ema_cross.py --param fast=9 --param slow=21\n"
-            "  naughty backtest strategies/ema_cross.py --duration 7d\n"
-            "  naughty run dry strategies/ema_cross.py --symbol BTC\n"
-            "  naughty run paper strategies/ema_cross.py --symbol BTC -t 1m --service\n"
-            "  naughty report ema-cross-paper --duration 24h\n"
-            "  naughty stop ema-cross-paper --clean\n"
+            "  `naughty init my-quant-project`\n"
+            "  `naughty init --skill-only`\n"
+            "  `naughty backtest strategies/ema_cross.py`\n"
+            "  `naughty backtest strategies/ema_cross.py --param fast=9 --param slow=21`\n"
+            "  `naughty backtest strategies/ema_cross.py --duration 7d`\n"
+            "  `naughty run dry strategies/ema_cross.py --symbol BTC`\n"
+            "  `naughty run paper strategies/ema_cross.py --symbol BTC -t 1m --service`\n"
+            "  `naughty report ema-cross-paper --duration 24h`\n"
+            "  `naughty stop ema-cross-paper --clean`\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -1304,24 +1311,24 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--debug",
         action="store_true",
-        help="Show full Python tracebacks on errors (or set NAUGHTY_DEBUG=1).",
+        help="Show full Python tracebacks on errors (or set `NAUGHTY_DEBUG=1`).",
     )
     subparsers = parser.add_subparsers(dest="command", metavar="<command>")
 
     init_p = _add_subparser(
         subparsers,
         "init",
-        help_text="Scaffold a uv-managed naughty project with agent skill and starter strategy.",
+        help_text="Scaffold a `uv`-managed naughty project with agent skill and starter strategy.",
         description=(
-            "Create a ready-to-run uv project with AGENTS.md, .agents/skills/naughty/, "
-            "README.md, and a classical EMA crossover starter in strategies/ema_cross.py."
+            "Create a ready-to-run `uv` project with `AGENTS.md`, `.agents/skills/naughty/`, "
+            "`README.md`, and a classical EMA crossover starter in `strategies/ema_cross.py`."
         ),
         epilog=(
             "Examples:\n"
-            "  naughty init my-bot\n"
-            "  naughty init                 # prompts for folder name in interactive terminals\n"
-            "  naughty init . --force       # initialize inside the current directory\n"
-            "  naughty init --skill-only    # refresh .agents/skills/naughty/ in place\n"
+            "  `naughty init my-bot`\n"
+            "  `naughty init`                 # prompts for folder name in interactive terminals\n"
+            "  `naughty init . --force`       # initialize inside the current directory\n"
+            "  `naughty init --skill-only`    # refresh `.agents/skills/naughty/` in place\n"
         ),
         handler=_cmd_init,
     )
@@ -1337,7 +1344,7 @@ def _build_parser() -> argparse.ArgumentParser:
     init_p.add_argument(
         "--skill-only",
         action="store_true",
-        help="Only copy/refresh .agents/skills/naughty/ into the target folder (default: '.').",
+        help="Only copy/refresh `.agents/skills/naughty/` into the target folder (default: `.`).",
     )
     init_p.add_argument(
         "--no-input",
@@ -1352,36 +1359,42 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Load a naughty strategy target and execute a deterministic Nautilus backtest.",
         epilog=(
             "Examples:\n"
-            "  naughty backtest strategies/ema_cross.py\n"
-            "  naughty backtest strategies/ema_cross.py --param fast=9 --param slow=21\n"
-            "  naughty backtest strategies/ema_cross.py --data data/btc_1h.parquet --symbol BTC\n"
-            "  naughty backtest strategies/ema_cross.py --duration 7d\n"
-            "  naughty backtest strategies/ema_cross.py --diagnose --json\n"
+            "  `naughty backtest strategies/ema_cross.py`\n"
+            "  `naughty backtest strategies/ema_cross.py --param fast=9 --param slow=21`\n"
+            "  `naughty backtest strategies/ema_cross.py --data data/btc_1h.parquet --symbol BTC`\n"
+            "  `naughty backtest strategies/ema_cross.py --duration 7d`\n"
+            "  `naughty backtest strategies/ema_cross.py --diagnose --json`\n"
         ),
         handler=_cmd_backtest,
         with_target=True,
     )
     bt_p.add_argument(
-        "-d", "--data", help="Path to OHLCV .parquet/.csv file or directory of per-symbol files."
+        "-d",
+        "--data",
+        help="Path to OHLCV `.parquet`/`.csv` file or directory of per-symbol files.",
     )
     bt_p.add_argument("--start", help="Backtest start ISO date/timestamp.")
     bt_p.add_argument("--end", help="Backtest end ISO date/timestamp.")
     bt_p.add_argument(
         "--duration",
-        help="Wall-clock backtest window duration (e.g. '24h', '7d', '1d12h').",
+        help="Wall-clock backtest window duration (e.g. `24h`, `7d`, `1d12h`).",
     )
     bt_p.add_argument(
         "--capital",
         type=float,
         default=100_000.0,
-        help="Starting capital in quote currency (default: 100000.0).",
+        help="Starting capital in quote currency (default: `100000.0`).",
     )
     bt_p.add_argument(
         "--venue",
-        help="Venue preset (e.g. HYPERLIQUID_PERP, HYPERLIQUID_HIP3, BINANCE_PERP, EQUITY).",
+        help=(
+            "Venue preset (e.g. `HYPERLIQUID_PERP`, `HYPERLIQUID_HIP3`, `BINANCE_PERP`, `EQUITY`)."
+        ),
     )
     bt_p.add_argument(
-        "--tearsheet", metavar="PATH", help="Write an interactive Nautilus HTML tearsheet to PATH."
+        "--tearsheet",
+        metavar="PATH",
+        help="Write an interactive Nautilus HTML tearsheet to `PATH`.",
     )
     bt_p.add_argument(
         "--diagnose", action="store_true", help="Print detailed execution and OMS diagnostics."
@@ -1390,21 +1403,22 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p = _add_subparser(
         subparsers,
         "run",
-        help_text="Run a strategy in dry, paper, signal-feed, or live mode.",
+        help_text="Run a strategy in `dry`, `paper`, `signal-feed`, or `live` mode.",
         description=(
             "Validate or run a naughty strategy:\n"
-            "  dry         - static inspect + compile check (zero network, zero orders)\n"
-            "  paper       - live Hyperliquid mainnet feeds + Nautilus Sandbox execution\n"
-            "  signal-feed - paper session broadcasting desired positions to trade-gw over WS\n"
-            "  live        - real Hyperliquid execution (requires HL_PRIVATE_KEY + --confirm-live)"
+            "  `dry`         - static inspect + compile check (zero network, zero orders)\n"
+            "  `paper`       - live Hyperliquid mainnet feeds + Nautilus Sandbox execution\n"
+            "  `signal-feed` - paper session broadcasting desired positions to `trade-gw` over WS\n"
+            "  `live`        - real Hyperliquid execution "
+            "(requires `HL_PRIVATE_KEY` + `--confirm-live`)"
         ),
         epilog=(
             "Examples:\n"
-            "  naughty run dry strategies/ema_cross.py --symbol BTC\n"
-            "  naughty run dry strategies/ema_cross.py --verify-parity\n"
-            "  naughty run paper strategies/ema_cross.py --symbol BTC -t 1m --max-seconds 60\n"
-            "  naughty run signal-feed strategies/ema_cross.py --symbol BTC -t 1m --port 8765\n"
-            "  naughty run live strategies/ema_cross.py --symbol BTC -t 1m --confirm-live\n"
+            "  `naughty run dry strategies/ema_cross.py --symbol BTC`\n"
+            "  `naughty run dry strategies/ema_cross.py --verify-parity`\n"
+            "  `naughty run paper strategies/ema_cross.py --symbol BTC -t 1m --max-seconds 60`\n"
+            "  `naughty run signal-feed strategies/ema_cross.py --symbol BTC -t 1m --port 8765`\n"
+            "  `naughty run live strategies/ema_cross.py --symbol BTC -t 1m --confirm-live`\n"
         ),
     )
     run_p.set_defaults(help_parser=run_p)
@@ -1416,13 +1430,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help_text="Static inspect + compile validation (zero network, zero orders).",
         epilog=(
             "Examples:\n"
-            "  naughty run dry strategies/ema_cross.py --symbol BTC\n"
-            "  naughty run dry strategies/ema_cross.py --verify-parity --json\n"
+            "  `naughty run dry strategies/ema_cross.py --symbol BTC`\n"
+            "  `naughty run dry strategies/ema_cross.py --verify-parity --json`\n"
         ),
         handler=_cmd_run_dry,
         with_target=True,
     )
-    dry_p.add_argument("-d", "--data", help="Data path used with --verify-parity.")
+    dry_p.add_argument("-d", "--data", help="Data path used with `--verify-parity`.")
     dry_p.add_argument(
         "--verify-parity",
         action="store_true",
@@ -1435,8 +1449,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help_text="Paper trade against live Hyperliquid feeds + Nautilus Sandbox.",
         epilog=(
             "Examples:\n"
-            "  naughty run paper strategies/ema_cross.py --symbol BTC -t 1m --max-seconds 60\n"
-            "  naughty run paper strategies/ema_cross.py --symbol BTC --state-dir state/paper\n"
+            "  `naughty run paper strategies/ema_cross.py --symbol BTC -t 1m --max-seconds 60`\n"
+            "  `naughty run paper strategies/ema_cross.py --symbol BTC --state-dir state/paper`\n"
         ),
         handler=_cmd_run_session,
         with_target=True,
@@ -1445,23 +1459,24 @@ def _build_parser() -> argparse.ArgumentParser:
         "--capital",
         type=float,
         default=100_000.0,
-        help="Sandbox starting capital (default: 100000.0).",
+        help="Sandbox starting capital (default: `100000.0`).",
     )
     _add_live_session_flags(paper_p, "NAUGHTY-PAPER")
 
     sf_p = _add_subparser(
         run_sub,
         "signal-feed",
-        help_text="Broadcast paper desired positions to trade-gw over a local WebSocket.",
+        help_text="Broadcast paper desired positions to `trade-gw` over a local WebSocket.",
         description=(
             "Run a paper session against live Hyperliquid feeds + Nautilus Sandbox while "
-            "broadcasting desired_position intents to trade-gw. Set NAUGHTY_SIGNAL_AUTH_TOKEN "
-            "(or --env-file with --service) to enable bearer auth."
+            "broadcasting `desired_position` intents to `trade-gw`. "
+            "Set `NAUGHTY_SIGNAL_AUTH_TOKEN` (or `--env-file` with `--service`) for bearer auth."
         ),
         epilog=(
             "Examples:\n"
-            "  naughty run signal-feed strategies/ema_cross.py --symbol BTC -t 1m --port 8765\n"
-            "  naughty run signal-feed strategies/ema_cross.py --symbol BTC --port 8765 --service\n"
+            "  `naughty run signal-feed strategies/ema_cross.py --symbol BTC -t 1m --port 8765`\n"
+            "  `naughty run signal-feed strategies/ema_cross.py --symbol BTC "
+            "--port 8765 --service`\n"
         ),
         handler=_cmd_run_session,
         with_target=True,
@@ -1470,30 +1485,32 @@ def _build_parser() -> argparse.ArgumentParser:
         "--capital",
         type=float,
         default=100_000.0,
-        help="Sandbox starting capital (default: 100000.0).",
+        help="Sandbox starting capital (default: `100000.0`).",
     )
     sf_p.add_argument(
-        "--host", default="127.0.0.1", help="WebSocket bind host (default: 127.0.0.1)."
+        "--host", default="127.0.0.1", help="WebSocket bind host (default: `127.0.0.1`)."
     )
-    sf_p.add_argument("--port", type=int, default=8765, help="WebSocket bind port (default: 8765).")
     sf_p.add_argument(
-        "--account", help="Optional target account name (default: routed by trade-gw)."
+        "--port", type=int, default=8765, help="WebSocket bind port (default: `8765`)."
+    )
+    sf_p.add_argument(
+        "--account", help="Optional target account name (default: routed by `trade-gw`)."
     )
     sf_p.add_argument(
         "--advertise-url",
-        help="Optional ws:// or wss:// URL embedded in the trade-gw import token.",
+        help="Optional `ws://` or `wss://` URL embedded in the `trade-gw` import token.",
     )
     sf_p.add_argument(
         "--exec-style",
         choices=("market", "passive_join", "chase_limit"),
         default="market",
-        help="Execution style hint embedded in the import token (default: market).",
+        help="Execution style hint embedded in the import token (default: `market`).",
     )
     sf_p.add_argument(
         "--disconnect-flatten-after-ms",
         type=int,
         default=30_000,
-        help="trade-gw disconnect-flatten safety timeout in ms (default: 30000).",
+        help="`trade-gw` disconnect-flatten safety timeout in ms (default: `30000`).",
     )
     sf_p.add_argument(
         "--max-notional-usd",
@@ -1504,24 +1521,24 @@ def _build_parser() -> argparse.ArgumentParser:
         "--symbol-map",
         action="append",
         metavar="SRC=DST",
-        help="Map strategy symbol SRC to wire symbol DST (repeatable).",
+        help="Map strategy symbol `SRC` to wire symbol `DST` (repeatable).",
     )
     sf_p.add_argument(
         "--no-announce",
         action="store_true",
-        help="Suppress printing the naughty-import:v1 token on start.",
+        help="Suppress printing the `naughty-import:v1` token on start.",
     )
     _add_live_session_flags(sf_p, "NAUGHTY-SIGNAL")
 
     live_p = _add_subparser(
         run_sub,
         "live",
-        help_text="Trade live with real capital (requires HL_PRIVATE_KEY + --confirm-live).",
+        help_text="Trade live with real capital (requires `HL_PRIVATE_KEY` + `--confirm-live`).",
         epilog=(
             "Examples:\n"
-            "  naughty run live strategies/ema_cross.py --symbol BTC -t 1m --confirm-live\n"
-            "  naughty run live strategies/ema_cross.py --symbol BTC --state-dir state/live "
-            "--confirm-live\n"
+            "  `naughty run live strategies/ema_cross.py --symbol BTC -t 1m --confirm-live`\n"
+            "  `naughty run live strategies/ema_cross.py --symbol BTC --state-dir state/live "
+            "--confirm-live`\n"
         ),
         handler=_cmd_run_session,
         with_target=True,
@@ -1538,37 +1555,37 @@ def _build_parser() -> argparse.ArgumentParser:
     stop_p = _add_subparser(
         subparsers,
         "stop",
-        help_text="Stop a running systemd service or PID-backed paper/live run.",
+        help_text="Stop a running `systemd` service or PID-backed paper/live run.",
         description=(
-            "Stop a managed run by name or state_dir path. Stops the systemd --user unit when "
-            "service-backed, or sends SIGTERM to the locked PID."
+            "Stop a managed run by name or `state_dir` path. Stops the `systemd --user` unit when "
+            "service-backed, or sends `SIGTERM` to the locked PID."
         ),
         epilog=(
             "Examples:\n"
-            "  naughty stop ema-cross-paper\n"
-            "  naughty stop ema-cross-paper --clean\n"
-            "  naughty stop /path/to/state_dir --timeout 10 --force\n"
+            "  `naughty stop ema-cross-paper`\n"
+            "  `naughty stop ema-cross-paper --clean`\n"
+            "  `naughty stop /path/to/state_dir --timeout 10 --force`\n"
         ),
         handler=_cmd_stop,
     )
-    stop_p.add_argument("target", help="Run name (under runs root) or state_dir path.")
+    stop_p.add_argument("target", help="Run name (under runs root) or `state_dir` path.")
     stop_p.add_argument(
         "--timeout",
         type=float,
         default=15.0,
-        help="Seconds to wait for graceful SIGTERM shutdown (default: 15.0).",
+        help="Seconds to wait for graceful `SIGTERM` shutdown (default: `15.0`).",
     )
     stop_p.add_argument(
         "--force",
         action="store_true",
-        help="Send SIGKILL if the process does not exit within --timeout.",
+        help="Send `SIGKILL` if the process does not exit within `--timeout`.",
     )
     stop_p.add_argument(
         "--clean",
         "--remove-service",
         dest="clean",
         action="store_true",
-        help="Disable and delete the systemd .service unit while preserving state_dir data.",
+        help="Disable and delete the systemd `.service` unit while preserving `state_dir` data.",
     )
 
     report_p = _add_subparser(
@@ -1576,39 +1593,42 @@ def _build_parser() -> argparse.ArgumentParser:
         "report",
         help_text="Display live/stopped PnL summary, open positions, and closed trades.",
         description=(
-            "Read a run's SQLite WAL ledger (<state_dir>/ledger.db) concurrently without blocking "
-            "live execution and render summary, positions, and closed trades tables."
+            "Read a run's SQLite WAL ledger (`<state_dir>/ledger.db`) concurrently without "
+            "blocking live execution and render summary, positions, and closed trades tables."
         ),
         epilog=(
             "Examples:\n"
-            "  naughty report ema-cross-paper\n"
-            "  naughty report ema-cross-paper --duration 24h\n"
-            "  naughty report /path/to/state_dir --section trades --limit 50\n"
-            "  naughty report ema-cross-paper --export-csv ./out_csv --json\n"
+            "  `naughty report ema-cross-paper`\n"
+            "  `naughty report ema-cross-paper --duration 24h`\n"
+            "  `naughty report /path/to/state_dir --section trades --limit 50`\n"
+            "  `naughty report ema-cross-paper --export-csv ./out_csv --json`\n"
         ),
         handler=_cmd_report,
     )
-    report_p.add_argument("target", help="Run name (under runs root) or state_dir path.")
+    report_p.add_argument("target", help="Run name (under runs root) or `state_dir` path.")
     report_p.add_argument(
         "--duration",
-        help="Trailing wall-clock duration window (e.g. '1h', '24h', '7d', '1d12h').",
+        help="Trailing wall-clock duration window (e.g. `1h`, `24h`, `7d`, `1d12h`).",
     )
     report_p.add_argument(
         "--section",
         choices=("all", "summary", "positions", "trades"),
         default="all",
-        help="Output section to render (default: all).",
+        help="Output section to render (default: `all`).",
     )
     report_p.add_argument(
         "--limit",
         type=int,
         default=20,
-        help="Maximum closed trades to display (default: 20; 0 = all).",
+        help="Maximum closed trades to display (default: `20`; `0` = all).",
     )
     report_p.add_argument(
         "--export-csv",
         metavar="DIR",
-        help="Export summary.csv, positions.csv, trades.csv, fills.csv, and equity.csv to DIR.",
+        help=(
+            "Export `summary.csv`, `positions.csv`, `trades.csv`, `fills.csv`, "
+            "and `equity.csv` to `DIR`."
+        ),
     )
     return parser
 

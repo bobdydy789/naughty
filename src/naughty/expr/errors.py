@@ -1,7 +1,5 @@
 """Base exception hierarchy for the naughty DSL and compiler."""
 
-from __future__ import annotations
-
 
 class NaughtyError(Exception):
     """Base exception for all naughty DSL and compilation errors."""

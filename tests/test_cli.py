@@ -1,7 +1,5 @@
 """Tests for the naughty CLI (`init`, `backtest`, `run [dry|paper|live]`) and bundled templates."""
 
-from __future__ import annotations
-
 import io
 import json
 import runpy
@@ -91,6 +89,9 @@ def test_cli_help_examples(argv: list[str], capsys: CaptureFixture[str]) -> None
         ({"TERM": "xterm-256color", "NO_COLOR": "1"}, True, False),
         ({"TERM": "dumb"}, True, False),
         ({"TERM": "dumb", "FORCE_COLOR": "1"}, False, True),
+        ({"TERM": "xterm-256color", "PYTHON_COLORS": "0"}, True, False),
+        ({"TERM": "xterm-256color", "FORCE_COLOR": "1", "PYTHON_COLORS": "0"}, True, False),
+        ({"TERM": "dumb", "NO_COLOR": "1", "PYTHON_COLORS": "1"}, False, True),
     ],
 )
 def test_color_env_handling(
@@ -99,11 +100,27 @@ def test_color_env_handling(
     expected: bool,
     monkeypatch: MonkeyPatch,
 ) -> None:
-    for var in ("NO_COLOR", "FORCE_COLOR", "TERM"):
+    for var in ("PYTHON_COLORS", "NO_COLOR", "FORCE_COLOR", "TERM"):
         monkeypatch.delenv(var, raising=False)
     for key, val in env.items():
         monkeypatch.setenv(key, val)
     assert cli._use_color(_FakeStream(tty=is_tty)) is expected
+
+
+def test_argparse_backtick_color_markup(monkeypatch: MonkeyPatch) -> None:
+    for var in ("PYTHON_COLORS", "NO_COLOR", "FORCE_COLOR"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("NO_COLOR", "1")
+    plain_help = cli._build_parser().format_help()
+    assert "\x1b[" not in plain_help
+    assert "`naughty init my-quant-project`" in plain_help
+
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    colored_help = cli._build_parser().format_help()
+    assert "\x1b[" in colored_help
+    assert "naughty init my-quant-project" in colored_help
+    assert "`naughty init my-quant-project`" not in colored_help
 
 
 def test_init_scaffolds_project_and_respects_force(

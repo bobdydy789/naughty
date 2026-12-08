@@ -1,14 +1,14 @@
 """Capability-driven 0xArchive historical & live-warmup adapter facade."""
 
-from __future__ import annotations
-
 import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
+lazy from collections.abc import Callable, Sequence
 
 import polars as pl
 from nautilus_trader.model import InstrumentId, QuoteTick, TradeTick
+lazy import httpx
 
 from naughty.adapters.base import (
     MAX_ALLOWED_RPS,
@@ -29,13 +29,7 @@ from naughty.adapters.oxarchive.client import (
 )
 from naughty.adapters.oxarchive.ws import OxArchiveLiveLiquidationStream
 from naughty.streams import AdapterCapabilities, AdapterDataBundle
-
-if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
-
-    import httpx
-
-    from naughty.strategy import StrategyPlan
+lazy from naughty.strategy import StrategyPlan
 
 logger = logging.getLogger("naughty.adapters.oxarchive")
 

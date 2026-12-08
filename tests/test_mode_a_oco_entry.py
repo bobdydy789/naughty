@@ -1,7 +1,5 @@
 """Unit, BacktestEngine, and 3-way parity tests for Mode A two-sided OCO entry orders."""
 
-from __future__ import annotations
-
 import math
 from dataclasses import replace
 from datetime import UTC, datetime

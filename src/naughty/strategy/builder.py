@@ -1,10 +1,11 @@
 """Immutable Polars-style declarative ``Strategy`` builder and static CSE validator."""
 
-from __future__ import annotations
-
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Final, overload
+from typing import Any, Final, overload
+lazy from collections.abc import Sequence
+
+lazy from nautilus_trader.model import InstrumentId
 
 from naughty.expr import (
     CompilationError,
@@ -17,13 +18,6 @@ from naughty.expr import (
     validate_symbol,
 )
 from naughty.expr.validation import require_bool_flag, require_finite_number
-from naughty.portfolio import (
-    PortfolioModel,
-    model_exclude_symbols,
-    model_required_streams,
-    model_warmup_bars,
-)
-from naughty.strategy.plan import StrategyPlan, _SlotBuilder, resolve_instrument_map
 from naughty.strategy.specs import (
     _DEFAULT_MARKET_ORDER,
     DriftMode,
@@ -67,12 +61,15 @@ from naughty.strategy.specs import (
     _validate_positive_risk_rule,
     _validate_strategy_name,
 )
-from naughty.streams import AdapterProtocol, ResolutionLiteral
-
-if TYPE_CHECKING:
-    from nautilus_trader.model import InstrumentId
-
-    from naughty.compiler import NaughtyStrategy
+lazy from naughty.compiler import NaughtyStrategy, compile_strategy
+lazy from naughty.portfolio import (
+    PortfolioModel,
+    model_exclude_symbols,
+    model_required_streams,
+    model_warmup_bars,
+)
+lazy from naughty.strategy.plan import StrategyPlan, _SlotBuilder, resolve_instrument_map
+lazy from naughty.streams import AdapterProtocol, ResolutionLiteral
 
 _UNBOUNDED_QTY_GROSS_CAP: Final[float] = 1e9
 
@@ -1131,10 +1128,6 @@ class Strategy:
         _plan: StrategyPlan | None = None,
     ) -> NaughtyStrategy:
         """Compile this ``Strategy`` into a native ``NaughtyStrategy``."""
-        from naughty.compiler import (  # noqa: PLC0415 - breaks strategy <-> compiler cycle
-            compile_strategy,
-        )
-
         return compile_strategy(
             self,
             instruments=instruments,

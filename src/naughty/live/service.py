@@ -1,7 +1,5 @@
 """Systemd ``--user`` service installation, run manifests, status inspection, and stop handling."""
 
-from __future__ import annotations
-
 import contextlib
 import json
 import math
@@ -12,16 +10,17 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final
+lazy from collections.abc import Callable
 
 from naughty.expr import NaughtyError
 from naughty.live.ledger import LEDGER_FILENAME, LiveLedgerReader
-from naughty.live.state import _atomic_write_json
+lazy from naughty.live.state import _atomic_write_json
 
 if sys.platform == "win32":  # pragma: no cover - Windows fallback
     import msvcrt as _msvcrt
@@ -271,7 +270,7 @@ def load_run_manifest(state_dir: str | Path) -> RunManifest | None:
     if not path.is_file():
         return None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text())
     except OSError, json.JSONDecodeError:
         return None
     return RunManifest.from_dict(payload) if isinstance(payload, Mapping) else None
@@ -429,7 +428,7 @@ def is_pid_alive(pid: int) -> bool:
     proc_stat = Path(f"/proc/{pid}/stat")
     if proc_stat.is_file():
         with contextlib.suppress(OSError):
-            stat_text = proc_stat.read_text(encoding="utf-8", errors="ignore")
+            stat_text = proc_stat.read_text(errors="ignore")
             rparen = stat_text.rfind(")")
             if rparen != -1:
                 fields = stat_text[rparen + 2 :].split()
@@ -579,10 +578,10 @@ def build_service_exec_start(
         cmd.extend(["--timeframe", timeframe])
     if symbol is not None:
         cmd.extend(["--symbol", symbol])
-    for sym in symbols or ():
-        cmd.extend(["--symbols", sym])
-    for param in params or ():
-        cmd.extend(["--param", param])
+    if symbols:
+        cmd.extend([*("--symbols", sym) for sym in symbols])
+    if params:
+        cmd.extend([*("--param", param) for param in params])
     if mode in {"paper", "signal-feed"} and capital is not None:
         cmd.extend(["--capital", str(capital)])
     cmd.extend(["--name", name])
@@ -614,8 +613,8 @@ def build_service_exec_start(
             cmd.extend(["--disconnect-flatten-after-ms", str(signal_disconnect_flatten_after_ms)])
         if signal_max_notional_usd is not None:
             cmd.extend(["--max-notional-usd", str(signal_max_notional_usd)])
-        for mapping in signal_symbol_map or ():
-            cmd.extend(["--symbol-map", mapping])
+        if signal_symbol_map:
+            cmd.extend([*("--symbol-map", mapping) for mapping in signal_symbol_map])
         if signal_no_announce:
             cmd.append("--no-announce")
     if mode == "live":
@@ -678,7 +677,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w") as fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())

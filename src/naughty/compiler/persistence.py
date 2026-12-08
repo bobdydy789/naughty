@@ -1,12 +1,11 @@
 """Strategy state serialization, restoration, and live open-state reconciliation."""
 
-from __future__ import annotations
-
 import json
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide, OrderType, StrategyId
+lazy import numpy as np
 
 from naughty.compiler._primitives import (
     _DIAGNOSTIC_KEYS,
@@ -22,12 +21,8 @@ from naughty.compiler.lifecycle import LifecycleContext, LifecycleFSM, Lifecycle
 from naughty.compiler.precompute import PrecomputedTapeState, sync_precomp_final_state_to_tape
 from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM
 from naughty.strategy import StrategyMode
-
-if TYPE_CHECKING:
-    import numpy as np
-
-    from naughty.compiler.tape import CompiledTape
-    from naughty.portfolio import PortfolioModel
+lazy from naughty.compiler.tape import CompiledTape
+lazy from naughty.portfolio import PortfolioModel
 
 
 def _load_2d_array(raw: object, target: np.ndarray, cast_fn: Callable[[Any], Any]) -> None:
@@ -95,7 +90,7 @@ def load_strategy_state(
     if raw_bytes is None:
         return False, -1, None
     payload = json.loads(raw_bytes.decode("utf-8"))
-    if not isinstance(payload, dict):
+    if not isinstance(payload, Mapping):
         return False, -1, None
 
     last_ts = int(payload.get("last_flushed_ts_event", -1))
@@ -113,10 +108,10 @@ def load_strategy_state(
 
     lc_map = payload.get("lifecycles")
     order_to_tradable_idx.clear()
-    if isinstance(lc_map, dict):
+    if isinstance(lc_map, Mapping):
         for idx, (sym, lfsm) in enumerate(zip(tradable_symbols, lifecycles, strict=True)):
             sym_raw = lc_map.get(sym)
-            if isinstance(sym_raw, dict):
+            if isinstance(sym_raw, Mapping):
                 lfsm.ctx = LifecycleContext.from_dict(sym_raw)
                 for cid in lfsm.ctx.tracked_order_ids():
                     order_to_tradable_idx[cid] = idx
@@ -134,7 +129,7 @@ def load_strategy_state(
     )
 
     diag_raw = payload.get("diagnostics")
-    if isinstance(diag_raw, dict):
+    if isinstance(diag_raw, Mapping):
         for k in _DIAGNOSTIC_KEYS:
             if k in diag_raw:
                 diagnostics[k] = int(diag_raw[k])

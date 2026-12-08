@@ -1,7 +1,5 @@
 """Unit tests for naughty.strategy DSL builders, validation, and StrategyPlan CSE IR."""
 
-from __future__ import annotations
-
 import math
 import pickle
 from dataclasses import dataclass

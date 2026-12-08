@@ -1,20 +1,16 @@
 """Local Parquet / legacy NQ cache discovery and session loading for 0xArchive."""
 
-from __future__ import annotations
-
 import math
 import re
 from datetime import date
-from typing import TYPE_CHECKING, Final
+from typing import Final
+lazy from pathlib import Path
 
 import numpy as np
 import polars as pl
 
 from naughty.adapters.base import coerce_date, weeknight_session_close_ms
 from naughty.adapters.hyperliquid import canonical_hl_coin
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 LEGACY_BOOK_SCALE: Final[float] = 1000.0
 _DATE_RE: Final[re.Pattern[str]] = re.compile(r"(\d{8})")

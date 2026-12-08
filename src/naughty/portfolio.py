@@ -1,15 +1,12 @@
 """Strictly-causal multi-asset ``PortfolioModel`` protocol, rollups, and sleeve composition."""
 
-from __future__ import annotations
-
 import logging
 import math
 from collections import deque
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from math import isfinite as _isfinite
-from types import MappingProxyType
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Final, Literal, Protocol, runtime_checkable
 
 from naughty.expr import InvalidExprError, parse_timeframe_ns, validate_symbol
 from naughty.expr.validation import require_bool_flag, require_finite_number
@@ -19,11 +16,11 @@ logger = logging.getLogger(__name__)
 
 type CapModeLiteral = Literal["sleeve_gross", "net"]
 
-_EMPTY_FLOAT_MAP: Mapping[str, float] = MappingProxyType({})
-_EMPTY_AUX_MAP: Mapping[str, Mapping[str, float]] = MappingProxyType({})
-_EMPTY_BAR_MAP: Mapping[str, BarSnapshot] = MappingProxyType({})
-_EMPTY_HISTORY_MAP: Mapping[str, tuple[BarHistoryEntry, ...]] = MappingProxyType({})
-_VALID_CAP_MODES: frozenset[str] = frozenset({"sleeve_gross", "net"})
+_EMPTY_FLOAT_MAP: Final[frozendict[str, float]] = frozendict()
+_EMPTY_AUX_MAP: Final[frozendict[str, frozendict[str, float]]] = frozendict()
+_EMPTY_BAR_MAP: Final[frozendict[str, BarSnapshot]] = frozendict()
+_EMPTY_HISTORY_MAP: Final[frozendict[str, tuple[BarHistoryEntry, ...]]] = frozendict()
+_VALID_CAP_MODES: Final[frozenset[str]] = frozenset({"sleeve_gross", "net"})
 
 
 def _encode_opt_float(value: float) -> float | None:
@@ -70,10 +67,12 @@ def _validate_opt_non_neg_float(value: Any, name: str) -> float | None:
     return None if value is None else _validate_non_neg_float(value, name)
 
 
-def _freeze_aux(aux: Mapping[str, Mapping[str, float]]) -> Mapping[str, Mapping[str, float]]:
+def _freeze_aux(
+    aux: Mapping[str, Mapping[str, float]],
+) -> frozendict[str, frozendict[str, float]]:
     if not aux:
         return _EMPTY_AUX_MAP
-    return MappingProxyType({sym: MappingProxyType(vals) for sym, vals in aux.items()})
+    return frozendict({sym: frozendict(vals) for sym, vals in aux.items()})
 
 
 def _validate_symbol_collection(raw: Any, label: str) -> frozenset[str]:
@@ -655,7 +654,7 @@ class _SleeveRuntime:
                             BarHistoryEntry(
                                 ts_event=ts_val,
                                 bar=_deserialize_bar_snapshot(b_raw),
-                                aux=MappingProxyType(a_clean) if a_clean else _EMPTY_FLOAT_MAP,
+                                aux=frozendict(a_clean) if a_clean else _EMPTY_FLOAT_MAP,
                             )
                         )
                     self.bar_history[sym] = dq
@@ -729,7 +728,7 @@ class CompositePortfolioModel:
         self._paused: bool = False
         self._weights_version: int = 0
         self._cached_weights_version: int = -1
-        self._cached_active_mask: dict[str, bool] | None = None
+        self._cached_active_mask: frozendict[str, bool] | None = None
         self._cached_net_weights: dict[str, float] | None = None
 
         self.required_streams: frozenset[str] = frozenset(req_streams)
@@ -856,12 +855,10 @@ class CompositePortfolioModel:
     @property
     def sleeve_weights(self) -> Mapping[str, Mapping[str, float]]:
         """Read-only telemetry view of each sleeve's latest unscaled target weights."""
-        return MappingProxyType(
+        return frozendict(
             {
                 rt.spec.name: (
-                    MappingProxyType(dict(rt.latest_weights))
-                    if rt.latest_weights
-                    else _EMPTY_FLOAT_MAP
+                    frozendict(rt.latest_weights) if rt.latest_weights else _EMPTY_FLOAT_MAP
                 )
                 for rt in self._sleeves
             }
@@ -875,8 +872,8 @@ class CompositePortfolioModel:
     ) -> tuple[Mapping[str, BarSnapshot], Mapping[str, Mapping[str, float]]]:
         if not excl:
             return bars, aux
-        f_bars = MappingProxyType({s: b for s, b in bars.items() if s not in excl})
-        f_aux = MappingProxyType({s: a for s, a in aux.items() if s not in excl})
+        f_bars = frozendict({s: b for s, b in bars.items() if s not in excl})
+        f_aux = frozendict({s: a for s, a in aux.items() if s not in excl})
         return f_bars, f_aux
 
     def _build_base_sleeve_context(
@@ -892,20 +889,20 @@ class CompositePortfolioModel:
         if hw <= 0:
             hist_proxy: Mapping[str, tuple[BarHistoryEntry, ...]] = _EMPTY_HISTORY_MAP
         else:
-            hist_proxy = MappingProxyType({s: ctx.bar_history.get(s, ())[-hw:] for s in syms})
+            hist_proxy = frozendict({s: ctx.bar_history.get(s, ())[-hw:] for s in syms})
         if not excl:
             return replace(ctx, bar_history=hist_proxy)
         return PortfolioContext(
             ts_event=ctx.ts_event,
             symbols=syms,
-            close=MappingProxyType({s: ctx.close[s] for s in syms if s in ctx.close}),
-            volume=MappingProxyType({s: ctx.volume[s] for s in syms if s in ctx.volume}),
-            aux=MappingProxyType({s: ctx.aux.get(s, _EMPTY_FLOAT_MAP) for s in syms}),
-            positions=MappingProxyType({s: ctx.positions.get(s, 0.0) for s in syms}),
-            actual_weights=MappingProxyType({s: ctx.actual_weights.get(s, 0.0) for s in syms}),
+            close=frozendict({s: ctx.close[s] for s in syms if s in ctx.close}),
+            volume=frozendict({s: ctx.volume[s] for s in syms if s in ctx.volume}),
+            aux=frozendict({s: ctx.aux.get(s, _EMPTY_FLOAT_MAP) for s in syms}),
+            positions=frozendict({s: ctx.positions.get(s, 0.0) for s in syms}),
+            actual_weights=frozendict({s: ctx.actual_weights.get(s, 0.0) for s in syms}),
             equity=ctx.equity,
-            active_mask=MappingProxyType({s: ctx.active_mask.get(s, False) for s in syms}),
-            bars=MappingProxyType({s: ctx.bars[s] for s in syms if s in ctx.bars}),
+            active_mask=frozendict({s: ctx.active_mask.get(s, False) for s in syms}),
+            bars=frozendict({s: ctx.bars[s] for s in syms if s in ctx.bars}),
             bar_history=hist_proxy,
         )
 
@@ -938,14 +935,14 @@ class CompositePortfolioModel:
                 vol_map[sym] = snap.volume
                 bars_map[sym] = snap
                 c_aux = closed_aux.get(sym)
-                aux_map[sym] = MappingProxyType(dict(c_aux)) if c_aux else _EMPTY_FLOAT_MAP
+                aux_map[sym] = frozendict(c_aux) if c_aux else _EMPTY_FLOAT_MAP
             else:
                 close_map[sym] = math.nan
                 vol_map[sym] = 0.0
                 aux_map[sym] = _EMPTY_FLOAT_MAP
 
         if rt.history_window > 0:
-            hist_proxy: Mapping[str, tuple[BarHistoryEntry, ...]] = MappingProxyType(
+            hist_proxy: Mapping[str, tuple[BarHistoryEntry, ...]] = frozendict(
                 {sym: tuple(rt.bar_history.get(sym, ())) for sym in syms}
             )
         else:
@@ -954,14 +951,14 @@ class CompositePortfolioModel:
         return PortfolioContext(
             ts_event=ctx.ts_event,
             symbols=syms,
-            close=MappingProxyType(close_map),
-            volume=MappingProxyType(vol_map),
-            aux=MappingProxyType(aux_map),
-            positions=MappingProxyType(pos_map),
-            actual_weights=MappingProxyType(act_w_map),
+            close=frozendict(close_map),
+            volume=frozendict(vol_map),
+            aux=frozendict(aux_map),
+            positions=frozendict(pos_map),
+            actual_weights=frozendict(act_w_map),
             equity=ctx.equity,
-            active_mask=MappingProxyType(active_map),
-            bars=MappingProxyType(bars_map),
+            active_mask=frozendict(active_map),
+            bars=frozendict(bars_map),
             bar_history=hist_proxy,
         )
 
@@ -1024,12 +1021,12 @@ class CompositePortfolioModel:
                         if closed_aux
                         else {}
                     )
-                    bars_proxy: Mapping[str, BarSnapshot] = MappingProxyType(rt_bars)
+                    bars_proxy: Mapping[str, BarSnapshot] = frozendict(rt_bars)
                     aux_proxy = _freeze_aux(rt_aux)
                 else:
                     rt_bars, rt_aux = closed_bars, closed_aux
                     if shared_bars_proxy is None:
-                        shared_bars_proxy = MappingProxyType(closed_bars)
+                        shared_bars_proxy = frozendict(closed_bars)
                         shared_aux_proxy = _freeze_aux(closed_aux)
                     bars_proxy = shared_bars_proxy
                     assert shared_aux_proxy is not None
@@ -1082,7 +1079,7 @@ class CompositePortfolioModel:
         net_weights = self._aggregate_and_cap_weights(active_mask)
 
         self._cached_weights_version = self._weights_version
-        self._cached_active_mask = dict(active_mask)
+        self._cached_active_mask = frozendict(active_mask)
         self._cached_net_weights = net_weights
         return dict(net_weights)
 

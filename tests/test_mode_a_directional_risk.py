@@ -1,7 +1,5 @@
 """Unit and BacktestEngine tests for directional Mode-A stop_loss, take_profit, and max_hold."""
 
-from __future__ import annotations
-
 import math
 from dataclasses import replace
 from datetime import UTC, datetime

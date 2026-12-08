@@ -1,7 +1,5 @@
 """Shared HTTP retry/backoff, pooled client lifecycle, and atomic persistence helpers."""
 
-from __future__ import annotations
-
 import email.utils
 import json
 import logging
@@ -13,15 +11,13 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC
-from typing import TYPE_CHECKING, Any, Final, Self
+from typing import Any, Final, Self
+lazy from collections.abc import Callable, Mapping
+lazy from pathlib import Path
 
 import httpx
 
 from naughty.adapters.base import AdapterRequestError, TokenBucket
-
-if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
-    from pathlib import Path
 
 logger = logging.getLogger("naughty.adapters.http")
 
@@ -244,7 +240,7 @@ def atomic_write_json(
     data = json.dumps(payload, indent=2, sort_keys=True, default=default) + "\n"
 
     def _write(tmp: Path) -> None:
-        with tmp.open("w", encoding="utf-8") as fh:
+        with tmp.open("w") as fh:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())

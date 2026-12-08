@@ -13,16 +13,15 @@ Design invariants:
     ``+bar_duration`` to exact causal bar close in UTC nanoseconds.
 """
 
-from __future__ import annotations
-
 import logging
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final
+from typing import Any, Final
 
 import polars as pl
+lazy import httpx
 
 from naughty.adapters._http import (
     PooledHttpClientMixin,
@@ -37,37 +36,37 @@ from naughty.adapters.base import (
     timeframe_to_ns,
 )
 from naughty.streams import AdapterCapabilities, AdapterDataBundle
-
-if TYPE_CHECKING:
-    import httpx
-
-    from naughty.strategy import StrategyPlan
+lazy from naughty.strategy import StrategyPlan
 
 logger = logging.getLogger("naughty.adapters.tradfi")
 
 YAHOO_CHART_BASE_URL: Final[str] = "https://query1.finance.yahoo.com/v8/finance/chart"
-_YAHOO_DEFAULT_HEADERS: Final[dict[str, str]] = {
-    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
-    "Accept": "application/json",
-}
+_YAHOO_DEFAULT_HEADERS: Final[frozendict[str, str]] = frozendict(
+    {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+        "Accept": "application/json",
+    }
+)
 
 # Canonical filename stems for common TradFi parquet conventions (e.g. tradfi_2026/).
-_SYMBOL_STEM_ALIASES: Final[dict[str, tuple[str, ...]]] = {
-    "^VIX": ("vix", "^vix"),
-    "VIX": ("vix", "^vix"),
-    "^VXN": ("vxn", "^vxn"),
-    "VXN": ("vxn", "^vxn"),
-    "NQ=F": ("nqf", "nq=f", "nq_f", "nq"),
-    "ES=F": ("esf", "es=f", "es_f", "es"),
-    "QQQ": ("qqq",),
-    "SPY": ("spy",),
-    "^NDX": ("ndx", "^ndx"),
-    "NDX": ("ndx", "^ndx"),
-    "^IRX": ("irx", "^irx"),
-    "IRX": ("irx", "^irx"),
-    "^GSPC": ("gspc", "spx", "^gspc"),
-    "^TNX": ("tnx", "^tnx"),
-}
+_SYMBOL_STEM_ALIASES: Final[frozendict[str, tuple[str, ...]]] = frozendict(
+    {
+        "^VIX": ("vix", "^vix"),
+        "VIX": ("vix", "^vix"),
+        "^VXN": ("vxn", "^vxn"),
+        "VXN": ("vxn", "^vxn"),
+        "NQ=F": ("nqf", "nq=f", "nq_f", "nq"),
+        "ES=F": ("esf", "es=f", "es_f", "es"),
+        "QQQ": ("qqq",),
+        "SPY": ("spy",),
+        "^NDX": ("ndx", "^ndx"),
+        "NDX": ("ndx", "^ndx"),
+        "^IRX": ("irx", "^irx"),
+        "IRX": ("irx", "^irx"),
+        "^GSPC": ("gspc", "spx", "^gspc"),
+        "^TNX": ("tnx", "^tnx"),
+    }
+)
 
 
 def _normalize_symbol_stem(symbol: str) -> str:

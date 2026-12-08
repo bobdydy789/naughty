@@ -1,7 +1,5 @@
 """Shared low-level constants, helpers, metadata, and indicator factories for the compiler."""
 
-from __future__ import annotations
-
 import math
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
@@ -9,8 +7,8 @@ from decimal import ROUND_DOWN, Decimal
 from enum import StrEnum
 from math import isfinite as _isfinite
 from math import nan as _NAN
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final
+from typing import Any, Final
+lazy from collections.abc import Callable, Mapping
 
 import numpy as np
 from nautilus_trader.indicators import (
@@ -44,6 +42,7 @@ from nautilus_trader.model import (
     Quantity,
     Venue,
 )
+lazy from nautilus_trader.common import Clock
 
 from naughty.expr import (
     BarField,
@@ -89,26 +88,25 @@ from naughty.ta import (
     compute_bbands_width,
 )
 
-if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+_BAR_FIELD_COL: Final[frozendict[str, int]] = frozendict(
+    {
+        "open": 0,
+        "high": 1,
+        "low": 2,
+        "close": 3,
+        "volume": 4,
+    }
+)
 
-    from nautilus_trader.common import Clock
-
-_BAR_FIELD_COL: Final[dict[str, int]] = {
-    "open": 0,
-    "high": 1,
-    "low": 2,
-    "close": 3,
-    "volume": 4,
-}
-
-_UNIT_TO_BAR_AGG: Final[dict[str, BarAggregation]] = {
-    "s": BarAggregation.SECOND,
-    "m": BarAggregation.MINUTE,
-    "h": BarAggregation.HOUR,
-    "d": BarAggregation.DAY,
-    "w": BarAggregation.WEEK,
-}
+_UNIT_TO_BAR_AGG: Final[frozendict[str, BarAggregation]] = frozendict(
+    {
+        "s": BarAggregation.SECOND,
+        "m": BarAggregation.MINUTE,
+        "h": BarAggregation.HOUR,
+        "d": BarAggregation.DAY,
+        "w": BarAggregation.WEEK,
+    }
+)
 
 _DIAGNOSTIC_KEYS: Final[tuple[str, ...]] = (
     "stop_hits",
@@ -126,8 +124,8 @@ _DIAGNOSTIC_KEYS: Final[tuple[str, ...]] = (
 
 _STATE_BLOB_KEY: Final[str] = "naughty_state_v1"
 _COOLDOWN_NEVER_FIRED: Final[int] = -1_000_000_000
-_EMPTY_FLOAT_MAP: Final[Mapping[str, float]] = MappingProxyType({})
-_EMPTY_HISTORY_MAP: Final[Mapping[str, tuple[BarHistoryEntry, ...]]] = MappingProxyType({})
+_EMPTY_FLOAT_MAP: Final[frozendict[str, float]] = frozendict()
+_EMPTY_HISTORY_MAP: Final[frozendict[str, tuple[BarHistoryEntry, ...]]] = frozendict()
 _NS_PER_SEC: Final[int] = 1_000_000_000
 _DAY_NS: Final[int] = 86_400 * _NS_PER_SEC
 _WEEK_NS: Final[int] = 7 * _DAY_NS
@@ -137,15 +135,17 @@ _QTY_EPS: Final[float] = 1e-12
 _NOTIONAL_EPS: Final[float] = 1e-9
 _MAX_VEC_WINDOW: Final[int] = 512
 
-_SINGLE_PERIOD_NAUTILUS: Final[dict[type[Any], Any]] = {
-    SmaExpr: SimpleMovingAverage,
-    EmaExpr: ExponentialMovingAverage,
-    RmaExpr: WilderMovingAverage,
-    WmaExpr: WeightedMovingAverage,
-    DemaExpr: DoubleExponentialMovingAverage,
-    HmaExpr: HullMovingAverage,
-    RsiExpr: RelativeStrengthIndex,
-}
+_SINGLE_PERIOD_NAUTILUS: Final[frozendict[type[Any], Any]] = frozendict(
+    {
+        SmaExpr: SimpleMovingAverage,
+        EmaExpr: ExponentialMovingAverage,
+        RmaExpr: WilderMovingAverage,
+        WmaExpr: WeightedMovingAverage,
+        DemaExpr: DoubleExponentialMovingAverage,
+        HmaExpr: HullMovingAverage,
+        RsiExpr: RelativeStrengthIndex,
+    }
+)
 _NAUTILUS_SCALAR_EXPRS: Final[tuple[type[Any], ...]] = (
     *_SINGLE_PERIOD_NAUTILUS,
     KamaExpr,
@@ -160,11 +160,13 @@ _STREAMING_EXPRS: Final[tuple[type[Any], ...]] = (
     RollingBetaExpr,
     UdfExpr,
 )
-_ATR_MA_TYPE: Final[dict[str, MovingAverageType]] = {
-    "sma": MovingAverageType.Simple,
-    "ema": MovingAverageType.Exponential,
-    "wilder": MovingAverageType.Wilder,
-}
+_ATR_MA_TYPE: Final[frozendict[str, MovingAverageType]] = frozendict(
+    {
+        "sma": MovingAverageType.Simple,
+        "ema": MovingAverageType.Exponential,
+        "wilder": MovingAverageType.Wilder,
+    }
+)
 
 
 class _MultiKind(StrEnum):

@@ -1,7 +1,5 @@
 """Regression tests for DSL core hardening, subpackage decomposition, and Python 3.15 idioms."""
 
-from __future__ import annotations
-
 import importlib
 import math
 from dataclasses import dataclass

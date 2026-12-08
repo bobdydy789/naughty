@@ -1,7 +1,5 @@
 """Tests for OxArchive server-side 1m fast-path endpoints, causal OI spread, and force_cancels."""
 
-from __future__ import annotations
-
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any

@@ -1,7 +1,5 @@
 """Tests for causal [start, end] window slicing on explicit user data in nt.run() / nt.sweep()."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Annotated, Any, cast

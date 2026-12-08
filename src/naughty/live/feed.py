@@ -9,8 +9,6 @@ monotonic ``seq``/``source_seq`` with per-start ``source_epoch``, and transport-
 ownership (``account`` is optional and usually routed in trade-gw).
 """
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import concurrent.futures
@@ -26,17 +24,14 @@ import time
 from datetime import UTC, datetime
 from decimal import Decimal
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, Self, get_args, runtime_checkable
+from typing import Any, Final, Literal, Protocol, Self, get_args, runtime_checkable
 from urllib.parse import urlsplit
+lazy from collections.abc import Mapping
 
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
-
-if TYPE_CHECKING:
-    from collections.abc import Mapping
-
-    from websockets.asyncio.server import ServerConnection
-    from websockets.http11 import Request, Response
+lazy from websockets.asyncio.server import ServerConnection
+lazy from websockets.http11 import Request, Response
 
 logger = logging.getLogger(__name__)
 
@@ -442,33 +437,30 @@ class TradeGwSignalFeed:
         return response
 
     async def _handle_client(self, connection: ServerConnection) -> None:
-        async def _drain() -> None:
-            async for _message in connection:
-                pass
-
         queue: asyncio.Queue[tuple[int, str]] = asyncio.Queue(maxsize=self._max_queue)
         self._clients.add(queue)
         with self._lock:
             self._client_count += 1
-        reader = asyncio.create_task(_drain())
-        sender = asyncio.create_task(self._send_loop(connection, queue))
         try:
-            done, _ = await asyncio.wait((reader, sender), return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                if (
-                    not task.cancelled()
-                    and (exc := task.exception()) is not None
-                    and not isinstance(exc, ConnectionClosed)
-                ):
-                    raise exc
+            async with asyncio.TaskGroup() as tg:
+
+                async def _drain() -> None:
+                    with contextlib.suppress(ConnectionClosed):
+                        async for _message in connection:
+                            pass
+                    tg.cancel()
+
+                async def _send() -> None:
+                    with contextlib.suppress(ConnectionClosed):
+                        await self._send_loop(connection, queue)
+                    tg.cancel()
+
+                tg.create_task(_drain())
+                tg.create_task(_send())
         finally:
             self._clients.discard(queue)
             with self._lock:
                 self._client_count = max(0, self._client_count - 1)
-            for task in (reader, sender):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(reader, sender, return_exceptions=True)
 
     async def _send_loop(
         self,

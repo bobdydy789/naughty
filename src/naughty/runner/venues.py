@@ -1,12 +1,11 @@
 """Venue presets, fee/slippage models, bar types, and synthetic Nautilus instruments."""
 
-from __future__ import annotations
-
 import math
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Final
+from typing import Any, Final
+lazy from collections.abc import Mapping
 
 import numpy as np
 from nautilus_trader.execution import FeeModel
@@ -33,21 +32,20 @@ from nautilus_trader.model import (
 
 from naughty.expr import CompilationError, InvalidExprError, parse_timeframe_spec
 
-if TYPE_CHECKING:
-    from collections.abc import Mapping
-
 type NautilusInstrument = CryptoPerpetual | CurrencyPair | Equity
 
-_UNIT_TO_BAR_AGG: Final[dict[str, BarAggregation]] = {
-    "s": BarAggregation.SECOND,
-    "m": BarAggregation.MINUTE,
-    "h": BarAggregation.HOUR,
-    "d": BarAggregation.DAY,
-    "w": BarAggregation.WEEK,
-}
-_BAR_AGG_TO_UNIT: Final[dict[BarAggregation, str]] = {
-    agg: unit for unit, agg in _UNIT_TO_BAR_AGG.items()
-}
+_UNIT_TO_BAR_AGG: Final[frozendict[str, BarAggregation]] = frozendict(
+    {
+        "s": BarAggregation.SECOND,
+        "m": BarAggregation.MINUTE,
+        "h": BarAggregation.HOUR,
+        "d": BarAggregation.DAY,
+        "w": BarAggregation.WEEK,
+    }
+)
+_BAR_AGG_TO_UNIT: Final[frozendict[BarAggregation, str]] = frozendict(
+    {agg: unit for unit, agg in _UNIT_TO_BAR_AGG.items()}
+)
 
 
 def _validate_fee_float(value: object, name: str, lo: float, hi: float | None = None) -> float:
@@ -192,18 +190,22 @@ _HL_PERP_SPEC = VenueSpec(
     symbol_suffix="-USD-PERP",
 )
 
-PRESET_VENUES: Final[dict[str, VenueSpec]] = {
-    "BINANCE_PERP": _BINANCE_PERP_SPEC,
-    "BINANCE_SPOT": _BINANCE_SPOT_SPEC,
-    "BINANCE": _BINANCE_SPOT_SPEC,
-    "BYBIT_PERP": replace(_BINANCE_PERP_SPEC, name="BYBIT", fees=Fees(maker=0.0002, taker=0.00055)),
-    "EQUITY": _EQUITY_SPEC,
-    "NASDAQ": replace(_EQUITY_SPEC, name="NASDAQ"),
-    "NYSE": replace(_EQUITY_SPEC, name="NYSE"),
-    "HYPERLIQUID_PERP": _HL_PERP_SPEC,
-    "HYPERLIQUID": _HL_PERP_SPEC,
-    "HYPERLIQUID_HIP3": replace(_HL_PERP_SPEC, fees=Fees(maker=-0.00001, taker=0.00009)),
-}
+PRESET_VENUES: Final[frozendict[str, VenueSpec]] = frozendict(
+    {
+        "BINANCE_PERP": _BINANCE_PERP_SPEC,
+        "BINANCE_SPOT": _BINANCE_SPOT_SPEC,
+        "BINANCE": _BINANCE_SPOT_SPEC,
+        "BYBIT_PERP": replace(
+            _BINANCE_PERP_SPEC, name="BYBIT", fees=Fees(maker=0.0002, taker=0.00055)
+        ),
+        "EQUITY": _EQUITY_SPEC,
+        "NASDAQ": replace(_EQUITY_SPEC, name="NASDAQ"),
+        "NYSE": replace(_EQUITY_SPEC, name="NYSE"),
+        "HYPERLIQUID_PERP": _HL_PERP_SPEC,
+        "HYPERLIQUID": _HL_PERP_SPEC,
+        "HYPERLIQUID_HIP3": replace(_HL_PERP_SPEC, fees=Fees(maker=-0.00001, taker=0.00009)),
+    }
+)
 
 
 def resolve_venue_spec(venue: str | VenueSpec, fees: Fees | None = None) -> VenueSpec:

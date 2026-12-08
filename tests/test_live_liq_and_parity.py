@@ -1,7 +1,5 @@
 """Offline unit tests for live OxArchive liquidations, HL discovery, hooks, and verify_parity."""
 
-from __future__ import annotations
-
 import asyncio
 import json
 import math

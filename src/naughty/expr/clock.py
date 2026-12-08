@@ -1,14 +1,14 @@
 """DST-aware session clock predicate AST node and vectorized evaluator."""
 
-from __future__ import annotations
-
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from functools import lru_cache
-from typing import TYPE_CHECKING, Final
+from typing import Final
+lazy from collections.abc import Sequence
+lazy from zoneinfo import ZoneInfo
 
-import numpy as np
+lazy import numpy as np
 
 from naughty.expr._tz_clock import (
     _ALL_WEEKDAYS_MASK,
@@ -27,14 +27,10 @@ from naughty.expr.ast import Expr, ExprDType
 from naughty.expr.errors import InvalidExprError
 from naughty.expr.validation import parse_clock_time_sec, require_bool_flag, resolve_zoneinfo
 
-if TYPE_CHECKING:
-    from collections.abc import Sequence
-    from zoneinfo import ZoneInfo
-
 _HALF_HOUR_SECONDS: Final[int] = 1_800
 _SUNDAY_WEEKDAY: Final[int] = 6
-_ISO_DATE_RE: Final[re.Pattern[str]] = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
-_MONTH_DAY_RE: Final[re.Pattern[str]] = re.compile(r"^(\d{1,2})-(\d{1,2})$")
+_ISO_DATE_RE: Final[re.Pattern[str]] = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
+_MONTH_DAY_RE: Final[re.Pattern[str]] = re.compile(r"(\d{1,2})-(\d{1,2})")
 
 
 @lru_cache(maxsize=65_536)
@@ -60,7 +56,7 @@ def _parse_single_exclude_date(
     try:
         if isinstance(item, str):
             raw = item.strip()
-            if _ISO_DATE_RE.match(raw) is not None:
+            if _ISO_DATE_RE.fullmatch(raw) is not None:
                 parsed = date.fromisoformat(raw)
                 return (parsed.year, parsed.month, parsed.day)
         elif allow_tuple and isinstance(item, tuple) and len(item) == 3:
@@ -101,7 +97,7 @@ def _normalize_exclude_dates(
 
 def _parse_single_exclude_month_day(item: object, *, context: str) -> tuple[int, int]:
     if isinstance(item, str):
-        match = _MONTH_DAY_RE.match(item.strip())
+        match = _MONTH_DAY_RE.fullmatch(item.strip())
         if match is None:
             raise InvalidExprError(
                 f"Invalid {context} entry {item!r}; expected (month, day) pair or 'MM-DD'."

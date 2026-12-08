@@ -1,12 +1,12 @@
 """naughty -- Declarative, strictly causal DSL and compiler for NautilusTrader."""
 
-from __future__ import annotations
-
+import sys
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
+from types import ModuleType
 
-from naughty import adapters, cs, portfolio, streams, ta
-from naughty.adapters import (
+lazy from naughty import adapters, cs, portfolio, streams, ta
+lazy from naughty.adapters import (
     BINANCE_FEE_PRESETS,
     Binance,
     BinanceClientConfigs,
@@ -22,8 +22,13 @@ from naughty.adapters import (
     build_binance_fee_presets,
     build_nautilus_binance_configs,
 )
-from naughty.compiler import BarFreshness, NaughtyStrategy, NaughtyStrategyConfig, compile_strategy
-from naughty.expr import (
+lazy from naughty.compiler import (
+    BarFreshness,
+    NaughtyStrategy,
+    NaughtyStrategyConfig,
+    compile_strategy,
+)
+lazy from naughty.expr import (
     CompilationError,
     CooldownExpr,
     Expr,
@@ -55,7 +60,7 @@ from naughty.expr import (
     volume,
     when,
 )
-from naughty.funding import (
+lazy from naughty.funding import (
     AdvanceClockEvent,
     FundingLedgerFSM,
     FundingLedgerPhase,
@@ -67,7 +72,7 @@ from naughty.funding import (
     PerpFundingModule,
     RebalanceCutoffEvent,
 )
-from naughty.live import (
+lazy from naughty.live import (
     LiveLedger,
     LiveLedgerReader,
     LiveResult,
@@ -84,7 +89,7 @@ from naughty.live import (
     signal_feed,
     verify_parity,
 )
-from naughty.portfolio import (
+lazy from naughty.portfolio import (
     BarHistoryEntry,
     BarSnapshot,
     CausalBarRollup,
@@ -93,7 +98,7 @@ from naughty.portfolio import (
     PortfolioModel,
     SleeveSpec,
 )
-from naughty.runner import (
+lazy from naughty.runner import (
     PRESET_VENUES,
     AssetClass,
     BacktestResult,
@@ -103,7 +108,7 @@ from naughty.runner import (
     run,
     sweep,
 )
-from naughty.strategy import (
+lazy from naughty.strategy import (
     Choice,
     DriftMode,
     DurationKind,
@@ -131,7 +136,7 @@ from naughty.strategy import (
     resolve_instrument_map,
     strategy,
 )
-from naughty.streams import (
+lazy from naughty.streams import (
     AdapterCapabilities,
     AdapterDataBundle,
     AdapterProtocol,
@@ -152,7 +157,7 @@ from naughty.streams import (
     sell_vol,
     spread,
 )
-from naughty.ta import (
+lazy from naughty.ta import (
     indicator,
     masked_max,
     masked_mean,
@@ -162,10 +167,28 @@ from naughty.ta import (
     weekday_mask,
 )
 
+_SUBMODULE_SHADOWED_EXPORTS = frozenset({"funding", "live", "strategy"})
+
+
+class _NaughtyModule(ModuleType):
+    """Preserve public re-exports whose names collide with submodules under PEP 810."""
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if (
+            name in _SUBMODULE_SHADOWED_EXPORTS
+            and isinstance(value, ModuleType)
+            and value.__name__ == f"naughty.{name}"
+        ):
+            return
+        super().__setattr__(name, value)
+
+
+sys.modules[__name__].__class__ = _NaughtyModule
+
 try:
     __version__: str = _pkg_version("naughty")
 except PackageNotFoundError:
-    __version__ = "0.5.0"
+    __version__ = "0.6.0"
 
 __all__ = [
     "BINANCE_FEE_PRESETS",

@@ -1,9 +1,8 @@
 """Masked rolling statistics and weekday mask helpers built on ``@indicator`` (``UdfExpr``)."""
 
-from __future__ import annotations
-
 import math
-from typing import TYPE_CHECKING, Any, Final
+from typing import Any, Final
+lazy from collections.abc import Callable
 
 import numpy as np
 
@@ -21,15 +20,14 @@ from naughty.expr import (
 )
 from naughty.ta.nodes import indicator
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
-_MASKED_OPS: Final[dict[str, Callable[[np.ndarray], Any]]] = {
-    "mean": np.mean,
-    "sum": np.sum,
-    "max": np.max,
-    "min": np.min,
-}
+_MASKED_OPS: Final[frozendict[str, Callable[[np.ndarray], Any]]] = frozendict(
+    {
+        "mean": np.mean,
+        "sum": np.sum,
+        "max": np.max,
+        "min": np.min,
+    }
+)
 
 
 @indicator(window="lookback", min_periods="period")

@@ -1,7 +1,5 @@
 """Tests for causal O(1) float latching (value_when) and intraday session_range."""
 
-from __future__ import annotations
-
 import math
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast

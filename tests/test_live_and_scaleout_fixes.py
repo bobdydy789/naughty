@@ -1,7 +1,5 @@
 """Tests for live runner safety/bridge/warmup, TradFi seeding, and scale-out OMS edge cases."""
 
-from __future__ import annotations
-
 import json
 import math
 from datetime import UTC, datetime

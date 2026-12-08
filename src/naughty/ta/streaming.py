@@ -1,14 +1,13 @@
 """Standalone NaN-gated O(1) and ring-buffer streaming TA evaluators."""
 
-from __future__ import annotations
-
 import bisect
 import math
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Final
+lazy from collections.abc import Callable
 
 import numpy as np
 from nautilus_trader.indicators import (

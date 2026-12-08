@@ -1,7 +1,5 @@
 """Hardening & regression tests for adapters architecture, HTTP retries, caching, and lifecycle."""
 
-from __future__ import annotations
-
 import asyncio
 import json
 import logging

@@ -1,7 +1,5 @@
 """Unit tests for naughty.expr AST typing, scoping, sessions, causality, and CSE invariants."""
 
-from __future__ import annotations
-
 import math
 import operator
 from dataclasses import FrozenInstanceError, dataclass

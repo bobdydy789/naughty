@@ -1,7 +1,5 @@
 """Shared pytest configuration, teardown hooks, and reusable test builders."""
 
-from __future__ import annotations
-
 import gc
 import math
 from datetime import datetime, timedelta

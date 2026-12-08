@@ -1,7 +1,5 @@
 """OHLCV data ingestion, closed-bar HTF resampling, precision inference, and dataset assembly."""
 
-from __future__ import annotations
-
 import io
 import logging
 import math
@@ -81,9 +79,9 @@ _REQUIRED_OHLCV: Final[tuple[str, ...]] = ("open", "high", "low", "close", "volu
 _DATA_FILE_SUFFIXES: Final[frozenset[str]] = frozenset({".parquet", ".pq", ".csv"})
 _DAY_NS: Final[int] = 86_400 * 1_000_000_000
 _EPOCH_DATE: Final[date] = date(1970, 1, 1)
-_DATE_ONLY_RE: Final[re.Pattern[str]] = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DATE_ONLY_RE: Final[re.Pattern[str]] = re.compile(r"\d{4}-\d{2}-\d{2}")
 _ISO_DATETIME_RE: Final[re.Pattern[str]] = re.compile(
-    r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:[.,](\d+))?)?(?:[Zz]|[+-]\d{2}:?\d{2})?$"
+    r"\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:[.,](\d+))?)?(?:[Zz]|[+-]\d{2}:?\d{2})?"
 )
 # 1970-01-05 00:00:00 UTC (first ISO Monday after Thursday 1970-01-01 epoch)
 _MONDAY_EPOCH_OFFSET_NS: Final[int] = 4 * _DAY_NS
@@ -183,12 +181,12 @@ def _parse_bound_token(value: TimeBound, *, bound: str) -> date | tuple[datetime
         raw = value.strip()
         if not raw:
             raise InvalidExprError(f"Invalid {bound} timestamp: empty string.")
-        if _DATE_ONLY_RE.match(raw):
+        if _DATE_ONLY_RE.fullmatch(raw):
             try:
                 return date.fromisoformat(raw)
             except ValueError as exc:
                 raise InvalidExprError(f"Invalid {bound} date {value!r}: {exc}.") from exc
-        match = _ISO_DATETIME_RE.match(raw)
+        match = _ISO_DATETIME_RE.fullmatch(raw)
         if match is None:
             raise InvalidExprError(
                 f"Invalid {bound} timestamp {value!r}; expected ISO-8601 date ('YYYY-MM-DD') "
@@ -1594,7 +1592,9 @@ def _ingest_user_data(
             raise CompilationError(f"Data path does not exist: {path}.")
         if path.is_dir():
             data_files = sorted(
-                p for p in path.iterdir() if p.is_file() and p.suffix.lower() in _DATA_FILE_SUFFIXES
+                p
+                for p in path.iterdir()
+                if p.info.is_file() and p.suffix.lower() in _DATA_FILE_SUFFIXES
             )
             data = (
                 ParquetDataCatalog(str(path))

@@ -1,17 +1,12 @@
 """Synchronized ``ts_event`` bar coalescing barrier FSM."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING
+lazy from collections.abc import Callable
+
+lazy from nautilus_trader.common import Clock, TimeEvent
 
 from naughty.compiler._primitives import _cancel_timer_if_active, _is_timeframe_boundary
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
-    from nautilus_trader.common import Clock, TimeEvent
 
 
 class BarrierPhase(StrEnum):

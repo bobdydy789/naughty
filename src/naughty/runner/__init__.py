@@ -1,8 +1,9 @@
 """Backtest and parameter-sweep runner, venue presets, data adapters, and diagnostics."""
 
-from __future__ import annotations
+import sys as _sys
+from types import ModuleType as _ModuleType
 
-from naughty.runner.data import (
+lazy from naughty.runner.data import (
     BarArraySeries,
     BarTimestampAlignment,
     DataInput,
@@ -13,19 +14,19 @@ from naughty.runner.data import (
     resample_closed_bars,
     series_to_nautilus_bars,
 )
-from naughty.runner.data import (
+lazy from naughty.runner.data import (
     _align_reference_series_asof as _align_reference_series_asof,
 )
-from naughty.runner.data import (
+lazy from naughty.runner.data import (
     _prepare_dataset as _prepare_dataset,
 )
-from naughty.runner.data import (
+lazy from naughty.runner.data import (
     _PreparedDataset as _PreparedDataset,
 )
-from naughty.runner.results import BacktestResult, SweepResult
-from naughty.runner.session import CompiledStrategyProtocol, execute_nautilus_backtest
-from naughty.runner.sweep import run, shutdown_sweep_pool, sweep
-from naughty.runner.venues import (
+lazy from naughty.runner.results import BacktestResult, SweepResult
+lazy from naughty.runner.session import CompiledStrategyProtocol, execute_nautilus_backtest
+lazy from naughty.runner.sweep import run, shutdown_sweep_pool, sweep
+lazy from naughty.runner.venues import (
     PRESET_VENUES,
     AssetClass,
     Fees,
@@ -35,12 +36,24 @@ from naughty.runner.venues import (
     make_bar_type,
     resolve_venue_spec,
 )
-from naughty.runner.venues import (
+lazy from naughty.runner.venues import (
     _reconstruct_venue_spec as _reconstruct_venue_spec,
 )
-from naughty.runner.venues import (
+lazy from naughty.runner.venues import (
     _SpreadSlipFeeModel as _SpreadSlipFeeModel,
 )
+
+
+class _RunnerModule(_ModuleType):
+    """Preserve lazy ``sweep`` function export when submodule ``naughty.runner.sweep`` loads."""
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == "sweep" and isinstance(value, _ModuleType):
+            return
+        super().__setattr__(name, value)
+
+
+_sys.modules[__name__].__class__ = _RunnerModule
 
 __all__ = [
     "PRESET_VENUES",

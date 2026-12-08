@@ -1,8 +1,6 @@
 """Binance Vision historical data adapter and NautilusTrader Binance config helpers."""
 
-from __future__ import annotations
-
-from naughty.adapters.binance.adapter import (
+lazy from naughty.adapters.binance.adapter import (
     BINANCE_FEE_PRESETS,
     BINANCE_PERP_STREAMS,
     BINANCE_VISION_BASE_URL,
@@ -19,7 +17,7 @@ from naughty.adapters.binance.adapter import (
     canonical_binance_symbol,
     resolve_binance_instrument_id,
 )
-from naughty.adapters.binance.parsers import (
+lazy from naughty.adapters.binance.parsers import (
     align_binance_funding,
     parse_binance_funding_csv,
     parse_binance_klines_csv,

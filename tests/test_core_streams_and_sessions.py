@@ -1,7 +1,5 @@
 """Tests for auxiliary streams, v2 TA suite, session clocks, and adapter capabilities."""
 
-from __future__ import annotations
-
 import math
 from dataclasses import dataclass
 from datetime import UTC, datetime

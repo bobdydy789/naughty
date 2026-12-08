@@ -1,10 +1,13 @@
 """Warmup frame hydration, historical bar ingestion, reference bars, and aux stepping."""
 
-from __future__ import annotations
-
 import math
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import Any
+lazy from collections import deque
+lazy from collections.abc import Callable, Mapping, Sequence
+
+lazy import numpy as np
+lazy import polars as pl
+lazy from nautilus_trader.model import Bar, BarType
 
 from naughty.compiler._primitives import _EMPTY_FLOAT_MAP, _bar_snapshot_from_row
 from naughty.compiler.barrier import BarrierFSM, BarrierPhase
@@ -17,16 +20,7 @@ from naughty.compiler.tape import (
 from naughty.expr import parse_timeframe_ns
 from naughty.portfolio import BarHistoryEntry, BarSnapshot, PortfolioModel
 from naughty.runner.data import normalize_ohlcv_frame, resample_closed_bars
-
-if TYPE_CHECKING:
-    from collections import deque
-    from collections.abc import Callable, Mapping, Sequence
-
-    import numpy as np
-    import polars as pl
-    from nautilus_trader.model import Bar, BarType
-
-    from naughty.strategy import MissingBarPolicy
+lazy from naughty.strategy import MissingBarPolicy
 
 
 def classify_bar_freshness(
@@ -445,8 +439,8 @@ def ingest_historical_warmup_bars(
                         )
                 portfolio_model.on_bar(
                     pending_model_ts,
-                    MappingProxyType(dict(pending_model_bars)),
-                    MappingProxyType(dict(pending_model_aux)),
+                    frozendict(pending_model_bars),
+                    frozendict(pending_model_aux),
                 )
             pending_model_bars.clear()
             pending_model_aux.clear()
@@ -497,7 +491,7 @@ def ingest_historical_warmup_bars(
             sym = tape.all_symbols[sym_idx]
             pending_model_bars[sym] = _bar_snapshot_from_row(ohlcv_tf, sym_idx, is_ffilled=False)
             sym_aux = extract_sym_aux(tape, ohlcv_tf, sym_idx)
-            pending_model_aux[sym] = MappingProxyType(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP
+            pending_model_aux[sym] = frozendict(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP
     _flush_pending_model()
     if saved_state is not None:
         tape.load_stateful_slots(saved_state)

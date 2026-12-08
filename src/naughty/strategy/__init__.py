@@ -1,10 +1,8 @@
 """Immutable Strategy builders, @strategy sweep templates, and static CSE validator."""
 
-from __future__ import annotations
-
-from naughty.strategy.builder import Strategy
-from naughty.strategy.plan import SlotSpec, StrategyPlan, resolve_instrument_map
-from naughty.strategy.specs import (
+lazy from naughty.strategy.builder import Strategy
+lazy from naughty.strategy.plan import SlotSpec, StrategyPlan, resolve_instrument_map
+lazy from naughty.strategy.specs import (
     DriftMode,
     DriftModeLiteral,
     DurationKind,
@@ -40,7 +38,7 @@ from naughty.strategy.specs import (
     WeightsSpec,
     parse_duration,
 )
-from naughty.strategy.template import Choice, ParamSpec, Range, StrategyTemplate, strategy
+lazy from naughty.strategy.template import Choice, ParamSpec, Range, StrategyTemplate, strategy
 
 __all__ = [
     "Choice",

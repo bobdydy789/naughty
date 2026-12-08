@@ -1,17 +1,17 @@
 """Capability-driven live subscription planning and Nautilus auxiliary bridge DataActor."""
 
-from __future__ import annotations
-
 import contextlib
 import logging
 import math
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Final
+from typing import Any, Final
+lazy from collections.abc import Callable
+lazy from pathlib import Path
 
 from nautilus_trader.adapters.hyperliquid import (
     HYPERLIQUID_CLIENT_ID,
@@ -20,6 +20,7 @@ from nautilus_trader.adapters.hyperliquid import (
 )
 from nautilus_trader.common import DataActor, DataActorConfig
 from nautilus_trader.model import AggressorSide, CustomData, DataType, InstrumentId
+lazy from nautilus_trader.trading import StrategyConfig as NautilusStrategyConfig
 
 from naughty.adapters.hyperliquid import (
     Hyperliquid,
@@ -31,17 +32,11 @@ from naughty.expr import parse_timeframe_ns
 from naughty.funding import FundingLedgerFSM, floor_hour_ns
 from naughty.live.state import _JsonlEventLogger, save_strategy_state
 from naughty.streams import AUX_STREAM_DATA_TYPE, AuxStreamUpdate
-
-if TYPE_CHECKING:
-    from pathlib import Path
-
-    from nautilus_trader.trading import StrategyConfig as NautilusStrategyConfig
-
-    from naughty.adapters.oxarchive import (
-        OxArchive,
-        OxArchiveLiveLiquidationStream,
-    )
-    from naughty.live.ledger import LiveLedger
+lazy from naughty.adapters.oxarchive import (
+    OxArchive,
+    OxArchiveLiveLiquidationStream,
+)
+lazy from naughty.live.ledger import LiveLedger
 
 logger = logging.getLogger(__name__)
 

@@ -1,50 +1,49 @@
 """Pluggable auxiliary stream registry, standard stream leaves, and adapter protocols."""
 
-from __future__ import annotations
-
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkable
+from typing import Any, Final, Literal, Protocol, runtime_checkable
+lazy from collections.abc import Sequence
 
 from nautilus_trader.model import DataType, register_custom_data_class
+lazy import polars as pl
+lazy import pyarrow as pa
 
 from naughty.expr import StreamField, stream
-
-if TYPE_CHECKING:
-    from collections.abc import Sequence
-
-    import polars as pl
-
-    from naughty.runner.venues import Fees, VenueSpec
-    from naughty.strategy import StrategyPlan
+lazy from naughty.runner.venues import Fees, VenueSpec
+lazy from naughty.strategy import StrategyPlan
 
 type ResolutionLiteral = Literal["bar", "tick"]
 type AuxAggLiteral = Literal["sum", "last", "mean"]
 
 OHLCV_STREAMS: Final[tuple[str, ...]] = ("open", "high", "low", "close", "volume")
 
-_STANDARD_AUX_AGG: Final[dict[str, AuxAggLiteral]] = {
-    "oi": "last",
-    "premium": "last",
-    "funding": "last",
-    "oracle_px": "last",
-    "mark_px": "last",
-    "spread": "last",
-    "buy_vol": "sum",
-    "sell_vol": "sum",
-    "bid_sz": "last",
-    "ask_sz": "last",
-    "l1_depth_usd": "last",
-    "liq_buy_usd": "sum",
-    "liq_sell_usd": "sum",
-    "force_cancels": "sum",
-}
+_STANDARD_AUX_AGG: Final[frozendict[str, AuxAggLiteral]] = frozendict(
+    {
+        "oi": "last",
+        "premium": "last",
+        "funding": "last",
+        "oracle_px": "last",
+        "mark_px": "last",
+        "spread": "last",
+        "buy_vol": "sum",
+        "sell_vol": "sum",
+        "bid_sz": "last",
+        "ask_sz": "last",
+        "l1_depth_usd": "last",
+        "liq_buy_usd": "sum",
+        "liq_sell_usd": "sum",
+        "force_cancels": "sum",
+    }
+)
 
-AUX_RESAMPLE_AGG: Final[dict[str, AuxAggLiteral]] = {
-    **_STANDARD_AUX_AGG,
-    "funding_settlement": "sum",
-}
+AUX_RESAMPLE_AGG: Final[frozendict[str, AuxAggLiteral]] = frozendict(
+    {
+        **_STANDARD_AUX_AGG,
+        "funding_settlement": "sum",
+    }
+)
 
 STANDARD_AUX_STREAMS: Final[tuple[str, ...]] = tuple(_STANDARD_AUX_AGG)
 
@@ -130,8 +129,6 @@ class AuxStreamUpdate:
 
     @classmethod
     def arrow_schema_py(cls) -> Any:
-        import pyarrow as pa  # noqa: PLC0415
-
         return pa.schema(
             [
                 pa.field("symbol", pa.string()),
@@ -145,8 +142,6 @@ class AuxStreamUpdate:
 
     @classmethod
     def encode_record_batch_py(cls, items: Sequence[AuxStreamUpdate]) -> Any:
-        import pyarrow as pa  # noqa: PLC0415
-
         return pa.RecordBatch.from_pylist(
             [item.to_dict() for item in items],
             schema=cls.arrow_schema_py(),

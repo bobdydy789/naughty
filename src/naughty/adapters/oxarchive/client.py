@@ -1,13 +1,12 @@
 """Pooled HTTP/1.1 cursor-paginated REST client for 0xArchive Hyperliquid / HIP-3 endpoints."""
 
-from __future__ import annotations
-
 import math
 import threading
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, Final
+from typing import Any, Final
+lazy from pathlib import Path
 
 import httpx
 import numpy as np
@@ -29,9 +28,6 @@ from naughty.adapters.base import (
     parse_ts_ms,
 )
 from naughty.adapters.oxarchive.ws import OXARCHIVE_API_KEY_ENV_NAMES
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 OXARCHIVE_BASE_URL: Final[str] = "https://api.0xarchive.io"
 OXARCHIVE_VERSION: Final[str] = "2026-10-01"
@@ -300,7 +296,7 @@ def _aggregate_nonneg_1m_buckets(
     if not rows or n_minutes <= 0:
         return outs
 
-    df = _rows_to_polars(rows, (*_TS_KEYS, *(k for grp in field_key_groups for k in grp)))
+    df = _rows_to_polars(rows, (*_TS_KEYS, *(*grp for grp in field_key_groups)))
     if df.is_empty():
         return outs
 
@@ -508,7 +504,7 @@ class OxArchiveClient:
                 tms = _row_ts_ms(row)
                 if tms is not None and tms > max_ts:
                     max_ts = tms
-                out.append(dict(row) if not isinstance(row, dict) else row)
+                out.append(row if type(row) is dict else dict(row))
 
             meta = res.get("meta")
             meta_map = meta if isinstance(meta, Mapping) else {}
@@ -741,7 +737,7 @@ class OxArchiveClient:
                 return
             proj_cols = [
                 *_TS_KEYS,
-                *(k for _, keys in active for k in keys),
+                *(*keys for _, keys in active),
                 *(_OI_SPREAD_COLS if want_oi_spread else ()),
             ]
             df = _rows_to_polars(rows, proj_cols)

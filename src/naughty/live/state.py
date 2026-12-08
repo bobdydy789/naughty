@@ -1,7 +1,5 @@
 """State directory locking, atomic JSON persistence, and structured JSONL event logging."""
 
-from __future__ import annotations
-
 import base64
 import contextlib
 import json
@@ -14,9 +12,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self, TextIO
 
-from naughty.adapters._http import atomic_write_json as _atomic_write_json
 from naughty.expr import NaughtyError
-from naughty.funding import FundingLedgerFSM
+lazy from naughty.adapters._http import atomic_write_json as _atomic_write_json
+lazy from naughty.funding import FundingLedgerFSM
 
 if sys.platform == "win32":  # pragma: no cover - Windows fallback
     import msvcrt as _msvcrt
@@ -105,7 +103,7 @@ def load_live_state(state_dir: str | Path) -> dict[str, Any] | None:
     path = Path(state_dir) / "state.json"
     if not path.is_file():
         return None
-    return dict(json.loads(path.read_text(encoding="utf-8")))
+    return dict(json.loads(path.read_text()))
 
 
 def save_strategy_state(
@@ -136,7 +134,7 @@ def load_strategy_state(
     """Load ``(strategy_state_bytes, FundingLedgerFSM)`` from ``strategy_state.json`` if present."""
     if not path.is_file():
         return None, None
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = json.loads(path.read_text())
     if not isinstance(payload, Mapping):
         return None, None
     raw_b64 = payload.get("strategy_state_b64")
@@ -187,7 +185,7 @@ class _JsonlEventLogger:
                 return
             fh = self._fh
             if fh is None or fh.closed:
-                fh = self._path.open("a", encoding="utf-8")
+                fh = self._path.open("a")
                 self._fh = fh
             fh.write(line)
             fh.flush()

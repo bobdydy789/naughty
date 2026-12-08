@@ -1,7 +1,5 @@
 """Unit tests for naughty.cs AST nodes, parameter validation, CSE, and 1D NumPy kernels."""
 
-from __future__ import annotations
-
 import math
 from typing import Any, cast
 

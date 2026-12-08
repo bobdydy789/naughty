@@ -1,15 +1,13 @@
 """PyO3 ``NaughtyStrategyConfig``, thin ``NaughtyStrategy`` facade, and ``compile_strategy``."""
 
-from __future__ import annotations
-
 import time
 from array import array
 from collections import deque
 from datetime import UTC, datetime
 from math import isfinite as _isfinite
 from math import nan as _NAN
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
+from typing import Any, Protocol, Self, runtime_checkable
+lazy from collections.abc import Mapping, Sequence
 
 import numpy as np
 from nautilus_trader.model import (
@@ -33,6 +31,8 @@ from nautilus_trader.model import (
 )
 from nautilus_trader.trading import Strategy as NautilusStrategy
 from nautilus_trader.trading import StrategyConfig
+lazy import polars as pl
+lazy from nautilus_trader.common import TimeEvent
 
 from naughty.compiler._primitives import (
     _DIAGNOSTIC_KEYS,
@@ -86,12 +86,6 @@ from naughty.strategy import (
     StrategyPlan,
 )
 from naughty.streams import AuxStreamUpdate
-
-if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
-
-    import polars as pl
-    from nautilus_trader.common import TimeEvent
 
 
 @runtime_checkable
@@ -314,8 +308,8 @@ class NaughtyStrategy(NautilusStrategy):
             and self._tape.base_tf_idx == 0
         )
         self._last_model_bar_ts: int = -1
-        self._last_model_bars: dict[str, BarSnapshot] = {}
-        self._last_model_aux: dict[str, Mapping[str, float]] = {}
+        self._last_model_bars: Mapping[str, BarSnapshot] = frozendict()
+        self._last_model_aux: Mapping[str, Mapping[str, float]] = frozendict()
         self._observer: StrategyLifecycleObserver | None = None
 
         self._valuation = _PortfolioValuation(
@@ -716,9 +710,7 @@ class NaughtyStrategy(NautilusStrategy):
                     if row_has_aux
                     else {}
                 )
-                _record(
-                    col.symbol, snap, MappingProxyType(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP
-                )
+                _record(col.symbol, snap, frozendict(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP)
         else:
             tape = self._tape
             base_idx = tape.base_tf_idx
@@ -746,13 +738,15 @@ class NaughtyStrategy(NautilusStrategy):
                 _record(
                     tape.all_symbols[sym_i],
                     snap,
-                    MappingProxyType(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP,
+                    frozendict(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP,
                 )
 
+        bars_frozen = frozendict(bars_snap)
+        aux_frozen = frozendict(aux_snap)
         self._last_model_bar_ts = ts_event
-        self._last_model_bars = bars_snap
-        self._last_model_aux = aux_snap
-        model.on_bar(ts_event, MappingProxyType(bars_snap), MappingProxyType(aux_snap))
+        self._last_model_bars = bars_frozen
+        self._last_model_aux = aux_frozen
+        model.on_bar(ts_event, bars_frozen, aux_frozen)
 
     def naughty_build_portfolio_context(
         self,
@@ -1014,8 +1008,8 @@ class NaughtyStrategy(NautilusStrategy):
         self._loaded_last_flushed_ts = -1
         self._valuation.reset()
         self._last_model_bar_ts = -1
-        self._last_model_bars = {}
-        self._last_model_aux = {}
+        self._last_model_bars = frozendict()
+        self._last_model_aux = frozendict()
         self._precomp.reset_cursors()
 
     def on_save(self) -> dict[str, bytes]:

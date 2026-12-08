@@ -1,7 +1,5 @@
 """Zero-dependency ANSI/Unicode table renderer and ``naughty report`` formatter."""
 
-from __future__ import annotations
-
 import math
 import os
 import re
@@ -10,25 +8,20 @@ import time
 import unicodedata
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Final, Literal, TextIO
+from typing import Any, Final, Literal, TextIO
+lazy from collections.abc import Sequence
+lazy from pathlib import Path
 
 from naughty.live.ledger import (
     LEDGER_FILENAME,
-    LedgerReport,
     LiveLedgerReader,
-    PositionRecord,
-    TradeRecord,
 )
 from naughty.live.service import (
-    CommandRunner,
-    RunInspection,
     RunStatus,
     inspect_run_status,
 )
-
-if TYPE_CHECKING:
-    from collections.abc import Sequence
-    from pathlib import Path
+lazy from naughty.live.ledger import LedgerReport, PositionRecord, TradeRecord
+lazy from naughty.live.service import CommandRunner, RunInspection
 
 type ReportSection = Literal["all", "summary", "positions", "trades"]
 type CellAlign = Literal["left", "right"]
@@ -50,7 +43,11 @@ _ANSI_SGR_RE: Final[re.Pattern[str]] = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def use_color(stream: TextIO | None = None) -> bool:
-    """Respect ``NO_COLOR``, ``FORCE_COLOR``, ``TERM=dumb``, and TTY status (clig.dev)."""
+    """Respect ``PYTHON_COLORS``, ``NO_COLOR``, ``FORCE_COLOR``, ``TERM=dumb``, and TTY status."""
+    if (py_colors := os.environ.get("PYTHON_COLORS")) == "0":
+        return False
+    if py_colors == "1":
+        return True
     if os.environ.get("NO_COLOR"):
         return False
     if os.environ.get("FORCE_COLOR"):

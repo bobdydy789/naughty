@@ -1,12 +1,12 @@
 """Binance Vision historical data adapter and NautilusTrader Binance config helpers."""
 
-from __future__ import annotations
-
 import math
 from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Literal, NamedTuple
+from typing import Final, Literal, NamedTuple
+lazy from collections.abc import Callable, Mapping, Sequence
+lazy from datetime import date, datetime
 
 from nautilus_trader.adapters.binance import (
     BinanceDataClientConfig,
@@ -18,6 +18,8 @@ from nautilus_trader.adapters.binance import (
     load_binance_instruments,
 )
 from nautilus_trader.model import AccountId
+lazy import httpx
+lazy import polars as pl
 
 from naughty.adapters._http import (
     PooledHttpClientMixin,
@@ -55,15 +57,7 @@ from naughty.adapters.binance.parsers import (
 from naughty.expr import bps
 from naughty.runner.venues import PRESET_VENUES, Fees, VenueSpec
 from naughty.streams import AdapterCapabilities, AdapterDataBundle
-
-if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
-    from datetime import date, datetime
-
-    import httpx
-    import polars as pl
-
-    from naughty.strategy import StrategyPlan
+lazy from naughty.strategy import StrategyPlan
 
 BINANCE_VISION_BASE_URL: Final[str] = "https://data.binance.vision"
 BINANCE_VISION_LISTING_URL: Final[str] = (
@@ -86,30 +80,38 @@ class BinanceMarket(StrEnum):
 type BinanceMarketLiteral = BinanceMarket | Literal["usdm", "coinm", "spot"]
 type BinanceEnvironmentLiteral = Literal["live", "mainnet", "testnet", "demo"]
 
-_MARKET_PRODUCT_TYPES: Final[dict[BinanceMarket, BinanceProductType]] = {
-    BinanceMarket.USDM: BinanceProductType.USD_M,
-    BinanceMarket.COINM: BinanceProductType.COIN_M,
-    BinanceMarket.SPOT: BinanceProductType.SPOT,
-}
-_MARKET_PREFIX_ROOTS: Final[dict[BinanceMarket, str]] = {
-    BinanceMarket.USDM: "data/futures/um",
-    BinanceMarket.COINM: "data/futures/cm",
-    BinanceMarket.SPOT: "data/spot",
-}
-_BINANCE_ENVIRONMENTS: Final[dict[str, BinanceEnvironment]] = {
-    "live": BinanceEnvironment.LIVE,
-    "mainnet": BinanceEnvironment.LIVE,
-    "testnet": BinanceEnvironment.TESTNET,
-    "demo": BinanceEnvironment.DEMO,
-}
+_MARKET_PRODUCT_TYPES: Final[frozendict[BinanceMarket, BinanceProductType]] = frozendict(
+    {
+        BinanceMarket.USDM: BinanceProductType.USD_M,
+        BinanceMarket.COINM: BinanceProductType.COIN_M,
+        BinanceMarket.SPOT: BinanceProductType.SPOT,
+    }
+)
+_MARKET_PREFIX_ROOTS: Final[frozendict[BinanceMarket, str]] = frozendict(
+    {
+        BinanceMarket.USDM: "data/futures/um",
+        BinanceMarket.COINM: "data/futures/cm",
+        BinanceMarket.SPOT: "data/spot",
+    }
+)
+_BINANCE_ENVIRONMENTS: Final[frozendict[str, BinanceEnvironment]] = frozendict(
+    {
+        "live": BinanceEnvironment.LIVE,
+        "mainnet": BinanceEnvironment.LIVE,
+        "testnet": BinanceEnvironment.TESTNET,
+        "demo": BinanceEnvironment.DEMO,
+    }
+)
 
-BINANCE_FEE_PRESETS: Final[dict[str, Fees]] = {
-    "default": Fees(maker=bps(2.0), taker=bps(4.0)),
-    "usdm": Fees(maker=bps(2.0), taker=bps(4.0)),
-    "coinm": Fees(maker=bps(2.0), taker=bps(4.0)),
-    "spot": Fees(maker=bps(10.0), taker=bps(10.0)),
-    "tradfi_perp": Fees(maker=0.0, taker=bps(4.0)),
-}
+BINANCE_FEE_PRESETS: Final[frozendict[str, Fees]] = frozendict(
+    {
+        "default": Fees(maker=bps(2.0), taker=bps(4.0)),
+        "usdm": Fees(maker=bps(2.0), taker=bps(4.0)),
+        "coinm": Fees(maker=bps(2.0), taker=bps(4.0)),
+        "spot": Fees(maker=bps(10.0), taker=bps(10.0)),
+        "tradfi_perp": Fees(maker=0.0, taker=bps(4.0)),
+    }
+)
 
 
 def build_binance_fee_presets() -> dict[str, Fees]:

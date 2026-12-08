@@ -1,12 +1,10 @@
 """Causal vectorized Tier-1 backtest tape precomputation engine."""
 
-from __future__ import annotations
-
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from math import isfinite as _isfinite
 from math import nan as _NAN
-from typing import TYPE_CHECKING, Any
+from typing import Any
+lazy from collections.abc import Mapping
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
@@ -58,9 +56,7 @@ from naughty.ta import (
     RollingStatExpr,
     UdfExpr,
 )
-
-if TYPE_CHECKING:
-    from naughty.strategy import MissingBarPolicy, SlotSpec, StrategyPlan
+lazy from naughty.strategy import MissingBarPolicy, SlotSpec, StrategyPlan
 
 type QuantizedOhlcvTuple = tuple[
     np.ndarray,
