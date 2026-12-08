@@ -188,7 +188,7 @@ sys.modules[__name__].__class__ = _NaughtyModule
 try:
     __version__: str = _pkg_version("naughty")
 except PackageNotFoundError:
-    __version__ = "0.6.1"
+    __version__ = "0.6.2"
 
 __all__ = [
     "BINANCE_FEE_PRESETS",

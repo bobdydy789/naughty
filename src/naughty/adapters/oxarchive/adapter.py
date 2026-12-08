@@ -1,6 +1,7 @@
 """Capability-driven 0xArchive historical & live-warmup adapter facade."""
 
 import logging
+import math
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -19,13 +20,41 @@ from naughty.adapters.base import (
     is_tradfi_reference_symbol,
     resample_enriched_bars,
     synthesize_ticks_from_bars,
+    timeframe_to_ns,
 )
 from naughty.adapters.hyperliquid import resolve_hl_instrument_id
+from naughty.adapters.oxarchive.books import (
+    BOOK_MAX_STALE_MS,
+    compute_downstream_fuel,
+    compute_trigger_skew,
+    parse_liq_book_snapshot,
+    parse_trigger_book_snapshot,
+)
 from naughty.adapters.oxarchive.cache import load_local_1m_sessions
 from naughty.adapters.oxarchive.client import (
+    _BAR_15M_MS,
+    _HOUR_MS,
+    _LIQ_24H_STREAMS,
+    _MAJ_LIQ_15M_STREAMS,
+    _OI_EXT_STREAMS,
+    _ORDER_FLOW_ALL_STREAMS,
+    _ORDER_FLOW_EXT_STREAMS,
+    _ORDER_FLOW_KEY_MAP,
+    _POS_STREAMS,
+    _S2_FUEL_STREAMS,
+    _S3_SKEW_STREAMS,
+    OXARCHIVE_ALL_STREAMS,
+    OXARCHIVE_LIVE_POLL_STREAMS,
     OXARCHIVE_LIVE_STREAMS,
     OXARCHIVE_STREAMS,
     OxArchiveClient,
+    _first_present,
+    _parse_liq_vol_pair,
+    _row_ts_ms,
+    _safe_nonneg_float,
+    parse_oi_current_scalars,
+    parse_position_summary_scalars,
+    parse_vwap_breadth_scalar,
 )
 from naughty.adapters.oxarchive.ws import OxArchiveLiveLiquidationStream
 from naughty.streams import AdapterCapabilities, AdapterDataBundle
@@ -63,6 +92,7 @@ class OxArchive(BaseAdapter):
         ws_connect: Optional WebSocket connect factory for testing.
         retries: Bounded HTTP retry count for ``OxArchiveClient`` (default ``5``).
         sleeper: Optional sleep callable for retry backoff (useful in tests).
+        poll_interval_secs: Live REST aux polling cadence in seconds (default ``60.0``).
     """
 
     _name = "oxarchive"
@@ -83,7 +113,16 @@ class OxArchive(BaseAdapter):
         ws_connect: Callable[..., Any] | None = None,
         retries: int = 5,
         sleeper: Callable[[float], None] | None = None,
+        poll_interval_secs: float = 60.0,
     ) -> None:
+        if (
+            isinstance(poll_interval_secs, bool)
+            or not math.isfinite(float(poll_interval_secs))
+            or float(poll_interval_secs) <= 0.0
+        ):
+            raise ValueError(
+                f"poll_interval_secs must be a positive finite float, got {poll_interval_secs!r}"
+            )
         self._api_key = api_key
         self._cache_dir = Path(cache_dir) if cache_dir is not None else None
         self._legacy_nq_dir = Path(legacy_nq_dir) if legacy_nq_dir is not None else None
@@ -96,6 +135,7 @@ class OxArchive(BaseAdapter):
         self._ws_connect = ws_connect
         self._retries = max(1, int(retries))
         self._sleeper = sleeper
+        self._poll_interval_secs = float(poll_interval_secs)
 
         if symbols is not None:
             self._symbols: frozenset[str] | None = frozenset(symbols)
@@ -118,7 +158,7 @@ class OxArchive(BaseAdapter):
         return AdapterCapabilities(
             name=self._name,
             provides_ohlcv=True,
-            provides_streams=OXARCHIVE_STREAMS,
+            provides_streams=OXARCHIVE_ALL_STREAMS,
             resolutions=frozenset({"bar", "tick"}),
             supports_execution=False,
             supports_live=True,
@@ -129,6 +169,279 @@ class OxArchive(BaseAdapter):
     def live_streams(self) -> frozenset[str]:
         """Return auxiliary streams supported by 0xArchive's live WebSocket feed."""
         return OXARCHIVE_LIVE_STREAMS
+
+    def live_poll_streams(self) -> frozenset[str]:
+        """Return auxiliary streams supported by 0xArchive's REST live aux poller."""
+        return OXARCHIVE_LIVE_POLL_STREAMS
+
+    def live_poll_interval_secs(self, required_streams: frozenset[str]) -> float:
+        """Return REST aux polling cadence in seconds for ``LiveAuxPollerProtocol``."""
+        del required_streams
+        return self._poll_interval_secs
+
+    def _redact_error(self, exc: Exception, *, secret: str | None = None) -> str:
+        msg = str(exc)
+        for token in (self._api_key, secret):
+            if token:
+                msg = msg.replace(token, "<redacted>")
+        return msg
+
+    def poll_live_aux(
+        self,
+        symbols: Sequence[str],
+        required_streams: frozenset[str],
+        *,
+        now_ms: int | None = None,
+    ) -> dict[str, dict[str, float]]:
+        """Poll ONLY the 0xArchive REST endpoints required by ``required_streams`` for ``symbols``.
+
+        Implements ``LiveAuxPollerProtocol`` with strict per-symbol / per-endpoint error
+        isolation and zero credential exposure.
+        """
+        active = required_streams & OXARCHIVE_LIVE_POLL_STREAMS
+        if not active or not symbols:
+            return {}
+        unique_syms = tuple(
+            dict.fromkeys(s for raw in symbols if self.can_provide_symbol(s := str(raw)))
+        )
+        if not unique_syms:
+            return {}
+
+        out: dict[str, dict[str, float]] = {sym: {} for sym in unique_syms}
+        if "venue_is_hip3" in active:
+            for sym in unique_syms:
+                out[sym]["venue_is_hip3"] = 1.0 if ":" in sym else 0.0
+
+        need_pos = bool(active & _POS_STREAMS)
+        need_oi = bool(active & _OI_EXT_STREAMS)
+        need_liq_24h = bool(active & _LIQ_24H_STREAMS)
+        need_liq_15m = bool(active & _MAJ_LIQ_15M_STREAMS)
+        need_flow = bool(active & _ORDER_FLOW_ALL_STREAMS)
+        need_liq_book = bool(active & _S2_FUEL_STREAMS)
+        need_trig_book = bool(active & (_S2_FUEL_STREAMS | _S3_SKEW_STREAMS))
+        need_breadth = "vwap_breadth_pct" in active
+
+        if not any(
+            (
+                need_pos,
+                need_oi,
+                need_liq_24h,
+                need_liq_15m,
+                need_flow,
+                need_liq_book,
+                need_trig_book,
+                need_breadth,
+            )
+        ):
+            return {sym: vals for sym, vals in out.items() if vals}
+
+        ts_now = int(now_ms) if now_ms is not None else int(datetime.now(tz=UTC).timestamp() * 1000)
+        aligned_15m_ms = (ts_now // _BAR_15M_MS) * _BAR_15M_MS
+        last_closed_15m_open = aligned_15m_ms - _BAR_15M_MS
+        liq_end_open = (aligned_15m_ms // _HOUR_MS - 1) * _HOUR_MS
+        liq_start_open = liq_end_open - 23 * _HOUR_MS
+
+        use_15m_flow = bool(active & _ORDER_FLOW_EXT_STREAMS)
+        flow_interval = "15m" if use_15m_flow else "1m"
+        flow_bucket_ms = _BAR_15M_MS if use_15m_flow else 60_000
+        flow_last_open = ((ts_now // flow_bucket_ms) - 1) * flow_bucket_ms
+
+        try:
+            client = self._build_client()
+        except Exception as exc:
+            logger.warning(
+                "OxArchive.poll_live_aux client init failed (%s)", self._redact_error(exc)
+            )
+            return {sym: vals for sym, vals in out.items() if vals}
+
+        def _safe[T](label: str, sym: str, fn: Callable[[], T]) -> T | None:
+            try:
+                return fn()
+            except Exception as exc:
+                logger.warning(
+                    "OxArchive.poll_live_aux %s failed for %s (%s)",
+                    label,
+                    sym,
+                    self._redact_error(exc, secret=client._api_key),
+                )
+                return None
+
+        with client:
+            if need_breadth:
+                raw_breadth = _safe(
+                    "vwap_breadth", "HYPERLIQUID", client.fetch_vwap_breadth_current
+                )
+                b_val = parse_vwap_breadth_scalar(raw_breadth, now_ms=ts_now)
+                if b_val is not None:
+                    for sym in unique_syms:
+                        out[sym]["vwap_breadth_pct"] = b_val
+
+            for sym in unique_syms:
+                sym_out = out[sym]
+                oi_scalars: dict[str, float] = {}
+                if need_oi:
+                    raw_oi = _safe(
+                        "openinterest_current",
+                        sym,
+                        lambda s=sym: client.fetch_open_interest_current(s),
+                    )
+                    oi_scalars = parse_oi_current_scalars(raw_oi)
+                    for k, v in oi_scalars.items():
+                        if k in required_streams and math.isfinite(v):
+                            sym_out[k] = v
+
+                if need_pos:
+                    raw_pos = _safe(
+                        "positions_summary",
+                        sym,
+                        lambda s=sym: client.fetch_positions_summary(s),
+                    )
+                    pos_scalars = parse_position_summary_scalars(raw_pos, now_ms=ts_now)
+                    if pos_scalars is not None:
+                        for k, v in pos_scalars.items():
+                            if k in active and math.isfinite(v):
+                                sym_out[k] = v
+
+                if need_liq_24h:
+                    raw_l24 = _safe(
+                        "liq_24h",
+                        sym,
+                        lambda s=sym: client.fetch_liquidation_volume(
+                            s,
+                            liq_start_open,
+                            liq_end_open + _HOUR_MS,
+                            interval="1h",
+                            limit=30,
+                        ),
+                    )
+                    if raw_l24 is not None:
+                        by_hr: dict[int, tuple[float, float]] = {}
+                        for row in raw_l24:
+                            tms = _row_ts_ms(row)
+                            if (
+                                tms is not None
+                                and liq_start_open
+                                <= (hr_open := (tms // _HOUR_MS) * _HOUR_MS)
+                                <= liq_end_open
+                            ):
+                                by_hr[hr_open] = _parse_liq_vol_pair(row)
+                        if "liq_long_24h_usd" in active:
+                            sym_out["liq_long_24h_usd"] = sum(v[0] for v in by_hr.values())
+                        if "liq_short_24h_usd" in active:
+                            sym_out["liq_short_24h_usd"] = sum(v[1] for v in by_hr.values())
+
+                if need_liq_15m:
+                    raw_l15 = _safe(
+                        "liq_15m",
+                        sym,
+                        lambda s=sym: client.fetch_liquidation_volume(
+                            s,
+                            last_closed_15m_open,
+                            last_closed_15m_open + _BAR_15M_MS,
+                            interval="15m",
+                            limit=5,
+                        ),
+                    )
+                    if raw_l15 is not None:
+                        matched_l, matched_s = 0.0, 0.0
+                        for row in raw_l15:
+                            tms = _row_ts_ms(row)
+                            if (
+                                tms is not None
+                                and (tms // _BAR_15M_MS) * _BAR_15M_MS == last_closed_15m_open
+                            ):
+                                matched_l, matched_s = _parse_liq_vol_pair(row)
+                        if "maj_liq_long_15m_usd" in active:
+                            sym_out["maj_liq_long_15m_usd"] = matched_l
+                        if "maj_liq_short_15m_usd" in active:
+                            sym_out["maj_liq_short_15m_usd"] = matched_s
+
+                if need_flow:
+                    raw_flow = _safe(
+                        "order_flow",
+                        sym,
+                        lambda s=sym: client.fetch_order_flow(
+                            s,
+                            flow_last_open,
+                            flow_last_open + flow_bucket_ms,
+                            interval=flow_interval,
+                            limit=5,
+                        ),
+                    )
+                    if raw_flow is not None:
+                        matched_row: dict[str, Any] | None = None
+                        for row in raw_flow:
+                            tms = _row_ts_ms(row)
+                            if (
+                                tms is not None
+                                and (tms // flow_bucket_ms) * flow_bucket_ms == flow_last_open
+                            ):
+                                matched_row = row
+                        if matched_row is not None:
+                            for name, keys in _ORDER_FLOW_KEY_MAP:
+                                if (
+                                    name in active
+                                    and (raw_val := _first_present(matched_row, *keys)) is not None
+                                ):
+                                    sym_out[name] = _safe_nonneg_float(raw_val)
+
+                liq_snap = None
+                if need_liq_book:
+                    raw_lb = _safe(
+                        "liq_levels",
+                        sym,
+                        lambda s=sym: client.fetch_liquidation_levels(s, range_pct=6, buckets=24),
+                    )
+                    liq_snap = parse_liq_book_snapshot(
+                        raw_lb, now_ms=ts_now, max_stale_ms=BOOK_MAX_STALE_MS
+                    )
+
+                trig_snap = None
+                if need_trig_book:
+                    t_range = 6 if need_liq_book else 2
+                    t_buckets = 24 if need_liq_book else 20
+                    raw_tb = _safe(
+                        "trigger_levels",
+                        sym,
+                        lambda s=sym, rp=t_range, bk=t_buckets: client.fetch_trigger_levels(
+                            s, range_pct=rp, buckets=bk
+                        ),
+                    )
+                    trig_snap = parse_trigger_book_snapshot(
+                        raw_tb, now_ms=ts_now, max_stale_ms=BOOK_MAX_STALE_MS
+                    )
+                    if "s3_trigger_skew_2pct" in active and trig_snap is not None:
+                        sym_out["s3_trigger_skew_2pct"] = compute_trigger_skew(trig_snap)
+
+                if need_liq_book and (liq_snap is not None or trig_snap is not None):
+                    ref_px = oi_scalars.get("mark_px") or oi_scalars.get("mid_px") or 0.0
+                    if ref_px <= 0.0 and trig_snap is not None and trig_snap.mid_price > 0.0:
+                        ref_px = trig_snap.mid_price
+                    if ref_px <= 0.0 and liq_snap is not None and liq_snap.mid_price > 0.0:
+                        ref_px = liq_snap.mid_price
+                    if ref_px <= 0.0 and not need_oi:
+                        raw_ref_oi = _safe(
+                            "openinterest_ref_px",
+                            sym,
+                            lambda s=sym: client.fetch_open_interest_current(s),
+                        )
+                        ref_oi = parse_oi_current_scalars(raw_ref_oi)
+                        ref_px = ref_oi.get("mark_px") or ref_oi.get("mid_px") or 0.0
+                    if math.isfinite(ref_px) and ref_px > 0.0:
+                        if "s2_fuel_up_usd" in active:
+                            sym_out["s2_fuel_up_usd"] = compute_downstream_fuel(
+                                liq_snap, trig_snap, 1, ref_px
+                            )
+                        if "s2_fuel_dn_usd" in active:
+                            sym_out["s2_fuel_dn_usd"] = compute_downstream_fuel(
+                                liq_snap, trig_snap, -1, ref_px
+                            )
+
+        return {
+            sym: clean
+            for sym, vals in out.items()
+            if (clean := {k: float(v) for k, v in vals.items() if math.isfinite(v)})
+        }
 
     def build_liquidation_stream(
         self,
@@ -190,6 +503,19 @@ class OxArchive(BaseAdapter):
             end=end,
         )
 
+    def _load_local_warmup(
+        self,
+        symbol: str,
+        *,
+        lookback_minutes: int,
+        timeframe: str,
+        required_streams: frozenset[str],
+    ) -> pl.DataFrame | None:
+        local = self._load_local_1m(symbol=symbol, required_streams=required_streams)
+        if local is not None and not local.is_empty():
+            return resample_enriched_bars(local.tail(lookback_minutes), timeframe)
+        return None
+
     def hydrate_warmup(
         self,
         symbol: str = "xyz:XYZ100",
@@ -203,10 +529,12 @@ class OxArchive(BaseAdapter):
         Prefers live 0xArchive REST if credentials are available, falling back to the tail
         of any configured local cache if offline.
         """
+        eff_minutes = max(1, int(lookback_minutes))
         now_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
-        start_ms = now_ms - max(1, int(lookback_minutes)) * 60_000
+        start_ms = now_ms - eff_minutes * 60_000
         try:
             with self._build_client() as client:
+                loaded_secret = client._api_key
                 df_1m = client.fetch_enriched_window(
                     symbol,
                     start_ms,
@@ -219,13 +547,105 @@ class OxArchive(BaseAdapter):
             logger.warning(
                 "OxArchive.hydrate_warmup REST failed for %s (%s); falling back to local cache",
                 symbol,
-                exc,
+                self._redact_error(exc, secret=locals().get("loaded_secret")),
             )
-            local = self._load_local_1m(symbol=symbol, required_streams=required_streams)
-            if local is not None and not local.is_empty():
-                tail_1m = local.tail(max(1, int(lookback_minutes)))
-                return resample_enriched_bars(tail_1m, timeframe)
+            cached = self._load_local_warmup(
+                symbol,
+                lookback_minutes=eff_minutes,
+                timeframe=timeframe,
+                required_streams=required_streams,
+            )
+            if cached is not None:
+                return cached
         return pl.DataFrame()
+
+    def hydrate_warmup_bulk(
+        self,
+        symbols: Sequence[str],
+        *,
+        timeframe: str,
+        lookback_bars: int,
+        required_streams: frozenset[str] = frozenset(),
+    ) -> dict[str, pl.DataFrame]:
+        """Hydrate multiple symbols cleanly for ``WarmupAdapterProtocol`` using one pooled client.
+
+        Shares a single venue-wide ``vwap_breadth_pct`` history fetch across all symbols when
+        requested, and isolates per-symbol REST failures with local-cache fallback.
+        """
+        unique_syms = tuple(
+            dict.fromkeys(s for raw in symbols if self.can_provide_symbol(s := str(raw)))
+        )
+        if not unique_syms:
+            return {}
+
+        tf_ns = timeframe_to_ns(timeframe)
+        lookback_minutes = max(1, math.ceil((max(1, int(lookback_bars)) * tf_ns) / 60_000_000_000))
+        now_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
+        start_ms = now_ms - lookback_minutes * 60_000
+
+        frames: dict[str, pl.DataFrame] = {}
+        try:
+            client = self._build_client()
+        except Exception as exc:
+            logger.warning(
+                "OxArchive.hydrate_warmup_bulk client init failed (%s); falling back to cache",
+                self._redact_error(exc),
+            )
+            for sym in unique_syms:
+                if (
+                    cached := self._load_local_warmup(
+                        sym,
+                        lookback_minutes=lookback_minutes,
+                        timeframe=timeframe,
+                        required_streams=required_streams,
+                    )
+                ) is not None:
+                    frames[sym] = cached
+            return frames
+
+        with client:
+            shared_breadth: list[dict[str, Any]] | None = None
+            if "vwap_breadth_pct" in required_streams:
+                try:
+                    shared_breadth = client.fetch_vwap_breadth_history(
+                        start_ms - _HOUR_MS, now_ms, interval="15m"
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "OxArchive.hydrate_warmup_bulk vwap_breadth fetch failed (%s)",
+                        self._redact_error(exc, secret=client._api_key),
+                    )
+                    shared_breadth = []
+
+            for sym in unique_syms:
+                try:
+                    df_1m = client.fetch_enriched_window(
+                        sym,
+                        start_ms,
+                        now_ms,
+                        required_streams=required_streams,
+                        breadth_rows=shared_breadth,
+                    )
+                    if not df_1m.is_empty():
+                        frames[sym] = resample_enriched_bars(df_1m, timeframe)
+                        continue
+                except Exception as exc:
+                    logger.warning(
+                        "OxArchive.hydrate_warmup_bulk REST failed for %s (%s); "
+                        "falling back to cache",
+                        sym,
+                        self._redact_error(exc, secret=client._api_key),
+                    )
+                if (
+                    cached := self._load_local_warmup(
+                        sym,
+                        lookback_minutes=lookback_minutes,
+                        timeframe=timeframe,
+                        required_streams=required_streams,
+                    )
+                ) is not None:
+                    frames[sym] = cached
+        return frames
 
     def load_backtest(
         self,

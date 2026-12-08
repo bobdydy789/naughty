@@ -285,7 +285,7 @@ def test_package_contracts_version_and_strategy_shadowing_preserved() -> None:
     assert len(expr.__all__) == 66
     assert len(ta.__all__) == 83
     assert len(cs.__all__) == 5
-    assert len(streams.__all__) == 27
+    assert len(streams.__all__) == 28
     assert len(strategy_pkg.__all__) == 43
 
 

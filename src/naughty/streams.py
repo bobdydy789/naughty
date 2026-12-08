@@ -3,12 +3,12 @@
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import cache
 from typing import Any, Final, Literal, Protocol, runtime_checkable
 lazy from collections.abc import Sequence
 
 from nautilus_trader.model import DataType, register_custom_data_class
 lazy import polars as pl
-lazy import pyarrow as pa
 
 from naughty.expr import StreamField, stream
 lazy from naughty.runner.venues import Fees, VenueSpec
@@ -42,6 +42,31 @@ AUX_RESAMPLE_AGG: Final[frozendict[str, AuxAggLiteral]] = frozendict(
     {
         **_STANDARD_AUX_AGG,
         "funding_settlement": "sum",
+        # Barbell / extended 0xArchive scalar auxiliary streams
+        "quote_vol": "sum",
+        "venue_is_hip3": "last",
+        "pos_long_entry": "last",
+        "pos_short_entry": "last",
+        "pos_long_t10": "last",
+        "pos_short_t10": "last",
+        "pos_degraded": "last",
+        "oi_one_side_usd": "last",
+        "mid_px": "last",
+        "impact_bid": "last",
+        "impact_ask": "last",
+        "liq_long_24h_usd": "last",
+        "liq_short_24h_usd": "last",
+        "vwap_breadth_pct": "last",
+        "s2_fuel_up_usd": "last",
+        "s2_fuel_dn_usd": "last",
+        "s3_trigger_skew_2pct": "last",
+        "of_limit_placed": "sum",
+        "of_canceled": "sum",
+        "of_filled": "sum",
+        "of_force_canceled": "sum",
+        "of_triggered": "sum",
+        "maj_liq_long_15m_usd": "sum",
+        "maj_liq_short_15m_usd": "sum",
     }
 )
 
@@ -64,13 +89,36 @@ liq_sell_usd: StreamField = StreamField("liq_sell_usd")
 force_cancels: StreamField = StreamField("force_cancels")
 
 
+def _import_pyarrow(*, optional: bool = False) -> Any:
+    """Lazily import ``pyarrow`` only when Arrow serialization is invoked."""
+    try:
+        import pyarrow as pa  # noqa: PLC0415 - optional dependency lazy import
+    except ImportError as exc:
+        if optional:
+            return None
+        raise ImportError(
+            "pyarrow is required for AuxStreamUpdate Arrow serialization. "
+            "Install optional support with `pip install 'naughty[pandas]'` "
+            "(or `pip install pyarrow`)."
+        ) from exc
+    return pa
+
+
+@cache
+def _ensure_aux_stream_registered() -> None:
+    """Register ``AuxStreamUpdate`` lazily with NautilusTrader on first use."""
+    register_custom_data_class(AuxStreamUpdate)
+
+
 @dataclass(frozen=True, slots=True)
 class AuxStreamUpdate:
     """Causal auxiliary stream payload emitted to ``NaughtyStrategy.on_data`` in live/paper.
 
-    Registered with NautilusTrader v2 ``register_custom_data_class`` so instances can be
+    Lazily registered with NautilusTrader v2 ``register_custom_data_class`` on first use
+    (or explicitly via ``register_custom_data_class(AuxStreamUpdate)``) so instances can be
     wrapped in ``CustomData(AUX_STREAM_DATA_TYPE, update)`` and routed over the native
-    Rust ``MessageBus`` or persisted to ``ParquetDataCatalog``.
+    Rust ``MessageBus`` or persisted to ``ParquetDataCatalog`` (when optional ``pyarrow``
+    is installed).
     """
 
     symbol: str
@@ -82,6 +130,7 @@ class AuxStreamUpdate:
     def __post_init__(self) -> None:
         if self.ts_init is None:
             object.__setattr__(self, "ts_init", int(self.ts_event))
+        _ensure_aux_stream_registered()
 
     @classmethod
     def type_name_static(cls) -> str:
@@ -129,6 +178,9 @@ class AuxStreamUpdate:
 
     @classmethod
     def arrow_schema_py(cls) -> Any:
+        pa = _import_pyarrow(optional=True)
+        if pa is None:
+            return None
         return pa.schema(
             [
                 pa.field("symbol", pa.string()),
@@ -142,6 +194,7 @@ class AuxStreamUpdate:
 
     @classmethod
     def encode_record_batch_py(cls, items: Sequence[AuxStreamUpdate]) -> Any:
+        pa = _import_pyarrow()
         return pa.RecordBatch.from_pylist(
             [item.to_dict() for item in items],
             schema=cls.arrow_schema_py(),
@@ -161,7 +214,6 @@ class AuxStreamUpdate:
         return [cls.from_dict(row) for row in batch.to_pylist()]
 
 
-register_custom_data_class(AuxStreamUpdate)
 AUX_STREAM_DATA_TYPE: Final[DataType] = DataType(AuxStreamUpdate.__name__)
 
 
@@ -231,6 +283,23 @@ class WarmupAdapterProtocol(Protocol):
     ) -> Mapping[str, pl.DataFrame]: ...
 
 
+@runtime_checkable
+class LiveAuxPollerProtocol(Protocol):
+    """Optional live/paper REST auxiliary stream poller protocol."""
+
+    def live_poll_streams(self) -> frozenset[str]: ...
+
+    def live_poll_interval_secs(self, required_streams: frozenset[str]) -> float: ...
+
+    def poll_live_aux(
+        self,
+        symbols: Sequence[str],
+        required_streams: frozenset[str],
+        *,
+        now_ms: int | None = None,
+    ) -> Mapping[str, Mapping[str, float]]: ...
+
+
 __all__ = [
     "AUX_RESAMPLE_AGG",
     "AUX_STREAM_DATA_TYPE",
@@ -241,6 +310,7 @@ __all__ = [
     "AdapterProtocol",
     "AuxAggLiteral",
     "AuxStreamUpdate",
+    "LiveAuxPollerProtocol",
     "ResolutionLiteral",
     "StreamField",
     "WarmupAdapterProtocol",

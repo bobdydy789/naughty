@@ -129,6 +129,7 @@ lazy from naughty.live.state import (
 lazy from naughty.live.state import (
     _JsonlEventLogger as _JsonlEventLogger,
 )
+lazy from naughty.streams import LiveAuxPollerProtocol as LiveAuxPollerProtocol
 
 __all__ = [
     "LEDGER_FILENAME",
@@ -144,6 +145,7 @@ __all__ = [
     "FundingRecord",
     "LedgerReport",
     "LedgerSummary",
+    "LiveAuxPollerProtocol",
     "LiveLedger",
     "LiveLedgerObserver",
     "LiveLedgerReader",

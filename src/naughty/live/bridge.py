@@ -3,10 +3,11 @@
 import contextlib
 import logging
 import math
+import re
 import threading
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from typing import Any, Final
@@ -31,7 +32,7 @@ from naughty.adapters.tradfi import ParquetTradFi, YahooTradFi
 from naughty.expr import parse_timeframe_ns
 from naughty.funding import FundingLedgerFSM, floor_hour_ns
 from naughty.live.state import _JsonlEventLogger, save_strategy_state
-from naughty.streams import AUX_STREAM_DATA_TYPE, AuxStreamUpdate
+from naughty.streams import AUX_STREAM_DATA_TYPE, AuxStreamUpdate, LiveAuxPollerProtocol
 lazy from naughty.adapters.oxarchive import (
     OxArchive,
     OxArchiveLiveLiquidationStream,
@@ -53,6 +54,74 @@ _LOG_SAMPLE_INITIAL: Final[int] = 3
 _LOG_SAMPLE_EVERY: Final[int] = 50
 _HL_POLL_TIMEOUT_SECS: Final[float] = 4.0
 _POLL_JOIN_TIMEOUT_SECS: Final[float] = 4.5
+_SECRET_ATTR_NAMES: Final[tuple[str, ...]] = (
+    "_api_key",
+    "api_key",
+    "_token",
+    "token",
+    "_secret",
+    "secret",
+    "_private_key",
+    "private_key",
+)
+_CREDENTIAL_LABEL_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?i)(\b(?:bearer\s+|(?:x-api-key|api[_-]?key|authorization|token|secret|private[_-]?key)\s*[=:]\s*(?:bearer\s+)?))([^\s,&'\";]+)"
+)
+_CREDENTIAL_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:oxa_[A-Za-z0-9_-]{8,}|0x[0-9a-fA-F]{64})\b"
+)
+
+
+def _redact_poll_error(exc: BaseException, poller: Any) -> str:
+    msg = f"{type(exc).__name__}: {exc}"
+    for attr in _SECRET_ATTR_NAMES:
+        raw = getattr(poller, attr, None)
+        if isinstance(raw, str) and raw:
+            msg = msg.replace(raw, "<redacted>")
+    msg = _CREDENTIAL_LABEL_RE.sub(r"\1<redacted>", msg)
+    return _CREDENTIAL_TOKEN_RE.sub("<redacted>", msg)
+
+
+@dataclass(frozen=True, slots=True)
+class _ActiveAuxPoller:
+    """Bound custom live-aux poller with its active stream subset and poll interval."""
+
+    poller: LiveAuxPollerProtocol
+    streams: frozenset[str]
+    interval_secs: float
+    source_name: str
+
+
+def _bind_custom_aux_pollers(
+    pollers: Sequence[LiveAuxPollerProtocol],
+    required_streams: frozenset[str] | None,
+) -> tuple[_ActiveAuxPoller, ...]:
+    bound: list[_ActiveAuxPoller] = []
+    for poller in pollers:
+        poller_streams = frozenset(poller.live_poll_streams())
+        active = poller_streams if required_streams is None else (required_streams & poller_streams)
+        if not active:
+            continue
+        source_name = str(getattr(poller, "name", None) or type(poller).__name__)
+        raw_interval = poller.live_poll_interval_secs(active)
+        if (
+            isinstance(raw_interval, bool)
+            or not math.isfinite(interval_secs := float(raw_interval))
+            or interval_secs <= 0.0
+        ):
+            raise ValueError(
+                f"live_poll_interval_secs() for {source_name!r} must be a positive finite float, "
+                f"got {raw_interval!r}"
+            )
+        bound.append(
+            _ActiveAuxPoller(
+                poller=poller,
+                streams=active,
+                interval_secs=interval_secs,
+                source_name=source_name,
+            )
+        )
+    return tuple(bound)
 
 
 _ALL_DEXS_ASSET_CTXS_DATA_TYPE: Final[DataType] = DataType(HyperliquidAllDexsAssetCtxs.__name__)
@@ -71,10 +140,11 @@ class LiveSubscriptionPlan:
     poll_asset_ctxs: bool = False
     poll_tradfi: bool = False
     liquidations: bool = False
+    poll_custom_aux: bool = False
 
     @property
     def needs_poller_thread(self) -> bool:
-        return self.poll_asset_ctxs or self.poll_tradfi
+        return self.poll_asset_ctxs or self.poll_tradfi or self.poll_custom_aux
 
 
 def build_live_subscription_plan(
@@ -84,6 +154,7 @@ def build_live_subscription_plan(
     settle_funding: bool = True,
     has_tradfi_adapters: bool = False,
     has_oxarchive_adapter: bool = False,
+    custom_aux_poll_streams: frozenset[str] = frozenset(),
 ) -> LiveSubscriptionPlan:
     """Derive the minimal set of live subscriptions from static strategy capabilities."""
     is_tick = str(min_resolution).strip().lower() == "tick"
@@ -97,6 +168,7 @@ def build_live_subscription_plan(
         poll_asset_ctxs=False,
         poll_tradfi=bool(has_tradfi_adapters),
         liquidations=bool(required_streams & _LIQUIDATION_STREAMS) and bool(has_oxarchive_adapter),
+        poll_custom_aux=bool(required_streams & custom_aux_poll_streams),
     )
 
 
@@ -203,6 +275,7 @@ class _LiveAuxBridgeActor(DataActor):
         self._hl: Hyperliquid | None = None
         self._ox: OxArchive | None = None
         self._tradfi_adapters: tuple[YahooTradFi | ParquetTradFi, ...] = ()
+        self._custom_aux_pollers: tuple[_ActiveAuxPoller, ...] = ()
         self._logger: _JsonlEventLogger = _JsonlEventLogger(None)
         self._strategy_state_path: Path | None = None
         self._mode: str = "paper"
@@ -260,6 +333,10 @@ class _LiveAuxBridgeActor(DataActor):
     def subscription_plan(self) -> LiveSubscriptionPlan:
         return self._sub_plan
 
+    @property
+    def custom_aux_pollers(self) -> tuple[_ActiveAuxPoller, ...]:
+        return self._custom_aux_pollers
+
     def configure(
         self,
         *,
@@ -280,6 +357,8 @@ class _LiveAuxBridgeActor(DataActor):
         ledger: LiveLedger | None = None,
         strategy_state_path: Path | None = None,
         ox_adapter: OxArchive | None = None,
+        custom_aux_pollers: Sequence[LiveAuxPollerProtocol] = (),
+        required_streams: frozenset[str] | None = None,
         on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
         max_seconds: float | None = None,
         stop_callback: Callable[[], None] | None = None,
@@ -324,20 +403,40 @@ class _LiveAuxBridgeActor(DataActor):
         self._max_seconds_alert_name = None
         self._shutdown_done = False
 
-        if subscription_plan is not None:
-            self._sub_plan = subscription_plan
-        elif hasattr(compiled_strategy, "naughty_plan"):
+        eff_required_streams: frozenset[str] | None = (
+            frozenset(required_streams) if required_streams is not None else None
+        )
+        plan_obj: Any = None
+        if hasattr(compiled_strategy, "naughty_plan"):
             raw_plan = compiled_strategy.naughty_plan
             plan_obj = raw_plan() if callable(raw_plan) else raw_plan
+            if eff_required_streams is None:
+                eff_required_streams = frozenset(getattr(plan_obj, "required_streams", frozenset()))
+
+        self._custom_aux_pollers = _bind_custom_aux_pollers(
+            custom_aux_pollers, eff_required_streams
+        )
+        custom_poll_streams = frozenset().union(
+            *(entry.streams for entry in self._custom_aux_pollers)
+        )
+
+        if subscription_plan is not None:
+            self._sub_plan = subscription_plan
+        elif plan_obj is not None:
             self._sub_plan = build_live_subscription_plan(
-                getattr(plan_obj, "required_streams", frozenset()),
+                eff_required_streams or frozenset(),
                 min_resolution=getattr(plan_obj, "min_resolution", "bar"),
                 settle_funding=funding_ledger is not None,
                 has_tradfi_adapters=bool(tradfi_adapters),
                 has_oxarchive_adapter=ox_adapter is not None,
+                custom_aux_poll_streams=custom_poll_streams,
             )
         else:
-            self._sub_plan = replace(_DEFAULT_FULL_SUB_PLAN, poll_tradfi=bool(tradfi_adapters))
+            self._sub_plan = replace(
+                _DEFAULT_FULL_SUB_PLAN,
+                poll_tradfi=bool(tradfi_adapters),
+                poll_custom_aux=bool(self._custom_aux_pollers),
+            )
 
         self._subscribe_bar_types = tuple(getattr(compiled_strategy, "_subscribe_bar_types", ()))
         self._bar_type_to_tf = {}
@@ -538,73 +637,132 @@ class _LiveAuxBridgeActor(DataActor):
                         timeframe=item.timeframe,
                     )
 
-    def _poll_loop(self) -> None:
-        """Background daemon polling asset contexts and/or TradFi feeds."""
-        if self._hl is None:
-            return
-        interval = self._hl.poll_asset_ctx_secs
-        tradfi_interval = max(60.0, interval)
-        last_tradfi_mono: float | None = None
-        while not self._stop_event.is_set():
-            ts_ns = time.time_ns()
-            if self._sub_plan.poll_asset_ctxs:
-                try:
-                    ctxs = self._hl.fetch_asset_ctxs(
-                        self._traded_symbols, timeout=_HL_POLL_TIMEOUT_SECS
-                    )
-                    if self._stop_event.is_set():
-                        break
-                    for sym, vals in ctxs.items():
-                        if vals:
-                            self._poll_queue.put(
-                                _PollQueueItem(
-                                    kind=_PollPayloadKind.AUX,
-                                    symbol=sym,
-                                    ts_event=ts_ns,
-                                    aux_values=dict(vals),
-                                )
-                            )
-                except Exception as exc:
-                    if not self._stop_event.is_set():
-                        self._logger.log("poll_warning", source="hyperliquid_ctx", error=str(exc))
+    def _has_active_poll_sources(self) -> bool:
+        return (
+            (self._sub_plan.poll_asset_ctxs and self._hl is not None)
+            or (self._sub_plan.poll_tradfi and bool(self._tradfi_adapters))
+            or (self._sub_plan.poll_custom_aux and bool(self._custom_aux_pollers))
+        )
 
-            now_mono = time.monotonic()
-            if (
-                not self._stop_event.is_set()
-                and self._sub_plan.poll_tradfi
-                and self._tradfi_adapters
-                and (last_tradfi_mono is None or (now_mono - last_tradfi_mono) >= tradfi_interval)
-            ):
-                for tf_ad in self._tradfi_adapters:
-                    if self._stop_event.is_set():
-                        break
-                    if not isinstance(tf_ad, YahooTradFi):
-                        continue
+    def _poll_custom_aux_once(self, entry: _ActiveAuxPoller) -> None:
+        poll_ts_ns = time.time_ns()
+        try:
+            updates = entry.poller.poll_live_aux(
+                self._traded_symbols,
+                entry.streams,
+                now_ms=poll_ts_ns // 1_000_000,
+            )
+        except Exception as exc:
+            if not self._stop_event.is_set():
+                err_msg = _redact_poll_error(exc, entry.poller)
+                self._logger.log("poll_warning", source=entry.source_name, error=err_msg)
+            return
+        if self._stop_event.is_set() or not updates:
+            return
+        for sym, vals in updates.items():
+            if vals:
+                self._poll_queue.put(
+                    _PollQueueItem(
+                        kind=_PollPayloadKind.AUX,
+                        symbol=str(sym),
+                        ts_event=poll_ts_ns,
+                        aux_values=dict(vals),
+                    )
+                )
+
+    def _poll_loop(self) -> None:
+        """Background daemon polling asset contexts, TradFi feeds, and custom aux pollers."""
+        hl_ctx_adapter = self._hl if self._sub_plan.poll_asset_ctxs else None
+        poll_tradfi = self._sub_plan.poll_tradfi and bool(self._tradfi_adapters)
+        custom_pollers = self._custom_aux_pollers if self._sub_plan.poll_custom_aux else ()
+        if hl_ctx_adapter is None and not poll_tradfi and not custom_pollers:
+            return
+
+        hl_interval = self._hl.poll_asset_ctx_secs if self._hl is not None else 60.0
+        tradfi_interval = max(60.0, hl_interval)
+        next_ctx_mono = -math.inf
+        next_tradfi_mono = -math.inf
+        next_custom_mono = [-math.inf] * len(custom_pollers)
+
+        while not self._stop_event.is_set():
+            deadlines: list[float] = []
+            if hl_ctx_adapter is not None:
+                if time.monotonic() >= next_ctx_mono:
+                    ts_ns = time.time_ns()
                     try:
-                        tf_iv = getattr(tf_ad, "_interval", None)
-                        for sym, vals in tf_ad.fetch_latest().items():
-                            raw_close = vals.get("close")
-                            if raw_close is None or not math.isfinite(close_v := float(raw_close)):
-                                continue
-                            self._poll_queue.put(
-                                _PollQueueItem(
-                                    kind=_PollPayloadKind.REF_BAR,
-                                    symbol=sym,
-                                    ts_event=int(vals.get("ts_event", ts_ns)),
-                                    open=float(vals.get("open", close_v)),
-                                    high=float(vals.get("high", close_v)),
-                                    low=float(vals.get("low", close_v)),
-                                    close=close_v,
-                                    volume=float(vals.get("volume", 0.0)),
-                                    timeframe=tf_iv,
+                        ctxs = hl_ctx_adapter.fetch_asset_ctxs(
+                            self._traded_symbols, timeout=_HL_POLL_TIMEOUT_SECS
+                        )
+                        if self._stop_event.is_set():
+                            break
+                        for sym, vals in ctxs.items():
+                            if vals:
+                                self._poll_queue.put(
+                                    _PollQueueItem(
+                                        kind=_PollPayloadKind.AUX,
+                                        symbol=sym,
+                                        ts_event=ts_ns,
+                                        aux_values=dict(vals),
+                                    )
                                 )
-                            )
                     except Exception as exc:
                         if not self._stop_event.is_set():
-                            self._logger.log("poll_warning", source="yahoo_tradfi", error=str(exc))
-                last_tradfi_mono = now_mono
+                            self._logger.log(
+                                "poll_warning", source="hyperliquid_ctx", error=str(exc)
+                            )
+                    next_ctx_mono = time.monotonic() + hl_interval
+                deadlines.append(next_ctx_mono)
 
-            self._stop_event.wait(interval if self._sub_plan.poll_asset_ctxs else tradfi_interval)
+            if poll_tradfi and not self._stop_event.is_set():
+                if time.monotonic() >= next_tradfi_mono:
+                    ts_ns = time.time_ns()
+                    for tf_ad in self._tradfi_adapters:
+                        if self._stop_event.is_set():
+                            break
+                        if not isinstance(tf_ad, YahooTradFi):
+                            continue
+                        try:
+                            tf_iv = getattr(tf_ad, "_interval", None)
+                            for sym, vals in tf_ad.fetch_latest().items():
+                                raw_close = vals.get("close")
+                                if raw_close is None or not math.isfinite(
+                                    close_v := float(raw_close)
+                                ):
+                                    continue
+                                self._poll_queue.put(
+                                    _PollQueueItem(
+                                        kind=_PollPayloadKind.REF_BAR,
+                                        symbol=sym,
+                                        ts_event=int(vals.get("ts_event", ts_ns)),
+                                        open=float(vals.get("open", close_v)),
+                                        high=float(vals.get("high", close_v)),
+                                        low=float(vals.get("low", close_v)),
+                                        close=close_v,
+                                        volume=float(vals.get("volume", 0.0)),
+                                        timeframe=tf_iv,
+                                    )
+                                )
+                        except Exception as exc:
+                            if not self._stop_event.is_set():
+                                self._logger.log(
+                                    "poll_warning", source="yahoo_tradfi", error=str(exc)
+                                )
+                    next_tradfi_mono = time.monotonic() + tradfi_interval
+                deadlines.append(next_tradfi_mono)
+
+            for idx, entry in enumerate(custom_pollers):
+                if self._stop_event.is_set():
+                    break
+                if time.monotonic() >= next_custom_mono[idx]:
+                    self._poll_custom_aux_once(entry)
+                    next_custom_mono[idx] = time.monotonic() + entry.interval_secs
+                deadlines.append(next_custom_mono[idx])
+
+            if self._stop_event.is_set() or not deadlines:
+                break
+            wait_secs = min(deadlines) - time.monotonic()
+            if wait_secs > 0.0:
+                self._stop_event.wait(wait_secs)
 
     def on_start(self) -> None:
         self._logger.log(
@@ -650,7 +808,7 @@ class _LiveAuxBridgeActor(DataActor):
                     )
                     self._max_seconds_alert_name = alert_name
 
-            if self._sub_plan.needs_poller_thread:
+            if self._has_active_poll_sources():
                 self._stop_event.clear()
                 self._poller_thread = threading.Thread(
                     target=self._poll_loop,

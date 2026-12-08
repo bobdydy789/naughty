@@ -1,6 +1,8 @@
 """Tests for auxiliary streams, v2 TA suite, session clocks, and adapter capabilities."""
 
 import math
+import subprocess
+import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -12,6 +14,7 @@ from nautilus_trader.persistence import ParquetDataCatalog
 
 import naughty as nt
 from conftest import make_bar_df as _make_bar_df
+from naughty.adapters.oxarchive import OXARCHIVE_EXTENDED_STREAMS
 from naughty.expr import CompilationError, InvalidExprError, StreamField
 from naughty.runner import Fees
 from naughty.streams import (
@@ -47,7 +50,9 @@ def _ts_utc(y: int, mo: int, d: int, h: int, mi: int, sec: int = 0) -> int:
 
 def test_stream_registry_and_ast_scoping() -> None:
     assert set(STANDARD_AUX_STREAMS) <= set(AUX_RESAMPLE_AGG)
-    assert set(AUX_RESAMPLE_AGG) - set(STANDARD_AUX_STREAMS) == {"funding_settlement"}
+    assert set(AUX_RESAMPLE_AGG) - set(STANDARD_AUX_STREAMS) == (
+        {"funding_settlement"} | set(OXARCHIVE_EXTENDED_STREAMS)
+    )
     assert AUX_RESAMPLE_AGG["funding_settlement"] == "sum"
     assert set(AUX_RESAMPLE_AGG.values()) <= {"sum", "last", "mean"}
     for name in STANDARD_AUX_STREAMS:
@@ -217,6 +222,105 @@ def test_aux_stream_update_edge_cases_catalog_and_registration_idempotency(
     assert math.isnan(loaded[0].data.values["nan_v"])
     assert math.isinf(loaded[0].data.values["pos_inf"])
     assert loaded[1].data == u_empty
+
+
+def test_streams_pyarrow_is_optional_and_lazy_imported(tmp_path: Path) -> None:
+    cat_dir = tmp_path / "lazy_aux_cat"
+    cat_dir.mkdir()
+
+    # 1. With pyarrow installed: importing naughty.streams & compiling strategies must not load
+    #    pyarrow eagerly, and catalog persistence still works lazily on first AuxStreamUpdate use.
+    lazy_script = f"""
+import sys
+from nautilus_trader.model import CustomData, NautilusDataType
+from nautilus_trader.persistence import ParquetDataCatalog
+import naughty as nt
+from naughty import streams
+from naughty.streams import AUX_STREAM_DATA_TYPE, AuxStreamUpdate
+
+assert "pyarrow" not in sys.modules
+_ = nt.oi
+strat = nt.Strategy("lazy_pa").long(enter=nt.oi > 500.0, exit=nt.oi < 100.0).size(pct_equity=0.5)
+compiled = nt.compile_strategy(strat, instruments=["BTCUSDT.BINANCE"], timeframe="1h")
+assert compiled is not None
+assert "pyarrow" not in sys.modules
+
+upd = AuxStreamUpdate(symbol="BTC", ts_event=1_700_000_000_000_000_000, values={{"oi": 900.0}})
+catalog = ParquetDataCatalog({str(cat_dir)!r})
+catalog.write_custom_data([CustomData(AUX_STREAM_DATA_TYPE, upd)])
+loaded = catalog.query_custom_data(NautilusDataType.Custom("AuxStreamUpdate"))
+assert len(loaded) == 1 and loaded[0].data == upd
+assert "pyarrow" in sys.modules
+"""
+    proc_lazy = subprocess.run(
+        [sys.executable, "-c", lazy_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_lazy.returncode == 0, f"stdout:\n{proc_lazy.stdout}\nstderr:\n{proc_lazy.stderr}"
+
+    # 2. Without pyarrow installed: streams import, full backtest, AuxStreamUpdate, and CustomData
+    #    JSON roundtrip all work cleanly; Arrow batch encoding raises an actionable ImportError.
+    blocked_script = """
+import sys
+from datetime import UTC, datetime, timedelta
+from importlib.abc import MetaPathFinder
+
+class BlockPyarrow(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "pyarrow" or fullname.startswith("pyarrow."):
+            raise ModuleNotFoundError("No module named 'pyarrow'", name="pyarrow")
+        return None
+
+sys.meta_path.insert(0, BlockPyarrow())
+
+import polars as pl
+from nautilus_trader.model import CustomData
+import naughty as nt
+from naughty.streams import AUX_STREAM_DATA_TYPE, AuxStreamUpdate
+
+assert "pyarrow" not in sys.modules
+_ = nt.oi
+
+start = datetime(2025, 1, 1, 0, 0, tzinfo=UTC)
+df = pl.DataFrame({
+    "timestamp": [start + timedelta(hours=i) for i in range(6)],
+    "open": [100.0, 101.0, 102.0, 103.0, 102.0, 104.0],
+    "high": [101.0, 102.0, 103.0, 104.0, 103.0, 105.0],
+    "low": [99.0, 100.0, 101.0, 102.0, 101.0, 103.0],
+    "close": [100.5, 101.5, 102.5, 103.5, 102.5, 104.5],
+    "volume": [10.0] * 6,
+    "oi": [100.0, 200.0, 600.0, 700.0, 50.0, 800.0],
+})
+strat = nt.Strategy("no_pa").long(enter=nt.oi > 500.0, exit=nt.oi < 100.0).size(pct_equity=0.5)
+res = nt.run(strat, data=df, timeframe="1h", capital=10_000.0)
+assert res.summary()
+assert "pyarrow" not in sys.modules
+
+upd = AuxStreamUpdate(symbol="BTC", ts_event=555, values={"oi": 900.0}, timeframe="1m")
+assert AuxStreamUpdate.arrow_schema_py() is None
+cd = CustomData(AUX_STREAM_DATA_TYPE, upd)
+rt = CustomData.from_json_bytes(cd.to_json_bytes())
+assert rt.data == upd
+
+try:
+    AuxStreamUpdate.encode_record_batch_py([upd])
+except ImportError as exc:
+    assert "pyarrow" in str(exc) and "naughty[pandas]" in str(exc)
+else:
+    raise AssertionError("Expected ImportError when pyarrow is unavailable")
+assert "pyarrow" not in sys.modules
+"""
+    proc_blocked = subprocess.run(
+        [sys.executable, "-c", blocked_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_blocked.returncode == 0, (
+        f"stdout:\n{proc_blocked.stdout}\nstderr:\n{proc_blocked.stderr}"
+    )
 
 
 # --- 2. Complete v2 TA Suite in Backtest ---

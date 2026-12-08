@@ -63,7 +63,7 @@ from naughty.live.state import (
 )
 from naughty.portfolio import model_exclude_symbols
 from naughty.strategy import Strategy, resolve_instrument_map
-from naughty.streams import WarmupAdapterProtocol
+from naughty.streams import LiveAuxPollerProtocol, WarmupAdapterProtocol
 lazy from naughty.compiler import NaughtyStrategy
 lazy from naughty.compiler.strategy import StrategyLifecycleObserver
 lazy from naughty.live.feed import ExecStyleLiteral, SignalFeedProtocol
@@ -153,6 +153,7 @@ def _extract_adapters(
     OxArchive | None,
     tuple[YahooTradFi | ParquetTradFi, ...],
     tuple[WarmupAdapterProtocol, ...],
+    tuple[LiveAuxPollerProtocol, ...],
     tuple[Any, ...],
 ]:
     raw_adapters = tuple(getattr(strategy, "adapters", None) or getattr(strategy, "_adapters", ()))
@@ -160,7 +161,8 @@ def _extract_adapters(
     ox = next((a for a in raw_adapters if isinstance(a, OxArchive)), None)
     tradfi = tuple(a for a in raw_adapters if isinstance(a, (YahooTradFi, ParquetTradFi)))
     warmup = tuple(a for a in raw_adapters if isinstance(a, WarmupAdapterProtocol))
-    return hl, ox, tradfi, warmup, raw_adapters
+    custom_aux_pollers = tuple(a for a in raw_adapters if isinstance(a, LiveAuxPollerProtocol))
+    return hl, ox, tradfi, warmup, custom_aux_pollers, raw_adapters
 
 
 def _strategy_excluded_symbols(strategy: Strategy) -> frozenset[str]:
@@ -539,9 +541,14 @@ def _run_node(
             f"timeout_connection_secs must be a positive integer, got {timeout_connection_secs!r}"
         )
 
-    hl_adapter, ox_adapter, tradfi_adapters, warmup_adapters, raw_adapters = _extract_adapters(
-        strategy
-    )
+    (
+        hl_adapter,
+        ox_adapter,
+        tradfi_adapters,
+        warmup_adapters,
+        all_aux_pollers,
+        raw_adapters,
+    ) = _extract_adapters(strategy)
     if hl_adapter is None:
         probe_syms = [
             *([symbol] if symbol else ()),
@@ -575,12 +582,21 @@ def _run_node(
         )
 
     plan = strategy.inspect(timeframe=timeframe, instruments=inst_map)
+    active_aux_pollers_list: list[LiveAuxPollerProtocol] = []
+    custom_poll_streams_set: set[str] = set()
+    for poller in all_aux_pollers:
+        streams = poller.live_poll_streams()
+        if plan.required_streams & streams:
+            active_aux_pollers_list.append(poller)
+            custom_poll_streams_set.update(streams)
+    active_aux_pollers = tuple(active_aux_pollers_list)
     sub_plan = build_live_subscription_plan(
         plan.required_streams,
         min_resolution=plan.min_resolution,
         settle_funding=settle_funding and mode == "paper",
         has_tradfi_adapters=bool(tradfi_adapters),
         has_oxarchive_adapter=ox_adapter is not None,
+        custom_aux_poll_streams=frozenset(custom_poll_streams_set),
     )
 
     state_root = Path(state_dir) if state_dir is not None else None
@@ -773,6 +789,8 @@ def _run_node(
             ledger=ledger,
             strategy_state_path=strategy_state_path,
             ox_adapter=ox_adapter,
+            custom_aux_pollers=active_aux_pollers,
+            required_streams=plan.required_streams,
             on_bar_step=effective_on_bar_step,
             max_seconds=max_seconds,
             stop_callback=_safe_stop,
