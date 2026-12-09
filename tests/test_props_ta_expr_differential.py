@@ -901,6 +901,23 @@ def test_streaming_numerical_stress_extreme_offset_and_log_domain_guards() -> No
     _assert_array_close_nan(got_std, exp_std, rtol=1e-5, atol=1e-7)
     _assert_array_close_nan(got_zs, exp_zs, rtol=1e-4, atol=1e-4)
 
+    # Spike -> flat plateau & scale-drop cancellation guards (matches _shifted_rolling_std)
+    plateau_after_spike = [0.0] * 10 + [-7402.107242977584, 3510.0, 0.0, 0.0, 0.0]
+    ev_p_std = StreamingRollingStats(StreamingStatOp.STD, 3, ddof=0)
+    ev_p_zs = StreamingRollingStats(StreamingStatOp.ZSCORE, 3, ddof=0)
+    out_p_std = [ev_p_std.update(v) for v in plateau_after_spike]
+    out_p_zs = [ev_p_zs.update(v) for v in plateau_after_spike]
+    assert out_p_std[-1] == 0.0
+    assert math.isnan(out_p_zs[-1])
+
+    for tiny_seq in (
+        [-1.0, -2.7039283556138368e-93, 0.0, 0.0],
+        [-1.0, 0.0, -2.7039283556138368e-93, 0.0],
+    ):
+        ev_t_zs = StreamingRollingStats(StreamingStatOp.ZSCORE, 3, ddof=0)
+        got_t = [ev_t_zs.update(v) for v in tiny_seq]
+        assert math.isclose(got_t[-1], math.sqrt(0.5), rel_tol=1e-12, abs_tol=1e-12)
+
     for op, win in ((StreamingStatOp.RET, 1), (StreamingStatOp.RET_VOL, 2)):
         st_log = StreamingRollingStats(op, win, log=True)
         for sample in (1e300, 1e-300, 1e300):
