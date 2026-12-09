@@ -22,3 +22,10 @@ htmlcov/
 .DS_Store
 Thumbs.db
 *.tmp
+
+# Local research, review and strategy workspaces
+.review/
+research/
+strategies/
+out.json
+results_sleeves.json
