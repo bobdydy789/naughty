@@ -27,6 +27,7 @@ lazy from naughty.expr import InvalidExprError, parse_timeframe_ns
 lazy from naughty.funding import (
     InstrumentFundingSeries,
     PerpFundingModule,
+    _build_funding_schedule,
     resolve_funding_settlement_rates,
 )
 lazy from naughty.runner.data import (
@@ -54,7 +55,7 @@ def _call_hook(obj: Any, name: str, *args: Any, **kwargs: Any) -> Any:
     return fn(*args, **kwargs) if callable(fn) else None
 
 
-def _validate_capital(capital: Any) -> float:
+def _validate_capital(capital: object) -> float:
     if (
         isinstance(capital, bool)
         or not isinstance(capital, int | float)
@@ -65,19 +66,26 @@ def _validate_capital(capital: Any) -> float:
     return float(capital)
 
 
-def _resolve_fee_model(dataset: _PreparedDataset, fee_model: FeeModel | None) -> FeeModel:
-    if fee_model is not None:
-        return fee_model
-    venue_spec = dataset.venue_spec
+def _collect_spread_context(
+    dataset: _PreparedDataset,
+) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], frozenset[str]]:
     spread_series_by_inst: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     quote_tick_insts: set[str] = set()
-    if venue_spec.fees.include_spread:
+    if dataset.venue_spec.fees.include_spread:
         for alias, iid_str in dataset.instrument_id_strs.items():
             base_s = dataset.bars_by_symbol_tf.get(alias, {}).get(dataset.timeframe)
             if base_s is not None and "spread" in base_s.aux:
                 spread_series_by_inst[iid_str] = (base_s.ts_event, base_s.aux["spread"])
             if dataset.ticks_by_symbol.get(alias):
                 quote_tick_insts.add(iid_str)
+    return spread_series_by_inst, frozenset(quote_tick_insts)
+
+
+def _resolve_fee_model(dataset: _PreparedDataset, fee_model: FeeModel | None) -> FeeModel:
+    if fee_model is not None:
+        return fee_model
+    venue_spec = dataset.venue_spec
+    spread_series_by_inst, quote_tick_insts = _collect_spread_context(dataset)
 
     if venue_spec.fees.include_spread or venue_spec.fees.stop_slip_offset > 0.0:
         return _SpreadSlipFeeModel(
@@ -86,7 +94,7 @@ def _resolve_fee_model(dataset: _PreparedDataset, fee_model: FeeModel | None) ->
             include_spread=venue_spec.fees.include_spread,
             stop_slip_offset=venue_spec.fees.stop_slip_offset,
             spread_series_by_inst=spread_series_by_inst,
-            quote_tick_insts=frozenset(quote_tick_insts),
+            quote_tick_insts=quote_tick_insts,
             max_spread_bps=venue_spec.fees.max_spread_bps,
         )
     return MakerTakerFeeModel(
@@ -140,25 +148,33 @@ class _ReusableBacktestSession:
 
     Constructs venues, ``PerpFundingModule``s, instruments, Nautilus ``Bar`` objects, and
     quantized OHLCV arrays once, then resets cleanly (``engine.reset()``,
-    ``engine.clear_strategies()``, ``mod.reset()``) between sweep combinations so zero state
-    ever leaks across runs.
+    ``engine.clear_strategies()``, ``mod.reset()``) between sweep combinations and supports
+    ``reload_dataset()`` via ``engine.clear_data()`` so zero state ever leaks across runs.
     """
 
     __slots__ = (
+        "_active_strategy",
         "_aux_payload",
         "_base_ccy",
         "_base_ts_union",
         "_cse_cache",
+        "_custom_fee_model",
         "_dataset",
         "_engine",
+        "_fee_model_arg",
+        "_fill_model_arg",
         "_funding_modules",
+        "_funding_modules_by_venue",
         "_has_run",
         "_has_ticks",
         "_init_cap",
+        "_instruments",
         "_per_venue_cap",
         "_quantized_ohlcv",
         "_ref_set",
+        "_resolved_fee_model",
         "_run_analysis",
+        "_settle_funding",
         "_traded_venues",
     )
 
@@ -179,10 +195,21 @@ class _ReusableBacktestSession:
                 f"fee_model must be a Nautilus FeeModel, got {type(fee_model)!r}."
             )
 
-        self._dataset = dataset
         self._cse_cache = cse_cache
+        self._fill_model_arg = fill_model
+        self._fee_model_arg = fee_model
+        self._custom_fee_model = fee_model is not None
+        self._settle_funding = bool(settle_funding)
+        self._run_analysis = bool(run_analysis)
+        self._active_strategy: NautilusStrategy | None = None
         self._has_run = False
+        self._init_engine_for_dataset(dataset)
+
+    def _init_engine_for_dataset(self, dataset: _PreparedDataset) -> None:
+        self._dataset = dataset
         self._ref_set = dataset.reference_symbols
+        self._active_strategy = None
+        self._has_run = False
 
         venue_spec = dataset.venue_spec
         iids = {a: InstrumentId.from_str(s) for a, s in dataset.instrument_id_strs.items()}
@@ -195,13 +222,15 @@ class _ReusableBacktestSession:
         )
 
         self._base_ccy = Currency.from_str(venue_spec.base_currency)
-        resolved_fee_model = _resolve_fee_model(dataset, fee_model)
-        resolved_fill_model = fill_model if fill_model is not None else DefaultFillModel(1.0, 0.0)
+        resolved_fee_model = _resolve_fee_model(dataset, self._fee_model_arg)
+        self._resolved_fee_model = resolved_fee_model
+        resolved_fill_model = (
+            self._fill_model_arg if self._fill_model_arg is not None else DefaultFillModel(1.0, 0.0)
+        )
         funding_series_by_venue = _build_funding_series_by_venue(
-            dataset, settle_funding=settle_funding
+            dataset, settle_funding=self._settle_funding
         )
 
-        self._run_analysis = bool(run_analysis)
         engine_cfg = (
             BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True))
             if self._run_analysis
@@ -217,6 +246,8 @@ class _ReusableBacktestSession:
             self._engine.portfolio.register_statistic(CAGR())
             self._engine.portfolio.register_statistic(CalmarRatio())
         self._funding_modules: list[PerpFundingModule] = []
+        self._funding_modules_by_venue: dict[Venue, PerpFundingModule] = {}
+        self._instruments: dict[str, Any] = {}
         self._per_venue_cap = self._init_cap / float(len(traded_venues))
 
         try:
@@ -226,7 +257,8 @@ class _ReusableBacktestSession:
                 fee_model=resolved_fee_model,
                 funding_series_by_venue=funding_series_by_venue,
             )
-            self._load_instruments_and_data(iids)
+            self._register_instruments(iids)
+            self._load_data()
         except BaseException:
             self._engine.dispose()
             raise
@@ -250,6 +282,7 @@ class _ReusableBacktestSession:
             if v_funding:
                 f_mod = PerpFundingModule(v_funding, settlement_currency=base_ccy)
                 self._funding_modules.append(f_mod)
+                self._funding_modules_by_venue[v] = f_mod
                 v_modules = [f_mod]
             self._engine.add_venue(
                 venue=v,
@@ -274,16 +307,11 @@ class _ReusableBacktestSession:
                 fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
             )
 
-    def _load_instruments_and_data(self, iids: Mapping[str, InstrumentId]) -> None:
+    def _register_instruments(self, iids: Mapping[str, InstrumentId]) -> None:
         dataset = self._dataset
         engine = self._engine
         ref_set = self._ref_set
         venue_spec = dataset.venue_spec
-
-        bar_groups: list[tuple[str, list[Bar]]] = []
-        base_ts_union: list[np.ndarray] = []
-        aux_payload: dict[tuple[str, str], tuple[np.ndarray, dict[str, np.ndarray]]] = {}
-        quantized_ohlcv: dict[tuple[str, str], QuantizedOhlcv] = {}
 
         for alias, iid in iids.items():
             if alias in dataset.instrument_specs:
@@ -296,7 +324,20 @@ class _ReusableBacktestSession:
                     venue_spec=synth_vspec,
                     price_precision=dataset.price_precisions[alias],
                 )
+            self._instruments[alias] = inst
             engine.add_instrument(inst)
+
+    def _load_data(self) -> None:
+        dataset = self._dataset
+        engine = self._engine
+        ref_set = self._ref_set
+
+        bar_groups: list[tuple[str, list[Bar]]] = []
+        base_ts_union: list[np.ndarray] = []
+        aux_payload: dict[tuple[str, str], tuple[np.ndarray, dict[str, np.ndarray]]] = {}
+        quantized_ohlcv: dict[tuple[str, str], QuantizedOhlcv] = {}
+
+        for alias, inst in self._instruments.items():
             for tf_key, bar_series in dataset.bars_by_symbol_tf[alias].items():
                 if tf_key == dataset.timeframe and alias not in ref_set:
                     base_ts_union.append(bar_series.ts_event)
@@ -331,6 +372,8 @@ class _ReusableBacktestSession:
             if all_bars:
                 engine.add_data(all_bars, validate=False, sort=False)
             engine.add_data(all_ticks, validate=False, sort=True)
+            for f_mod in self._funding_modules:
+                f_mod.set_bar_timestamps(None)
             return
 
         if all_bars:
@@ -350,6 +393,78 @@ class _ReusableBacktestSession:
                 )
                 for f_mod in self._funding_modules:
                     f_mod.set_bar_timestamps(sorted_bar_ts)
+            else:
+                for f_mod in self._funding_modules:
+                    f_mod.set_bar_timestamps(None)
+
+    def _can_reload_in_place(
+        self,
+        dataset: _PreparedDataset,
+        new_funding_by_venue: Mapping[Venue, Mapping[InstrumentId, InstrumentFundingSeries]],
+    ) -> bool:
+        prev = self._dataset
+        return (
+            dataset.venue_spec == prev.venue_spec
+            and dataset.timeframe == prev.timeframe
+            and dataset.instrument_id_strs == prev.instrument_id_strs
+            and dataset.price_precisions == prev.price_precisions
+            and dataset.reference_symbols == prev.reference_symbols
+            and dataset.instrument_specs == prev.instrument_specs
+            and set(new_funding_by_venue).issubset(self._funding_modules_by_venue)
+        )
+
+    def reload_dataset(
+        self,
+        dataset: _PreparedDataset,
+        *,
+        keep_strategies: bool = False,
+        cse_cache: dict[Any, Any] | None = None,
+    ) -> None:
+        """Reload bars/ticks/funding while reusing the ``BacktestEngine``, venues, and instruments.
+
+        Falls back transparently to rebuilding the engine only if venue specs, instruments, or
+        active funding venues changed.
+        """
+        new_funding = _build_funding_series_by_venue(dataset, settle_funding=self._settle_funding)
+        if not self._can_reload_in_place(dataset, new_funding):
+            self._engine.dispose()
+            if cse_cache is not None:
+                self._cse_cache = cse_cache
+            elif isinstance(self._cse_cache, dict):
+                self._cse_cache.clear()
+            self._init_engine_for_dataset(dataset)
+            return
+
+        engine = self._engine
+        engine.reset()
+        if not keep_strategies:
+            engine.clear_strategies()
+            self._active_strategy = None
+        engine.clear_data()
+        self._has_run = False
+        self._dataset = dataset
+
+        if cse_cache is not None:
+            self._cse_cache = cse_cache
+        elif isinstance(self._cse_cache, dict):
+            self._cse_cache.clear()
+
+        if not self._custom_fee_model and isinstance(self._resolved_fee_model, _SpreadSlipFeeModel):
+            spread_series, quote_tick_insts = _collect_spread_context(dataset)
+            self._resolved_fee_model._spread_series = spread_series
+            self._resolved_fee_model._quote_tick_insts = quote_tick_insts
+
+        if self._funding_modules_by_venue:
+            for venue, f_mod in self._funding_modules_by_venue.items():
+                schedule, needs_fallback = _build_funding_schedule(new_funding.get(venue, {}))
+                f_mod._schedule = schedule
+                f_mod._needs_bar_fallback = needs_fallback
+                f_mod.reset()
+
+        self._load_data()
+        if keep_strategies and self._active_strategy is not None and not self._quantized_ohlcv:
+            engine.clear_strategies()
+            self._active_strategy = None
 
     def _compute_final_equity(self) -> float:
         portfolio = self._engine.portfolio
@@ -517,9 +632,12 @@ class _ReusableBacktestSession:
     ) -> BacktestResult:
         """Execute ``nautilus_strategy`` on this session, resetting cleanly if previously run."""
         engine = self._engine
+        same_strategy = nautilus_strategy is self._active_strategy
         if self._has_run:
             engine.reset()
-            engine.clear_strategies()
+            if not same_strategy:
+                engine.clear_strategies()
+                self._active_strategy = None
             for mod in self._funding_modules:
                 mod.reset()
         self._has_run = True
@@ -535,7 +653,9 @@ class _ReusableBacktestSession:
         if self._has_ticks:
             _call_hook(nautilus_strategy, "naughty_set_has_ticks", True)
 
-        engine.add_strategy(nautilus_strategy)
+        if not same_strategy:
+            engine.add_strategy(nautilus_strategy)
+            self._active_strategy = nautilus_strategy
         engine.run()
 
         final_equity = self._compute_final_equity()
@@ -582,6 +702,7 @@ class _ReusableBacktestSession:
         )
 
     def dispose(self) -> None:
+        self._active_strategy = None
         self._engine.dispose()
 
 
@@ -595,6 +716,7 @@ def execute_nautilus_backtest(
     fill_model: Any | None = None,
     fee_model: FeeModel | None = None,
     settle_funding: bool = True,
+    cse_cache: dict[Any, Any] | None = None,
 ) -> BacktestResult:
     """Execute a compiled or native ``NautilusStrategy`` inside ``BacktestEngine`` safely."""
     session = _ReusableBacktestSession(
@@ -603,7 +725,7 @@ def execute_nautilus_backtest(
         fill_model=fill_model,
         fee_model=fee_model,
         settle_funding=settle_funding,
-        cse_cache=None,
+        cse_cache=cse_cache,
     )
     try:
         return session.run_strategy(

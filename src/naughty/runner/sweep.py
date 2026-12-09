@@ -6,6 +6,7 @@ import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Final
+lazy import gc
 lazy import os
 lazy import pickle
 lazy from collections.abc import Callable, Sequence
@@ -48,6 +49,7 @@ lazy from naughty.strategy import (
     StrategyPlan,
     StrategyTemplate,
 )
+lazy from naughty.validation.stats import _validate_max_workers
 
 logger = logging.getLogger(__name__)
 
@@ -188,6 +190,15 @@ class _SweepIndexedItem:
     bound_plan: StrategyPlan
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedGrid:
+    """Prepared execution dataset alongside bound indexed parameter combinations."""
+
+    dataset: _PreparedDataset
+    items: list[_SweepIndexedItem]
+    ref_tuple: tuple[str, ...]
+
+
 def shutdown_sweep_pool() -> None:
     """Cleanly shut down the cached sweep worker pool on demand or process exit."""
     with _SWEEP_POOL_HOLDER.lock:
@@ -225,6 +236,33 @@ def _get_sweep_pool(min_workers: int) -> ProcessPoolExecutor:
     return pool
 
 
+def _run_items_on_session(
+    session: _ReusableBacktestSession,
+    cfg: _SweepSharedConfig,
+    indexed_items: Sequence[_SweepIndexedItem],
+) -> list[tuple[int, BacktestResult]]:
+    out: list[tuple[int, BacktestResult]] = []
+    for item in indexed_items:
+        compiled = item.strategy.compile(
+            instruments=cfg.dataset.instrument_id_strs,
+            timeframe=cfg.dataset.timeframe,
+            missing_bar=cfg.missing_bar,
+            ffill_limit=cfg.ffill_limit,
+            stale_position=cfg.stale_position,
+            sync_grace_ms=cfg.sync_grace_ms,
+            rebalance_timeout_ms=cfg.rebalance_timeout_ms,
+            reference_only=cfg.ref_tuple,
+            _plan=item.bound_plan,
+        )
+        res = session.run_strategy(
+            compiled,
+            strategy_name=item.strategy.name,
+            params=item.params,
+        )
+        out.append((item.orig_idx, res))
+    return out
+
+
 def _run_sweep_worker_chunk(
     args: tuple[_SweepSharedConfig, list[_SweepIndexedItem]],
 ) -> list[tuple[int, BacktestResult]]:
@@ -245,27 +283,8 @@ def _run_sweep_worker_chunk(
         cse_cache=cse_cache,
         run_analysis=False,
     )
-    out: list[tuple[int, BacktestResult]] = []
     try:
-        for item in indexed_items:
-            compiled = item.strategy.compile(
-                instruments=cfg.dataset.instrument_id_strs,
-                timeframe=cfg.dataset.timeframe,
-                missing_bar=cfg.missing_bar,
-                ffill_limit=cfg.ffill_limit,
-                stale_position=cfg.stale_position,
-                sync_grace_ms=cfg.sync_grace_ms,
-                rebalance_timeout_ms=cfg.rebalance_timeout_ms,
-                reference_only=cfg.ref_tuple,
-                _plan=item.bound_plan,
-            )
-            res = session.run_strategy(
-                compiled,
-                strategy_name=item.strategy.name,
-                params=item.params,
-            )
-            out.append((item.orig_idx, res))
-        return out
+        return _run_items_on_session(session, cfg, indexed_items)
     finally:
         cse_cache.clear()
         session.dispose()
@@ -291,6 +310,233 @@ def _validate_window_and_tf(
     _validate_bar_timestamps(bar_timestamps)
     parse_timeframe_ns(timeframe)
     _resolve_window_bounds_ns(start, end, duration)
+
+
+def _prepare_grid_and_dataset[**P](
+    strategy_or_template: Strategy | StrategyTemplate[P],
+    *,
+    data: DataInput | None,
+    timeframe: str,
+    where: Callable[[SimpleNamespace], bool] | None,
+    instruments: InstrumentsInput | None,
+    symbol: str | None,
+    symbols: Sequence[str] | None,
+    start: TimeBound | None,
+    end: TimeBound | None,
+    duration: WallDurationInput | None,
+    venue: str | VenueSpec | None,
+    fees: Fees | None,
+    bar_timestamps: BarTimestampAlignment,
+    allow_empty: bool = False,
+) -> _PreparedGrid | None:
+    if isinstance(strategy_or_template, Strategy):
+        grid: list[tuple[dict[str, Any], Strategy]] = [({}, strategy_or_template)]
+    elif isinstance(strategy_or_template, StrategyTemplate):
+        grid = list(strategy_or_template.expand_grid(where=where))
+        if not grid:
+            if allow_empty:
+                return None
+            raise InvalidExprError(
+                f"Template {strategy_or_template.name!r} expanded to an empty parameter grid."
+            )
+    else:
+        raise InvalidExprError(
+            "Expected a Strategy or @strategy StrategyTemplate, "
+            f"got {type(strategy_or_template).__name__!r}."
+        )
+
+    union_tfs: dict[str, None] = {}
+    union_syms: set[str] = set()
+    union_streams: set[str] = set()
+    union_refs: dict[str, None] = {}
+    union_tradable: dict[str, None] = {}
+    union_adapters: dict[Any, Any] = {}
+    needs_tick = False
+    first_plan: StrategyPlan | None = None
+    for _, strat in grid:
+        for ad in strat.adapters:
+            union_adapters.setdefault(_adapter_dedup_key(ad), ad)
+        plan = strat.inspect(timeframe=timeframe, symbol=symbol)
+        if first_plan is None:
+            first_plan = plan
+        union_tfs.update(dict.fromkeys(plan.timeframes))
+        union_syms.update(plan.referenced_symbols)
+        union_streams.update(plan.required_streams)
+        union_refs.update(dict.fromkeys(plan.reference_symbols))
+        if plan.tradable_symbols is not None:
+            union_tradable.update(dict.fromkeys(plan.tradable_symbols))
+        needs_tick = needs_tick or plan.min_resolution == "tick"
+
+    assert first_plan is not None
+    tfs_tuple = tuple(union_tfs)
+    union_plan = replace(
+        first_plan,
+        timeframes=tfs_tuple,
+        referenced_symbols=frozenset(union_syms),
+        required_streams=frozenset(union_streams),
+        reference_only_symbols=tuple(union_refs),
+        tradable_symbols=(tuple(union_tradable) if union_tradable else first_plan.tradable_symbols),
+        min_resolution="tick" if needs_tick else "bar",
+    )
+    dataset = _prepare_execution_dataset(
+        data,
+        adapters=tuple(union_adapters.values()),
+        plan=union_plan,
+        timeframe=timeframe,
+        required_timeframes=tfs_tuple,
+        referenced_symbols=frozenset(union_syms),
+        base_reference_symbols=frozenset(union_refs),
+        symbol=symbol,
+        symbols=symbols,
+        instruments=instruments,
+        start=start,
+        end=end,
+        duration=duration,
+        venue=venue,
+        fees=fees,
+        bar_timestamps=bar_timestamps,
+    )
+    ref_tuple = tuple(sorted(dataset.reference_symbols))
+    indexed_items = [
+        _SweepIndexedItem(
+            orig_idx=orig_idx,
+            params=params,
+            strategy=strat,
+            bound_plan=strat.inspect(
+                timeframe=timeframe,
+                instruments=dataset.instrument_id_strs,
+                symbol=symbol,
+                reference_only=ref_tuple,
+            ),
+        )
+        for orig_idx, (params, strat) in enumerate(grid)
+    ]
+    return _PreparedGrid(dataset=dataset, items=indexed_items, ref_tuple=ref_tuple)
+
+
+def _resolve_worker_count(
+    *,
+    n_tasks: int,
+    work_units: int,
+    max_workers: int | None,
+    fill_model: Any | None = None,
+    fee_model: FeeModel | None = None,
+    context: str = "Sweep",
+) -> int:
+    if (
+        max_workers == 1
+        or n_tasks <= 1
+        or (max_workers is None and work_units < _PARALLEL_BAR_WORK_THRESHOLD)
+    ):
+        return 1
+    eff_workers = min(max_workers or os.process_cpu_count() or 1, n_tasks)
+    if eff_workers > 1:
+        unpicklable = [
+            f"{label} ({type(obj).__name__})"
+            for label, obj in (("fill_model", fill_model), ("fee_model", fee_model))
+            if not _is_picklable(obj)
+        ]
+        if unpicklable:
+            logger.warning(
+                "%s %s is not picklable; falling back to serial execution.",
+                context,
+                " and ".join(unpicklable),
+            )
+            return 1
+    return eff_workers
+
+
+def _dispatch_pool_chunks[T, R](
+    worker_fn: Callable[[T], list[R]],
+    chunks: Sequence[T],
+    *,
+    eff_workers: int,
+    context: str = "Sweep",
+) -> list[list[R]]:
+    gc.collect()
+    try:
+        return list(_get_sweep_pool(eff_workers).map(worker_fn, chunks))
+    except BrokenProcessPool:
+        logger.warning("%s worker pool broken; restarting pool and retrying.", context)
+        shutdown_sweep_pool()
+        return list(_get_sweep_pool(eff_workers).map(worker_fn, chunks))
+
+
+def _run_prepared_items(
+    dataset: _PreparedDataset,
+    items: list[_SweepIndexedItem],
+    *,
+    capital: float,
+    missing_bar: MissingBarPolicy,
+    ffill_limit: int | None,
+    stale_position: StalePositionPolicy,
+    sync_grace_ms: int,
+    rebalance_timeout_ms: int,
+    fill_model: Any | None,
+    fee_model: FeeModel | None,
+    settle_funding: bool,
+    ref_tuple: tuple[str, ...],
+    max_workers: int | None,
+    context: str = "Sweep",
+    _session_box: list[_ReusableBacktestSession | None] | None = None,
+) -> list[BacktestResult]:
+    shared_cfg = _SweepSharedConfig(
+        dataset=dataset,
+        capital=capital,
+        missing_bar=missing_bar,
+        ffill_limit=ffill_limit,
+        stale_position=stale_position,
+        sync_grace_ms=sync_grace_ms,
+        rebalance_timeout_ms=rebalance_timeout_ms,
+        fill_model=fill_model,
+        fee_model=fee_model,
+        settle_funding=settle_funding,
+        ref_tuple=ref_tuple,
+    )
+    n_tasks = len(items)
+    total_bars = sum(
+        len(bar_s) for tf_map in dataset.bars_by_symbol_tf.values() for bar_s in tf_map.values()
+    )
+    eff_workers = _resolve_worker_count(
+        n_tasks=n_tasks,
+        work_units=total_bars * n_tasks,
+        max_workers=max_workers,
+        fill_model=fill_model,
+        fee_model=fee_model,
+        context=context,
+    )
+
+    if eff_workers <= 1:
+        if _session_box is not None:
+            cse_cache: dict[Any, Any] = {}
+            session = _session_box[0]
+            if session is None:
+                session = _ReusableBacktestSession(
+                    dataset=dataset,
+                    capital=capital,
+                    fill_model=fill_model,
+                    fee_model=fee_model,
+                    settle_funding=settle_funding,
+                    cse_cache=cse_cache,
+                    run_analysis=False,
+                )
+                _session_box[0] = session
+            else:
+                session.reload_dataset(dataset, cse_cache=cse_cache)
+            try:
+                paired = _run_items_on_session(session, shared_cfg, items)
+            finally:
+                cse_cache.clear()
+        else:
+            paired = _run_sweep_worker_chunk((shared_cfg, items))
+        return [res for _, res in paired]
+
+    chunks = [(shared_cfg, items[w::eff_workers]) for w in range(eff_workers)]
+    chunk_outputs = _dispatch_pool_chunks(
+        _run_sweep_worker_chunk, chunks, eff_workers=eff_workers, context=context
+    )
+    by_idx = dict(*chunk_res for chunk_res in chunk_outputs)
+    return [by_idx[i] for i in range(n_tasks)]
 
 
 def run(
@@ -409,143 +655,48 @@ def sweep[**P](
         raise InvalidExprError(
             f"sweep() requires a @strategy StrategyTemplate, got {type(template).__name__!r}."
         )
-    if max_workers is not None and (
-        isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1
-    ):
-        raise InvalidExprError(f"max_workers must be an integer >= 1 or None, got {max_workers!r}.")
+    workers = _validate_max_workers(max_workers)
     validated_capital = _validate_capital(capital)
     if fee_model is not None and not isinstance(fee_model, FeeModel):
         raise InvalidExprError(f"fee_model must be a Nautilus FeeModel, got {type(fee_model)!r}.")
     _validate_window_and_tf(timeframe, bar_timestamps, start, end, duration)
 
-    grid = template.expand_grid(where=where)
-    if not grid:
-        return SweepResult(template_name=template.name, results=())
-
-    union_tfs: dict[str, None] = {}
-    union_syms: set[str] = set()
-    union_streams: set[str] = set()
-    union_refs: dict[str, None] = {}
-    union_tradable: dict[str, None] = {}
-    union_adapters: dict[Any, Any] = {}
-    needs_tick = False
-    first_plan: StrategyPlan | None = None
-    for _, strat in grid:
-        for ad in strat.adapters:
-            union_adapters.setdefault(_adapter_dedup_key(ad), ad)
-        plan = strat.inspect(timeframe=timeframe, symbol=symbol)
-        if first_plan is None:
-            first_plan = plan
-        union_tfs.update(dict.fromkeys(plan.timeframes))
-        union_syms.update(plan.referenced_symbols)
-        union_streams.update(plan.required_streams)
-        union_refs.update(dict.fromkeys(plan.reference_symbols))
-        if plan.tradable_symbols is not None:
-            union_tradable.update(dict.fromkeys(plan.tradable_symbols))
-        needs_tick = needs_tick or plan.min_resolution == "tick"
-
-    assert first_plan is not None
-    tfs_tuple = tuple(union_tfs)
-    union_plan = replace(
-        first_plan,
-        timeframes=tfs_tuple,
-        referenced_symbols=frozenset(union_syms),
-        required_streams=frozenset(union_streams),
-        reference_only_symbols=tuple(union_refs),
-        tradable_symbols=(tuple(union_tradable) if union_tradable else first_plan.tradable_symbols),
-        min_resolution="tick" if needs_tick else "bar",
-    )
-    dataset = _prepare_execution_dataset(
-        data,
-        adapters=tuple(union_adapters.values()),
-        plan=union_plan,
+    prepared = _prepare_grid_and_dataset(
+        template,
+        data=data,
         timeframe=timeframe,
-        required_timeframes=tfs_tuple,
-        referenced_symbols=frozenset(union_syms),
-        base_reference_symbols=frozenset(union_refs),
+        where=where,
+        instruments=instruments,
         symbol=symbol,
         symbols=symbols,
-        instruments=instruments,
         start=start,
         end=end,
         duration=duration,
         venue=venue,
         fees=fees,
         bar_timestamps=bar_timestamps,
+        allow_empty=True,
     )
+    if prepared is None:
+        return SweepResult(template_name=template.name, results=())
 
-    ref_tuple = tuple(sorted(dataset.reference_symbols))
-    indexed_items = [
-        _SweepIndexedItem(
-            orig_idx=orig_idx,
-            params=params,
-            strategy=strat,
-            bound_plan=strat.inspect(
-                timeframe=timeframe,
-                instruments=dataset.instrument_id_strs,
-                symbol=symbol,
-                reference_only=ref_tuple,
-            ),
-        )
-        for orig_idx, (params, strat) in enumerate(grid)
-    ]
-
-    shared_cfg = _SweepSharedConfig(
-        dataset=dataset,
+    results = _run_prepared_items(
+        prepared.dataset,
+        prepared.items,
         capital=validated_capital,
         missing_bar=missing_bar,
-        ffill_limit=resolve_ffill_limit(ffill_limit, dataset.timeframe),
+        ffill_limit=resolve_ffill_limit(ffill_limit, prepared.dataset.timeframe),
         stale_position=stale_position,
         sync_grace_ms=sync_grace_ms,
         rebalance_timeout_ms=rebalance_timeout_ms,
         fill_model=fill_model,
         fee_model=fee_model,
         settle_funding=settle_funding,
-        ref_tuple=ref_tuple,
+        ref_tuple=prepared.ref_tuple,
+        max_workers=workers,
+        context="Sweep",
     )
-
-    n_tasks = len(indexed_items)
-    total_bars = sum(
-        len(bar_s) for tf_map in dataset.bars_by_symbol_tf.values() for bar_s in tf_map.values()
-    )
-    if (
-        max_workers == 1
-        or n_tasks == 1
-        or (max_workers is None and total_bars * n_tasks < _PARALLEL_BAR_WORK_THRESHOLD)
-    ):
-        eff_workers = 1
-    else:
-        eff_workers = min(max_workers or os.process_cpu_count() or 1, n_tasks)
-
-    if eff_workers > 1:
-        unpicklable = [
-            f"{label} ({type(obj).__name__})"
-            for label, obj in (("fill_model", fill_model), ("fee_model", fee_model))
-            if not _is_picklable(obj)
-        ]
-        if unpicklable:
-            logger.warning(
-                "Sweep %s is not picklable; falling back to serial execution.",
-                " and ".join(unpicklable),
-            )
-            eff_workers = 1
-
-    if eff_workers <= 1:
-        paired = _run_sweep_worker_chunk((shared_cfg, indexed_items))
-        results = tuple(res for _, res in paired)
-    else:
-        chunks = [(shared_cfg, indexed_items[w::eff_workers]) for w in range(eff_workers)]
-        try:
-            chunk_outputs = list(_get_sweep_pool(eff_workers).map(_run_sweep_worker_chunk, chunks))
-        except BrokenProcessPool:
-            logger.warning("Sweep worker pool broken; restarting pool and retrying sweep.")
-            shutdown_sweep_pool()
-            chunk_outputs = list(_get_sweep_pool(eff_workers).map(_run_sweep_worker_chunk, chunks))
-
-        by_idx = dict(*chunk_res for chunk_res in chunk_outputs)
-        results = tuple(by_idx[i] for i in range(n_tasks))
-
-    return SweepResult(template_name=template.name, results=results)
+    return SweepResult(template_name=template.name, results=tuple(results))
 
 
 __all__ = [
