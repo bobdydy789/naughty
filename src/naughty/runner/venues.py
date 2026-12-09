@@ -361,6 +361,8 @@ def build_synthetic_instrument(
             ts_init=0,
             lot_size=Quantity.from_int(1),
             min_quantity=Quantity.from_int(1),
+            margin_init=Decimal(str(venue_spec.margin_init)),
+            margin_maint=Decimal(str(venue_spec.margin_maint)),
         )
 
     quote_code = venue_spec.base_currency.upper()

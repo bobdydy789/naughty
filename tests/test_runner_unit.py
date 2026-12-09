@@ -57,7 +57,11 @@ from naughty.runner import (
     series_to_nautilus_bars,
     sweep,
 )
-from naughty.runner.results import _reconstruct_fallback_equity
+from naughty.runner.results import (
+    _annualization_periods,
+    _compute_return_metrics,
+    _reconstruct_fallback_equity,
+)
 from naughty.runner.session import _ReusableBacktestSession
 from naughty.strategy import Range, Strategy, strategy
 from naughty.ta import sma
@@ -193,6 +197,8 @@ def test_infer_price_precision_and_synthetic_instruments() -> None:
         price_precision=2,
     )
     assert isinstance(eq_inst, Equity)
+    assert eq_inst.margin_init == Decimal("0.25")
+    assert eq_inst.margin_maint == Decimal("0.125")
 
 
 # --- 2. Flexible Data Ingestion & Closed-Bar Zero-Lookahead HTF Resampling ---
@@ -1345,3 +1351,50 @@ def test_collect_snapshot_equity_sorts_out_of_order_and_keeps_latest_same_ts() -
         (30, 10_400.0),
         (40, 10_500.0),
     ]
+
+
+def test_equity_margin_forwarding_and_rth_annualization() -> None:
+    custom_eq = VenueSpec(
+        name="NYSE",
+        asset_class=AssetClass.EQUITY,
+        base_currency="USD",
+        margin_init=0.5,
+        margin_maint=0.25,
+    )
+    inst = build_synthetic_instrument(
+        alias="SPY",
+        instrument_id=InstrumentId.from_str("SPY.NYSE"),
+        venue_spec=custom_eq,
+        price_precision=2,
+    )
+    assert isinstance(inst, Equity)
+    assert inst.margin_init == Decimal("0.5")
+    assert inst.margin_maint == Decimal("0.25")
+
+    min_ns = 60 * 1_000_000_000
+    day_ns = 86_400 * 1_000_000_000
+    assert math.isclose(_annualization_periods(min_ns, AssetClass.EQUITY), 252.0 * 390.0)
+    assert _annualization_periods(day_ns, AssetClass.EQUITY) == 252.0
+    assert math.isclose(_annualization_periods(min_ns, AssetClass.CRYPTO_PERP), 365.25 * 1_440.0)
+
+    eq_ts = np.arange(1, 5, dtype=np.int64) * min_ns
+    eq_vals = np.array([100_100.0, 99_950.0, 100_250.0, 100_400.0], dtype=np.float64)
+    _, _, _, _, eq_sharpe, eq_sortino, _ = _compute_return_metrics(
+        eq_ts,
+        eq_vals,
+        initial_capital=100_000.0,
+        final_equity=100_400.0,
+        tf_ns=min_ns,
+        asset_class=AssetClass.EQUITY,
+    )
+    _, _, _, _, cr_sharpe, cr_sortino, _ = _compute_return_metrics(
+        eq_ts,
+        eq_vals,
+        initial_capital=100_000.0,
+        final_equity=100_400.0,
+        tf_ns=min_ns,
+        asset_class=AssetClass.CRYPTO_PERP,
+    )
+    expected_ratio = math.sqrt((252.0 * 390.0) / (365.25 * 1_440.0))
+    assert math.isclose(eq_sharpe / cr_sharpe, expected_ratio, rel_tol=1e-12)
+    assert math.isclose(eq_sortino / cr_sortino, expected_ratio, rel_tol=1e-12)

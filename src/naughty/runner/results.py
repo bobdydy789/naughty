@@ -13,10 +13,13 @@ from nautilus_trader.analysis import TearsheetConfig, create_tearsheet_from_stat
 
 from naughty.expr import InvalidExprError, parse_timeframe_ns
 from naughty.runner.data import _require_pandas
+from naughty.runner.venues import AssetClass
 
 logger = logging.getLogger(__name__)
 
+_DAY_NS: Final[int] = 86_400 * 1_000_000_000
 _NS_PER_YEAR: Final[float] = 365.25 * 86_400.0 * 1_000_000_000.0
+_EQUITY_RTH_NS_PER_YEAR: Final[float] = 252.0 * 6.5 * 3_600.0 * 1_000_000_000.0
 _DEFAULT_DIAGNOSTIC_KEYS: Final[tuple[str, ...]] = (
     "stop_hits",
     "tp_hits",
@@ -453,6 +456,16 @@ def _dedup_positions(positions: Sequence[Any]) -> Iterator[Any]:
         yield pos
 
 
+def _annualization_periods(tf_ns: int, asset_class: AssetClass | None = None) -> float:
+    """Return annualization bar count per year (24/7 for crypto, 252d x 6.5h RTH for equities)."""
+    if asset_class is AssetClass.EQUITY:
+        if tf_ns < _DAY_NS:
+            return _EQUITY_RTH_NS_PER_YEAR / float(tf_ns)
+        if tf_ns == _DAY_NS:
+            return 252.0
+    return _NS_PER_YEAR / float(tf_ns)
+
+
 def _compute_return_metrics(
     eq_ts: np.ndarray,
     eq_vals: np.ndarray,
@@ -460,8 +473,9 @@ def _compute_return_metrics(
     initial_capital: float,
     final_equity: float,
     tf_ns: int,
+    asset_class: AssetClass | None = None,
 ) -> tuple[np.ndarray, float, float, float, float, float, float]:
-    periods_per_year = _NS_PER_YEAR / float(tf_ns)
+    periods_per_year = _annualization_periods(tf_ns, asset_class)
     peaks = np.maximum.accumulate(np.maximum(eq_vals, initial_capital))
     drawdowns = np.where(peaks > 0.0, np.maximum((peaks - eq_vals) / peaks, 0.0), 0.0)
     max_dd = float(np.max(drawdowns)) if drawdowns.size > 0 else 0.0
@@ -567,6 +581,7 @@ def _compute_metrics_and_frames(
     total_funding_pnl: float = 0.0,
     equity_arrays: tuple[np.ndarray, np.ndarray] | None = None,
     watched_columns: dict[str, list[Any]] | None = None,
+    asset_class: AssetClass | None = None,
 ) -> BacktestResult:
     tf_ns = parse_timeframe_ns(timeframe)
 
@@ -586,6 +601,7 @@ def _compute_metrics_and_frames(
         initial_capital=initial_capital,
         final_equity=final_equity,
         tf_ns=tf_ns,
+        asset_class=asset_class,
     )
     trades_raw, closed_pnls = _extract_trades_columns(positions)
     trade_count = len(trades_raw["position_id"])

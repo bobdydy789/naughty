@@ -611,6 +611,7 @@ class _ReusableBacktestSession:
             total_funding_pnl=total_funding_pnl,
             equity_arrays=equity_arrays,
             watched_columns=watched_columns,
+            asset_class=self._dataset.venue_spec.asset_class,
         )
 
     def dispose(self) -> None:
