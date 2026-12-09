@@ -24,6 +24,12 @@ from naughty.compiler._primitives import (
     _safe_cancel_order,
     _unit_notional,
 )
+from naughty.compiler.invariants import (
+    check_mode_b_cooldown_enforcement,
+    check_mode_b_phase_order,
+    check_mode_b_rebalancer_invariant,
+    check_order_invariants,
+)
 lazy from naughty.compiler.precompute import PrecomputedTapeState
 lazy from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM, StopCooldownState
 lazy from naughty.compiler.tape import CompiledTape
@@ -156,6 +162,7 @@ class _ModeBExecutor:
                 _safe_cancel_order(self._host, cid)
             ctx.pending_p1_ids.clear()
             self.execute_phase2_increases(precomp=precomp, is_live=is_live)
+        check_mode_b_rebalancer_invariant(ctx)
 
     def on_order_filled(
         self, cid: ClientOrderId, *, precomp: PrecomputedTapeState, is_live: bool
@@ -170,6 +177,7 @@ class _ModeBExecutor:
         if self._rebalancer.on_order_terminal(cid):
             self.cancel_rebalance_timeout_timer()
             self.execute_phase2_increases(precomp=precomp, is_live=is_live)
+        check_mode_b_rebalancer_invariant(self._rebalancer.ctx)
 
     def evaluate(self, ts_event: int, *, precomp: PrecomputedTapeState, is_live: bool) -> None:
         # 1. Emergency .stop_loss(...) on every base step
@@ -313,11 +321,26 @@ class _ModeBExecutor:
             if rebal_legs[idx].state is StopCooldownState.ACTIVE:
                 sc.eff_weights[idx] = sc.raw_weights[idx]
             else:
-                sc.eff_weights[idx] = resolve_eff(
+                leg_ctx = rebal_legs[idx]
+                prev_cd_state = leg_ctx.state
+                prev_cd_sign = leg_ctx.cooldown_from_sign
+                prev_cd_ts = leg_ctx.cooldown_ts_event
+                raw_w = float(sc.raw_weights[idx])
+                eff_w = resolve_eff(
                     leg_idx=idx,
-                    raw_weight=float(sc.raw_weights[idx]),
+                    raw_weight=raw_w,
                     ts_event=ts_event,
                 )
+                check_mode_b_cooldown_enforcement(
+                    prev_state=prev_cd_state,
+                    cooldown_from_sign=prev_cd_sign,
+                    cooldown_ts_event=prev_cd_ts,
+                    ts_event=ts_event,
+                    raw_weight=raw_w,
+                    eff_weight=eff_w,
+                    symbol=self._tradable_symbols[idx],
+                )
+                sc.eff_weights[idx] = eff_w
 
         # DriftMode filter
         deltas = np.abs(sc.eff_weights - sc.actual_weights)
@@ -417,6 +440,12 @@ class _ModeBExecutor:
 
             self._rebalancer.ctx.dispatching_batch = True
             for leg_i, ord_obj in p1_orders:
+                check_mode_b_phase_order(
+                    ord_obj,
+                    phase=RebalancePhase.PHASE1_REDUCING,
+                    leg_ctx=self._rebalancer.ctx.legs[leg_i],
+                    symbol=self._tradable_symbols[leg_i],
+                )
                 self._rebalancer.ctx.legs[leg_i].rebalance_px = float(sc.mark_prices[leg_i])
                 self._host.submit_order(ord_obj)
             self._rebalancer.ctx.dispatching_batch = False
@@ -432,11 +461,13 @@ class _ModeBExecutor:
                     self._timeout_cb,
                 )
                 self._rebalancer.ctx.timeout_alert_name = alert_name
+            check_mode_b_rebalancer_invariant(self._rebalancer.ctx)
         else:
             self._rebalancer.start_phase2_direct(ts_event=ts_event, p2_targets=p2_targets)
             submitted_any = self.execute_phase2_increases(precomp=precomp, is_live=is_live)
             if submitted_any:
                 self._diagnostics["rebalances"] += 1
+            check_mode_b_rebalancer_invariant(self._rebalancer.ctx)
 
     def execute_phase2_increases(self, *, precomp: PrecomputedTapeState, is_live: bool) -> bool:
         """Size and submit Phase 2 increase orders against realized post-Phase-1 equity."""
@@ -460,6 +491,12 @@ class _ModeBExecutor:
 
         p2_orders: list[tuple[int, float, Any]] = []
         for leg_i, w_tgt in targets:
+            leg_ctx = ctx.legs[leg_i]
+            if (
+                leg_ctx.stop_close_order_id is not None
+                or leg_ctx.state is not StopCooldownState.ACTIVE
+            ):
+                continue
             meta = self._valuation.get_inst_meta(leg_i, self._host.cache)
             px = self._valuation.latest_mark_price(
                 leg_i, tape=self._tape, precomp=precomp, cache=self._host.cache
@@ -497,12 +534,19 @@ class _ModeBExecutor:
         ctx.pending_p2_ids = {ord_obj.client_order_id for _, _, ord_obj in p2_orders}
         ctx.dispatching_batch = True
         for leg_i, px, ord_obj in p2_orders:
+            check_mode_b_phase_order(
+                ord_obj,
+                phase=RebalancePhase.PHASE2_INCREASING,
+                leg_ctx=ctx.legs[leg_i],
+                symbol=self._tradable_symbols[leg_i],
+            )
             ctx.legs[leg_i].rebalance_px = px
             self._host.submit_order(ord_obj)
         ctx.dispatching_batch = False
 
         if not ctx.pending_p2_ids:
             ctx.phase = RebalancePhase.IDLE
+        check_mode_b_rebalancer_invariant(ctx)
         return True
 
     def check_emergency_stops(self, ts_event: int, *, precomp: PrecomputedTapeState) -> None:
@@ -568,10 +612,17 @@ class _ModeBExecutor:
                 continue
             self._valuation.invalidate_step_equity()
             self._diagnostics["stop_hits"] += 1
+            check_order_invariants(
+                stop_ord,
+                expected_side=OrderSide.SELL if net_qty > 0.0 else OrderSide.BUY,
+                expected_reduce_only=True,
+                context=f"{self._tradable_symbols[idx]}:emergency_stop",
+            )
             self._rebalancer.trigger_leg_stop(
                 leg_idx=idx,
                 position_sign=1 if net_qty > 0.0 else -1,
                 ts_event=ts_event,
                 close_order_id=stop_ord.client_order_id,
             )
+            check_mode_b_rebalancer_invariant(self._rebalancer.ctx)
             self._host.submit_order(stop_ord)

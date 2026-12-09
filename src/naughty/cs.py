@@ -273,6 +273,15 @@ def _scale_waterfill_1d(active: np.ndarray, *, gross: float, max_abs: float | No
         return np.zeros(m, dtype=np.float64)
 
     scale = gross / l1
+    if not math.isfinite(scale):
+        # Tiny/subnormal l1 caused gross / l1 to overflow to inf; rescale by max(|active|) first.
+        max_a = float(np.maximum.reduce(abs_active))
+        if max_a == 0.0 or not math.isfinite(max_a):
+            return np.zeros(m, dtype=np.float64)
+        active = active / max_a
+        abs_active = abs_active / max_a
+        l1 = float(np.add.reduce(abs_active))
+        scale = gross / l1
     if max_abs is None:
         return active * scale
 
@@ -306,6 +315,13 @@ def _scale_waterfill_1d(active: np.ndarray, *, gross: float, max_abs: float | No
             cur_scale = 0.0
             break
         cur_scale = rem_gross / rem_l1
+        if not math.isfinite(cur_scale):
+            # Remaining unpinned entries are subnormal/tiny; rescale that tail directly.
+            out = np.where(abs_active >= pinned_thresh, np.where(active > 0.0, cap, -cap), 0.0)
+            unpinned = (abs_active > 0.0) & (abs_active < pinned_thresh)
+            if bool(np.any(unpinned)):
+                out[unpinned] = _scale_waterfill_1d(active[unpinned], gross=rem_gross, max_abs=cap)
+            return out
 
     if cur_scale == 0.0:
         return np.where(abs_active >= pinned_thresh, np.where(active > 0.0, cap, -cap), 0.0)
@@ -405,9 +421,49 @@ def _project_neutral_capped_1d(
     kink_hi = q + step
     fin_lo = kink_lo[np.isfinite(kink_lo)]
     fin_hi = kink_hi[np.isfinite(kink_hi)]
-    if fin_lo.size > 0 and fin_hi.size > 0:
-        lo = float(np.minimum.reduce(fin_lo))
-        hi = float(np.maximum.reduce(fin_hi))
+    kinks = (
+        np.sort(np.concatenate((fin_lo, fin_hi)))
+        if (fin_lo.size + fin_hi.size) > 0
+        else np.empty(0, dtype=np.float64)
+    )
+
+    # Exact O(log(2m)) binary search over sorted piecewise-linear kinks avoids bracket blowup
+    # when tiny factor components (e.g. 1e-43) create extreme outer kinks (+/-1e42).
+    if kinks.size >= 2:
+        idx_lo = 0
+        idx_hi = int(kinks.size) - 1
+        r_lo = float(np.dot(u, np.clip(y - float(kinks[idx_lo]) * u, -cap, cap)))
+        if abs(r_lo) <= tol:
+            return np.clip(y - float(kinks[idx_lo]) * u, -cap, cap)
+        r_hi = float(np.dot(u, np.clip(y - float(kinks[idx_hi]) * u, -cap, cap)))
+        if abs(r_hi) <= tol:
+            return np.clip(y - float(kinks[idx_hi]) * u, -cap, cap)
+        if r_lo >= 0.0 >= r_hi:
+            while idx_hi - idx_lo > 1:
+                mid_idx = (idx_lo + idx_hi) >> 1
+                k_mid = float(kinks[mid_idx])
+                r_mid = float(np.dot(u, np.clip(y - k_mid * u, -cap, cap)))
+                if abs(r_mid) <= tol:
+                    return np.clip(y - k_mid * u, -cap, cap)
+                if r_mid > 0.0:
+                    idx_lo, r_lo = mid_idx, r_mid
+                else:
+                    idx_hi, r_hi = mid_idx, r_mid
+            lo = float(kinks[idx_lo])
+            hi = float(kinks[idx_hi])
+            denom = r_lo - r_hi
+            if denom > 0.0:
+                frac = r_lo / denom
+                diff_lh = hi - lo
+                lam = (
+                    lo + diff_lh * frac if math.isfinite(diff_lh) else lo * (1.0 - frac) + hi * frac
+                )
+                w = np.clip(y - lam * u, -cap, cap)
+                if abs(float(np.dot(u, w))) <= tol:
+                    return w
+        else:
+            lo = float(kinks[0])
+            hi = float(kinks[-1])
     else:
         lo = lam - max(1.0, abs(lam), cap)
         hi = lam + max(1.0, abs(lam), cap)
@@ -760,19 +816,26 @@ def _scale_waterfill_2d(
     abs_c = np.abs(clean)
     l1 = abs_c.sum(axis=1)
     ok = (l1 > 0.0) & np.isfinite(l1)
-    scale = np.where(ok, gross / np.where(ok, l1, 1.0), 0.0)
+    raw_scale = np.where(ok, gross / np.where(ok, l1, 1.0), 0.0)
+    subnormal_ov = ok & (~np.isfinite(raw_scale))
+    scale = np.where(subnormal_ov, 0.0, raw_scale)
     out = clean * scale[:, None]
+    if bool(subnormal_ov.any()):
+        for r in np.flatnonzero(subnormal_ov):
+            rv = valid[r]
+            out[r, rv] = _scale_waterfill_1d(vals[r, rv], gross=gross, max_abs=max_abs)
     if max_abs is None or t_len == 0 or n_cols == 0:
         return out
 
     cap = max_abs
+    ok_norm = ok & (~subnormal_ov)
     max_w = abs_c.max(axis=1) * scale
-    needs_wf = ok & (max_w > cap + _WATERFILL_EPS)
+    needs_wf = ok_norm & (max_w > cap + _WATERFILL_EPS)
     if bool(needs_wf.any()):
         for r in np.flatnonzero(needs_wf):
             rv = valid[r]
             out[r, rv] = _scale_waterfill_1d(vals[r, rv], gross=gross, max_abs=cap)
-    needs_clip = ok & (~needs_wf) & (max_w > cap)
+    needs_clip = ok_norm & (~needs_wf) & (max_w > cap)
     if bool(needs_clip.any()):
         out[needs_clip] = np.clip(out[needs_clip], -cap, cap)
     return out

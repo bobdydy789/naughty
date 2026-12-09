@@ -14,6 +14,7 @@ from nautilus_trader.adapters.binance import (
     BinanceInstrumentProviderConfig,
     BinanceMarginType,
     BinanceProductType,
+    BinanceSpotMarketDataMode,
     load_binance_instruments,
 )
 lazy import httpx
@@ -174,6 +175,7 @@ def build_nautilus_binance_configs(
     api_key: str | None = None,
     api_secret: str | None = None,
     us: bool = False,
+    spot_market_data_mode: BinanceSpotMarketDataMode | None = None,
     base_url_http: str | None = None,
     base_url_ws: str | None = None,
     base_url_ws_trading: str | None = None,
@@ -189,6 +191,11 @@ def build_nautilus_binance_configs(
     product_type = _MARKET_PRODUCT_TYPES[_normalize_binance_market(market)]
     nt_env = _normalize_binance_environment(environment)
     resolved_acct = account_id if isinstance(account_id, AccountId) else AccountId(str(account_id))
+    resolved_spot_mode = (
+        BinanceSpotMarketDataMode.Json
+        if (spot_market_data_mode is None and us and product_type == BinanceProductType.SPOT)
+        else spot_market_data_mode
+    )
     return BinanceClientConfigs(
         data=BinanceDataClientConfig(
             product_type=product_type,
@@ -197,6 +204,7 @@ def build_nautilus_binance_configs(
             base_url_ws=base_url_ws,
             api_key=api_key,
             api_secret=api_secret,
+            spot_market_data_mode=resolved_spot_mode,
             instrument_provider=instrument_provider,
             us=bool(us),
             max_retries=max_retries,
@@ -376,6 +384,7 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         api_key: str | None = None,
         api_secret: str | None = None,
         us: bool = False,
+        spot_market_data_mode: BinanceSpotMarketDataMode | None = None,
         base_url_http: str | None = None,
         base_url_ws: str | None = None,
         base_url_ws_trading: str | None = None,
@@ -395,6 +404,7 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
             api_key=api_key,
             api_secret=api_secret,
             us=us,
+            spot_market_data_mode=spot_market_data_mode,
             base_url_http=base_url_http,
             base_url_ws=base_url_ws,
             base_url_ws_trading=base_url_ws_trading,

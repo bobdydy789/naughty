@@ -610,14 +610,65 @@ def _make_nautilus_scalar_indicator(expr: Any) -> Any:
     return _SINGLE_PERIOD_NAUTILUS[type(expr)](expr.period)
 
 
+@dataclass(slots=True)
+class _FlatGuardedBollingerBands:
+    """Wrap SMA ``BollingerBands`` so constant windows emit exact zero-spread bands.
+
+    Eliminates ~1 ULP running-sum drift in Rust SMA-based ``BollingerBands`` on flat plateaus
+    after a trend, ensuring ``upper == middle == lower == x``, ``width == 0.0``, and ``%B == NaN``.
+    """
+
+    _inner: BollingerBands
+    _period: int
+    _prev_x: float = _NAN
+    _flat_run: int = 0
+
+    @property
+    def initialized(self) -> bool:
+        return bool(self._inner.initialized)
+
+    @property
+    def upper(self) -> float:
+        return self._prev_x if self._flat_run >= self._period else float(self._inner.upper)
+
+    @property
+    def middle(self) -> float:
+        return self._prev_x if self._flat_run >= self._period else float(self._inner.middle)
+
+    @property
+    def lower(self) -> float:
+        return self._prev_x if self._flat_run >= self._period else float(self._inner.lower)
+
+    def update_raw(self, value: float) -> None:
+        self._inner.update_raw(value)
+        if value == self._prev_x:
+            self._flat_run += 1
+        else:
+            self._prev_x = value
+            self._flat_run = 1
+
+    def reset(self) -> None:
+        self._inner.reset()
+        self._prev_x = _NAN
+        self._flat_run = 0
+
+
 def _make_multi_output_spec(
     expr: MultiOutputRoot,
 ) -> tuple[_MultiKind, int, int, Callable[[], Any]]:
     if isinstance(expr, BBandsNode):
-        bb_ma = MovingAverageType.Exponential if expr.ma == "ema" else MovingAverageType.Simple
+        is_ema = expr.ma == "ema"
+        bb_ma = MovingAverageType.Exponential if is_ema else MovingAverageType.Simple
         p = expr.period
         k_eff = expr.k * math.sqrt(p / (p - 1)) if (expr.ddof == 1 and p >= 2) else expr.k
-        return _MultiKind.BBANDS, 4, p, lambda: BollingerBands(p, k_eff, bb_ma)
+        if is_ema:
+            return _MultiKind.BBANDS, 4, p, lambda: BollingerBands(p, k_eff, bb_ma)
+        return (
+            _MultiKind.BBANDS,
+            4,
+            p,
+            lambda: _FlatGuardedBollingerBands(BollingerBands(p, k_eff, bb_ma), p),
+        )
     if isinstance(expr, KeltnerNode):
         p, m, ap = expr.period, expr.mult, expr.atr_period
         min_v = p if ap is None else max(p, ap)

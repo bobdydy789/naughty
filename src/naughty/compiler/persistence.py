@@ -217,7 +217,23 @@ def reconcile_open_state(
                     lctx.flatten_deadline_ns = _next_flatten_ts_ns(opened_ts, lfsm._session_flatten)
                 lctx.state = LifecycleState.OPEN_PROTECTED
             elif lctx.state in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT):
+                lctx.lockout_side = None
                 lctx.opened_ts_event = opened_ts
+                lctx.state = LifecycleState.OPEN_PROTECTED
+            elif lctx.state in (LifecycleState.EXITING, LifecycleState.REVERSING):
+                if lctx.exit_order_id is not None and lctx.exit_order_id in open_by_cid:
+                    lctx.side = side
+                    lctx.filled_qty = abs(net_qty)
+                    lctx.avg_entry_px = avg_px
+                    order_to_tradable_idx[lctx.exit_order_id] = idx
+                    if cancel_order_cb is not None:
+                        for o in open_orders:
+                            if o.client_order_id != lctx.exit_order_id:
+                                cancel_order_cb(o.client_order_id)
+                    continue
+                # Exit order disappeared offline while position remains open: recover protection
+                lctx.exit_order_id = None
+                lctx.pending_reverse_side = None
                 lctx.state = LifecycleState.OPEN_PROTECTED
 
             lctx.side = side
