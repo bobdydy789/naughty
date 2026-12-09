@@ -10,13 +10,10 @@ lazy import numpy as np
 
 from naughty.expr._tz_clock import (
     _ALL_WEEKDAYS_MASK,
-    _EPOCH_ORDINAL,
     _as_1d_int64,
     _build_weekday_mask,
-    _dt_sec_of_day,
-    _exact_local_dt,
-    _fast_local_clock,
     _fast_local_clock_array,
+    _local_clock,
     _normalize_weekdays,
 )
 from naughty.expr.ast import (
@@ -108,9 +105,7 @@ class SessionRangeNode(Expr[float]):
     weekdays: tuple[int, ...] | None = None
     high_expr: Expr[float] = high
     low_expr: Expr[float] = low
-    _compiled: _CompiledSessionRange | None = field(
-        default=None, init=False, repr=False, compare=False
-    )
+    _compiled: _CompiledSessionRange = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         resolve_zoneinfo(self.tz)
@@ -124,14 +119,11 @@ class SessionRangeNode(Expr[float]):
             )
         require_float_expr(self.high_expr, "SessionRangeNode.high_expr")
         require_float_expr(self.low_expr, "SessionRangeNode.low_expr")
-        self._get_compiled()
-
-    def _get_compiled(self) -> _CompiledSessionRange:
-        comp = self._compiled
-        if comp is None:
-            comp = _compile_session_range_key(self.tz, self.start, self.end, self.weekdays)
-            object.__setattr__(self, "_compiled", comp)
-        return comp
+        object.__setattr__(
+            self,
+            "_compiled",
+            _compile_session_range_key(self.tz, self.start, self.end, self.weekdays),
+        )
 
     @property
     def dtype(self) -> ExprDType:
@@ -144,19 +136,11 @@ class SessionRangeNode(Expr[float]):
         """Return valid scalar output field names emitted by this session range node."""
         return _SESSION_RANGE_FIELDS
 
-    def _evaluate_exact_session_id(self, ts_event_ns: int, comp: _CompiledSessionRange) -> int:
-        dt_local = _exact_local_dt(comp.zone, ts_event_ns)
-        return _session_id_for_local_clock(
-            comp, dt_local.date().toordinal() - _EPOCH_ORDINAL, _dt_sec_of_day(dt_local)
-        )
-
     def evaluate_session_id_ns(self, ts_event_ns: int) -> int:
         """Return session anchor day ordinal for bar close ``ts_event_ns``, or ``_NO_SESSION``."""
-        comp = self._get_compiled()
-        local = _fast_local_clock(comp.zone, ts_event_ns)
-        if local is not None:
-            return _session_id_for_local_clock(comp, local[0], local[1])
-        return self._evaluate_exact_session_id(ts_event_ns, comp)
+        comp = self._compiled
+        day_num, sec_of_day = _local_clock(comp.zone, ts_event_ns)
+        return _session_id_for_local_clock(comp, day_num, sec_of_day)
 
     def evaluate_session_id_ns_array(self, ts_ns: np.ndarray) -> np.ndarray:
         """Vectorized session-id evaluation over 1D ``int64`` ns timestamps matching scalar path."""
@@ -164,7 +148,7 @@ class SessionRangeNode(Expr[float]):
         if arr.shape[0] == 0:
             return np.empty(0, dtype=np.int64)
 
-        comp = self._get_compiled()
+        comp = self._compiled
         day_num, sec_of_day, fast_ok = _fast_local_clock_array(comp.zone, arr)
 
         if comp.wraps_midnight:
@@ -184,7 +168,7 @@ class SessionRangeNode(Expr[float]):
         out = np.asarray(out, dtype=np.int64)
         if not bool(fast_ok.all()):
             for idx in np.flatnonzero(~fast_ok).tolist():
-                out[idx] = self._evaluate_exact_session_id(int(arr[idx]), comp)
+                out[idx] = self.evaluate_session_id_ns(int(arr[idx]))
         return out
 
 

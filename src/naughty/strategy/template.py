@@ -1,10 +1,6 @@
 """Parameterized sweep domains (``Range``, ``Choice``) and ``@strategy`` template decorator."""
 
-import inspect
-import itertools
 from dataclasses import dataclass, replace
-from decimal import Decimal
-from types import SimpleNamespace
 from typing import (
     Annotated,
     Any,
@@ -14,7 +10,11 @@ from typing import (
     get_type_hints,
     overload,
 )
+lazy import inspect
+lazy import itertools
 lazy from collections.abc import Callable
+lazy from decimal import Decimal
+lazy from types import SimpleNamespace
 
 from naughty.expr import InvalidExprError
 from naughty.expr.validation import require_finite_number

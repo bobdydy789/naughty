@@ -1,9 +1,9 @@
 """Instrument alias resolution and flat-slot CSE IR (``SlotSpec``, ``StrategyPlan``)."""
 
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, Final
+lazy from collections.abc import Mapping, Sequence
 
 lazy from nautilus_trader.model import InstrumentId
 
@@ -248,14 +248,14 @@ class StrategyPlan:
                 f"[{slot.dtype.value} {scope}{tf_part} warmup={slot.warmup_bars}]"
             )
         roots = [
-            f"{label}=#{sid}"
-            for label, key in _ROOT_SLOT_SPECS
-            if (sid := getattr(self, f"{key}_slot")) is not None
+            *(
+                f"{label}=#{sid}"
+                for label, key in _ROOT_SLOT_SPECS
+                if (sid := getattr(self, f"{key}_slot")) is not None
+            ),
+            *(f"weights[{sym!r}]=#{sid}" for sym, sid in self.leg_weight_slots.items()),
+            *(f"watch.{watch_name}=#{sid}" for watch_name, sid in self.watch_slots.items()),
         ]
-        for sym, sid in self.leg_weight_slots.items():
-            roots.append(f"weights[{sym!r}]=#{sid}")
-        for watch_name, sid in self.watch_slots.items():
-            roots.append(f"watch.{watch_name}=#{sid}")
         if roots:
             lines.append(f"  roots: {', '.join(roots)}")
         if self.warnings:

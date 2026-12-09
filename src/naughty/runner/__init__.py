@@ -20,11 +20,8 @@ lazy from naughty.runner.data import (
 lazy from naughty.runner.data import (
     _prepare_dataset as _prepare_dataset,
 )
-lazy from naughty.runner.data import (
-    _PreparedDataset as _PreparedDataset,
-)
 lazy from naughty.runner.results import BacktestResult, SweepResult
-lazy from naughty.runner.session import CompiledStrategyProtocol, execute_nautilus_backtest
+lazy from naughty.runner.session import execute_nautilus_backtest
 lazy from naughty.runner.sweep import run, shutdown_sweep_pool, sweep
 lazy from naughty.runner.venues import (
     PRESET_VENUES,
@@ -38,9 +35,6 @@ lazy from naughty.runner.venues import (
     build_synthetic_instrument,
     make_bar_type,
     resolve_venue_spec,
-)
-lazy from naughty.runner.venues import (
-    _reconstruct_venue_spec as _reconstruct_venue_spec,
 )
 lazy from naughty.runner.venues import (
     _SpreadSlipFeeModel as _SpreadSlipFeeModel,
@@ -64,7 +58,6 @@ __all__ = [
     "BacktestResult",
     "BarArraySeries",
     "BarTimestampAlignment",
-    "CompiledStrategyProtocol",
     "DataInput",
     "FeeTierMode",
     "Fees",

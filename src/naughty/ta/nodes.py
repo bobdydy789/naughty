@@ -1,9 +1,9 @@
 """Technical analysis AST nodes, multi-output CSE structs, and @indicator UDFs."""
 
-import inspect
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, ClassVar, Literal, NamedTuple, cast
+lazy import inspect
 lazy from collections.abc import Callable, Mapping
 
 from naughty.expr import (
@@ -75,15 +75,26 @@ def _ensure_hashable_scalar(val: object, param_name: str) -> None:
         ) from exc
 
 
-def _shared_ohlc_symbol(h: Expr[float], l_: Expr[float], c: Expr[float]) -> str | None:
-    if (
-        isinstance(h, BarField)
-        and isinstance(l_, BarField)
-        and isinstance(c, BarField)
-        and h.symbol == l_.symbol == c.symbol
-    ):
-        return c.symbol
-    return None
+class _OhlcMixin:
+    __slots__ = ()
+    high: Expr[float]
+    low: Expr[float]
+    close: Expr[float]
+
+    @property
+    def symbol(self) -> str | None:
+        """Return shared explicit symbol if OHLC leaves are bound to one symbol, else ``None``."""
+        if (
+            isinstance(self.high, BarField)
+            and isinstance(self.low, BarField)
+            and isinstance(self.close, BarField)
+            and self.high.symbol == self.low.symbol == self.close.symbol
+        ):
+            return self.close.symbol
+        return None
+
+    def children(self) -> tuple[Expr[Any], ...]:
+        return (self.high, self.low, self.close)
 
 
 # --- Single-series Nautilus-backed TA AST nodes ---
@@ -200,18 +211,10 @@ class RsiExpr(_SinglePeriodTaExpr):
 
 
 @dataclass(frozen=True, slots=True, eq=False)
-class _OhlcTaExpr(_FloatTaExpr):
+class _OhlcTaExpr(_OhlcMixin, _FloatTaExpr):
     high: Expr[float]
     low: Expr[float]
     close: Expr[float]
-
-    @property
-    def symbol(self) -> str | None:
-        """Return shared explicit symbol if OHLC leaves are bound to one symbol, else ``None``."""
-        return _shared_ohlc_symbol(self.high, self.low, self.close)
-
-    def children(self) -> tuple[Expr[Any], ...]:
-        return (self.high, self.low, self.close)
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -288,18 +291,10 @@ class BBandsNode(MultiOutputRoot):
 
 
 @dataclass(frozen=True, slots=True, eq=False)
-class _OhlcMultiOutputRoot(MultiOutputRoot):
+class _OhlcMultiOutputRoot(_OhlcMixin, MultiOutputRoot):
     high: Expr[float]
     low: Expr[float]
     close: Expr[float]
-
-    @property
-    def symbol(self) -> str | None:
-        """Return shared explicit symbol if OHLC leaves are bound to one symbol, else ``None``."""
-        return _shared_ohlc_symbol(self.high, self.low, self.close)
-
-    def children(self) -> tuple[Expr[Any], ...]:
-        return (self.high, self.low, self.close)
 
 
 @dataclass(frozen=True, slots=True, eq=False)

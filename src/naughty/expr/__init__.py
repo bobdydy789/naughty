@@ -72,12 +72,6 @@ lazy from naughty.expr.session import (
     session_range,
 )
 lazy from naughty.expr.validation import (
-    OHLCV_BAR_FIELDS as OHLCV_BAR_FIELDS,
-)
-lazy from naughty.expr.validation import (
-    UNIT_NS as UNIT_NS,
-)
-lazy from naughty.expr.validation import (
     BarFieldName,
     FfillLimitInput,
     TimeframeUnit,

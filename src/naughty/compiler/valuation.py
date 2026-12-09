@@ -1,12 +1,14 @@
 """Portfolio mark-to-market valuation, runtime instrument/venue caches, and context building."""
 
+from dataclasses import dataclass
 from math import isfinite as _isfinite
 from math import nan as _NAN
 from typing import Any
 lazy from collections import deque
 lazy from collections.abc import Mapping
 
-from nautilus_trader.model import (
+lazy import numpy as np
+lazy from nautilus_trader.model import (
     Currency,
     InstrumentId,
     PositionChanged,
@@ -15,20 +17,28 @@ from nautilus_trader.model import (
     PriceType,
     Venue,
 )
-lazy import numpy as np
 
-from naughty.compiler._primitives import (
+lazy from naughty.compiler._primitives import (
     _EMPTY_FLOAT_MAP,
     _EMPTY_HISTORY_MAP,
     _QTY_EPS,
     _bar_snapshot_from_row,
     _build_inst_meta,
+    _extract_sym_aux_frozen,
     _InstMeta,
-    _VenueEquityMeta,
 )
-from naughty.portfolio import BarHistoryEntry, BarSnapshot, PortfolioContext
 lazy from naughty.compiler.precompute import PrecomputedTapeState
 lazy from naughty.compiler.tape import CompiledTape
+lazy from naughty.portfolio import BarHistoryEntry, BarSnapshot, PortfolioContext
+
+
+@dataclass(frozen=True, slots=True)
+class _VenueEquityMeta:
+    """Cached immutable per-venue settlement currency & account-type metadata."""
+
+    venue: Venue
+    quote_ccy: Currency
+    is_cash_account: bool
 
 
 class _PortfolioValuation:
@@ -101,9 +111,7 @@ class _PortfolioValuation:
                 _VenueEquityMeta(
                     venue=venue,
                     quote_ccy=quote_ccy,
-                    quote_prec=int(quote_ccy.precision),
                     is_cash_account=bool(account.is_cash_account()),
-                    fast_linear_unreal=False,
                 )
             )
         self.venue_meta_list = venue_metas if len(venue_metas) == len(self._venues) else None
@@ -179,29 +187,21 @@ class _PortfolioValuation:
         *,
         is_cash: bool,
     ) -> float:
-        if is_cash:
-            # Multi-currency CASH accounts return raw per-currency balances from
-            # portfolio.equity(); use quote cash + Rust mark_values(venue)[quote_ccy].
-            acct = account if account is not None else portfolio.account(venue)
-            if acct is None:
-                return 0.0
-            bal = acct.balance_total(quote_ccy)
-            cash = float(bal.as_double()) if bal is not None else 0.0
-            mark_map = portfolio.mark_values(venue)
-            mark_money = mark_map.get(quote_ccy) if mark_map else None
-            return cash + (float(mark_money.as_double()) if mark_money is not None else 0.0)
-        eq_map = portfolio.equity(venue)
-        eq_money = eq_map.get(quote_ccy) if eq_map else None
-        if eq_money is not None:
-            return float(eq_money.as_double())
+        if not is_cash:
+            eq_map = portfolio.equity(venue)
+            eq_money = eq_map.get(quote_ccy) if eq_map else None
+            if eq_money is not None:
+                return float(eq_money.as_double())
+        # Multi-currency CASH accounts return raw per-currency balances from
+        # portfolio.equity(); use quote cash + Rust mark_values(venue)[quote_ccy].
         acct = account if account is not None else portfolio.account(venue)
         if acct is None:
             return 0.0
         bal = acct.balance_total(quote_ccy)
         cash = float(bal.as_double()) if bal is not None else 0.0
-        unreal_map = portfolio.unrealized_pnls(venue)
-        unreal_money = unreal_map.get(quote_ccy) if unreal_map else None
-        return cash + (float(unreal_money.as_double()) if unreal_money is not None else 0.0)
+        adj_map = portfolio.mark_values(venue) if is_cash else portfolio.unrealized_pnls(venue)
+        adj_money = adj_map.get(quote_ccy) if adj_map else None
+        return cash + (float(adj_money.as_double()) if adj_money is not None else 0.0)
 
     def compute_portfolio_equity(
         self,
@@ -283,19 +283,7 @@ class _PortfolioValuation:
         signed_qtys: np.ndarray | None = None,
         actual_weights: np.ndarray | None = None,
     ) -> PortfolioContext:
-        if precomp.active and precomp.row >= 0:
-            assert precomp.ohlcv_base is not None
-            assert precomp.active_base is not None
-            assert precomp.ffilled_base is not None
-            row = precomp.row
-            ohlcv_base = precomp.ohlcv_base[row]
-            base_active = precomp.active_base[row]
-            base_ffilled = precomp.ffilled_base[row]
-        else:
-            base_idx = tape.base_tf_idx
-            ohlcv_base = tape.ohlcv[base_idx]
-            base_active = tape.step_active[base_idx]
-            base_ffilled = tape.bar_is_ffilled[base_idx]
+        ohlcv_base, base_active, base_ffilled, _ = precomp.base_step_arrays(tape)
 
         reuse_snaps = last_model_bar_ts == ts_event
         cached_bars = last_model_bars if reuse_snaps else None
@@ -328,15 +316,8 @@ class _PortfolioValuation:
             bars_map[sym] = snap
             if cached_aux is not None:
                 aux_map[sym] = cached_aux.get(sym, _EMPTY_FLOAT_MAP)
-            elif aux_cols:
-                sym_aux = {
-                    sname: val
-                    for sname, col_i in aux_cols.items()
-                    if _isfinite(val := float(ohlcv_base[idx, col_i]))
-                }
-                aux_map[sym] = frozendict(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP
             else:
-                aux_map[sym] = _EMPTY_FLOAT_MAP
+                aux_map[sym] = _extract_sym_aux_frozen(aux_cols, ohlcv_base, idx)
 
         hist_proxy: Mapping[str, tuple[BarHistoryEntry, ...]] = (
             frozendict({sym: tuple(bar_history[sym]) for sym in self._tradable_symbols})

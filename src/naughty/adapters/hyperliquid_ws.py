@@ -14,20 +14,20 @@ provides:
   wall-clock timer flush so quiet coins emit closed bars promptly after each bucket close.
 """
 
-import asyncio
-import contextlib
-import json
 import logging
-import math
-import random
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final
+lazy import asyncio
 
-import websockets
-
+from naughty.adapters._ws import _ChunkedWsStream
+from naughty.adapters.base import (
+    coerce_row_list,
+    parse_pos_float,
+    require_finite_float,
+)
 from naughty.expr import parse_timeframe_ns
 
 logger = logging.getLogger("naughty.adapters.hyperliquid_ws")
@@ -162,16 +162,6 @@ def _parse_side_is_buy(raw_side: Any) -> bool | None:
     return None
 
 
-def _parse_pos_float(raw: Any) -> float | None:
-    if raw is None or isinstance(raw, bool):
-        return None
-    try:
-        val = float(raw)
-    except TypeError, ValueError:
-        return None
-    return val if math.isfinite(val) and val > 0.0 else None
-
-
 def _parse_opt_int(raw: Any) -> int | None:
     if raw is None or isinstance(raw, bool):
         return None
@@ -181,20 +171,6 @@ def _parse_opt_int(raw: Any) -> int | None:
         return int(raw)
     except TypeError, ValueError:
         return None
-
-
-def _require_finite_float(
-    value: float,
-    name: str,
-    *,
-    min_value: float = 0.0,
-    strict: bool = False,
-) -> float:
-    val = float("nan") if isinstance(value, bool) else float(value)
-    if not math.isfinite(val) or (val <= min_value if strict else val < min_value):
-        op = ">" if strict else ">="
-        raise ValueError(f"{name} must be a finite float {op} {min_value}, got {value!r}")
-    return val
 
 
 class HyperliquidTradeBarAggregator:
@@ -294,8 +270,8 @@ class HyperliquidTradeBarAggregator:
         """Ingest one trade and return any closed bars triggered by bucket rollover."""
         if not (clean_coin := coin.strip()):
             return []
-        px = _parse_pos_float(price)
-        sz = _parse_pos_float(size)
+        px = parse_pos_float(price)
+        sz = parse_pos_float(size)
         is_buy = _parse_side_is_buy(side)
         if px is None or sz is None or is_buy is None or isinstance(ts_ns, bool) or ts_ns < 0:
             return []
@@ -305,12 +281,7 @@ class HyperliquidTradeBarAggregator:
         """Ingest one decoded Hyperliquid WS JSON frame (``channel == 'trades'``)."""
         if msg.get("channel") != "trades":
             return []
-        raw_data = msg.get("data")
-        rows = (
-            raw_data
-            if isinstance(raw_data, list)
-            else ([raw_data] if isinstance(raw_data, Mapping) else [])
-        )
+        rows = coerce_row_list(msg.get("data"))
         if not rows:
             return []
 
@@ -320,8 +291,8 @@ class HyperliquidTradeBarAggregator:
                 continue
             coin = row.get("coin")
             time_ms = _parse_opt_int(row.get("time"))
-            px = _parse_pos_float(row.get("px"))
-            sz = _parse_pos_float(row.get("sz"))
+            px = parse_pos_float(row.get("px"))
+            sz = parse_pos_float(row.get("sz"))
             is_buy = _parse_side_is_buy(row.get("side"))
             if (
                 not isinstance(coin, str)
@@ -378,7 +349,7 @@ class HyperliquidTradeBarAggregator:
         self._duplicate_trades_dropped = 0
 
 
-class HyperliquidLiveTradeBarStream:
+class HyperliquidLiveTradeBarStream(_ChunkedWsStream):
     """Thread-safe Hyperliquid ``trades`` WebSocket client synthesizing sub-minute bars.
 
     Subscribes to ``{"method": "subscribe", "subscription": {"type": "trades", "coin": coin}}``
@@ -387,6 +358,11 @@ class HyperliquidLiveTradeBarStream:
     each bucket boundary, and buffers closed :class:`SynthesizedBar` objects retrievable via
     :meth:`drain` (and/or delivered to ``on_bar``).
     """
+
+    _log_label = "Hyperliquid trades WS"
+    _conn_prefix = "hl-trades"
+    _ping_payload = frozendict({"method": "ping"})
+    _logger = logger
 
     def __init__(
         self,
@@ -407,49 +383,29 @@ class HyperliquidLiveTradeBarStream:
         clock_ns: Callable[[], int] | None = None,
     ) -> None:
         parse_timeframe_ns(timeframe)
-        if isinstance(max_symbols_per_ws, bool) or int(max_symbols_per_ws) < 1:
-            raise ValueError(
-                f"max_symbols_per_ws must be a positive integer, got {max_symbols_per_ws!r}"
-            )
-        grace_s = _require_finite_float(flush_grace_secs, "flush_grace_secs", min_value=0.0)
-        poll_s = _require_finite_float(flush_poll_secs, "flush_poll_secs", strict=True)
-        reconn_init = _require_finite_float(
-            reconnect_initial_secs, "reconnect_initial_secs", strict=True
+        grace_s = require_finite_float(flush_grace_secs, "flush_grace_secs", min_value=0.0)
+        poll_s = require_finite_float(flush_poll_secs, "flush_poll_secs", strict=True)
+        super().__init__(
+            symbols,
+            ws_url=ws_url,
+            max_symbols_per_ws=max_symbols_per_ws,
+            subscribe_delay_secs=subscribe_delay_secs,
+            ping_interval_secs=ping_interval_secs,
+            reconnect_initial_secs=reconnect_initial_secs,
+            reconnect_max_secs=reconnect_max_secs,
+            on_status=on_status,
+            ws_connect=ws_connect,
         )
-        reconn_max = _require_finite_float(
-            reconnect_max_secs, "reconnect_max_secs", min_value=reconn_init
-        )
-
-        deduped = tuple(dict.fromkeys(str(s).strip() for s in symbols if str(s).strip()))
-        self.symbols: tuple[str, ...] = deduped
         self.timeframe: str = timeframe
-        self.max_symbols_per_ws: int = int(max_symbols_per_ws)
-        self.chunks: tuple[tuple[str, ...], ...] = tuple(
-            deduped[i : i + self.max_symbols_per_ws]
-            for i in range(0, len(deduped), self.max_symbols_per_ws)
-        )
-        self._ws_url: str = ws_url
-        self._ws_connect = ws_connect
         self._clock_ns: Callable[[], int] = clock_ns if clock_ns is not None else time.time_ns
-        self._subscribe_delay_secs: float = max(0.0, float(subscribe_delay_secs))
-        self._ping_interval_secs: float = max(1.0, float(ping_interval_secs))
         self._flush_grace_ns: int = round(grace_s * 1_000_000_000)
         self._flush_poll_secs: float = poll_s
-        self._reconnect_initial_secs: float = reconn_init
-        self._reconnect_max_secs: float = reconn_max
         self._on_bar = on_bar
-        self._on_status = on_status
 
         self._agg_lock = threading.Lock()
         self._aggregator = HyperliquidTradeBarAggregator(timeframe)
         self._buf_lock = threading.Lock()
         self._buffer: list[SynthesizedBar] = []
-        self._reconnect_count: int = 0
-
-        self._stop_event = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._main_task: asyncio.Task[None] | None = None
 
     def __repr__(self) -> str:
         return (
@@ -457,10 +413,6 @@ class HyperliquidLiveTradeBarStream:
             f"timeframe={self.timeframe!r}, chunks={len(self.chunks)}, "
             f"ws_url={self._ws_url!r}, running={self.is_running})"
         )
-
-    @property
-    def is_running(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
 
     @property
     def bars_emitted(self) -> int:
@@ -510,65 +462,28 @@ class HyperliquidLiveTradeBarStream:
             drained.sort(key=lambda b: (b.ts_event, b.coin))
         return drained
 
-    def start(self) -> None:
-        """Start the background WebSocket worker thread streaming all configured coins."""
-        if not self.chunks or self.is_running:
-            return
-        self._stop_event.clear()
-        self._thread = threading.Thread(
-            target=self._run_loop,
-            name=f"naughty-hl-trades-{self.timeframe}",
-            daemon=True,
-        )
-        self._thread.start()
+    def _thread_name(self) -> str:
+        return f"naughty-hl-trades-{self.timeframe}"
 
-    def stop(self, *, timeout: float = 2.0) -> None:
-        """Signal the background stream to stop and join its worker thread."""
-        self._stop_event.set()
-        loop = self._loop
-        main_task = self._main_task
-        if loop is not None and main_task is not None and not loop.is_closed():
-            with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(main_task.cancel)
-        thread = self._thread
-        if thread is not None:
-            if thread.is_alive():
-                thread.join(timeout=timeout)
-            if not thread.is_alive():
-                self._thread = None
-            else:
-                logger.warning(
-                    "HyperliquidLiveTradeBarStream worker thread %r did not exit within %.2fs",
-                    thread.name,
-                    timeout,
-                )
+    def _subscribe_payload(self, symbol: str) -> dict[str, Any]:
+        return {"method": "subscribe", "subscription": {"type": "trades", "coin": symbol}}
 
-    def __enter__(self) -> HyperliquidLiveTradeBarStream:
-        self.start()
-        return self
+    def _on_subscribed(self, conn_name: str, group: tuple[str, ...]) -> None:
+        if self._on_status is not None:
+            self._on_status(conn_name, {"type": "subscribed", "symbols": len(group)})
 
-    def __exit__(self, *_: object) -> None:
-        self.stop()
+    def _handle_message(self, conn_name: str, msg: Mapping[str, Any]) -> None:
+        channel = msg.get("channel")
+        if channel == "trades":
+            with self._agg_lock:
+                closed = self._aggregator.ingest_ws_message(msg)
+            if closed:
+                self._emit_bars(closed)
+        elif channel == "error" and self._on_status is not None:
+            self._on_status(conn_name, dict(msg))
 
-    def _run_loop(self) -> None:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        self._loop = loop
-        try:
-            task = loop.create_task(self._stream_all())
-            self._main_task = task
-            with contextlib.suppress(asyncio.CancelledError):
-                loop.run_until_complete(task)
-        finally:
-            self._main_task = None
-            pending = asyncio.all_tasks(loop)
-            for p_task in pending:
-                p_task.cancel()
-            if pending:
-                with contextlib.suppress(Exception):
-                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-            loop.close()
-            self._loop = None
+    def _extra_tasks(self, stream_tg: asyncio.TaskGroup) -> None:
+        stream_tg.create_task(self._flush_timer_loop())
 
     async def _flush_timer_loop(self) -> None:
         """Periodically flush quiet coins once wall-clock passes ``bucket_end_ns + grace``."""
@@ -582,100 +497,6 @@ class HyperliquidLiveTradeBarStream:
             else:
                 sleep_secs = self._flush_poll_secs
             await asyncio.sleep(sleep_secs)
-
-    async def _stream_all(self) -> None:
-        connect_fn = self._ws_connect if self._ws_connect is not None else websockets.connect
-
-        async def _one_conn(group: tuple[str, ...], conn_name: str) -> None:
-            backoff = self._reconnect_initial_secs
-            while not self._stop_event.is_set():
-                try:
-                    async with connect_fn(
-                        self._ws_url,
-                        ping_interval=20,
-                        ping_timeout=20,
-                    ) as ws:
-                        for sym in group:
-                            if self._stop_event.is_set():
-                                return
-                            await ws.send(
-                                json.dumps(
-                                    {
-                                        "method": "subscribe",
-                                        "subscription": {"type": "trades", "coin": sym},
-                                    }
-                                )
-                            )
-                            if self._subscribe_delay_secs > 0.0:
-                                await asyncio.sleep(self._subscribe_delay_secs)
-
-                        backoff = self._reconnect_initial_secs
-                        if self._on_status is not None:
-                            self._on_status(
-                                conn_name,
-                                {"type": "subscribed", "symbols": len(group)},
-                            )
-
-                        async def _ping(conn: Any) -> None:
-                            while not self._stop_event.is_set():
-                                await asyncio.sleep(self._ping_interval_secs)
-                                if self._stop_event.is_set():
-                                    return
-                                await conn.send(json.dumps({"method": "ping"}))
-
-                        async with asyncio.TaskGroup() as conn_tg:
-                            conn_tg.create_task(_ping(ws))
-                            while not self._stop_event.is_set():
-                                try:
-                                    raw_msg = await asyncio.wait_for(ws.recv(), timeout=0.5)
-                                except TimeoutError:
-                                    continue
-                                try:
-                                    msg = json.loads(raw_msg)
-                                except TypeError, ValueError:
-                                    continue
-                                if not isinstance(msg, Mapping):
-                                    continue
-                                channel = msg.get("channel")
-                                if channel == "trades":
-                                    with self._agg_lock:
-                                        closed = self._aggregator.ingest_ws_message(msg)
-                                    if closed:
-                                        self._emit_bars(closed)
-                                elif channel == "error" and self._on_status is not None:
-                                    self._on_status(conn_name, dict(msg))
-                            conn_tg.cancel()
-                except asyncio.CancelledError:
-                    if self._stop_event.is_set():
-                        return
-                    raise
-                except Exception as exc:
-                    self._reconnect_count += 1
-                    err_repr = (
-                        repr(exc.exceptions[0])
-                        if isinstance(exc, BaseExceptionGroup) and len(exc.exceptions) == 1
-                        else repr(exc)
-                    )
-                    logger.warning(
-                        "Hyperliquid trades WS %s disconnected: %s",
-                        conn_name,
-                        err_repr,
-                    )
-                    if self._on_status is not None:
-                        self._on_status(
-                            conn_name,
-                            {"type": "disconnected", "error": err_repr},
-                        )
-
-                if not self._stop_event.is_set():
-                    jitter = random.uniform(0.0, min(backoff * 0.25, 0.5))
-                    await asyncio.sleep(backoff + jitter)
-                    backoff = min(backoff * 2.0, self._reconnect_max_secs)
-
-        async with asyncio.TaskGroup() as stream_tg:
-            stream_tg.create_task(self._flush_timer_loop())
-            for idx, group in enumerate(self.chunks):
-                stream_tg.create_task(_one_conn(group, f"hl-trades-{idx}"))
 
 
 __all__ = [

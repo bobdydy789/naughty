@@ -1,16 +1,16 @@
 """State directory locking, atomic JSON persistence, and structured JSONL event logging."""
 
-import base64
-import contextlib
-import json
 import logging
 import os
 import sys
-import threading
-from collections.abc import Mapping
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self, TextIO
+lazy import base64
+lazy import contextlib
+lazy import json
+lazy import threading
+lazy from collections.abc import Mapping
+lazy from datetime import UTC, datetime
 
 from naughty.expr import NaughtyError
 lazy from naughty.adapters._http import atomic_write_json as _atomic_write_json

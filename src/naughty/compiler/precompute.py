@@ -6,10 +6,10 @@ from math import nan as _NAN
 from typing import Any
 lazy from collections.abc import Mapping
 
-import numpy as np
-from numpy.lib.stride_tricks import sliding_window_view
+lazy import numpy as np
+lazy from numpy.lib.stride_tricks import sliding_window_view
 
-from naughty.compiler._primitives import (
+lazy from naughty.compiler._primitives import (
     _COOLDOWN_NEVER_FIRED,
     _MAX_VEC_WINDOW,
     _MONDAY_EPOCH_OFFSET_NS,
@@ -25,9 +25,9 @@ from naughty.compiler._primitives import (
     _make_streaming_evaluator,
     _resolve_field_col,
 )
-from naughty.compiler.tape import CompiledTape, _write_slot
-from naughty.cs import CsExpr, eval_cs_op_2d
-from naughty.expr import (
+lazy from naughty.compiler.tape import CompiledTape, _write_slot
+lazy from naughty.cs import CsExpr, eval_cs_op_2d
+lazy from naughty.expr import (
     BarField,
     BarStateExpr,
     BarStateKind,
@@ -47,9 +47,10 @@ from naughty.expr import (
     UnaryExpr,
     WhenExpr,
 )
-from naughty.expr.ast import ValueWhenExpr
-from naughty.expr.session import _NO_SESSION, SessionRangeFieldExpr, SessionRangeNode
-from naughty.ta import (
+lazy from naughty.expr.ast import ValueWhenExpr
+lazy from naughty.expr.session import _NO_SESSION, SessionRangeFieldExpr, SessionRangeNode
+lazy from naughty.strategy import MissingBarPolicy, SlotSpec, StrategyPlan
+lazy from naughty.ta import (
     MultiOutputRoot,
     OutputFieldExpr,
     RetExpr,
@@ -58,7 +59,6 @@ from naughty.ta import (
     RollingStatExpr,
     UdfExpr,
 )
-lazy from naughty.strategy import MissingBarPolicy, SlotSpec, StrategyPlan
 
 type QuantizedOhlcvTuple = tuple[
     np.ndarray,
@@ -90,11 +90,7 @@ class ModelBaseCol:
 class PrecompFinalSync:
     """Final stateful-slot values captured during precompute for ``on_save`` replay."""
 
-    prev_close: np.ndarray
-    has_init_bar: np.ndarray
-    missing_streak: np.ndarray
-    stale_expired: np.ndarray
-    active_age: np.ndarray
+    bar_state: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
     hold: dict[int, np.ndarray]
     cooldown: dict[int, tuple[np.ndarray, np.ndarray, list[bool]]]
     value_when: dict[int, np.ndarray]
@@ -128,8 +124,6 @@ class PrecomputedTapeState:
     sa_uni: list[bool] | None = None
     sa_long_en: list[bool] | None = None
     sa_short_en: list[bool] | None = None
-    sa_long_ex: list[bool] | None = None
-    sa_short_ex: list[bool] | None = None
     fast_barrier_ready: bool = False
     all_ts: list[int] = field(default_factory=list)
     expected_counts: list[int] = field(default_factory=list)
@@ -167,6 +161,44 @@ class PrecomputedTapeState:
             self.cursor = row + 1
         self.row = row
         return row
+
+    def read_bool(self, tape: CompiledTape, slot_id: int | None, sym_idx: int) -> bool:
+        if slot_id is None:
+            return False
+        if self.active and self.row >= 0:
+            return self.blists[slot_id][sym_idx][self.row]
+        return bool(tape.bbuf[slot_id, sym_idx])
+
+    def read_float(self, tape: CompiledTape, slot_id: int | None, sym_idx: int) -> float:
+        if slot_id is None:
+            return _NAN
+        if self.active and self.row >= 0:
+            return self.flists[slot_id][sym_idx][self.row]
+        return float(tape.fbuf[slot_id, sym_idx])
+
+    def base_step_arrays(
+        self, tape: CompiledTape
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return ``(ohlcv_base, active_base, ffilled_base, stale_base)`` for current base step."""
+        if self.active and self.row >= 0:
+            assert self.ohlcv_base is not None
+            assert self.active_base is not None
+            assert self.ffilled_base is not None
+            assert self.stale_base is not None
+            row = self.row
+            return (
+                self.ohlcv_base[row],
+                self.active_base[row],
+                self.ffilled_base[row],
+                self.stale_base[row],
+            )
+        base_idx = tape.base_tf_idx
+        return (
+            tape.ohlcv[base_idx],
+            tape.step_active[base_idx],
+            tape.bar_is_ffilled[base_idx],
+            tape.stale_expired[base_idx],
+        )
 
 
 @dataclass(slots=True)
@@ -234,10 +266,8 @@ def _build_flush_schedule(
     expected_arr = np.zeros(n_flush, dtype=np.int64)
     for sub in sub_tapes:
         tf_ns = sub.tf_ns
-        if tf_ns % _WEEK_NS == 0:
-            bmask = ((all_flush_ts - _MONDAY_EPOCH_OFFSET_NS) % tf_ns) == 0
-        else:
-            bmask = (all_flush_ts % tf_ns) == 0
+        offset = _MONDAY_EPOCH_OFFSET_NS if tf_ns % _WEEK_NS == 0 else 0
+        bmask = ((all_flush_ts - offset) % tf_ns) == 0
         tf_bmasks.append(bmask)
         if sub.tf_idx == base_tf_idx:
             expected_arr += len(sub.sym_indices)
@@ -379,7 +409,6 @@ def _build_tf_ohlcv_frames(
             stale_bars_2d = np.full((t_tf, num_all_syms), _NAN, dtype=np.float64)
             active_age_2d = np.zeros((t_tf, num_all_syms), dtype=np.float64)
             prev_c_2d: np.ndarray | None = None
-            has_any_gap_in_base = False
 
             f_pc = np.full(num_all_syms, _NAN, dtype=np.float64)
             f_hi = np.zeros(num_all_syms, dtype=np.bool_)
@@ -429,7 +458,6 @@ def _build_tf_ohlcv_frames(
                 else:
                     if tf_i == base_tf_idx and prev_c_2d is None:
                         prev_c_2d = np.full((t_tf, num_all_syms), _NAN, dtype=np.float64)
-                        has_any_gap_in_base = True
                     pos_tf = np.searchsorted(tf_step_ts, fts)
                     present = np.full(t_tf, -1, dtype=np.int64)
                     present[pos_tf] = np.arange(fts.shape[0], dtype=np.int64)
@@ -493,7 +521,7 @@ def _build_tf_ohlcv_frames(
                     if t_tf > 0:
                         f_se[sym_i] = bool(stale_2d[t_tf - 1, sym_i])
 
-            if has_any_gap_in_base and prev_c_2d is not None:
+            if prev_c_2d is not None:
                 for sym_i in sub.sym_indices:
                     if bool(np.all(active_2d[:, sym_i])) and not bool(np.any(ffilled_2d[:, sym_i])):
                         prev_c_2d[:, sym_i] = ohlcv_3d[:, sym_i, 3]
@@ -579,6 +607,16 @@ def _shifted_rolling_std(
     return np.sqrt(var), mean_sh, a0[:, :, 0]
 
 
+def _lane_time_iter(
+    in_arrs: list[np.ndarray], idx: int, l_act: np.ndarray, all_act: bool
+) -> tuple[Any, list[list[float]]]:
+    """Return ``(time_indices, per_input_lists)`` compacted to active steps for one lane."""
+    if all_act:
+        return range(in_arrs[0].shape[0]), [a[:, idx].tolist() for a in in_arrs]
+    act_rows = np.flatnonzero(l_act[:, idx])
+    return act_rows.tolist(), [a[act_rows, idx].tolist() for a in in_arrs]
+
+
 def _eval_nautilus_scalar_batch(
     expr: Any,
     in_arrs: list[np.ndarray],
@@ -589,36 +627,19 @@ def _eval_nautilus_scalar_batch(
 ) -> np.ndarray:
     n_in = len(in_arrs)
     res_arr = np.full((t_tf, lanes), _NAN, dtype=np.float64)
-    all_ts = range(t_tf)
     for idx in range(lanes):
         ind: Any = _make_nautilus_scalar_indicator(expr)
         upd = ind.update_raw
         out_l = [_NAN] * t_tf
-        ts = all_ts if all_act else np.flatnonzero(l_act[:, idx]).tolist()
+        ts, cols = _lane_time_iter(in_arrs, idx, l_act, all_act)
         if n_in == 1:
-            v0_l = in_arrs[0][:, idx].tolist()
-            for t in ts:
-                v0 = v0_l[t]
+            for t, v0 in zip(ts, cols[0], strict=True):
                 if _isfinite(v0):
                     upd(v0)
                     if ind.initialized:
                         out_l[t] = float(ind.value)
-        elif n_in == 3:
-            v0_l, v1_l, v2_l = (
-                in_arrs[0][:, idx].tolist(),
-                in_arrs[1][:, idx].tolist(),
-                in_arrs[2][:, idx].tolist(),
-            )
-            for t in ts:
-                v0, v1, v2 = v0_l[t], v1_l[t], v2_l[t]
-                if _isfinite(v0) and _isfinite(v1) and _isfinite(v2):
-                    upd(v0, v1, v2)
-                    if ind.initialized:
-                        out_l[t] = float(ind.value)
         else:
-            v_lists = [a[:, idx].tolist() for a in in_arrs]
-            for t in ts:
-                vals = tuple(vl[t] for vl in v_lists)
+            for t, vals in zip(ts, zip(*cols, strict=True), strict=True):
                 if all(_isfinite(v) for v in vals):
                     upd(*vals)
                     if ind.initialized:
@@ -638,17 +659,14 @@ def _eval_multi_output_batch(
     mkind, n_f, min_v, factory = _make_multi_output_spec(expr)
     m_arr = np.full((n_f, t_tf, lanes), _NAN, dtype=np.float64)
     n_in = len(in_arrs)
-    all_ts = range(t_tf)
     for idx in range(lanes):
         ind_m: Any = factory()
         upd = ind_m.update_raw
-        ts = all_ts if all_act else np.flatnonzero(l_act[:, idx]).tolist()
         outs = [[_NAN] * t_tf for _ in range(n_f)]
+        ts, cols = _lane_time_iter(in_arrs, idx, l_act, all_act)
         vc = 0
         if n_in == 1:
-            v0_l = in_arrs[0][:, idx].tolist()
-            for t in ts:
-                v0 = v0_l[t]
+            for t, v0 in zip(ts, cols[0], strict=True):
                 if not _isfinite(v0):
                     continue
                 upd(v0)
@@ -656,36 +674,8 @@ def _eval_multi_output_batch(
                 if vc >= min_v and ind_m.initialized:
                     for f_i, val in enumerate(_extract_multi_output_values(mkind, ind_m)):
                         outs[f_i][t] = val
-        elif n_in == 2:
-            v0_l, v1_l = in_arrs[0][:, idx].tolist(), in_arrs[1][:, idx].tolist()
-            for t in ts:
-                v0, v1 = v0_l[t], v1_l[t]
-                if not (_isfinite(v0) and _isfinite(v1)):
-                    continue
-                upd(v0, v1)
-                vc += 1
-                if vc >= min_v and ind_m.initialized:
-                    for f_i, val in enumerate(_extract_multi_output_values(mkind, ind_m)):
-                        outs[f_i][t] = val
-        elif n_in == 3:
-            v0_l, v1_l, v2_l = (
-                in_arrs[0][:, idx].tolist(),
-                in_arrs[1][:, idx].tolist(),
-                in_arrs[2][:, idx].tolist(),
-            )
-            for t in ts:
-                v0, v1, v2 = v0_l[t], v1_l[t], v2_l[t]
-                if not (_isfinite(v0) and _isfinite(v1) and _isfinite(v2)):
-                    continue
-                upd(v0, v1, v2)
-                vc += 1
-                if vc >= min_v and ind_m.initialized:
-                    for f_i, val in enumerate(_extract_multi_output_values(mkind, ind_m)):
-                        outs[f_i][t] = val
         else:
-            v_lists = [a[:, idx].tolist() for a in in_arrs]
-            for t in ts:
-                vals = tuple(vl[t] for vl in v_lists)
+            for t, vals in zip(ts, zip(*cols, strict=True), strict=True):
                 if not all(_isfinite(v) for v in vals):
                     continue
                 upd(*vals)
@@ -784,32 +774,17 @@ def _eval_streaming_batch(
     ):
         return res_arr, udf_lane_states
 
-    all_ts = range(t_tf)
     for idx in range(lanes):
         ev: Any = _make_streaming_evaluator(expr)
         ev_upd = ev.update
         out_l = [_NAN] * t_tf
-        ts = all_ts if all_act else np.flatnonzero(l_act[:, idx]).tolist()
+        ts, cols = _lane_time_iter(in_arrs, idx, l_act, all_act)
         if n_in == 1:
-            v0_l = in_arrs[0][:, idx].tolist()
-            for t in ts:
-                out_l[t] = ev_upd(v0_l[t])
-        elif n_in == 2:
-            v0_l, v1_l = in_arrs[0][:, idx].tolist(), in_arrs[1][:, idx].tolist()
-            for t in ts:
-                out_l[t] = ev_upd(v0_l[t], v1_l[t])
-        elif n_in == 3:
-            v0_l, v1_l, v2_l = (
-                in_arrs[0][:, idx].tolist(),
-                in_arrs[1][:, idx].tolist(),
-                in_arrs[2][:, idx].tolist(),
-            )
-            for t in ts:
-                out_l[t] = ev_upd(v0_l[t], v1_l[t], v2_l[t])
+            for t, v0 in zip(ts, cols[0], strict=True):
+                out_l[t] = ev_upd(v0)
         else:
-            v_lists = [a[:, idx].tolist() for a in in_arrs]
-            for t in ts:
-                out_l[t] = ev_upd(*(vl[t] for vl in v_lists))
+            for t, vals in zip(ts, zip(*cols, strict=True), strict=True):
+                out_l[t] = ev_upd(*vals)
         res_arr[:, idx] = out_l
         if is_udf:
             udf_lane_states.append(ev.save_state())
@@ -1055,20 +1030,15 @@ def _eval_all_slots(
                     dtype=np.bool_ if is_b else np.float64,
                 )
                 continue
-            if isinstance(expr, BarField | StreamField):
-                col_i = _resolve_field_col(expr, aux_name_to_col)
-                if expr.symbol is not None:
-                    si = sym_to_idx[expr.symbol]
-                    slot_vals[sid] = ohlcv_tf[:, si : si + 1, col_i]
+            if isinstance(expr, BarField | StreamField | BarStateExpr):
+                if isinstance(expr, BarStateExpr):
+                    src_2d = (
+                        frames.stale_bars_2d[tf_i]
+                        if expr.kind is BarStateKind.STALE_BARS
+                        else frames.active_age_2d[tf_i]
+                    )
                 else:
-                    slot_vals[sid] = ohlcv_tf[:, :num_tradable, col_i]
-                continue
-            if isinstance(expr, BarStateExpr):
-                src_2d = (
-                    frames.stale_bars_2d[tf_i]
-                    if expr.kind is BarStateKind.STALE_BARS
-                    else frames.active_age_2d[tf_i]
-                )
+                    src_2d = ohlcv_tf[:, :, _resolve_field_col(expr, aux_name_to_col)]
                 if expr.symbol is not None:
                     si = sym_to_idx[expr.symbol]
                     slot_vals[sid] = src_2d[:, si : si + 1]
@@ -1081,6 +1051,7 @@ def _eval_all_slots(
                 continue
 
             s_cache_key: Any = None
+            side_tbl = next((tbl for cls, tbl in cse_side_tables if isinstance(expr, cls)), None)
             if cse_cache is not None:
                 u_key = uni_where_cse if expr.has_cs_node() else None
                 tf_sig = (t_tf, int(ts_tf[0]), int(ts_tf[-1])) if t_tf > 0 else (0, 0, 0)
@@ -1103,13 +1074,10 @@ def _eval_all_slots(
                 if hit is not None:
                     if isinstance(expr, SessionRangeNode):
                         slot_vals[sid], multi_slot_vals[sid], session_range_final[sid] = hit
+                    elif side_tbl is not None:
+                        slot_vals[sid], side_tbl[sid] = hit
                     else:
-                        for cls, tbl in cse_side_tables:
-                            if isinstance(expr, cls):
-                                slot_vals[sid], tbl[sid] = hit
-                                break
-                        else:
-                            slot_vals[sid] = hit
+                        slot_vals[sid] = hit
                     continue
 
             res_arr = _eval_single_slot(
@@ -1144,13 +1112,10 @@ def _eval_all_slots(
                         multi_slot_vals[sid],
                         session_range_final[sid],
                     )
+                elif side_tbl is not None:
+                    cse_cache[s_cache_key] = (res_arr, side_tbl[sid])
                 else:
-                    for cls, tbl in cse_side_tables:
-                        if isinstance(expr, cls):
-                            cse_cache[s_cache_key] = (res_arr, tbl[sid])
-                            break
-                    else:
-                        cse_cache[s_cache_key] = res_arr
+                    cse_cache[s_cache_key] = res_arr
 
     return (
         slot_vals,
@@ -1492,8 +1457,6 @@ def precompute_backtest_tape(
     sa_uni = _sa_col(plan.universe_where_slot)
     sa_long_en = _sa_col(plan.long_enter_slot)
     sa_short_en = _sa_col(plan.short_enter_slot)
-    sa_long_ex = _sa_col(plan.long_exit_slot)
-    sa_short_ex = _sa_col(plan.short_exit_slot)
 
     base_ts_list = base_ts_grid.tolist()
     state = PrecomputedTapeState(
@@ -1517,19 +1480,19 @@ def precompute_backtest_tape(
         sa_uni=sa_uni,
         sa_long_en=sa_long_en,
         sa_short_en=sa_short_en,
-        sa_long_ex=sa_long_ex,
-        sa_short_ex=sa_short_ex,
         fast_barrier_ready=(
             (not schedule.incomplete_ts) and schedule.all_strictly_mono and (not is_live)
         ),
         all_ts=schedule.all_flush_ts.tolist(),
         expected_counts=schedule.expected_arr.tolist(),
         final_sync=PrecompFinalSync(
-            prev_close=frames.final_prev_close,
-            has_init_bar=frames.final_has_init,
-            missing_streak=frames.final_streak,
-            stale_expired=frames.final_stale,
-            active_age=frames.final_active_age,
+            bar_state=(
+                frames.final_prev_close,
+                frames.final_has_init,
+                frames.final_streak,
+                frames.final_stale,
+                frames.final_active_age,
+            ),
             hold=hold_final,
             cooldown=cooldown_final,
             value_when=value_when_final,
@@ -1545,11 +1508,7 @@ def sync_precomp_final_state_to_tape(state: PrecomputedTapeState, tape: Compiled
     if not state.active or state.synced or state.final_sync is None:
         return
     sync = state.final_sync
-    tape.prev_close[...] = sync.prev_close
-    tape.has_init_bar[...] = sync.has_init_bar
-    tape.missing_streak[...] = sync.missing_streak
-    tape.stale_expired[...] = sync.stale_expired
-    tape.active_age[...] = sync.active_age
+    tape.restore_bar_state(sync.bar_state)
     for sid, latches in sync.hold.items():
         ex = tape.hold_execs.get(sid)
         if ex is not None:

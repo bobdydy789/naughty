@@ -1,23 +1,21 @@
 """Strictly-causal multi-asset ``PortfolioModel`` protocol, rollups, and sleeve composition."""
 
-import logging
 import math
-from collections import deque
-from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from math import isfinite as _isfinite
 from typing import Any, Final, Literal, Protocol, runtime_checkable
+lazy from collections import deque
+lazy from collections.abc import Collection, Mapping, Sequence
+lazy from dataclasses import replace
 
-from naughty.expr import InvalidExprError, parse_timeframe_ns, validate_symbol
-from naughty.expr.validation import (
+lazy from naughty.expr import InvalidExprError, parse_timeframe_ns, validate_symbol
+lazy from naughty.expr.validation import (
     require_bool_flag,
     require_finite_number,
     require_int_ge,
     require_positive_finite_float,
 )
-from naughty.streams import AUX_RESAMPLE_AGG
-
-logger = logging.getLogger(__name__)
+lazy from naughty.streams import AUX_RESAMPLE_AGG
 
 type CapModeLiteral = Literal["sleeve_gross", "net"]
 
@@ -129,7 +127,7 @@ class BarHistoryEntry:
 
     ts_event: int
     bar: BarSnapshot
-    aux: Mapping[str, float] = field(default_factory=lambda: _EMPTY_FLOAT_MAP)
+    aux: Mapping[str, float] = _EMPTY_FLOAT_MAP
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,10 +143,8 @@ class PortfolioContext:
     actual_weights: Mapping[str, float]
     equity: float
     active_mask: Mapping[str, bool]
-    bars: Mapping[str, BarSnapshot] = field(default_factory=lambda: _EMPTY_BAR_MAP)
-    bar_history: Mapping[str, tuple[BarHistoryEntry, ...]] = field(
-        default_factory=lambda: _EMPTY_HISTORY_MAP
-    )
+    bars: Mapping[str, BarSnapshot] = _EMPTY_BAR_MAP
+    bar_history: Mapping[str, tuple[BarHistoryEntry, ...]] = _EMPTY_HISTORY_MAP
 
 
 @runtime_checkable
@@ -679,7 +675,7 @@ class EwmaVolTargetConfig:
     """Immutable configuration for reactive EWMA covariance vol-targeting sleeve allocation."""
 
     target_vol: float = 0.15
-    sleeve_mix: Mapping[str, float] = field(default_factory=lambda: _EMPTY_FLOAT_MAP)
+    sleeve_mix: Mapping[str, float] = _EMPTY_FLOAT_MAP
     fast_halflife_days: float = 10.0
     slow_halflife_days: float = 40.0
     winsor_sigma: float | None = 3.0
@@ -941,32 +937,26 @@ class EwmaVolTargetAllocator:
             out[s] = d_vol * self._ann_sqrt
         return out
 
+    def _slow_std(self, name: str) -> float:
+        return math.sqrt(max(0.0, self._s_slow.get(name, {}).get(name, 0.0) / self._w_slow))
+
+    def _slow_corr(self, s: str, t: str, std_s: float, std_t: float) -> float:
+        denom = std_s * std_t
+        if denom <= 0.0:
+            return 0.0
+        cov = self._s_slow.get(s, {}).get(t, 0.0) / self._w_slow
+        return max(-1.0, min(1.0, cov / denom))
+
     def correlation_matrix(self) -> dict[str, dict[str, float]]:
         """Return slow EWMA inter-sleeve correlation matrix from completed UTC days."""
         if self._completed_days == 0 or self._w_slow <= 0.0:
             return {}
         sleeves = self._tracked_sleeves
-        stds = {
-            s: math.sqrt(max(0.0, self._s_slow.get(s, {}).get(s, 0.0) / self._w_slow))
+        stds = {s: self._slow_std(s) for s in sleeves}
+        return {
+            s: {t: 1.0 if s == t else self._slow_corr(s, t, stds[s], stds[t]) for t in sleeves}
             for s in sleeves
         }
-        out: dict[str, dict[str, float]] = {}
-        for s in sleeves:
-            row_out: dict[str, float] = {}
-            s_std = stds[s]
-            row_s = self._s_slow.get(s, {})
-            for t in sleeves:
-                if s == t:
-                    row_out[t] = 1.0
-                else:
-                    denom = s_std * stds[t]
-                    if denom > 0.0:
-                        cov = row_s.get(t, 0.0) / self._w_slow
-                        row_out[t] = max(-1.0, min(1.0, cov / denom))
-                    else:
-                        row_out[t] = 0.0
-            out[s] = row_out
-        return out
 
     def sleeve_scales(
         self,
@@ -998,27 +988,19 @@ class EwmaVolTargetAllocator:
         budgets = [raw_budgets[name] / budget_sum for name in active_names]
         n_act = len(active_names)
 
-        ann_vols: list[float] = []
-        slow_stds: list[float] = []
-        for name in active_names:
-            d_vol = max(self._prior_daily_vol(name), self._daily_vol_floor)
-            ann_vols.append(d_vol * self._ann_sqrt)
-            vs = max(0.0, self._s_slow.get(name, {}).get(name, 0.0) / self._w_slow)
-            slow_stds.append(math.sqrt(vs))
+        ann_vols = [
+            max(self._prior_daily_vol(name), self._daily_vol_floor) * self._ann_sqrt
+            for name in active_names
+        ]
+        slow_stds = [self._slow_std(name) for name in active_names]
 
         port_var = 0.0
         for i in range(n_act):
             mi = budgets[i]
             port_var += mi * mi
-            row_i = self._s_slow.get(active_names[i], {})
-            std_i = slow_stds[i]
+            name_i, std_i = active_names[i], slow_stds[i]
             for j in range(i + 1, n_act):
-                denom = std_i * slow_stds[j]
-                if denom > 0.0:
-                    cov_ij = row_i.get(active_names[j], 0.0) / self._w_slow
-                    rho = max(-1.0, min(1.0, cov_ij / denom))
-                else:
-                    rho = 0.0
+                rho = self._slow_corr(name_i, active_names[j], std_i, slow_stds[j])
                 port_var += 2.0 * mi * budgets[j] * rho
 
         port_unit_vol = max(math.sqrt(max(0.0, port_var)), 1e-6)

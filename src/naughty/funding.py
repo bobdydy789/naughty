@@ -10,18 +10,20 @@ Provides two complementary components:
   snapshot attribution when delayed ``:00`` funding arrives after a rebalance.
 """
 
-import json
 import logging
 import math
-from collections import deque
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final, ReadOnly, TypedDict
+lazy import json
+lazy from collections import deque
+lazy from collections.abc import Iterable, Mapping
+lazy from dataclasses import replace
 
-from nautilus_trader.backtest import SimulationModule, SimulationModuleContext
-from nautilus_trader.model import Bar, Currency, InstrumentId, Money
+from nautilus_trader.backtest import SimulationModule
 lazy import numpy as np
+lazy from nautilus_trader.backtest import SimulationModuleContext
+lazy from nautilus_trader.model import Bar, Currency, InstrumentId, Money
 
 logger = logging.getLogger(__name__)
 

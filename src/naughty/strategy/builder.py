@@ -686,34 +686,32 @@ class Strategy:
         )
         trailing_stop_slot = builder.intern_rule(self.trailing_stop_rule)
         so = self.scale_out_spec
-        scale_out_target_slot, scale_out_long_target_slot, scale_out_short_target_slot = (
-            builder.intern_rule(r)
-            for r in ((so.target, so.long_target, so.short_target) if so else (None, None, None))
+
+        def _intern_so(
+            attr: str, *, is_rule: bool = True
+        ) -> tuple[int | None, int | None, int | None]:
+            if so is None:
+                return None, None, None
+            fn = builder.intern_rule if is_rule else builder.intern_opt
+            return (
+                fn(getattr(so, attr)),
+                fn(getattr(so, f"long_{attr}")),
+                fn(getattr(so, f"short_{attr}")),
+            )
+
+        scale_out_target_slot, scale_out_long_target_slot, scale_out_short_target_slot = _intern_so(
+            "target"
         )
         (
             scale_out_be_trigger_slot,
             scale_out_long_be_trigger_slot,
             scale_out_short_be_trigger_slot,
-        ) = (
-            builder.intern_opt(e)
-            for e in (
-                (so.be_trigger, so.long_be_trigger, so.short_be_trigger)
-                if so
-                else (None, None, None)
-            )
-        )
+        ) = _intern_so("be_trigger", is_rule=False)
         (
             scale_out_runner_target_slot,
             scale_out_long_runner_target_slot,
             scale_out_short_runner_target_slot,
-        ) = (
-            builder.intern_rule(r)
-            for r in (
-                (so.runner_target, so.long_runner_target, so.short_runner_target)
-                if so
-                else (None, None, None)
-            )
-        )
+        ) = _intern_so("runner_target")
         watch_slots = {
             watch_name: builder.intern_root(watch_expr) for watch_name, watch_expr in self.watched
         }
@@ -861,9 +859,6 @@ class Strategy:
         excluded_set: frozenset[str],
         warnings: list[str],
     ) -> tuple[list[str], set[str]]:
-        adapter_ref_syms: set[str] = set()
-        adapter_tradable_syms: list[str] = []
-        seen_tradable: set[str] = set()
         if not self.adapters:
             if required_streams:
                 warnings.append(
@@ -872,24 +867,22 @@ class Strategy:
                     "ensure these columns are present in data= or attach an adapter "
                     "(e.g. OxArchive() or Hyperliquid())."
                 )
-            return adapter_tradable_syms, adapter_ref_syms
+            return [], set()
 
         caps = [a.capabilities() for a in self.adapters]
-        provided_streams: set[str] = set()
-        supported_res: set[str] = set()
-        tradable_res: set[str] = set()
-        has_tradable_adapter = False
-        for cap in caps:
-            provided_streams.update(cap.provides_streams)
-            supported_res.update(cap.resolutions)
-            if cap.tradeable:
-                has_tradable_adapter = True
-                tradable_res.update(cap.resolutions)
-                if cap.symbols is not None:
-                    for s in sorted(cap.symbols):
-                        if s not in excluded_set and s not in seen_tradable:
-                            seen_tradable.add(s)
-                            adapter_tradable_syms.append(s)
+        provided_streams = {*cap.provides_streams for cap in caps}
+        tradable_caps = [cap for cap in caps if cap.tradeable]
+        effective_tick_res = {*cap.resolutions for cap in (tradable_caps or caps)}
+        adapter_tradable_syms = list(
+            dict.fromkeys(
+                s
+                for cap in tradable_caps
+                if cap.symbols is not None
+                for s in sorted(cap.symbols)
+                if s not in excluded_set
+            )
+        )
+        seen_tradable = set(adapter_tradable_syms)
 
         missing_streams = sorted(required_streams - provided_streams)
         if missing_streams:
@@ -901,7 +894,6 @@ class Strategy:
                 "Hyperliquid()) or pass pre-enriched DataFrames."
             )
 
-        effective_tick_res = tradable_res if has_tradable_adapter else supported_res
         if min_resolution == "tick" and "tick" not in effective_tick_res:
             raise CompilationError(
                 f"Strategy {self.name!r} requires min_resolution='tick', but attached "
@@ -910,14 +902,15 @@ class Strategy:
                 "OxArchive() or Hyperliquid())."
             )
 
-        for sym in ref_symbols:
-            claimed_ref = any(
+        adapter_ref_syms = {
+            sym
+            for sym in ref_symbols
+            if sym not in seen_tradable
+            and any(
                 (not cap.tradeable) and a.can_provide_symbol(sym)
                 for a, cap in zip(self.adapters, caps, strict=True)
             )
-            if claimed_ref and sym not in seen_tradable:
-                adapter_ref_syms.add(sym)
-
+        }
         return adapter_tradable_syms, adapter_ref_syms
 
     def _resolve_symbols_and_instruments(

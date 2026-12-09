@@ -1,20 +1,19 @@
 """Thread-safe local Parquet + metadata cache sync and interval coverage for Binance Vision."""
 
-import json
 import re
 import threading
 from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Final
+lazy import json
 lazy from collections.abc import Callable, Sequence
 lazy from pathlib import Path
 
-import polars as pl
+lazy import polars as pl
 
 from naughty.adapters._http import atomic_write_file, atomic_write_json
-from naughty.adapters.base import coerce_date
+from naughty.adapters.base import coerce_date, sort_and_dedup_ts
 from naughty.adapters.binance.parsers import (
-    _sort_and_dedup_ts,
     archive_date_span,
     extract_csv_from_zip,
 )
@@ -202,7 +201,7 @@ def filter_archive_keys(
 def ts_window_expr(start_ns: int | None = None, end_ns: int | None = None) -> pl.Expr | None:
     """Build an inclusive ``ts_event`` filter expression, or ``None`` if unbounded."""
     if start_ns is not None and end_ns is not None:
-        return (pl.col("ts_event") >= start_ns) & (pl.col("ts_event") <= end_ns)
+        return pl.col("ts_event").is_between(start_ns, end_ns)
     if start_ns is not None:
         return pl.col("ts_event") >= start_ns
     return (pl.col("ts_event") <= end_ns) if end_ns is not None else None
@@ -265,7 +264,7 @@ def sync_archive_cache(
             cached_archives.add(key)
 
         combined = (
-            _sort_and_dedup_ts(frames[0] if len(frames) == 1 else pl.concat(frames, how="vertical"))
+            sort_and_dedup_ts(frames[0] if len(frames) == 1 else pl.concat(frames, how="vertical"))
             if frames
             else pl.DataFrame(schema=dict(schema))
         )

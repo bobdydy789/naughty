@@ -1,12 +1,12 @@
 """Immutable, statically typed 5D expression AST and scoped CSE primitives."""
 
-import importlib
-import math
-import sys
 from dataclasses import dataclass, field, fields
 from enum import StrEnum
 from functools import lru_cache
 from typing import Any, Literal, NoReturn, Self, cast, overload
+lazy import importlib
+lazy import math
+lazy import sys
 lazy from collections.abc import Callable, Mapping
 
 from naughty.expr.errors import InvalidExprError
@@ -15,6 +15,7 @@ from naughty.expr.validation import (
     BarFieldName,
     parse_timeframe_ns,
     require_int_ge,
+    require_trimmed_str,
     validate_symbol,
 )
 lazy from naughty.cs import CrossSection
@@ -118,13 +119,6 @@ def _try_import_optional(module_name: str) -> None:
     except ModuleNotFoundError as exc:
         if exc.name != module_name:
             raise
-
-
-def _validate_stream_name(name: str, label: str) -> None:
-    if not isinstance(name, str) or not name or name != name.strip():
-        raise InvalidExprError(
-            f"{label} must be a non-empty string without surrounding whitespace, got {name!r}."
-        )
 
 
 def _rebind_field_value(val: Any, symbol: str) -> Any:
@@ -424,8 +418,7 @@ class Expr[T: (float, bool)](metaclass=_ExprMeta):
 
     def cooldown(self, bars: int) -> CooldownExpr:
         """Suppress re-triggers for ``bars - 1`` causal steps after each valid ``True``."""
-        self._require_bool("cooldown")
-        return CooldownExpr(cast("Expr[bool]", self), bars)
+        return CooldownExpr(self._require_bool("cooldown"), bars)
 
     def value_when(
         self,
@@ -434,8 +427,7 @@ class Expr[T: (float, bool)](metaclass=_ExprMeta):
         reset: Expr[bool] | bool | None = None,
     ) -> ValueWhenExpr:
         """Latch this float expression whenever ``cond`` is True (optionally reset to NaN)."""
-        self._require_float("value_when")
-        return value_when(cast("Expr[float]", self), cond, reset=reset)
+        return value_when(self._require_float("value_when"), cond, reset=reset)
 
     def as_float(self) -> Expr[float]:
         """Explicitly cast ``Expr[bool]`` to ``Expr[float]`` (``True -> 1.0``, ``False -> 0.0``)."""
@@ -459,34 +451,35 @@ class Expr[T: (float, bool)](metaclass=_ExprMeta):
         upper: float | int | None = None,
     ) -> ClipExpr:
         """Clamp a float expression to ``[lower, upper]``."""
-        self._require_float("clip")
-        return ClipExpr(cast("Expr[float]", self), lower=lower, upper=upper)
+        return ClipExpr(self._require_float("clip"), lower=lower, upper=upper)
 
     def crosses_above(self, other: Expr[float] | float | int) -> CrossExpr:
         """True on step ``t`` iff ``self[t-1] <= other[t-1]`` and ``self[t] > other[t]``."""
-        self._require_float("crosses_above")
-        right = _as_float_expr(other, "crosses_above")
-        return CrossExpr(cast("Expr[float]", self), right, "above")
+        return CrossExpr(
+            self._require_float("crosses_above"), _as_float_expr(other, "crosses_above"), "above"
+        )
 
     def crosses_below(self, other: Expr[float] | float | int) -> CrossExpr:
         """True on step ``t`` iff ``self[t-1] >= other[t-1]`` and ``self[t] < other[t]``."""
-        self._require_float("crosses_below")
-        right = _as_float_expr(other, "crosses_below")
-        return CrossExpr(cast("Expr[float]", self), right, "below")
+        return CrossExpr(
+            self._require_float("crosses_below"), _as_float_expr(other, "crosses_below"), "below"
+        )
 
     # --- Pluggable TA & CS forwarding methods ---
 
-    def _require_float(self, op_name: str) -> None:
+    def _require_float(self, op_name: str) -> Expr[float]:
         if self.dtype is not ExprDType.FLOAT:
             raise InvalidExprError(
                 f"Operation {op_name!r} requires Expr[float], got Expr[{self.dtype.value}]."
             )
+        return cast("Expr[float]", self)
 
-    def _require_bool(self, op_name: str) -> None:
+    def _require_bool(self, op_name: str) -> Expr[bool]:
         if self.dtype is not ExprDType.BOOL:
             raise InvalidExprError(
                 f"Operation {op_name!r} requires Expr[bool], got Expr[{self.dtype.value}]."
             )
+        return cast("Expr[bool]", self)
 
     def _call_ta(self, name: str, *args: Any, **kwargs: Any) -> Any:
         self._require_float(name)
@@ -502,11 +495,11 @@ class Expr[T: (float, bool)](metaclass=_ExprMeta):
 
     def sma(self, period: int) -> Expr[float]:
         """Simple moving average over ``period`` bars."""
-        return cast("Expr[float]", self._call_ta("sma", period))
+        return self._call_ta("sma", period)
 
     def ema(self, period: int) -> Expr[float]:
         """Exponential moving average over ``period`` bars."""
-        return cast("Expr[float]", self._call_ta("ema", period))
+        return self._call_ta("ema", period)
 
     def ewma(
         self,
@@ -518,33 +511,30 @@ class Expr[T: (float, bool)](metaclass=_ExprMeta):
         min_periods: int = 1,
     ) -> Expr[float]:
         """Exponentially weighted moving average parameterized by alpha/span/halflife/com."""
-        return cast(
-            "Expr[float]",
-            self._call_ta(
-                "ewma",
-                alpha=alpha,
-                span=span,
-                halflife=halflife,
-                com=com,
-                min_periods=min_periods,
-            ),
+        return self._call_ta(
+            "ewma",
+            alpha=alpha,
+            span=span,
+            halflife=halflife,
+            com=com,
+            min_periods=min_periods,
         )
 
     def rma(self, period: int) -> Expr[float]:
         """Wilder's moving average (RMA, ``alpha=1/period``) over ``period`` bars."""
-        return cast("Expr[float]", self._call_ta("rma", period))
+        return self._call_ta("rma", period)
 
     def wma(self, period: int) -> Expr[float]:
         """Linearly weighted moving average over ``period`` bars."""
-        return cast("Expr[float]", self._call_ta("wma", period))
+        return self._call_ta("wma", period)
 
     def dema(self, period: int) -> Expr[float]:
         """Double exponential moving average over ``period`` bars."""
-        return cast("Expr[float]", self._call_ta("dema", period))
+        return self._call_ta("dema", period)
 
     def hma(self, period: int) -> Expr[float]:
         """Hull moving average over ``period`` bars."""
-        return cast("Expr[float]", self._call_ta("hma", period))
+        return self._call_ta("hma", period)
 
     def kama(
         self,
@@ -553,53 +543,53 @@ class Expr[T: (float, bool)](metaclass=_ExprMeta):
         slow_period: int = 30,
     ) -> Expr[float]:
         """Kaufman adaptive moving average."""
-        return cast("Expr[float]", self._call_ta("kama", period, fast_period, slow_period))
+        return self._call_ta("kama", period, fast_period, slow_period)
 
     def vwma(self, period: int) -> Expr[float]:
         """Volume-weighted moving average over ``period`` bars."""
-        return cast("Expr[float]", self._call_ta("vwma", period))
+        return self._call_ta("vwma", period)
 
     def rsi(self, period: int) -> Expr[float]:
         """Relative Strength Index (0..100 scale) over ``period`` bars."""
-        return cast("Expr[float]", self._call_ta("rsi", period))
+        return self._call_ta("rsi", period)
 
     def ret(self, n: int = 1, *, log: bool = False) -> Expr[float]:
         """Simple or log ``n``-bar return."""
-        return cast("Expr[float]", self._call_ta("ret", n, log=log))
+        return self._call_ta("ret", n, log=log)
 
     def ret_vol(self, n: int, *, log: bool = False) -> Expr[float]:
         """Rolling per-bar sample standard deviation (ddof=1) of 1-bar returns over ``n`` bars."""
-        return cast("Expr[float]", self._call_ta("ret_vol", n, log=log))
+        return self._call_ta("ret_vol", n, log=log)
 
     def std(self, n: int, *, ddof: int = 1) -> Expr[float]:
         """Rolling standard deviation over ``n`` bars (``ddof=1`` sample or ``ddof=0`` pop)."""
-        return cast("Expr[float]", self._call_ta("std", n, ddof=ddof))
+        return self._call_ta("std", n, ddof=ddof)
 
     def median(self, n: int) -> Expr[float]:
         """Rolling median over ``n`` bars."""
-        return cast("Expr[float]", self._call_ta("median", n))
+        return self._call_ta("median", n)
 
     def sum(self, n: int) -> Expr[float]:
         """Rolling sum over ``n`` bars."""
-        return cast("Expr[float]", self._call_ta("sum", n))
+        return self._call_ta("sum", n)
 
     def zscore(self, n: int) -> Expr[float]:
         """Rolling time-series z-score ``(x - x.sma(n)) / x.std(n)`` over ``n`` bars."""
-        return cast("Expr[float]", self._call_ta("zscore", n))
+        return self._call_ta("zscore", n)
 
     def min(self, n: int) -> Expr[float]:
         """Rolling minimum over ``n`` bars."""
-        return cast("Expr[float]", self._call_ta("min", n))
+        return self._call_ta("min", n)
 
     def max(self, n: int) -> Expr[float]:
         """Rolling maximum over ``n`` bars."""
-        return cast("Expr[float]", self._call_ta("max", n))
+        return self._call_ta("max", n)
 
     def rolling_beta(self, other: Expr[float] | float | int, n: int) -> Expr[float]:
         """Rolling OLS beta ``Cov_n(self, other) / Var_n(other)`` over ``n`` bars."""
         self._require_float("rolling_beta")
         other_expr = _as_float_expr(other, "rolling_beta")
-        return cast("Expr[float]", self._call_ta("rolling_beta", other_expr, n))
+        return self._call_ta("rolling_beta", other_expr, n)
 
     def bbands(
         self,
@@ -610,7 +600,7 @@ class Expr[T: (float, bool)](metaclass=_ExprMeta):
         ma: Literal["sma", "ema"] = "sma",
     ) -> BBandsOutput:
         """Bollinger Bands ``(upper, mid, lower, width)`` over ``period`` bars."""
-        return cast("BBandsOutput", self._call_ta("bbands", period, k, ddof=ddof, ma=ma))
+        return self._call_ta("bbands", period, k, ddof=ddof, ma=ma)
 
     def macd(
         self,
@@ -619,19 +609,19 @@ class Expr[T: (float, bool)](metaclass=_ExprMeta):
         signal_period: int = 9,
     ) -> MacdOutput:
         """MACD ``(line, signal, hist)`` over ``(fast_period, slow_period, signal_period)``."""
-        return cast("MacdOutput", self._call_ta("macd", fast_period, slow_period, signal_period))
+        return self._call_ta("macd", fast_period, slow_period, signal_period)
 
     @property
     def cs(self) -> CrossSection:
         """Access cross-sectional universe operators (``rank``, ``zscore``, ``demean``, etc.)."""
-        self._require_float("cs")
+        self_f = self._require_float("cs")
         if _CS_FACTORY is None:
             _try_import_optional("naughty.cs")
         if _CS_FACTORY is None:
             raise NotImplementedError(
                 "Cross-sectional namespace 'cs' is not registered (naughty.cs unavailable)."
             )
-        return _CS_FACTORY(cast("Expr[float]", self))
+        return _CS_FACTORY(self_f)
 
     # --- Arithmetic dunder methods (Expr[float] only) ---
 
@@ -694,8 +684,7 @@ class Expr[T: (float, bool)](metaclass=_ExprMeta):
         return UnaryExpr(UnaryOp.NEG, self)
 
     def __pos__(self) -> Expr[float]:
-        self._require_float("unary +")
-        return cast("Expr[float]", self)
+        return self._require_float("unary +")
 
     def __abs__(self) -> Expr[float]:
         return self.abs()
@@ -793,9 +782,7 @@ class LiteralExpr[T: (float, bool)](Expr[T]):
                     f"FLOAT LiteralExpr requires an int or float (not bool), got {self.value!r}."
                 )
             fval = float(self.value)
-            if fval == 0.0:
-                fval = 0.0
-            object.__setattr__(self, "value", fval)
+            object.__setattr__(self, "value", 0.0 if fval == 0.0 else fval)
 
     @property
     def dtype(self) -> ExprDType:
@@ -874,6 +861,18 @@ class _SymbolLeafExpr(Expr[float]):
         """Leaf-only shorthand ``leaf['SYM']`` equivalent to ``leaf.on('SYM')``."""
         return self.on(symbol)
 
+    def rebind_symbol(self, symbol: str) -> Self:
+        validate_symbol(symbol)
+        if self.symbol is not None:
+            return self
+        cls = type(self)
+        return cls(
+            **{
+                name: (symbol if name == "symbol" else getattr(self, name))
+                for name in _get_init_field_names(cls)
+            }
+        )
+
 
 @dataclass(frozen=True, slots=True, eq=False)
 class BarField(_SymbolLeafExpr):
@@ -889,10 +888,6 @@ class BarField(_SymbolLeafExpr):
             )
         if self.symbol is not None:
             validate_symbol(self.symbol)
-
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        return self if self.symbol is not None else type(self)(self.field, symbol=symbol)
 
 
 open_: BarField = BarField("open")
@@ -910,16 +905,12 @@ class StreamField(_SymbolLeafExpr):
     symbol: str | None = None
 
     def __post_init__(self) -> None:
-        _validate_stream_name(self.name, "Stream name")
+        require_trimmed_str(self.name, "Stream name")
         if self.symbol is not None:
             validate_symbol(self.symbol)
 
     def required_streams(self) -> frozenset[str]:
         return frozenset() if self.name in OHLCV_BAR_FIELDS else frozenset((self.name,))
-
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        return self if self.symbol is not None else type(self)(self.name, symbol=symbol)
 
 
 class BarStateKind(StrEnum):
@@ -942,10 +933,6 @@ class BarStateExpr(_SymbolLeafExpr):
         if self.symbol is not None:
             validate_symbol(self.symbol)
 
-    def rebind_symbol(self, symbol: str) -> Self:
-        validate_symbol(symbol)
-        return self if self.symbol is not None else type(self)(self.kind, symbol=symbol)
-
 
 def stale_bars(symbol: str | None = None) -> BarStateExpr:
     """Consecutive forward-filled bars (``0.0`` fresh, ``1.0+`` ffilled, ``NaN`` stale/absent)."""
@@ -959,7 +946,7 @@ def active_age(symbol: str | None = None) -> BarStateExpr:
 
 def stream(name: str, symbol: str | None = None) -> BarField | StreamField:
     """Reference any named OHLCV or auxiliary float64 stream (e.g. ``nt.stream('oi')``)."""
-    _validate_stream_name(name, "stream() name")
+    require_trimmed_str(name, "stream() name")
     if name in OHLCV_BAR_FIELDS:
         return BarField(cast("BarFieldName", name), symbol=symbol)
     return StreamField(name=name, symbol=symbol)
@@ -993,9 +980,7 @@ class UnaryExpr[T: (float, bool)](Expr[T]):
 
     @property
     def dtype(self) -> ExprDType:
-        if self.op is UnaryOp.NOT:
-            return ExprDType.BOOL
-        return ExprDType.FLOAT
+        return ExprDType.BOOL if self.op is UnaryOp.NOT else ExprDType.FLOAT
 
     def children(self) -> tuple[Expr[Any], ...]:
         return (self.operand,)
@@ -1036,9 +1021,7 @@ class BinaryExpr[T: (float, bool)](Expr[T]):
 
     @property
     def dtype(self) -> ExprDType:
-        if self.op in ARITHMETIC_BINARY_OPS:
-            return ExprDType.FLOAT
-        return ExprDType.BOOL
+        return ExprDType.FLOAT if self.op in ARITHMETIC_BINARY_OPS else ExprDType.BOOL
 
     def children(self) -> tuple[Expr[Any], ...]:
         return (self.left, self.right)
@@ -1207,9 +1190,9 @@ class ValueWhenExpr(Expr[float]):
         return ExprDType.FLOAT
 
     def children(self) -> tuple[Expr[Any], ...]:
-        if self.reset is not None:
-            return (self.source, self.when, self.reset)
-        return (self.source, self.when)
+        return (
+            (self.source, self.when) if self.reset is None else (self.source, self.when, self.reset)
+        )
 
 
 @dataclass(frozen=True, slots=True, eq=False)

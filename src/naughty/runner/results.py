@@ -4,20 +4,19 @@ import logging
 import math
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Final
+lazy from pathlib import Path
 
 import numpy as np
 import polars as pl
-from nautilus_trader.analysis import TearsheetConfig, create_tearsheet_from_stats
+lazy from nautilus_trader.analysis import TearsheetConfig, create_tearsheet_from_stats
 
-from naughty.expr import InvalidExprError, parse_timeframe_ns
-from naughty.runner.data import _require_pandas
-from naughty.runner.venues import AssetClass
+lazy from naughty.expr import InvalidExprError, parse_timeframe_ns
+lazy from naughty.runner.data import _DAY_NS, _require_pandas
+lazy from naughty.runner.venues import AssetClass
 
 logger = logging.getLogger(__name__)
 
-_DAY_NS: Final[int] = 86_400 * 1_000_000_000
 _NS_PER_YEAR: Final[float] = 365.25 * 86_400.0 * 1_000_000_000.0
 _EQUITY_RTH_NS_PER_YEAR: Final[float] = 252.0 * 6.5 * 3_600.0 * 1_000_000_000.0
 _DEFAULT_DIAGNOSTIC_KEYS: Final[tuple[str, ...]] = (
@@ -49,6 +48,15 @@ _TRADES_SCHEMA: Final[frozendict[str, Any]] = frozendict(
         "is_closed": pl.Boolean,
     }
 )
+_MONTHLY_SCHEMA: Final[frozendict[str, Any]] = frozendict(
+    {
+        "month": pl.String,
+        "return_pct": pl.Float64,
+        "net_pnl": pl.Float64,
+        "trade_count": pl.Int64,
+        "win_rate": pl.Float64,
+    }
+)
 _SWEEP_METRIC_COLS: Final[tuple[str, ...]] = (
     "total_return",
     "cagr",
@@ -71,6 +79,12 @@ def _has_finite_stat_values(stats: Mapping[str, Any]) -> bool:
         isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(float(v))
         for v in stats.values()
     )
+
+
+def _step_returns(eq_vals: np.ndarray, initial_capital: float) -> np.ndarray:
+    prev = np.concatenate(([initial_capital], eq_vals[:-1]))
+    valid = prev > 0.0
+    return np.where(valid, (eq_vals - prev) / np.where(valid, prev, 1.0), 0.0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,16 +200,9 @@ class BacktestResult:
 
     def monthly(self) -> pl.DataFrame:
         """Return monthly breakdown ``(month, return_pct, net_pnl, trade_count, win_rate)``."""
-        schema = {
-            "month": pl.String,
-            "return_pct": pl.Float64,
-            "net_pnl": pl.Float64,
-            "trade_count": pl.Int64,
-            "win_rate": pl.Float64,
-        }
         eq = self._ensure_equity_df()
         if eq.height == 0:
-            return pl.DataFrame(schema=schema)
+            return pl.DataFrame(schema=_MONTHLY_SCHEMA)
 
         month_end_eq = (
             eq.with_columns(pl.col("timestamp").dt.strftime("%Y-%m").alias("month"))
@@ -222,12 +229,10 @@ class BacktestResult:
                     (pl.col("realized_pnl") > 0.0).sum().alias("wins"),
                 )
             )
-            for row in agg_t.iter_rows(named=True):
-                trade_stats[str(row["month"])] = (
-                    float(row["pnl_sum"]),
-                    int(row["cnt"]),
-                    int(row["wins"]),
-                )
+            trade_stats = {
+                str(m): (float(pnl_sum), int(cnt), int(wins))
+                for m, pnl_sum, cnt, wins in agg_t.iter_rows()
+            }
 
         rows: list[dict[str, Any]] = []
         prev_eq = self.initial_capital
@@ -245,7 +250,7 @@ class BacktestResult:
                 }
             )
             prev_eq = end_eq
-        return pl.DataFrame(rows, schema=schema)
+        return pl.DataFrame(rows, schema=_MONTHLY_SCHEMA)
 
     def tearsheet(
         self,
@@ -263,17 +268,17 @@ class BacktestResult:
             idx = pd.to_datetime(self._nautilus_returns_ts, unit="ns", utc=True)
             ret_series = pd.Series(self._nautilus_returns_vals, index=idx, dtype=float)
         else:
-            if self._equity_df is None and self._equity_raw is not None:
+            if self._equity_raw is not None:
                 eq_ts, eq_vals, _ = self._equity_raw
             else:
                 eq_df = self._ensure_equity_df()
                 eq_ts = eq_df.get_column("ts_event").to_numpy()
                 eq_vals = eq_df.get_column("equity").to_numpy()
             if eq_vals.size >= 2:
-                prev = np.concatenate(([self.initial_capital], eq_vals[:-1]))
-                rets = np.where(prev > 0.0, (eq_vals - prev) / np.where(prev > 0.0, prev, 1.0), 0.0)
                 idx = pd.to_datetime(eq_ts, unit="ns", utc=True)
-                ret_series = pd.Series(rets, index=idx, dtype=float)
+                ret_series = pd.Series(
+                    _step_returns(eq_vals, self.initial_capital), index=idx, dtype=float
+                )
             else:
                 ret_series = pd.Series(
                     [0.0],
@@ -404,12 +409,10 @@ class SweepResult:
                 schema=dict.fromkeys(_SWEEP_METRIC_COLS, pl.Float64) | {"trade_count": pl.Int64}
             )
 
-        rows: list[dict[str, Any]] = []
-        for res in self.results:
-            row: dict[str, Any] = dict(res.params)
-            for col in _SWEEP_METRIC_COLS:
-                row[col] = res.metric_value(col)
-            rows.append(row)
+        rows = [
+            dict(res.params) | {col: res.metric_value(col) for col in _SWEEP_METRIC_COLS}
+            for res in self.results
+        ]
         df = pl.DataFrame(rows)
         if sort_by not in df.columns:
             raise InvalidExprError(
@@ -480,11 +483,7 @@ def _compute_return_metrics(
     drawdowns = np.where(peaks > 0.0, np.maximum((peaks - eq_vals) / peaks, 0.0), 0.0)
     max_dd = float(np.max(drawdowns)) if drawdowns.size > 0 else 0.0
 
-    curve_with_init = np.concatenate(([initial_capital], eq_vals))
-    prev = curve_with_init[:-1]
-    curr = curve_with_init[1:]
-    valid_mask = prev > 0.0
-    step_rets = np.where(valid_mask, (curr - prev) / np.where(valid_mask, prev, 1.0), 0.0)
+    step_rets = _step_returns(eq_vals, initial_capital) if eq_vals.size > 0 else np.empty(0)
 
     sharpe = 0.0
     sortino = 0.0
@@ -552,12 +551,9 @@ def _compute_order_totals(orders: Sequence[Any]) -> tuple[float, float]:
             avg_px = order.avg_px
             if avg_px is not None:
                 total_notional += filled * float(avg_px)
-        ord_comms = order.commissions()
-        if ord_comms:
-            if isinstance(ord_comms, Mapping):
-                total_commissions += sum(float(m.as_double()) for m in ord_comms.values())
-            else:
-                total_commissions += sum(float(m.as_double()) for m in ord_comms)
+        if ord_comms := order.commissions():
+            vals = ord_comms.values() if isinstance(ord_comms, Mapping) else ord_comms
+            total_commissions += sum(float(m.as_double()) for m in vals)
     return total_notional, total_commissions
 
 
@@ -606,45 +602,34 @@ def _compute_metrics_and_frames(
     trades_raw, closed_pnls = _extract_trades_columns(positions)
     trade_count = len(trades_raw["position_id"])
 
-    expectancy = 0.0
-    t_stat = 0.0
+    expectancy = t_stat = win_rate = profit_factor = 0.0
     if closed_pnls:
         wins = [p for p in closed_pnls if p > 0.0]
         losses = [p for p in closed_pnls if p < 0.0]
         win_rate = len(wins) / len(closed_pnls)
         expectancy = float(np.mean(closed_pnls))
-        if len(closed_pnls) >= 2:
-            pnl_std = float(np.std(closed_pnls, ddof=1))
-            if pnl_std > 1e-15:
-                t_stat = expectancy / (pnl_std / math.sqrt(len(closed_pnls)))
-        gross_win = sum(wins)
-        gross_loss = abs(sum(losses))
-        if gross_loss > 1e-12:
-            profit_factor = gross_win / gross_loss
-        elif gross_win > 0.0:
-            profit_factor = float("inf")
-        else:
-            profit_factor = 0.0
-    else:
-        win_rate = 0.0
-        profit_factor = 0.0
+        if len(closed_pnls) >= 2 and (pnl_std := float(np.std(closed_pnls, ddof=1))) > 1e-15:
+            t_stat = expectancy / (pnl_std / math.sqrt(len(closed_pnls)))
+        gross_win, gross_loss = sum(wins), abs(sum(losses))
+        profit_factor = (
+            gross_win / gross_loss
+            if gross_loss > 1e-12
+            else (float("inf") if gross_win > 0.0 else 0.0)
+        )
 
     total_notional, total_commissions = _compute_order_totals(orders)
     mean_eq = float(np.mean(eq_vals)) if eq_vals.size > 0 else initial_capital
     turnover = (total_notional / mean_eq) if mean_eq > 0.0 else 0.0
     fee_drag_pct = (total_commissions / initial_capital) if initial_capital > 0.0 else 0.0
 
-    diagnostics: dict[str, int] = dict.fromkeys(_DEFAULT_DIAGNOSTIC_KEYS, 0)
-    for k, v in raw_diagnostics.items():
-        diagnostics[k] = int(v)
-
+    diagnostics: dict[str, int] = dict.fromkeys(_DEFAULT_DIAGNOSTIC_KEYS, 0) | {
+        k: int(v) for k, v in raw_diagnostics.items()
+    }
     stop_exits = diagnostics["stop_hits"] + diagnostics["trail_hits"]
     stop_hit_rate = (stop_exits / trade_count) if trade_count > 0 else 0.0
 
     watched_raw: dict[str, list[Any]] | list[dict[str, Any]] | None = (
-        watched_columns
-        if watched_columns is not None
-        else (watched_records if watched_records else None)
+        watched_columns if watched_columns is not None else (watched_records or None)
     )
 
     metrics: dict[str, float | int] = {

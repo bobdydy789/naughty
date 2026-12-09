@@ -1,28 +1,32 @@
 """Local Parquet / legacy NQ cache discovery and session loading for 0xArchive."""
 
-import json
 import math
 import os
 import re
-import urllib.parse
 from datetime import UTC, date, datetime, timedelta
 from typing import Final
+lazy import json
+lazy import urllib.parse
 lazy from collections.abc import Iterable, Mapping, Sequence
 lazy from pathlib import Path
 
-import numpy as np
-import polars as pl
+lazy import numpy as np
+lazy import polars as pl
 
 from naughty.adapters._http import atomic_write_file
-from naughty.adapters.base import coerce_date, weeknight_session_close_ms
+from naughty.adapters.base import (
+    _HOUR_NS,
+    _MIN_NS,
+    coerce_date,
+    sort_and_dedup_ts,
+    weeknight_session_close_ms,
+)
 from naughty.adapters.hyperliquid import canonical_hl_coin
 
 LEGACY_BOOK_SCALE: Final[float] = 1000.0
 CONSOLIDATED_1H_BARS_FILE: Final[str] = "hl_1h_all.parquet"
 CONSOLIDATED_FUNDING_FILE: Final[str] = "hl_funding_all.parquet"
 CONSOLIDATED_OI_IMPACT_FILE: Final[str] = "hl_oi_impact_1h.parquet"
-_HOUR_NS: Final[int] = 3_600_000_000_000
-_MIN_NS: Final[int] = 60_000_000_000
 _CACHE_COVERAGE_KEY: Final[str] = "naughty_stream_coverage"
 _OHLCV_COVERAGE_KEY: Final[str] = "__ohlcv__"
 _BASE_BAR_COLS: Final[frozenset[str]] = frozenset(
@@ -362,7 +366,7 @@ def _load_one_session_polars(
         else close_expr.shift(1).fill_null(close_expr).alias("open")
     )
 
-    select_exprs: list[pl.Expr] = [*([ts_expr] if ts_expr is not None else [])]
+    select_exprs: list[pl.Expr] = [ts_expr] if ts_expr is not None else []
     select_exprs.extend(
         (
             open_expr,
@@ -406,7 +410,7 @@ def _load_one_session_polars(
                 ]
             )
         elif d_ts_series is not None:
-            d_frame = (
+            d_frame = sort_and_dedup_ts(
                 pl.DataFrame(
                     [
                         d_ts_series,
@@ -416,8 +420,6 @@ def _load_one_session_polars(
                         ),
                     ]
                 )
-                .sort("ts_event", maintain_order=True)
-                .unique(subset=["ts_event"], keep="last", maintain_order=True)
             )
             out = out.join(d_frame, on="ts_event", how="left").with_columns(
                 [pl.col(target_name).fill_null(math.nan) for target_name, _ in deriv_srcs]
@@ -496,12 +498,7 @@ def load_local_1m_sessions(
     float_cols = [col for col, dt in combined.schema.items() if dt.is_float()]
     if float_cols:
         combined = combined.with_columns([pl.col(col).fill_null(math.nan) for col in float_cols])
-    if combined.height > 1:
-        if not combined["ts_event"].is_sorted():
-            combined = combined.sort("ts_event", maintain_order=True)
-        if combined["ts_event"].n_unique() < combined.height:
-            combined = combined.unique(subset=["ts_event"], keep="last", maintain_order=True)
-    return combined
+    return sort_and_dedup_ts(combined)
 
 
 def atomic_write_parquet(
@@ -609,11 +606,7 @@ def read_symbol_bar_cache_with_coverage(
         return None, {}
     if df.is_empty() or "ts_event" not in df.columns:
         return None, {}
-    if not df["ts_event"].is_sorted():
-        df = df.sort("ts_event", maintain_order=True)
-    if df["ts_event"].n_unique() < df.height:
-        df = df.unique(subset=["ts_event"], keep="last", maintain_order=True)
-    return df, _parse_coverage_metadata(path)
+    return sort_and_dedup_ts(df), _parse_coverage_metadata(path)
 
 
 def read_symbol_bar_cache(
@@ -653,9 +646,7 @@ def plan_symbol_cache_fetch(
     else:
         # Fallback for Parquet files written without coverage metadata: require contiguous slice
         # and guard against NaN-padded columns that are finite elsewhere in the cache.
-        sliced = cached.filter(
-            (pl.col("ts_event") >= req_lo_ns) & (pl.col("ts_event") <= req_hi_ns)
-        )
+        sliced = cached.filter(pl.col("ts_event").is_between(req_lo_ns, req_hi_ns))
         if sliced.is_empty():
             return start_aligned, end_aligned
         for col in required_cols:
@@ -685,14 +676,10 @@ def merge_cached_bars(existing: pl.DataFrame | None, fresh: pl.DataFrame) -> pl.
     """Losslessly merge ``fresh`` bars into ``existing`` by ``ts_event`` (fresh finite wins)."""
     if fresh.is_empty():
         return existing if existing is not None else fresh
-    clean_fresh = fresh.sort("ts_event", maintain_order=True).unique(
-        subset=["ts_event"], keep="last", maintain_order=True
-    )
+    clean_fresh = sort_and_dedup_ts(fresh)
     if existing is None or existing.is_empty():
         return clean_fresh
-    clean_existing = existing.sort("ts_event", maintain_order=True).unique(
-        subset=["ts_event"], keep="last", maintain_order=True
-    )
+    clean_existing = sort_and_dedup_ts(existing)
 
     existing_cols = set(clean_existing.columns)
     fresh_cols = set(clean_fresh.columns)
@@ -823,8 +810,6 @@ def _parse_utc_bound_ns(raw: str | date | datetime, *, is_end: bool) -> int:
         ):
             day_only = coerce_date(text)
         else:
-            if text.endswith("Z"):
-                text = text[:-1] + "+00:00"
             dt = datetime.fromisoformat(text)
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=UTC)
@@ -835,11 +820,32 @@ def _parse_utc_bound_ns(raw: str | date | datetime, *, is_end: bool) -> int:
     return round(shifted.timestamp() * 1_000_000_000)
 
 
-def _pick_first_col(schema: dict[str, pl.DataType], *candidates: str) -> str | None:
-    for cand in candidates:
-        if cand in schema:
-            return cand
-    return None
+def _pick_first_col(schema: Mapping[str, pl.DataType], *candidates: str) -> str | None:
+    return next((cand for cand in candidates if cand in schema), None)
+
+
+def _filter_lf_ts(lf: pl.LazyFrame, lo_ns: int | None, hi_ns: int | None) -> pl.LazyFrame:
+    if lo_ns is not None:
+        lf = lf.filter(pl.col("ts_event") >= lo_ns)
+    if hi_ns is not None:
+        lf = lf.filter(pl.col("ts_event") <= hi_ns)
+    return lf
+
+
+def _left_join_consolidated(
+    bars_df: pl.DataFrame,
+    lf: pl.LazyFrame,
+    *,
+    min_ts_i: int | None,
+    max_ts_i: int | None,
+    fill_exprs: Sequence[pl.Expr],
+) -> pl.DataFrame:
+    aux_df = (
+        _filter_lf_ts(lf, min_ts_i, max_ts_i)
+        .collect()
+        .unique(subset=["_sym", "ts_event"], keep="last", maintain_order=True)
+    )
+    return bars_df.join(aux_df, on=["_sym", "ts_event"], how="left").with_columns(fill_exprs)
 
 
 def load_consolidated_1h_cache(
@@ -963,10 +969,7 @@ def load_consolidated_1h_cache(
         & pl.col("close").is_finite()
         & (pl.col("close") > 0.0)
     )
-    if start_ns is not None:
-        lf_bars = lf_bars.filter(pl.col("ts_event") >= start_ns)
-    if end_ns is not None:
-        lf_bars = lf_bars.filter(pl.col("ts_event") <= end_ns)
+    lf_bars = _filter_lf_ts(lf_bars, start_ns, end_ns)
 
     bars_df = (
         lf_bars.collect()
@@ -1019,16 +1022,15 @@ def load_consolidated_1h_cache(
                 & pl.col("ts_event").is_not_null()
                 & pl.col("funding").is_finite()
             )
-            if min_ts_i is not None:
-                lf_fund = lf_fund.filter(pl.col("ts_event") >= min_ts_i)
-            if max_ts_i is not None:
-                lf_fund = lf_fund.filter(pl.col("ts_event") <= max_ts_i)
-            fund_df = lf_fund.collect().unique(
-                subset=["_sym", "ts_event"], keep="last", maintain_order=True
-            )
-            bars_df = bars_df.join(fund_df, on=["_sym", "ts_event"], how="left").with_columns(
-                pl.col("funding").fill_null(0.0),
-                *([pl.col("premium").fill_null(math.nan)] if has_f_prem else []),
+            bars_df = _left_join_consolidated(
+                bars_df,
+                lf_fund,
+                min_ts_i=min_ts_i,
+                max_ts_i=max_ts_i,
+                fill_exprs=[
+                    pl.col("funding").fill_null(0.0),
+                    *([pl.col("premium").fill_null(math.nan)] if has_f_prem else []),
+                ],
             )
             keep_aux.append("funding")
             if has_f_prem:
@@ -1128,15 +1130,12 @@ def load_consolidated_1h_cache(
                 lf_oi = lf_oi.select(oi_select).filter(
                     pl.col("_sym").is_not_null() & pl.col("ts_event").is_not_null()
                 )
-                if min_ts_i is not None:
-                    lf_oi = lf_oi.filter(pl.col("ts_event") >= min_ts_i)
-                if max_ts_i is not None:
-                    lf_oi = lf_oi.filter(pl.col("ts_event") <= max_ts_i)
-                oi_df = lf_oi.collect().unique(
-                    subset=["_sym", "ts_event"], keep="last", maintain_order=True
-                )
-                bars_df = bars_df.join(oi_df, on=["_sym", "ts_event"], how="left").with_columns(
-                    [pl.col(c).fill_null(math.nan) for c in added_oi_cols]
+                bars_df = _left_join_consolidated(
+                    bars_df,
+                    lf_oi,
+                    min_ts_i=min_ts_i,
+                    max_ts_i=max_ts_i,
+                    fill_exprs=[pl.col(c).fill_null(math.nan) for c in added_oi_cols],
                 )
                 keep_aux.extend(added_oi_cols)
 
@@ -1179,9 +1178,6 @@ __all__ = [
     "CONSOLIDATED_FUNDING_FILE",
     "CONSOLIDATED_OI_IMPACT_FILE",
     "LEGACY_BOOK_SCALE",
-    "_extract_date_from_name",
-    "_load_one_session_polars",
-    "_resolve_local_dirs",
     "atomic_write_parquet",
     "discover_consolidated_1h_symbols",
     "has_consolidated_1h_cache",

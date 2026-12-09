@@ -11,20 +11,19 @@ Supports both standard Hyperliquid perps and HIP-3 perpetuals (e.g. ``xyz:XYZ100
   ``HyperliquidExecutionClient`` with safe env-based key handling.
 """
 
-import asyncio
-import json
 import math
 import time
 from collections.abc import Callable, Collection, Coroutine, Generator, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
-from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Literal
+lazy import asyncio
+lazy import json
+lazy from concurrent.futures import ThreadPoolExecutor
+lazy from decimal import Decimal
 
-import httpx
 from nautilus_trader.adapters.hyperliquid import (
     HYPERLIQUID_VENUE,
     HyperliquidDataClientConfig,
@@ -33,9 +32,10 @@ from nautilus_trader.adapters.hyperliquid import (
     HyperliquidHttpClient,
     HyperliquidProductType,
 )
-from nautilus_trader.adapters.sandbox import SandboxExecutionClientConfig
-from nautilus_trader.execution import FeeModel, MakerTakerFeeModel
-from nautilus_trader.model import AccountType, Money, OmsType
+lazy import httpx
+lazy from nautilus_trader.adapters.sandbox import SandboxExecutionClientConfig
+lazy from nautilus_trader.execution import FeeModel, MakerTakerFeeModel
+lazy from nautilus_trader.model import AccountType, Money, OmsType
 
 from naughty.adapters._http import (
     PooledHttpClientMixin,
@@ -43,7 +43,13 @@ from naughty.adapters._http import (
     atomic_write_json,
     request_with_retry,
 )
-from naughty.adapters.base import BaseAdapter, is_tradfi_reference_symbol, load_env_secret
+from naughty.adapters.base import (
+    BaseAdapter,
+    compute_impact_spread_bps,
+    is_tradfi_reference_symbol,
+    load_env_secret,
+    parse_finite_float,
+)
 from naughty.adapters.hyperliquid_ws import (
     HYPERLIQUID_MAINNET_WS_URL,
     HYPERLIQUID_TESTNET_WS_URL,
@@ -147,18 +153,22 @@ _DEFAULT_HL_RETRY = RetryPolicy(
 )
 
 
+_HL_FEE_PRESETS: Final[frozendict[str, Fees]] = frozendict(
+    {
+        name: Fees(maker=maker, taker=taker, include_spread=True, stop_slip_offset=1.0)
+        for name, maker, taker in (
+            (HLFeePreset.RETAIL_TT.value, bps(0.90), bps(0.90)),
+            (HLFeePreset.MEDIAN_TT.value, bps(0.80), bps(0.80)),
+            (HLFeePreset.CONSERV_TM.value, -bps(0.01), bps(0.90)),
+            (HLFeePreset.VIP_TT.value, bps(0.35), bps(0.35)),
+        )
+    }
+)
+
+
 def build_hl_fee_presets() -> dict[str, Fees]:
     """Build standard Hyperliquid HIP-3 / perp fee presets (including negative maker rebate)."""
-    rates = (
-        (HLFeePreset.RETAIL_TT.value, bps(0.90), bps(0.90)),
-        (HLFeePreset.MEDIAN_TT.value, bps(0.80), bps(0.80)),
-        (HLFeePreset.CONSERV_TM.value, -bps(0.01), bps(0.90)),
-        (HLFeePreset.VIP_TT.value, bps(0.35), bps(0.35)),
-    )
-    return {
-        name: Fees(maker=maker, taker=taker, include_spread=True, stop_slip_offset=1.0)
-        for name, maker, taker in rates
-    }
+    return dict(_HL_FEE_PRESETS)
 
 
 def resolve_hl_instrument_id(symbol: str, *, hip3: bool = True) -> str:
@@ -193,16 +203,6 @@ def _run_coro_sync[T](coro_factory: Callable[[], Coroutine[Any, Any, T]]) -> T:
         return pool.submit(lambda: asyncio.run(coro_factory())).result()
 
 
-def _parse_finite_float(raw: Any) -> float | None:
-    if raw is None or isinstance(raw, bool):
-        return None
-    try:
-        fv = float(raw)
-    except TypeError, ValueError:
-        return None
-    return fv if math.isfinite(fv) else None
-
-
 _POSITIVE_ONLY_CTX_STREAMS: Final[frozenset[str]] = frozenset(
     {"mid_px", "impact_bid", "impact_ask"}
 )
@@ -215,10 +215,8 @@ def _parse_ctx_fields(
     for src, dest in fields:
         if dest in out:
             continue
-        fv = _parse_finite_float(ctx.get(src))
-        if fv is None:
-            continue
-        if dest in _POSITIVE_ONLY_CTX_STREAMS and fv <= 0.0:
+        fv = parse_finite_float(ctx.get(src))
+        if fv is None or (dest in _POSITIVE_ONLY_CTX_STREAMS and fv <= 0.0):
             continue
         out[dest] = fv
     if "premium" not in out and "mark_px" in out and (oracle := out.get("oracle_px", 0.0)) > 0.0:
@@ -234,28 +232,21 @@ def _parse_ctx_fields(
         and not isinstance(raw_impact, (str, bytes))
         and len(raw_impact) >= 2
     ):
-        bid = _parse_finite_float(raw_impact[0])
-        ask = _parse_finite_float(raw_impact[1])
+        bid = parse_finite_float(raw_impact[0])
+        ask = parse_finite_float(raw_impact[1])
         if "impact_bid" not in out and bid is not None and bid > 0.0:
             out["impact_bid"] = bid
         if "impact_ask" not in out and ask is not None and ask > 0.0:
             out["impact_ask"] = ask
 
-    imp_bid = out.get("impact_bid")
-    imp_ask = out.get("impact_ask")
-    if imp_bid is not None and imp_ask is not None and imp_bid > 0.0 and imp_ask >= imp_bid:
-        mid_v = out.get("mid_px")
-        mark_v = out.get("mark_px")
-        if mid_v is not None and mid_v > 0.0:
-            ref = mid_v
-        elif mark_v is not None and mark_v > 0.0:
-            ref = mark_v
-        else:
-            ref = 0.5 * (imp_bid + imp_ask)
-        if ref > 0.0:
-            sp_bps = (imp_ask - imp_bid) / ref * 1e4
-            if math.isfinite(sp_bps):
-                out["impact_spread_bps"] = sp_bps
+    sp_bps = compute_impact_spread_bps(
+        out.get("impact_bid", math.nan),
+        out.get("impact_ask", math.nan),
+        mid_px=out.get("mid_px", math.nan),
+        mark_px=out.get("mark_px", math.nan),
+    )
+    if math.isfinite(sp_bps):
+        out["impact_spread_bps"] = sp_bps
     return out
 
 
@@ -357,13 +348,6 @@ def _hl_info_url(environment: HLEnvironmentLiteral) -> str:
     )
 
 
-def _hl_ws_url(environment: HLEnvironmentLiteral) -> str:
-    env = _normalize_hl_environment(environment)
-    return (
-        HYPERLIQUID_MAINNET_WS_URL if env is HLEnvironment.MAINNET else HYPERLIQUID_TESTNET_WS_URL
-    )
-
-
 def discover_hl_universe(
     *,
     environment: HLEnvironmentLiteral = HLEnvironment.MAINNET,
@@ -408,13 +392,7 @@ def discover_hl_universe(
                 coin = str(info.get("name", "")).strip()
                 if not coin or coin in excluded:
                     continue
-                raw_vlm = ctx.get("dayNtlVlm")
-                try:
-                    vlm = float(raw_vlm) if raw_vlm is not None else 0.0
-                except TypeError, ValueError:
-                    vlm = 0.0
-                if not math.isfinite(vlm):
-                    vlm = 0.0
+                vlm = parse_finite_float(ctx.get("dayNtlVlm")) or 0.0
                 if vlm < min_vlm:
                     continue
                 prev = vlm_by_coin.get(coin)
@@ -547,17 +525,17 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         self._retry_policy = replace(_DEFAULT_HL_RETRY, retries=max(1, int(retries)))
         self._sleeper = sleeper
 
-        presets = build_hl_fee_presets()
         if isinstance(fee_preset, Fees):
             self.fees = fee_preset
             self.fee_preset_name = "custom"
         else:
             key = str(fee_preset).strip().lower()
-            if key not in presets:
+            if key not in _HL_FEE_PRESETS:
                 raise ValueError(
-                    f"Unknown Hyperliquid fee_preset {fee_preset!r}; choose from {sorted(presets)}"
+                    f"Unknown Hyperliquid fee_preset {fee_preset!r}; "
+                    f"choose from {sorted(_HL_FEE_PRESETS)}"
                 )
-            self.fees = presets[key]
+            self.fees = _HL_FEE_PRESETS[key]
             self.fee_preset_name = key
 
         self._symbols: frozenset[str] | None = frozenset(symbols) if symbols is not None else None
@@ -575,7 +553,11 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
 
     @property
     def ws_url(self) -> str:
-        return _hl_ws_url(self.environment)
+        return (
+            HYPERLIQUID_MAINNET_WS_URL
+            if self.environment is HLEnvironment.MAINNET
+            else HYPERLIQUID_TESTNET_WS_URL
+        )
 
     def build_trade_bar_stream(
         self,
@@ -795,6 +777,11 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         del required_streams
         return self.poll_asset_ctx_secs
 
+    def _coin_dex(self, coin: str) -> str | None:
+        if ":" in coin:
+            return coin.split(":", 1)[0]
+        return self.dex if (self.hip3 and self.dex) else None
+
     def poll_live_aux(
         self,
         symbols: Sequence[str],
@@ -820,24 +807,18 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
             if not self.can_provide_symbol(sym):
                 continue
             coin = canonical_hl_coin(sym)
-            wanted_by_coin.setdefault(coin, [])
-            if sym not in wanted_by_coin[coin]:
-                wanted_by_coin[coin].append(sym)
-            dex_key: str | None = (
-                coin.split(":", 1)[0]
-                if ":" in coin
-                else (self.dex if (self.hip3 and self.dex) else None)
-            )
-            if dex_key not in seen_dexes:
+            if sym not in (bucket := wanted_by_coin.setdefault(coin, [])):
+                bucket.append(sym)
+            if (dex_key := self._coin_dex(coin)) not in seen_dexes:
                 seen_dexes.add(dex_key)
                 dexes.append(dex_key)
 
         if not wanted_by_coin:
             return {}
 
-        all_ctxs: dict[str, dict[str, float]] = {}
-        for dex_key in dexes:
-            all_ctxs.update(self.fetch_all_asset_ctxs(dex="" if dex_key is None else dex_key))
+        all_ctxs: dict[str, dict[str, float]] = {
+            **self.fetch_all_asset_ctxs(dex="" if dex_key is None else dex_key) for dex_key in dexes
+        }
 
         out: dict[str, dict[str, float]] = {}
         for coin, orig_syms in wanted_by_coin.items():
@@ -847,10 +828,9 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
             filtered = {
                 k: float(v) for k, v in parsed.items() if k in required_streams and math.isfinite(v)
             }
-            if not filtered:
-                continue
-            for sym in orig_syms:
-                out[sym] = dict(filtered)
+            if filtered:
+                for sym in orig_syms:
+                    out[sym] = dict(filtered)
         return out
 
     def fetch_asset_ctxs(
@@ -867,10 +847,7 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         for sym in symbols:
             coin = canonical_hl_coin(sym)
             wanted_by_coin[coin] = sym
-            if ":" in coin:
-                dexes.add(coin.split(":", 1)[0])
-            else:
-                dexes.add(self.dex if (self.hip3 and self.dex) else None)
+            dexes.add(self._coin_dex(coin))
 
         out: dict[str, dict[str, float]] = {}
         with self._resolve_http(timeout=timeout, client=client, transport=transport) as http:

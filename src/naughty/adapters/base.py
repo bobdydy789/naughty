@@ -8,7 +8,6 @@ Design invariants:
   exposed in ``__repr__`` or error messages.
 """
 
-import importlib.metadata
 import math
 import os
 import threading
@@ -20,11 +19,12 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Literal
 from zoneinfo import ZoneInfo
+lazy import importlib.metadata
 lazy from collections.abc import Iterable, Mapping, Sequence
 
-import numpy as np
-import polars as pl
-from nautilus_trader.model import (
+lazy import numpy as np
+lazy import polars as pl
+lazy from nautilus_trader.model import (
     FIXED_PRECISION,
     AggressorSide,
     InstrumentId,
@@ -200,6 +200,110 @@ class TokenBucket:
         return wait
 
 
+def parse_finite_float(raw: Any) -> float | None:
+    """Parse ``raw`` into a finite float, rejecting ``None``, ``bool``, and non-finite values."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except TypeError, ValueError, OverflowError:
+        return None
+    return val if math.isfinite(val) else None
+
+
+def parse_pos_float(raw: Any) -> float | None:
+    """Parse ``raw`` into a strictly positive finite float, or ``None``."""
+    val = parse_finite_float(raw)
+    return val if val is not None and val > 0.0 else None
+
+
+def parse_nonneg_float(raw: Any, default: float = 0.0) -> float:
+    """Parse ``raw`` into a non-negative finite float, falling back to ``default``."""
+    val = parse_finite_float(raw)
+    return val if val is not None and val >= 0.0 else default
+
+
+def require_finite_float(
+    value: float,
+    name: str,
+    *,
+    min_value: float = 0.0,
+    strict: bool = False,
+) -> float:
+    """Validate that ``value`` is a non-bool finite float satisfying ``>`` or ``>= min_value``."""
+    val = parse_finite_float(value)
+    if val is None or (val <= min_value if strict else val < min_value):
+        op = ">" if strict else ">="
+        raise ValueError(f"{name} must be a finite float {op} {min_value}, got {value!r}")
+    return val
+
+
+def coerce_row_list(raw_data: Any) -> list[Any]:
+    """Normalize a JSON payload ``data`` field (list, single mapping, or empty) into a list."""
+    if isinstance(raw_data, list):
+        return raw_data
+    return [raw_data] if isinstance(raw_data, Mapping) else []
+
+
+def extract_ts_ms(row: Mapping[str, Any], keys: Sequence[str]) -> int | None:
+    """Extract the first valid UTC epoch-ms timestamp from ``row`` across ``keys``."""
+    for key in keys:
+        val = row.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        if isinstance(val, str) and not val.strip():
+            continue
+        if isinstance(val, float) and not math.isfinite(val):
+            continue
+        if not isinstance(val, (int, float, str, np.integer, np.floating)):
+            continue
+        try:
+            return parse_ts_ms(val)
+        except TypeError, ValueError:
+            continue
+    return None
+
+
+def sort_and_dedup_ts(df: pl.DataFrame, col: str = "ts_event") -> pl.DataFrame:
+    """Sort and deduplicate ``df`` by ``col`` (keep last), skipping work when already clean."""
+    if df.height <= 1:
+        return df
+    out = df if df[col].is_sorted() else df.sort(col, maintain_order=True)
+    if out[col].n_unique() < out.height:
+        out = out.unique(subset=[col], keep="last", maintain_order=True)
+    return out
+
+
+def compute_impact_spread_bps(
+    impact_bid: float,
+    impact_ask: float,
+    *,
+    mid_px: float = math.nan,
+    mark_px: float = math.nan,
+) -> float:
+    """Compute round-trip L2 impact spread in bps: ``(ask - bid) / ref * 1e4``.
+
+    Reference price ``ref`` prefers ``mid_px > 0``, else ``mark_px > 0``, else ``0.5*(bid+ask)``.
+    """
+    if not (
+        math.isfinite(impact_bid)
+        and math.isfinite(impact_ask)
+        and impact_bid > 0.0
+        and impact_ask >= impact_bid
+    ):
+        return math.nan
+    if math.isfinite(mid_px) and mid_px > 0.0:
+        ref = mid_px
+    elif math.isfinite(mark_px) and mark_px > 0.0:
+        ref = mark_px
+    else:
+        ref = 0.5 * (impact_bid + impact_ask)
+    if not (math.isfinite(ref) and ref > 0.0):
+        return math.nan
+    spread_bps = (impact_ask - impact_bid) / ref * 1e4
+    return spread_bps if math.isfinite(spread_bps) else math.nan
+
+
 def coerce_date(value: date | datetime | str) -> date:
     """Parse ISO/YYYYMMDD date string, datetime, or date into a ``datetime.date``."""
     if isinstance(value, datetime):
@@ -207,8 +311,6 @@ def coerce_date(value: date | datetime | str) -> date:
     if isinstance(value, date):
         return value
     s = str(value).strip()
-    if len(s) == 8 and s.isdigit():
-        return date(int(s[:4]), int(s[4:6]), int(s[6:8]))
     return date.fromisoformat(s[:10])
 
 
@@ -221,8 +323,6 @@ def parse_ts_ms(val: object) -> int:
     s = str(val).strip()
     if s.isdigit():
         return int(s)
-    if s.endswith("Z"):
-        s = s[:-1] + "+00:00"
     dt = datetime.fromisoformat(s)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
@@ -498,6 +598,8 @@ def aggregate_liquidations_1m(
     return liq_buy, liq_sell
 
 
+_MIN_NS: Final[int] = 60_000_000_000
+_HOUR_NS: Final[int] = 3_600_000_000_000
 _DAY_NS: Final[int] = 86_400 * 1_000_000_000
 _MONDAY_EPOCH_OFFSET_NS: Final[int] = 4 * _DAY_NS
 

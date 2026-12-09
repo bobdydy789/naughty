@@ -1,10 +1,10 @@
 """Shared DSL validation, timeframe parsing, clock-time parsing, and timezone helpers."""
 
-import math
 import re
-from datetime import timedelta
 from functools import lru_cache
 from typing import Final, Literal, cast
+lazy import math
+lazy from datetime import timedelta
 lazy from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from naughty.expr.errors import InvalidExprError
@@ -32,13 +32,18 @@ UNIT_NS: Final[frozendict[str, int]] = frozendict(
 )
 
 
+def require_trimmed_str(val: object, label: str) -> str:
+    """Validate that ``val`` is a non-empty, whitespace-trimmed ``str``."""
+    if not isinstance(val, str) or not val or val != val.strip():
+        raise InvalidExprError(
+            f"{label} must be a non-empty string without surrounding whitespace, got {val!r}."
+        )
+    return val
+
+
 def validate_symbol(symbol: str) -> str:
     """Validate that a symbol scope alias is a non-empty, trimmed string."""
-    if not isinstance(symbol, str) or not symbol or symbol != symbol.strip():
-        raise InvalidExprError(
-            f"Symbol must be a non-empty string without surrounding whitespace, got {symbol!r}."
-        )
-    return symbol
+    return require_trimmed_str(symbol, "Symbol")
 
 
 @lru_cache(maxsize=512)
@@ -61,17 +66,10 @@ def parse_timeframe_spec(tf: str) -> tuple[int, TimeframeUnit]:
     return _parse_timeframe_spec_cached(tf)
 
 
-@lru_cache(maxsize=512)
-def _parse_timeframe_ns_cached(tf: str) -> int:
-    step, unit = _parse_timeframe_spec_cached(tf)
-    return step * UNIT_NS[unit]
-
-
 def parse_timeframe_ns(tf: str) -> int:
     """Parse a timeframe string into its exact duration in nanoseconds."""
-    if not isinstance(tf, str):
-        raise InvalidExprError(f"Timeframe must be a string, got {type(tf).__name__!r}.")
-    return _parse_timeframe_ns_cached(tf)
+    step, unit = parse_timeframe_spec(tf)
+    return step * UNIT_NS[unit]
 
 
 @lru_cache(maxsize=512)
@@ -238,6 +236,7 @@ __all__ = [
     "require_finite_number",
     "require_int_ge",
     "require_positive_finite_float",
+    "require_trimmed_str",
     "resolve_ffill_limit",
     "resolve_zoneinfo",
     "validate_symbol",

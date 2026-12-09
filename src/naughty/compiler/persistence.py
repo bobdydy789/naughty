@@ -1,28 +1,29 @@
 """Strategy state serialization, restoration, and live open-state reconciliation."""
 
-import json
-from collections.abc import Callable, Mapping
 from typing import Any
+lazy import json
+lazy from collections.abc import Callable, Mapping
 
-from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide, OrderType, StrategyId
 lazy import numpy as np
+lazy from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide, OrderType, StrategyId
 
-from naughty.compiler._primitives import (
+lazy from naughty.compiler._primitives import (
     _DIAGNOSTIC_KEYS,
     _QTY_EPS,
     _STATE_BLOB_KEY,
     _decode_opt_float,
     _encode_opt_float,
     _next_flatten_ts_ns,
+    _parse_opt_int,
 )
-from naughty.compiler.barrier import BarrierFSM, BarrierPhase
-from naughty.compiler.hydration import sync_timeframe_bridges
-from naughty.compiler.lifecycle import LifecycleContext, LifecycleFSM, LifecycleState
-from naughty.compiler.precompute import PrecomputedTapeState, sync_precomp_final_state_to_tape
-from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM
-from naughty.strategy import StrategyMode
+lazy from naughty.compiler.barrier import BarrierFSM, BarrierPhase
+lazy from naughty.compiler.hydration import sync_timeframe_bridges
+lazy from naughty.compiler.lifecycle import LifecycleContext, LifecycleFSM, LifecycleState
+lazy from naughty.compiler.precompute import PrecomputedTapeState, sync_precomp_final_state_to_tape
+lazy from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM
 lazy from naughty.compiler.tape import CompiledTape
 lazy from naughty.portfolio import PortfolioModel
+lazy from naughty.strategy import StrategyMode
 
 
 def _load_2d_array(raw: object, target: np.ndarray, cast_fn: Callable[[Any], Any]) -> None:
@@ -68,7 +69,7 @@ def save_strategy_state(
     }
     if portfolio_model is not None:
         payload["portfolio_model"] = portfolio_model.save_state()
-    return {_STATE_BLOB_KEY: json.dumps(payload, allow_nan=False).encode("utf-8")}
+    return {_STATE_BLOB_KEY: json.dumps(payload, allow_nan=False).encode()}
 
 
 def load_strategy_state(
@@ -90,7 +91,7 @@ def load_strategy_state(
     raw_bytes = state.get(_STATE_BLOB_KEY)
     if raw_bytes is None:
         return False, -1, None
-    payload = json.loads(raw_bytes.decode("utf-8"))
+    payload = json.loads(raw_bytes.decode())
     if not isinstance(payload, Mapping):
         return False, -1, None
 
@@ -123,12 +124,7 @@ def load_strategy_state(
         rebalancer.ctx.load_from_dict(reb_raw)
         rebalancer.rebuild_stop_index()
 
-    mb_flat_raw = payload.get("mode_b_next_flatten_ns")
-    mode_b_next_flatten_ns = (
-        int(mb_flat_raw)
-        if isinstance(mb_flat_raw, int) and not isinstance(mb_flat_raw, bool)
-        else None
-    )
+    mode_b_next_flatten_ns = _parse_opt_int(payload.get("mode_b_next_flatten_ns"))
 
     diag_raw = payload.get("diagnostics")
     if isinstance(diag_raw, Mapping):
@@ -193,13 +189,11 @@ def reconcile_open_state(
             side = OrderSide.BUY if net_qty > 0.0 else OrderSide.SELL
             open_pos = cache.positions_open(instrument_id=iid, strategy_id=strategy_id)
             avg_px = float(open_pos[0].avg_px_open) if open_pos else lctx.avg_entry_px
-            raw_ts_opened = getattr(open_pos[0], "ts_opened", None) if open_pos else None
+            parsed_ts = _parse_opt_int(
+                getattr(open_pos[0], "ts_opened", None) if open_pos else None
+            )
             opened_ts = (
-                int(raw_ts_opened)
-                if isinstance(raw_ts_opened, int)
-                and not isinstance(raw_ts_opened, bool)
-                and raw_ts_opened > 0
-                else int(clock.timestamp_ns())
+                parsed_ts if parsed_ts is not None and parsed_ts > 0 else int(clock.timestamp_ns())
             )
             was_entry_working = lctx.state is LifecycleState.ENTRY_WORKING
 

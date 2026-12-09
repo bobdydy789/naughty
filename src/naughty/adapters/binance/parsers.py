@@ -1,18 +1,18 @@
 """Pure Binance Vision S3 XML, klines/funding CSV parsing, alignment, and resampling helpers."""
 
-import calendar
-import io
 import math
 import re
-import xml.etree.ElementTree as ET
-import zipfile
-from compression import zlib
 from datetime import UTC, date, datetime
 from typing import Final, Literal
+lazy import calendar
+lazy import io
+lazy import xml.etree.ElementTree as ET
+lazy import zipfile
 lazy from collections.abc import Sequence
+lazy from compression import zlib
 
-import numpy as np
 import polars as pl
+lazy import numpy as np
 
 from naughty.adapters.base import (
     _DAY_NS,
@@ -20,6 +20,7 @@ from naughty.adapters.base import (
     align_series_backward,
     coerce_date,
     resample_enriched_bars,
+    sort_and_dedup_ts,
     timeframe_to_ns,
 )
 
@@ -128,7 +129,7 @@ def parse_bound_utc_ns(
         if _DATE_ONLY_RE.fullmatch(raw):
             resolved = coerce_date(raw)
         else:
-            iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+            iso = raw[:-1] + "Z" if raw.endswith("z") else raw
             resolved = datetime.fromisoformat(iso)
 
     if isinstance(resolved, datetime):
@@ -214,16 +215,6 @@ def _read_binance_csv(
     return None if raw.is_empty() else (raw, indices)
 
 
-def _sort_and_dedup_ts(df: pl.DataFrame) -> pl.DataFrame:
-    """Sort and deduplicate by ``ts_event`` (keep last), skipping work when already clean."""
-    if df.height <= 1:
-        return df
-    out = df if df["ts_event"].is_sorted() else df.sort("ts_event", maintain_order=True)
-    if out["ts_event"].n_unique() < out.height:
-        out = out.unique(subset=["ts_event"], keep="last", maintain_order=True)
-    return out
-
-
 def extract_csv_from_zip(zip_bytes: bytes, *, source_label: str) -> bytes:
     """Extract the first CSV payload from a Binance Vision ``.zip`` archive."""
     try:
@@ -259,7 +250,7 @@ def parse_binance_klines_csv(csv_bytes: bytes, *, timeframe: str) -> pl.DataFram
         & pl.all_horizontal(pl.col("open", "high", "low", "close", "volume").is_finite())
         & (pl.col("close") > 0.0)
     )
-    return _sort_and_dedup_ts(out)
+    return sort_and_dedup_ts(out)
 
 
 def parse_binance_funding_csv(csv_bytes: bytes) -> pl.DataFrame:
@@ -276,7 +267,7 @@ def parse_binance_funding_csv(csv_bytes: bytes) -> pl.DataFrame:
         snapped_ns.alias("ts_event"),
         pl.col(f"_c{i_rate}").cast(pl.Float64).alias("funding_rate"),
     ).filter(pl.col("ts_event").is_not_null() & pl.col("funding_rate").is_finite())
-    return _sort_and_dedup_ts(out)
+    return sort_and_dedup_ts(out)
 
 
 def align_binance_funding(
@@ -362,7 +353,6 @@ __all__ = [
     "_FUNDING_SCHEMA",
     "_KLINE_SCHEMA",
     "_ONE_MIN_NS",
-    "_sort_and_dedup_ts",
     "align_binance_funding",
     "archive_date_span",
     "extract_csv_from_zip",

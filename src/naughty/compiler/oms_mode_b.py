@@ -1,29 +1,35 @@
 """Mode B portfolio emergency-stop & two-phase sell-before-buy rebalancer executor."""
 
 from dataclasses import dataclass
-from decimal import Decimal
 from math import isfinite as _isfinite
 from math import nan as _NAN
 from typing import Any, Protocol
 lazy from collections.abc import Callable, Mapping
+lazy from decimal import Decimal
 
-import numpy as np
-from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide, StrategyId
+lazy import numpy as np
 lazy from nautilus_trader.common import TimeEvent
+lazy from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide
 
 from naughty.compiler._primitives import (
     _QTY_EPS,
+    _build_reduce_only_market,
     _cancel_timer_if_active,
     _compute_sl_price,
-    _InstMeta,
     _is_timeframe_boundary,
     _meets_min_limits,
     _next_flatten_ts_ns,
+    _OmsHostBase,
     _quantize_qty_down,
+    _safe_cancel_order,
     _unit_notional,
 )
-from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM, StopCooldownState
-from naughty.strategy import (
+lazy from naughty.compiler.precompute import PrecomputedTapeState
+lazy from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM, StopCooldownState
+lazy from naughty.compiler.tape import CompiledTape
+lazy from naughty.compiler.valuation import _PortfolioValuation
+lazy from naughty.portfolio import PortfolioContext, PortfolioModel
+lazy from naughty.strategy import (
     DriftMode,
     PriceRuleKind,
     StalePositionPolicy,
@@ -31,26 +37,9 @@ from naughty.strategy import (
     Strategy,
     StrategyPlan,
 )
-lazy from naughty.compiler.precompute import PrecomputedTapeState
-lazy from naughty.compiler.tape import CompiledTape
-lazy from naughty.compiler.valuation import _PortfolioValuation
-lazy from naughty.portfolio import PortfolioContext, PortfolioModel
 
 
-class _ModeBHost(Protocol):
-    @property
-    def strategy_id(self) -> StrategyId: ...
-    @property
-    def clock(self) -> Any: ...
-    @property
-    def cache(self) -> Any: ...
-    @property
-    def portfolio(self) -> Any: ...
-    @property
-    def order_factory(self) -> Any: ...
-
-    def submit_order(self, order: Any) -> None: ...
-    def cancel_order(self, client_order_id: ClientOrderId) -> None: ...
+class _ModeBHost(_OmsHostBase, Protocol):
     def cancel_all_orders(self, instrument_id: InstrumentId) -> None: ...
     def close_all_positions(
         self,
@@ -145,41 +134,11 @@ class _ModeBExecutor:
         self._scratch = _ModeBScratch.allocate(len(tradable_symbols))
         self.next_flatten_ns: int | None = None
 
-    def _read_bool(self, precomp: PrecomputedTapeState, slot_id: int | None, sym_idx: int) -> bool:
-        if slot_id is None:
-            return False
-        if precomp.active and precomp.row >= 0:
-            return precomp.blists[slot_id][sym_idx][precomp.row]
-        return bool(self._tape.bbuf[slot_id, sym_idx])
-
-    def _read_float(
-        self, precomp: PrecomputedTapeState, slot_id: int | None, sym_idx: int
-    ) -> float:
-        if slot_id is None:
-            return _NAN
-        if precomp.active and precomp.row >= 0:
-            return precomp.flists[slot_id][sym_idx][precomp.row]
-        return float(self._tape.fbuf[slot_id, sym_idx])
-
-    def _safe_cancel_order(self, cid: ClientOrderId | None) -> None:
-        if cid is None:
-            return
-        cache = self._host.cache
-        if cache.is_order_open(cid) and not cache.is_order_pending_cancel_local(cid):
-            self._host.cancel_order(cid)
-
-    def _build_reduce_only_market(
-        self, meta: _InstMeta, iid: InstrumentId, signed_pos: float | Decimal
-    ) -> Any | None:
-        _, qty_obj = _quantize_qty_down(meta, abs(signed_pos))
-        if qty_obj is None:
-            return None
-        return self._host.order_factory.market(
-            instrument_id=iid,
-            order_side=OrderSide.SELL if signed_pos > 0 else OrderSide.BUY,
-            quantity=qty_obj,
-            reduce_only=True,
-        )
+    def _abort_active_rebalance(self) -> None:
+        if self._rebalancer.ctx.phase is not RebalancePhase.IDLE:
+            self.cancel_rebalance_timeout_timer()
+            for stale_cid in self._rebalancer.reset_to_idle():
+                _safe_cancel_order(self._host, stale_cid)
 
     def cancel_rebalance_timeout_timer(self) -> None:
         _cancel_timer_if_active(self._host.clock, self._rebalancer.ctx.timeout_alert_name)
@@ -194,7 +153,7 @@ class _ModeBExecutor:
         ctx.timeout_alert_name = None
         if ctx.phase is RebalancePhase.PHASE1_REDUCING:
             for cid in list(ctx.pending_p1_ids):
-                self._safe_cancel_order(cid)
+                _safe_cancel_order(self._host, cid)
             ctx.pending_p1_ids.clear()
             self.execute_phase2_increases(precomp=precomp, is_live=is_live)
 
@@ -227,10 +186,7 @@ class _ModeBExecutor:
                 self.next_flatten_ns = _next_flatten_ts_ns(
                     ts_event, self._spec.session_flatten_spec
                 )
-                if self._rebalancer.ctx.phase is not RebalancePhase.IDLE:
-                    self.cancel_rebalance_timeout_timer()
-                    for stale_cid in self._rebalancer.reset_to_idle():
-                        self._safe_cancel_order(stale_cid)
+                self._abort_active_rebalance()
                 flattened_any = False
                 for iid in self._tradable_inst_ids:
                     if abs(float(self._host.portfolio.net_position(iid))) <= _QTY_EPS:
@@ -250,17 +206,7 @@ class _ModeBExecutor:
         w_spec = self._spec.weights_spec
         assert w_spec is not None
         plan = self._plan
-        use_precomp = precomp.active and precomp.row >= 0
-        prow = precomp.row
-        if use_precomp:
-            assert precomp.active_base is not None
-            assert precomp.stale_base is not None
-            base_active = precomp.active_base[prow]
-            base_stale = precomp.stale_base[prow]
-        else:
-            base_idx = self._tape.base_tf_idx
-            base_active = self._tape.step_active[base_idx]
-            base_stale = self._tape.stale_expired[base_idx]
+        _, base_active, _, base_stale = precomp.base_step_arrays(self._tape)
         num_legs = len(self._tradable_symbols)
 
         # Suppress dict basket rebalance if any referenced symbol missed a bar under 'skip'
@@ -273,14 +219,11 @@ class _ModeBExecutor:
                 if base_stale[idx]:
                     continue
                 sid = plan.leg_weight_slots[sym]
-                if not _isfinite(self._read_float(precomp, sid, idx)):
+                if not _isfinite(precomp.read_float(self._tape, sid, idx)):
                     return
 
         # Cancel stale orders if a previous rebalance cycle is still in-flight
-        if self._rebalancer.ctx.phase is not RebalancePhase.IDLE:
-            self.cancel_rebalance_timeout_timer()
-            for stale_cid in self._rebalancer.reset_to_idle():
-                self._safe_cancel_order(stale_cid)
+        self._abort_active_rebalance()
 
         equity = self._valuation.compute_portfolio_equity(
             portfolio=self._host.portfolio,
@@ -339,19 +282,21 @@ class _ModeBExecutor:
                     sc.skip_leg[idx] = True
                 continue
             if w_spec.is_dict:
-                sc.raw_weights[idx] = self._read_float(precomp, plan.leg_weight_slots[sym], idx)
+                sc.raw_weights[idx] = precomp.read_float(
+                    self._tape, plan.leg_weight_slots[sym], idx
+                )
                 continue
             if not base_active[idx]:
                 sc.skip_leg[idx] = True
                 continue
-            if uni_slot is not None and not self._read_bool(precomp, uni_slot, idx):
+            if uni_slot is not None and not precomp.read_bool(self._tape, uni_slot, idx):
                 sc.raw_weights[idx] = 0.0
                 continue
             if model_targets is not None:
                 val = float(model_targets.get(sym, 0.0))
             else:
                 assert w_slot is not None
-                val = self._read_float(precomp, w_slot, idx)
+                val = precomp.read_float(self._tape, w_slot, idx)
             sc.raw_weights[idx] = val if _isfinite(val) else 0.0
 
         sc.eff_weights.fill(0.0)
@@ -424,7 +369,9 @@ class _ModeBExecutor:
             if is_flat_tgt or is_sign_flip:
                 if abs(cur_qty) > _QTY_EPS:
                     exact_pos = self._host.portfolio.net_position(iid)
-                    ord_p1 = self._build_reduce_only_market(meta, iid, exact_pos)
+                    ord_p1 = _build_reduce_only_market(
+                        self._host.order_factory, meta, iid, exact_pos
+                    )
                     if ord_p1 is not None:
                         p1_orders.append((idx, ord_p1))
                 if is_sign_flip:
@@ -567,12 +514,7 @@ class _ModeBExecutor:
         if has_open_track and not open_ids:
             return
 
-        use_precomp = precomp.active and precomp.row >= 0
-        if use_precomp:
-            assert precomp.active_base is not None
-            base_active = precomp.active_base[precomp.row]
-        else:
-            base_active = self._tape.step_active[self._tape.base_tf_idx]
+        _, base_active, _, _ = precomp.base_step_arrays(self._tape)
 
         sl_slot = self._plan.stop_loss_slot
         rebal_legs = self._rebalancer.ctx.legs
@@ -608,7 +550,7 @@ class _ModeBExecutor:
 
             sl_px = _compute_sl_price(
                 sl_spec.rule.kind,
-                self._read_float(precomp, sl_slot, idx),
+                precomp.read_float(self._tape, sl_slot, idx),
                 OrderSide.BUY if net_qty > 0.0 else OrderSide.SELL,
                 ref_px,
             )
@@ -621,7 +563,7 @@ class _ModeBExecutor:
             if meta is None:
                 continue
             self._host.cancel_all_orders(iid)
-            stop_ord = self._build_reduce_only_market(meta, iid, net_pos)
+            stop_ord = _build_reduce_only_market(self._host.order_factory, meta, iid, net_pos)
             if stop_ord is None:
                 continue
             self._valuation.invalidate_step_equity()

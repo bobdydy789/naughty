@@ -1,10 +1,10 @@
 """NaN-safe, universe-masked cross-sectional AST nodes and 1D/2D NumPy kernels."""
 
-import math
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import lru_cache
 from typing import Any, Final, assert_never
+lazy import math
 
 lazy import numpy as np
 
@@ -114,13 +114,7 @@ class CsExpr[T: (float, bool)](Expr[T]):
         return True
 
     def children(self) -> tuple[Expr[Any], ...]:
-        if self.factor is not None:
-            if self.where is not None:
-                return (self.operand, self.factor, self.where)
-            return (self.operand, self.factor)
-        if self.where is not None:
-            return (self.operand, self.where)
-        return (self.operand,)
+        return tuple(e for e in (self.operand, self.factor, self.where) if e is not None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,13 +187,17 @@ class CrossSection:
         )
 
 
-@lru_cache(maxsize=256)
-def _rank_template_cached(m: int, pct: bool) -> np.ndarray:
-    tmpl = (
+def _make_rank_template(m: int, pct: bool) -> np.ndarray:
+    return (
         np.arange(m, dtype=np.float64) / float(m - 1)
         if pct
         else np.arange(1.0, float(m + 1), dtype=np.float64)
     )
+
+
+@lru_cache(maxsize=256)
+def _rank_template_cached(m: int, pct: bool) -> np.ndarray:
+    tmpl = _make_rank_template(m, pct)
     tmpl.flags.writeable = False
     return tmpl
 
@@ -215,12 +213,9 @@ def _rank_average_ties_1d(active: np.ndarray, *, pct: bool) -> np.ndarray:
     neq = sorted_vals[1:] != sorted_vals[:-1]
     if bool(np.logical_and.reduce(neq)):
         ranks = np.empty(m, dtype=np.float64)
-        if m <= _RANK_CACHE_MAX_M:
-            ranks[order] = _rank_template_cached(m, pct)
-        elif pct:
-            ranks[order] = np.arange(m, dtype=np.float64) / float(m - 1)
-        else:
-            ranks[order] = np.arange(1.0, float(m + 1), dtype=np.float64)
+        ranks[order] = (
+            _rank_template_cached(m, pct) if m <= _RANK_CACHE_MAX_M else _make_rank_template(m, pct)
+        )
         return ranks
 
     diff = np.empty(m, dtype=np.bool_)
@@ -543,9 +538,7 @@ def _neutralize_1d(
             alpha_hi *= 2.0
             if not math.isfinite(alpha_hi):
                 return w_hi
-        if g_hi < gross - gross_tol:
-            return w_hi
-        if abs(g_hi - gross) <= gross_tol:
+        if g_hi <= gross + gross_tol:
             return w_hi
 
     w_mid = w_hi
@@ -612,20 +605,36 @@ def _prepare_cs_inputs(
     raw_mask: Any,
     *,
     ndim: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-    """Coerce and validate 1D/2D ``values`` and ``mask``, returning ``(vals, valid, mask)``."""
+    op: CsOp,
+    raw_factor: Any = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Coerce and validate 1D/2D inputs, returning ``(vals, valid, mask, factor)``."""
+    fn, vals_label, fac_label = (
+        ("eval_cs_op", "values", "factor")
+        if ndim == 1
+        else ("eval_cs_op_2d", "values_2d", "factor_2d")
+    )
     vals = _coerce_float64(raw_values)
     if vals.ndim != ndim:
-        fn = "eval_cs_op" if ndim == 1 else "eval_cs_op_2d"
         raise ValueError(f"{fn} requires a {ndim}D values array, got shape {vals.shape}.")
     valid = np.isfinite(vals)
-    if raw_mask is None:
-        return vals, valid, None
-    mask = _coerce_bool_mask(raw_mask)
-    if mask.shape != vals.shape:
-        raise ValueError(f"mask shape {mask.shape} does not match values shape {vals.shape}.")
-    valid &= mask
-    return vals, valid, mask
+    mask: np.ndarray | None = None
+    if raw_mask is not None:
+        mask = _coerce_bool_mask(raw_mask)
+        if mask.shape != vals.shape:
+            raise ValueError(f"mask shape {mask.shape} does not match values shape {vals.shape}.")
+        valid &= mask
+    fac: np.ndarray | None = None
+    if op is CsOp.NEUTRALIZE:
+        if raw_factor is None:
+            raise ValueError(f"{fn}(NEUTRALIZE) requires a {ndim}D {fac_label} array.")
+        fac = _coerce_float64(raw_factor)
+        if fac.shape != vals.shape:
+            raise ValueError(
+                f"{fac_label} shape {fac.shape} does not match {vals_label} shape {vals.shape}."
+            )
+        valid &= np.isfinite(fac)
+    return vals, valid, mask, fac
 
 
 def eval_cs_op(
@@ -647,20 +656,11 @@ def eval_cs_op(
       lanes (``universe_mask``, or all lanes when ``universe_mask is None``) and ``np.nan`` on
       masked-out lanes (``~universe_mask``).
     """
-    vals, valid_arr, mask_arr = _prepare_cs_inputs(values, universe_mask, ndim=1)
-    n_total = vals.shape[0]
     op = node.op
-
-    fac_arr: np.ndarray | None = None
-    if op is CsOp.NEUTRALIZE:
-        if factor is None:
-            raise ValueError("eval_cs_op(NEUTRALIZE) requires a 1D factor array.")
-        fac_arr = _coerce_float64(factor)
-        if fac_arr.shape != vals.shape:
-            raise ValueError(
-                f"factor shape {fac_arr.shape} does not match values shape {vals.shape}."
-            )
-        valid_arr = valid_arr & np.isfinite(fac_arr)
+    vals, valid_arr, mask_arr, fac_arr = _prepare_cs_inputs(
+        values, universe_mask, ndim=1, op=op, raw_factor=factor
+    )
+    n_total = vals.shape[0]
 
     n_valid = int(np.count_nonzero(valid_arr))
     valid = None if n_valid == n_total else valid_arr
@@ -967,20 +967,11 @@ def eval_cs_op_2d(
     Matches row-by-row ``eval_cs_op(node, values_2d[t], mask_2d[t])`` across all edge cases
     (NaN/inf exclusion, ``universe_mask``, tie-breaking, constant rows, water-fill caps).
     """
-    vals, valid, mask = _prepare_cs_inputs(values_2d, mask_2d, ndim=2)
-    t_len, n_cols = vals.shape
     op = node.op
-
-    fac: np.ndarray | None = None
-    if op is CsOp.NEUTRALIZE:
-        if factor_2d is None:
-            raise ValueError("eval_cs_op_2d(NEUTRALIZE) requires a 2D factor_2d array.")
-        fac = _coerce_float64(factor_2d)
-        if fac.shape != vals.shape:
-            raise ValueError(
-                f"factor_2d shape {fac.shape} does not match values_2d shape {vals.shape}."
-            )
-        valid = valid & np.isfinite(fac)
+    vals, valid, mask, fac = _prepare_cs_inputs(
+        values_2d, mask_2d, ndim=2, op=op, raw_factor=factor_2d
+    )
+    t_len, n_cols = vals.shape
 
     if t_len == 0 or n_cols == 0:
         dtype = np.bool_ if op in (CsOp.TOP, CsOp.BOTTOM) else np.float64

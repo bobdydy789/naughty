@@ -1,25 +1,25 @@
 """Systemd ``--user`` service installation, run manifests, status inspection, and stop handling."""
 
-import contextlib
-import json
-import math
 import os
 import re
-import signal
-import subprocess
 import sys
-import tempfile
-import time
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final
-lazy from collections.abc import Callable
+lazy import contextlib
+lazy import json
+lazy import math
+lazy import signal
+lazy import subprocess
+lazy import time
+lazy from collections.abc import Callable, Mapping, Sequence
+lazy from dataclasses import asdict, replace
+lazy from datetime import UTC, datetime
 
 from naughty.expr import NaughtyError
-from naughty.live.ledger import LEDGER_FILENAME, LiveLedgerReader
+lazy from naughty.adapters._http import atomic_write_file
+lazy from naughty.live.ledger import LEDGER_FILENAME, LiveLedgerReader
 lazy from naughty.live.state import _atomic_write_json
 
 if sys.platform == "win32":  # pragma: no cover - Windows fallback
@@ -91,20 +91,7 @@ class RunManifest:
     stopped_at_utc: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "mode": self.mode,
-            "strategy_name": self.strategy_name,
-            "target": self.target,
-            "timeframe": self.timeframe,
-            "symbols": list(self.symbols),
-            "state_dir": self.state_dir,
-            "pid": self.pid,
-            "unit_name": self.unit_name,
-            "created_at_utc": self.created_at_utc,
-            "started_at_utc": self.started_at_utc,
-            "stopped_at_utc": self.stopped_at_utc,
-        }
+        return {**asdict(self), "symbols": list(self.symbols)}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RunManifest:
@@ -188,22 +175,26 @@ def _utc_now_iso() -> str:
     return datetime.now(tz=UTC).isoformat()
 
 
+def _resolve_xdg_dir(override_env: str, xdg_env: str, xdg_sub: str, home_sub: str) -> Path:
+    if env_dir := os.environ.get(override_env, "").strip():
+        return Path(env_dir).expanduser().resolve()
+    if xdg_dir := os.environ.get(xdg_env, "").strip():
+        return (Path(xdg_dir).expanduser() / xdg_sub).resolve()
+    return (Path.home() / home_sub).resolve()
+
+
 def default_runs_root() -> Path:
     """Return default runs root (NAUGHTY_RUNS_DIR, XDG_DATA_HOME, or ~/.local/share)."""
-    if env_dir := os.environ.get("NAUGHTY_RUNS_DIR", "").strip():
-        return Path(env_dir).expanduser().resolve()
-    if xdg_data := os.environ.get("XDG_DATA_HOME", "").strip():
-        return (Path(xdg_data).expanduser() / "naughty" / "runs").resolve()
-    return (Path.home() / ".local" / "share" / "naughty" / "runs").resolve()
+    return _resolve_xdg_dir(
+        "NAUGHTY_RUNS_DIR", "XDG_DATA_HOME", "naughty/runs", ".local/share/naughty/runs"
+    )
 
 
 def default_systemd_user_dir() -> Path:
     """Return systemd user unit dir (NAUGHTY_SYSTEMD_USER_DIR, XDG_CONFIG_HOME, or ~/.config)."""
-    if env_dir := os.environ.get("NAUGHTY_SYSTEMD_USER_DIR", "").strip():
-        return Path(env_dir).expanduser().resolve()
-    if xdg_cfg := os.environ.get("XDG_CONFIG_HOME", "").strip():
-        return (Path(xdg_cfg).expanduser() / "systemd" / "user").resolve()
-    return (Path.home() / ".config" / "systemd" / "user").resolve()
+    return _resolve_xdg_dir(
+        "NAUGHTY_SYSTEMD_USER_DIR", "XDG_CONFIG_HOME", "systemd/user", ".config/systemd/user"
+    )
 
 
 def sanitize_run_name(raw: str) -> str:
@@ -294,6 +285,7 @@ def mark_manifest_started(
     symbols: Sequence[str],
     pid: int | None = None,
     unit_name: str | None = None,
+    _default_current_pid: bool = True,
 ) -> RunManifest:
     """Create or update ``run.json`` when a foreground or service-backed run starts."""
     existing = load_run_manifest(state_dir)
@@ -306,7 +298,7 @@ def mark_manifest_started(
         timeframe=timeframe,
         symbols=tuple(symbols),
         state_dir=str(state_dir.resolve()),
-        pid=os.getpid() if pid is None else pid,
+        pid=(os.getpid() if _default_current_pid else None) if pid is None else pid,
         unit_name=(
             unit_name if unit_name is not None else (existing.unit_name if existing else None)
         ),
@@ -574,54 +566,50 @@ def build_service_exec_start(
     """
     exe = python_executable or sys.executable
     cmd: list[str] = [exe, "-m", "naughty", "run", mode, target]
-    if timeframe is not None:
-        cmd.extend(["--timeframe", timeframe])
-    if symbol is not None:
-        cmd.extend(["--symbol", symbol])
+
+    def _add_opts(pairs: Sequence[tuple[str, object]]) -> None:
+        for flag, val in pairs:
+            if val is not None:
+                cmd.extend((flag, str(val)))
+
+    _add_opts((("--timeframe", timeframe), ("--symbol", symbol)))
     if symbols:
         cmd.extend([*("--symbols", sym) for sym in symbols])
     if params:
         cmd.extend([*("--param", param) for param in params])
     if mode in {"paper", "signal-feed"} and capital is not None:
-        cmd.extend(["--capital", str(capital)])
-    cmd.extend(["--name", name])
-    cmd.extend(["--state-dir", str(state_dir.resolve())])
-    if max_seconds is not None:
-        cmd.extend(["--max-seconds", str(max_seconds)])
+        cmd.extend(("--capital", str(capital)))
+    cmd.extend(("--name", name, "--state-dir", str(state_dir.resolve())))
+    _add_opts((("--max-seconds", max_seconds),))
     if hydrate_warmup:
         cmd.append("--hydrate-warmup")
-    if warmup_minutes is not None:
-        cmd.extend(["--warmup-minutes", str(warmup_minutes)])
-    if warmup_bars is not None:
-        cmd.extend(["--warmup-bars", str(warmup_bars)])
-    if trader_id is not None:
-        cmd.extend(["--trader-id", trader_id])
+    _add_opts(
+        (
+            ("--warmup-minutes", warmup_minutes),
+            ("--warmup-bars", warmup_bars),
+            ("--trader-id", trader_id),
+        )
+    )
     if no_settle_funding:
         cmd.append("--no-settle-funding")
     if mode == "signal-feed":
-        if signal_host is not None:
-            cmd.extend(["--host", signal_host])
-        if signal_port is not None:
-            cmd.extend(["--port", str(signal_port)])
-        if signal_account is not None:
-            cmd.extend(["--account", signal_account])
-        if signal_advertise_url is not None:
-            cmd.extend(["--advertise-url", signal_advertise_url])
-        if signal_exec_style is not None:
-            cmd.extend(["--exec-style", signal_exec_style])
-        if signal_disconnect_flatten_after_ms is not None:
-            cmd.extend(["--disconnect-flatten-after-ms", str(signal_disconnect_flatten_after_ms)])
-        if signal_max_notional_usd is not None:
-            cmd.extend(["--max-notional-usd", str(signal_max_notional_usd)])
+        _add_opts(
+            (
+                ("--host", signal_host),
+                ("--port", signal_port),
+                ("--account", signal_account),
+                ("--advertise-url", signal_advertise_url),
+                ("--exec-style", signal_exec_style),
+                ("--disconnect-flatten-after-ms", signal_disconnect_flatten_after_ms),
+                ("--max-notional-usd", signal_max_notional_usd),
+            )
+        )
         if signal_symbol_map:
             cmd.extend([*("--symbol-map", mapping) for mapping in signal_symbol_map])
         if signal_no_announce:
             cmd.append("--no-announce")
     if mode == "live":
-        if account_address is not None:
-            cmd.extend(["--account-address", account_address])
-        if vault_address is not None:
-            cmd.extend(["--vault-address", vault_address])
+        _add_opts((("--account-address", account_address), ("--vault-address", vault_address)))
         if confirm_live:
             cmd.append("--confirm-live")
     return " ".join(_quote_systemd_arg(tok) for tok in cmd)
@@ -673,19 +661,13 @@ def render_systemd_unit(
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w") as fh:
+    def _write(tmp: Path) -> None:
+        with tmp.open("w") as fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        tmp_path.replace(path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink()
-        raise
+
+    atomic_write_file(path, _write)
 
 
 def _run_systemctl(
@@ -752,25 +734,19 @@ def install_and_start_service(
     _run_systemctl(runner, ["daemon-reload"], action="daemon-reload")
     _run_systemctl(runner, ["enable", "--now", unit_name], action=f"enable --now {unit_name}")
 
-    existing = load_run_manifest(resolved_state)
-    now_iso = _utc_now_iso()
-    manifest = RunManifest(
+    mark_manifest_started(
+        state_dir=resolved_state,
         name=slug,
         mode=mode,
         strategy_name=strategy_name,
         target=target,
         timeframe=timeframe,
-        symbols=tuple(symbols),
-        state_dir=str(resolved_state),
+        symbols=symbols,
         pid=None,
         unit_name=unit_name,
-        created_at_utc=(
-            existing.created_at_utc if existing and existing.created_at_utc else now_iso
-        ),
-        started_at_utc=now_iso,
-        stopped_at_utc=None,
+        _default_current_pid=False,
     )
-    manifest_path = save_run_manifest(resolved_state, manifest)
+    manifest_path = resolved_state / RUN_MANIFEST_FILENAME
 
     return ServiceInstallResult(
         name=slug,

@@ -2,15 +2,14 @@
 
 import math
 from dataclasses import dataclass
-from datetime import UTC, datetime, time, timedelta
-from decimal import ROUND_DOWN, Decimal
 from enum import StrEnum
 from math import isfinite as _isfinite
 from math import nan as _NAN
-from typing import Any, Final
+from typing import Any, Final, Protocol
 lazy from collections.abc import Callable, Mapping
+lazy from datetime import UTC, datetime, time, timedelta
+lazy from decimal import ROUND_DOWN, Decimal
 
-import numpy as np
 from nautilus_trader.indicators import (
     AdaptiveMovingAverage,
     AverageTrueRange,
@@ -35,28 +34,14 @@ from nautilus_trader.model import (
     BarSpecification,
     BarType,
     ClientOrderId,
-    Currency,
     InstrumentId,
     OrderSide,
     PriceType,
     Quantity,
-    Venue,
 )
+lazy import numpy as np
 lazy from nautilus_trader.common import Clock
 
-from naughty.expr import (
-    BarField,
-    BinaryOp,
-    CompilationError,
-    InvalidExprError,
-    StreamField,
-    UnaryOp,
-    parse_clock_time_sec,
-    parse_timeframe_spec,
-    resolve_zoneinfo,
-)
-from naughty.portfolio import BarHistoryEntry, BarSnapshot
-from naughty.strategy import OrderKind, PriceRuleKind, SessionFlattenSpec
 from naughty.ta import (
     AdxExpr,
     AtrExpr,
@@ -87,6 +72,19 @@ from naughty.ta import (
     WmaExpr,
     compute_bbands_width,
 )
+lazy from naughty.expr import (
+    BarField,
+    BinaryOp,
+    CompilationError,
+    InvalidExprError,
+    StreamField,
+    UnaryOp,
+    parse_clock_time_sec,
+    parse_timeframe_spec,
+    resolve_zoneinfo,
+)
+lazy from naughty.portfolio import BarHistoryEntry, BarSnapshot
+lazy from naughty.strategy import OrderKind, PriceRuleKind, SessionFlattenSpec
 
 _BAR_FIELD_COL: Final[frozendict[str, int]] = frozendict(
     {
@@ -370,6 +368,15 @@ def _decode_opt_float(val: object) -> float:
     return math.nan
 
 
+def _parse_opt_int(val: object) -> int | None:
+    return int(val) if isinstance(val, int) and not isinstance(val, bool) else None
+
+
+def _parse_int(val: object, default: int = 0) -> int:
+    parsed = _parse_opt_int(val)
+    return default if parsed is None else parsed
+
+
 def _parse_cid(val: object) -> ClientOrderId | None:
     return ClientOrderId(str(val)) if isinstance(val, str) and val else None
 
@@ -381,6 +388,29 @@ def _fmt_cid(cid: ClientOrderId | None) -> str | None:
 def _cancel_timer_if_active(clock: Clock, name: str | None) -> None:
     if name is not None and name in clock.timer_names():
         clock.cancel_timer(name)
+
+
+def _bar_ohlcv_tuple(bar: Any) -> tuple[float, float, float, float, float]:
+    return (
+        float(bar.open.as_double()),
+        float(bar.high.as_double()),
+        float(bar.low.as_double()),
+        float(bar.close.as_double()),
+        float(bar.volume.as_double()),
+    )
+
+
+def _extract_sym_aux_frozen(
+    aux_name_to_col: Mapping[str, int], ohlcv_tf: np.ndarray, sym_i: int
+) -> Mapping[str, float]:
+    if not aux_name_to_col:
+        return _EMPTY_FLOAT_MAP
+    sym_aux = {
+        sname: val
+        for sname, col_i in aux_name_to_col.items()
+        if _isfinite(val := float(ohlcv_tf[sym_i, col_i]))
+    }
+    return frozendict(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP
 
 
 def _bar_snapshot_from_row(ohlcv_tf: np.ndarray, sym_i: int, *, is_ffilled: bool) -> BarSnapshot:
@@ -436,15 +466,47 @@ class _InstMeta:
     has_min_notional: bool
 
 
-@dataclass(frozen=True, slots=True)
-class _VenueEquityMeta:
-    """Cached immutable per-venue settlement currency & account-type metadata."""
+class _OmsHostBase(Protocol):
+    @property
+    def strategy_id(self) -> Any: ...
+    @property
+    def clock(self) -> Any: ...
+    @property
+    def cache(self) -> Any: ...
+    @property
+    def portfolio(self) -> Any: ...
+    @property
+    def order_factory(self) -> Any: ...
 
-    venue: Venue
-    quote_ccy: Currency
-    quote_prec: int
-    is_cash_account: bool
-    fast_linear_unreal: bool
+    def submit_order(self, order: Any) -> None: ...
+    def cancel_order(self, client_order_id: ClientOrderId) -> None: ...
+
+
+def _safe_cancel_order(host: _OmsHostBase, cid: ClientOrderId | None) -> None:
+    if cid is None:
+        return
+    cache = host.cache
+    if cache.is_order_open(cid) and not cache.is_order_pending_cancel_local(cid):
+        host.cancel_order(cid)
+
+
+def _build_reduce_only_market(
+    order_factory: Any,
+    meta: _InstMeta,
+    iid: InstrumentId,
+    signed_pos: float | Decimal,
+    *,
+    qty_override: float | Decimal | None = None,
+) -> Any | None:
+    _, qty_obj = _quantize_qty_down(meta, abs(signed_pos) if qty_override is None else qty_override)
+    if qty_obj is None:
+        return None
+    return order_factory.market(
+        instrument_id=iid,
+        order_side=OrderSide.SELL if signed_pos > 0 else OrderSide.BUY,
+        quantity=qty_obj,
+        reduce_only=True,
+    )
 
 
 def _instrument_multiplier(inst: Any) -> float:

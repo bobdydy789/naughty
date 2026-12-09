@@ -1,16 +1,20 @@
 """PyO3 ``NaughtyStrategyConfig``, thin ``NaughtyStrategy`` facade, and ``compile_strategy``."""
 
-import time
-from array import array
-from collections import deque
-from datetime import UTC, datetime
 from math import isfinite as _isfinite
 from math import nan as _NAN
 from typing import Any, Protocol, Self, runtime_checkable
+lazy import time
+lazy from array import array
+lazy from collections import deque
 lazy from collections.abc import Mapping, Sequence
+lazy from datetime import UTC, datetime
 
-import numpy as np
-from nautilus_trader.model import (
+from nautilus_trader.trading import Strategy as NautilusStrategy
+from nautilus_trader.trading import StrategyConfig
+lazy import numpy as np
+lazy import polars as pl
+lazy from nautilus_trader.common import TimeEvent
+lazy from nautilus_trader.model import (
     Bar,
     BarType,
     ClientOrderId,
@@ -29,47 +33,44 @@ from nautilus_trader.model import (
     StrategyId,
     Venue,
 )
-from nautilus_trader.trading import Strategy as NautilusStrategy
-from nautilus_trader.trading import StrategyConfig
-lazy import polars as pl
-lazy from nautilus_trader.common import TimeEvent
 
-from naughty.compiler._primitives import (
+lazy from naughty.compiler._primitives import (
     _DIAGNOSTIC_KEYS,
     _EMPTY_FLOAT_MAP,
+    _bar_ohlcv_tuple,
     _bar_snapshot_from_row,
+    _extract_sym_aux_frozen,
     _is_timeframe_boundary,
     _make_external_bar_type,
     _require_nonneg_int,
 )
-from naughty.compiler.barrier import BarrierFSM, BarrierPhase, FlushBatch
-from naughty.compiler.hydration import (
+lazy from naughty.compiler.barrier import BarrierFSM, BarrierPhase, FlushBatch
+lazy from naughty.compiler.hydration import (
     _write_ohlcv_row,
     classify_bar_freshness,
-    extract_sym_aux,
     hydrate_frames,
     ingest_historical_warmup_bars,
     populate_aux_for_step,
     update_reference_bar,
 )
-from naughty.compiler.lifecycle import LifecycleContext, LifecycleFSM, LifecycleState
-from naughty.compiler.oms_mode_a import _ModeAExecutor
-from naughty.compiler.oms_mode_b import _ModeBExecutor
-from naughty.compiler.persistence import (
+lazy from naughty.compiler.lifecycle import LifecycleContext, LifecycleFSM, LifecycleState
+lazy from naughty.compiler.oms_mode_a import _ModeAExecutor
+lazy from naughty.compiler.oms_mode_b import _ModeBExecutor
+lazy from naughty.compiler.persistence import (
     load_strategy_state,
     reconcile_open_state,
     save_strategy_state,
 )
-from naughty.compiler.precompute import (
+lazy from naughty.compiler.precompute import (
     PrecomputedTapeState,
     QuantizedOhlcvTuple,
     precompute_backtest_tape,
     sync_precomp_final_state_to_tape,
 )
-from naughty.compiler.rebalancer import RebalancerFSM
-from naughty.compiler.tape import BarFreshness, _compile_tape
-from naughty.compiler.valuation import _PortfolioValuation
-from naughty.expr import (
+lazy from naughty.compiler.rebalancer import RebalancerFSM
+lazy from naughty.compiler.tape import BarFreshness, _compile_tape
+lazy from naughty.compiler.valuation import _PortfolioValuation
+lazy from naughty.expr import (
     CompilationError,
     ExprDType,
     FfillLimitInput,
@@ -77,14 +78,14 @@ from naughty.expr import (
     parse_timeframe_ns,
     resolve_ffill_limit,
 )
-from naughty.portfolio import (
+lazy from naughty.portfolio import (
     BarHistoryEntry,
     BarSnapshot,
     PortfolioContext,
     PortfolioModel,
     model_history_window,
 )
-from naughty.strategy import (
+lazy from naughty.strategy import (
     InstrumentsInput,
     MissingBarPolicy,
     StalePositionPolicy,
@@ -93,7 +94,7 @@ from naughty.strategy import (
     StrategyMode,
     StrategyPlan,
 )
-from naughty.streams import AuxStreamUpdate
+lazy from naughty.streams import AuxStreamUpdate
 
 
 @runtime_checkable
@@ -553,10 +554,9 @@ class NaughtyStrategy(NautilusStrategy):
             return
         tf_i: int | None = None
         if timeframe is not None:
-            for sub in self._tape.sub_tapes:
-                if sub.timeframe == timeframe:
-                    tf_i = sub.tf_idx
-                    break
+            tf_i = next(
+                (sub.tf_idx for sub in self._tape.sub_tapes if sub.timeframe == timeframe), None
+            )
             if tf_i is None:
                 return
         slot_map = self._live_aux_by_tf_sym.setdefault((tf_i, sym_i), {})
@@ -740,31 +740,18 @@ class NaughtyStrategy(NautilusStrategy):
         else:
             tape = self._tape
             base_idx = tape.base_tf_idx
-            if precomp.active and precomp.row >= 0:
-                assert precomp.ohlcv_base is not None
-                assert precomp.active_base is not None
-                assert precomp.ffilled_base is not None
-                row = precomp.row
-                ohlcv_base = precomp.ohlcv_base[row]
-                active_base = precomp.active_base[row]
-                ffilled_base = precomp.ffilled_base[row]
-            else:
-                ohlcv_base = tape.ohlcv[base_idx]
-                active_base = tape.step_active[base_idx]
-                ffilled_base = tape.bar_is_ffilled[base_idx]
-
-            has_aux = bool(tape.aux_name_to_col)
+            ohlcv_base, active_base, ffilled_base, _ = precomp.base_step_arrays(tape)
+            aux_cols = tape.aux_name_to_col
             for sym_i in tape.sub_tapes[base_idx].sym_indices:
                 if not active_base[sym_i]:
                     continue
                 snap = _bar_snapshot_from_row(
                     ohlcv_base, sym_i, is_ffilled=bool(ffilled_base[sym_i])
                 )
-                sym_aux = extract_sym_aux(tape, ohlcv_base, sym_i) if has_aux else {}
                 _record(
                     tape.all_symbols[sym_i],
                     snap,
-                    frozendict(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP,
+                    _extract_sym_aux_frozen(aux_cols, ohlcv_base, sym_i),
                 )
 
         bars_frozen = frozendict(bars_snap)
@@ -999,10 +986,7 @@ class NaughtyStrategy(NautilusStrategy):
             self._flush_precomp_ts(precomp.cur_ts, allow_orders=False)
         pending = self._barrier.flush_pending(self.clock)
         if pending is not None:
-            if precomp.active:
-                self._process_precomputed_step(pending.ts_event, allow_orders=False)
-            else:
-                self.naughty_process_flush_batch(pending, allow_orders=False)
+            self._dispatch_flush_batch(pending, allow_orders=False)
         sync_precomp_final_state_to_tape(precomp, self._tape)
         self._mode_b.cancel_rebalance_timeout_timer()
 
@@ -1074,6 +1058,12 @@ class NaughtyStrategy(NautilusStrategy):
 
     # --- Bar Ingestion & Barrier Dispatch ---
 
+    def _dispatch_flush_batch(self, batch: FlushBatch, *, allow_orders: bool) -> None:
+        if self._precomp.active:
+            self._process_precomputed_step(batch.ts_event, allow_orders=allow_orders)
+        else:
+            self.naughty_process_flush_batch(batch, allow_orders=allow_orders)
+
     def _process_precomputed_step(self, ts_event: int, *, allow_orders: bool) -> None:
         if self._precomp.advance_row(ts_event) is None:
             return
@@ -1144,28 +1134,12 @@ class NaughtyStrategy(NautilusStrategy):
                     self._process_precomputed_step(ts_event, allow_orders=True)
                     return
                 self._step_single_feed_streaming(
-                    ts_event,
-                    float(bar.open.as_double()),
-                    float(bar.high.as_double()),
-                    float(bar.low.as_double()),
-                    float(bar.close.as_double()),
-                    float(bar.volume.as_double()),
-                    allow_orders=True,
+                    ts_event, *_bar_ohlcv_tuple(bar), allow_orders=True
                 )
                 return
 
         tf_idx, sym_idx = feed
-        ohlcv = (
-            (_NAN, _NAN, _NAN, _NAN, _NAN)
-            if precomp.active
-            else (
-                float(bar.open.as_double()),
-                float(bar.high.as_double()),
-                float(bar.low.as_double()),
-                float(bar.close.as_double()),
-                float(bar.volume.as_double()),
-            )
-        )
+        ohlcv = (_NAN, _NAN, _NAN, _NAN, _NAN) if precomp.active else _bar_ohlcv_tuple(bar)
         batches = self._barrier.on_bar(
             tf_idx=tf_idx,
             sym_idx=sym_idx,
@@ -1175,12 +1149,8 @@ class NaughtyStrategy(NautilusStrategy):
             clock=self.clock,
             alert_cb=self._on_flush_alert,
         )
-        if precomp.active:
-            for batch in batches:
-                self._process_precomputed_step(batch.ts_event, allow_orders=True)
-        else:
-            for batch in batches:
-                self.naughty_process_flush_batch(batch, allow_orders=True)
+        for batch in batches:
+            self._dispatch_flush_batch(batch, allow_orders=True)
 
     def _step_single_feed_streaming(
         self,
@@ -1216,10 +1186,7 @@ class NaughtyStrategy(NautilusStrategy):
     def _on_flush_alert(self, event: TimeEvent) -> None:
         batch = self._barrier.on_alert(str(event.name), self.clock)
         if batch is not None:
-            if self._precomp.active:
-                self._process_precomputed_step(batch.ts_event, allow_orders=True)
-            else:
-                self.naughty_process_flush_batch(batch, allow_orders=True)
+            self._dispatch_flush_batch(batch, allow_orders=True)
 
     def _on_rebalance_timeout_alert(self, event: TimeEvent) -> None:
         self._mode_b.on_rebalance_timeout_alert(

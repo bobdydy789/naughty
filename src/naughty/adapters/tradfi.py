@@ -14,14 +14,14 @@ Design invariants:
 """
 
 import logging
-import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
+lazy import urllib.parse
 
-import polars as pl
 lazy import httpx
+lazy import polars as pl
 
 from naughty.adapters._http import (
     PooledHttpClientMixin,
@@ -33,6 +33,7 @@ from naughty.adapters.base import (
     NY_TZ,
     BaseAdapter,
     coerce_date,
+    sort_and_dedup_ts,
     timeframe_to_ns,
 )
 from naughty.streams import AdapterCapabilities, AdapterDataBundle
@@ -82,15 +83,12 @@ def _normalize_symbol_stem(symbol: str) -> str:
 
 
 def _candidate_stems(symbol: str) -> tuple[str, ...]:
-    upper = symbol.strip().upper()
-    aliases = list(_SYMBOL_STEM_ALIASES.get(upper, ()))
-    norm = _normalize_symbol_stem(symbol)
-    if norm not in aliases:
-        aliases.append(norm)
-    raw_low = symbol.strip().lower()
-    if raw_low not in aliases:
-        aliases.append(raw_low)
-    return tuple(aliases)
+    s = symbol.strip()
+    return tuple(
+        dict.fromkeys(
+            (*_SYMBOL_STEM_ALIASES.get(s.upper(), ()), _normalize_symbol_stem(s), s.lower())
+        )
+    )
 
 
 def _date_to_close_ns(date_str: str, close_hour_et: int = 16) -> int:
@@ -150,25 +148,14 @@ def _standardize_tradfi_frame(
             date_expr = pl.col("date")
         elif isinstance(date_dtype, pl.Datetime):
             date_expr = pl.col("date").dt.date()
-        elif date_dtype in (pl.Utf8, pl.String):
+        elif date_dtype == pl.String:
             try:
                 parsed_dates = (
                     date_col.str.strip_chars().str.slice(0, 10).str.to_date("%Y-%m-%d", strict=True)
                 )
-                df = df.with_columns(
-                    parsed_dates.cast(pl.Datetime("ns"))
-                    .dt.offset_by(f"{close_hour_et}h")
-                    .dt.replace_time_zone("America/New_York")
-                    .dt.convert_time_zone("UTC")
-                    .cast(pl.Int64)
-                    .alias("ts_event")
-                )
+                date_expr = pl.lit(parsed_dates)
             except pl.exceptions.InvalidOperationError:
-                ts_vals = [_date_to_close_ns(str(d), close_hour_et) for d in date_col.to_list()]
-                df = df.with_columns(pl.Series("ts_event", ts_vals, dtype=pl.Int64))
-        else:
-            ts_vals = [_date_to_close_ns(str(d), close_hour_et) for d in date_col.to_list()]
-            df = df.with_columns(pl.Series("ts_event", ts_vals, dtype=pl.Int64))
+                date_expr = None
         if date_expr is not None:
             df = df.with_columns(
                 date_expr.cast(pl.Datetime("ns"))
@@ -178,6 +165,9 @@ def _standardize_tradfi_frame(
                 .cast(pl.Int64)
                 .alias("ts_event")
             )
+        else:
+            ts_vals = [_date_to_close_ns(str(d), close_hour_et) for d in date_col.to_list()]
+            df = df.with_columns(pl.Series("ts_event", ts_vals, dtype=pl.Int64))
     else:
         raise ValueError(
             "TradFi frame missing timestamp column (expected ts_event, ts_ny, timestamp, or date)"
@@ -197,11 +187,8 @@ def _standardize_tradfi_frame(
     else:
         out_cols.append(pl.lit(0.0, dtype=pl.Float64).alias("volume"))
 
-    return (
-        df.select(out_cols)
-        .filter(pl.col("close").is_not_null() & pl.col("close").is_finite())
-        .sort("ts_event")
-        .unique(subset=["ts_event"], keep="last", maintain_order=True)
+    return sort_and_dedup_ts(
+        df.select(out_cols).filter(pl.col("close").is_not_null() & pl.col("close").is_finite())
     )
 
 
@@ -215,8 +202,8 @@ def _infer_tf_from_filename(path: Path, default_tf: str = "1d") -> str:
 
 def _filter_date_range(
     df: pl.DataFrame,
-    start: str | None,
-    end: str | None,
+    start: date | str | None,
+    end: date | str | None,
     *,
     lookback_days: int = 10,
 ) -> pl.DataFrame:
@@ -518,9 +505,7 @@ class YahooTradFi(PooledHttpClientMixin, _TradFiBaseAdapter):
         if cache_file is not None and cache_file.is_file():
             cached = pl.read_parquet(cache_file)
             std = _standardize_tradfi_frame(cached, tf=iv)
-            filtered = _filter_date_range(
-                std, str(coerce_date(start_date)), str(coerce_date(end_date))
-            )
+            filtered = _filter_date_range(std, start_date, end_date)
             if not filtered.is_empty():
                 return filtered
 

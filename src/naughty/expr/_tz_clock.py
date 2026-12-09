@@ -1,9 +1,10 @@
 """Shared DST-aware timezone offset, safe-range, and weekday helpers for session AST nodes."""
 
-from collections.abc import Sequence
-from datetime import UTC, date, datetime
+from datetime import date
 from functools import lru_cache
 from typing import Final, TypeGuard
+lazy from collections.abc import Sequence
+lazy from datetime import UTC, datetime
 lazy from zoneinfo import ZoneInfo
 
 lazy import numpy as np
@@ -76,14 +77,18 @@ def _resolve_safe_hour_offsets(
     return offs, ok
 
 
-def _fast_local_clock(zone: ZoneInfo, ts_ns: int) -> tuple[int, int] | None:
-    """Return local ``(day_num, sec_of_day)`` on cached hour-bucket fast path, or ``None``."""
+def _local_clock(zone: ZoneInfo, ts_ns: int) -> tuple[int, int]:
+    """Return local ``(day_num, sec_of_day)`` via cached hour-bucket fast path or exact datetime."""
     if 0 <= ts_ns <= _SAFE_NS_UPPER and (ts_ns % _NS_PER_SEC) < _SUBSEC_ROUNDING_GUARD_NS:
         ts_sec = ts_ns // _NS_PER_SEC
         off = _get_hour_utc_offset(zone, ts_sec // _SECONDS_PER_HOUR)
         if off is not None:
             return divmod(ts_sec + off, _SECONDS_PER_DAY)
-    return None
+    dt = datetime.fromtimestamp(ts_ns / float(_NS_PER_SEC), tz=UTC).astimezone(zone)
+    return (
+        dt.date().toordinal() - _EPOCH_ORDINAL,
+        dt.hour * _SECONDS_PER_HOUR + dt.minute * 60 + dt.second,
+    )
 
 
 def _as_1d_int64(ts_ns: np.ndarray, fn_name: str) -> np.ndarray:
@@ -110,14 +115,6 @@ def _fast_local_clock_array(
     return day_num, local_sec - day_num * _SECONDS_PER_DAY, safe & ok
 
 
-def _exact_local_dt(zone: ZoneInfo, ts_ns: int) -> datetime:
-    return datetime.fromtimestamp(ts_ns / float(_NS_PER_SEC), tz=UTC).astimezone(zone)
-
-
-def _dt_sec_of_day(dt: datetime) -> int:
-    return dt.hour * _SECONDS_PER_HOUR + dt.minute * 60 + dt.second
-
-
 def _normalize_weekdays(raw: object, *, context: str) -> tuple[int, ...] | None:
     """Validate, deduplicate, and sort an optional weekday sequence (0=Mon..6=Sun)."""
     if raw is None:
@@ -138,4 +135,4 @@ def _normalize_weekdays(raw: object, *, context: str) -> tuple[int, ...] | None:
 
 def _build_weekday_mask(weekdays: tuple[int, ...] | None) -> int:
     """Encode normalized weekdays into a 7-bit mask (``0x7F`` when ``weekdays is None``)."""
-    return _ALL_WEEKDAYS_MASK if weekdays is None else sum(1 << d for d in set(weekdays))
+    return _ALL_WEEKDAYS_MASK if weekdays is None else sum(1 << d for d in weekdays)

@@ -2,11 +2,11 @@
 
 from dataclasses import dataclass, field
 from enum import StrEnum
-lazy from collections.abc import Callable
+lazy from collections.abc import Callable, Mapping
 
 lazy from nautilus_trader.common import Clock, TimeEvent
 
-from naughty.compiler._primitives import _cancel_timer_if_active, _is_timeframe_boundary
+lazy from naughty.compiler._primitives import _cancel_timer_if_active, _is_timeframe_boundary
 
 
 class BarrierPhase(StrEnum):
@@ -22,7 +22,7 @@ class FlushBatch:
     """Coalesced ``(tf_idx, sym_idx) -> (open, high, low, close, volume)`` batch at ``ts_event``."""
 
     ts_event: int
-    bars: dict[tuple[int, int], tuple[float, float, float, float, float]]
+    bars: Mapping[tuple[int, int], tuple[float, float, float, float, float]]
     present_tf_mask: int = -1
 
 
@@ -35,7 +35,7 @@ class BarrierContext:
     last_flushed_ts_event: int = -1
     first_arrival_ns: int = 0
     alert_name: str | None = None
-    expected_feeds: set[tuple[int, int]] | frozenset[tuple[int, int]] = field(default_factory=set)
+    expected_feeds: frozenset[tuple[int, int]] = frozenset()
     buffered_bars: dict[tuple[int, int], tuple[float, float, float, float, float]] = field(
         default_factory=dict
     )
@@ -190,7 +190,7 @@ class BarrierFSM:
         ts = ctx.active_ts_event
         batch = FlushBatch(
             ts_event=ts,
-            bars=dict(ctx.buffered_bars),
+            bars=frozendict(ctx.buffered_bars),
             present_tf_mask=ctx.present_tf_mask,
         )
         ctx.buffered_bars.clear()
@@ -219,8 +219,7 @@ class BarrierFSM:
             self.late_bars += 1
             return ()
 
-        phase = ctx.phase
-        if phase is BarrierPhase.IDLE or phase is BarrierPhase.FLUSHED:
+        if ctx.phase is not BarrierPhase.COLLECTING:
             batch = self._start_collecting(
                 tf_idx=tf_idx,
                 sym_idx=sym_idx,
@@ -248,9 +247,7 @@ class BarrierFSM:
                 clock=clock,
                 alert_cb=alert_cb,
             )
-            if second_batch is not None:
-                return (first_batch, second_batch)
-            return (first_batch,)
+            return (first_batch, second_batch) if second_batch is not None else (first_batch,)
 
         key = (tf_idx, sym_idx)
         buf = ctx.buffered_bars

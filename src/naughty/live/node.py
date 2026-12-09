@@ -4,72 +4,80 @@ Provides ``nt.paper()``, ``nt.signal_feed()``, and ``nt.live()`` runners on top 
 NautilusTrader v2 ``LiveNode``.
 """
 
-import contextlib
 import logging
-import math
 import sys
-import threading
-import time
-from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field, replace
-from datetime import UTC, datetime
-from pathlib import Path
+from dataclasses import dataclass, field
 from typing import Any, Final, Literal, TypedDict
-lazy from collections.abc import Callable, Sequence
+lazy import contextlib
+lazy import math
+lazy import threading
+lazy import time
+lazy from collections.abc import Callable, Mapping, Sequence
+lazy from dataclasses import asdict, replace
+lazy from datetime import UTC, datetime
+lazy from pathlib import Path
 lazy from typing import Unpack
 
-from nautilus_trader.adapters.hyperliquid import (
+lazy from nautilus_trader.adapters.hyperliquid import (
     HYPERLIQUID,
     HyperliquidDataClientFactory,
     HyperliquidExecutionClientFactory,
 )
-from nautilus_trader.adapters.sandbox import SandboxExecutionClientFactory
-from nautilus_trader.common import DataActorConfig, Environment
-from nautilus_trader.live import LiveDataEngineConfig, LiveExecutionEngineConfig, LiveNode
-from nautilus_trader.model import BarType, InstrumentId, TraderId
+lazy from nautilus_trader.adapters.sandbox import SandboxExecutionClientFactory
+lazy from nautilus_trader.common import DataActorConfig, Environment
 lazy from nautilus_trader.execution import FeeModel
 lazy from nautilus_trader.infrastructure import PostgresCacheConfig, RedisCacheConfig
+lazy from nautilus_trader.live import (
+    LiveDataEngineConfig,
+    LiveExecutionEngineConfig,
+    LiveNode,
+)
 lazy from nautilus_trader.model import (
+    BarType,
+    InstrumentId,
     OrderFilled,
     PositionChanged,
     PositionClosed,
     PositionOpened,
+    TraderId,
 )
 
-from naughty.adapters.base import is_tradfi_reference_symbol
-from naughty.adapters.hyperliquid import Hyperliquid, canonical_hl_coin
-from naughty.adapters.hyperliquid_ws import SUB_MINUTE_THRESHOLD_NS
-from naughty.adapters.oxarchive import OxArchive
-from naughty.adapters.tradfi import ParquetTradFi, YahooTradFi
-from naughty.expr import CompilationError, FfillLimitInput, parse_timeframe_ns
-from naughty.funding import FundingLedgerFSM, floor_hour_ns
-from naughty.live.bridge import (
-    _LiveAuxBridgeActor,
-    build_live_subscription_plan,
-)
 from naughty.live.feed import TradeGwSignalFeed
-from naughty.live.ledger import LiveLedger, LiveLedgerObserver
-from naughty.live.service import (
+lazy from naughty.adapters.base import is_tradfi_reference_symbol
+lazy from naughty.adapters.hyperliquid import Hyperliquid, canonical_hl_coin
+lazy from naughty.adapters.hyperliquid_ws import SUB_MINUTE_THRESHOLD_NS
+lazy from naughty.adapters.oxarchive import OxArchive
+lazy from naughty.adapters.tradfi import ParquetTradFi, YahooTradFi
+lazy from naughty.compiler import NaughtyStrategy
+lazy from naughty.compiler.strategy import StrategyLifecycleObserver
+lazy from naughty.expr import CompilationError, FfillLimitInput, parse_timeframe_ns
+lazy from naughty.funding import FundingLedgerFSM, floor_hour_ns
+lazy from naughty.live.bridge import _LiveAuxBridgeActor, build_live_subscription_plan
+lazy from naughty.live.feed import ExecStyleLiteral, SignalFeedProtocol
+lazy from naughty.live.ledger import LiveLedger, LiveLedgerObserver
+lazy from naughty.live.service import (
     RUN_MANIFEST_FILENAME,
     load_run_manifest,
     mark_manifest_started,
     mark_manifest_stopped,
 )
-from naughty.live.state import (
+lazy from naughty.live.state import (
     StateDirLock,
     _atomic_write_json,
     _JsonlEventLogger,
     load_strategy_state,
     save_strategy_state,
 )
-from naughty.portfolio import model_exclude_symbols
-from naughty.strategy import StalePositionPolicy, Strategy, resolve_instrument_map
-from naughty.streams import LiveAuxPollerProtocol, WarmupAdapterProtocol
-lazy from naughty.compiler import NaughtyStrategy
-lazy from naughty.compiler.strategy import StrategyLifecycleObserver
-lazy from naughty.live.feed import ExecStyleLiteral, SignalFeedProtocol
+lazy from naughty.portfolio import model_exclude_symbols
 lazy from naughty.runner.venues import Fees
-lazy from naughty.strategy import InstrumentsInput, StrategyPlan
+lazy from naughty.strategy import (
+    InstrumentsInput,
+    StalePositionPolicy,
+    Strategy,
+    StrategyPlan,
+    resolve_instrument_map,
+)
+lazy from naughty.streams import LiveAuxPollerProtocol, WarmupAdapterProtocol
 
 
 class _PaperKwargs(TypedDict, total=False, closed=True):
@@ -161,7 +169,7 @@ def _extract_adapters(
     raw_adapters = tuple(getattr(strategy, "adapters", None) or getattr(strategy, "_adapters", ()))
     hl = next((a for a in raw_adapters if isinstance(a, Hyperliquid)), None)
     ox = next((a for a in raw_adapters if isinstance(a, OxArchive)), None)
-    tradfi = tuple(a for a in raw_adapters if isinstance(a, (YahooTradFi, ParquetTradFi)))
+    tradfi = tuple(a for a in raw_adapters if isinstance(a, YahooTradFi | ParquetTradFi))
     warmup = tuple(a for a in raw_adapters if isinstance(a, WarmupAdapterProtocol))
     custom_aux_pollers = tuple(a for a in raw_adapters if isinstance(a, LiveAuxPollerProtocol))
     return hl, ox, tradfi, warmup, custom_aux_pollers, raw_adapters
@@ -264,7 +272,7 @@ def _seed_from_warmup_frame(
         for k, v in last_row.items()
         if k not in ("ts_event", "timestamp", "open", "high", "low", "close", "volume")
         and v is not None
-        and not isinstance(v, (bool, str))
+        and not isinstance(v, bool | str)
         and math.isfinite(fv := float(v))
     }
     if aux_vals:
@@ -560,7 +568,7 @@ def _run_node(
                 instruments.keys()
                 if isinstance(instruments, Mapping)
                 else (str(x) for x in instruments)
-                if isinstance(instruments, (list, tuple, set))
+                if isinstance(instruments, list | tuple | set)
                 else ()
             ),
         ]
@@ -585,14 +593,11 @@ def _run_node(
         )
 
     plan = strategy.inspect(timeframe=timeframe, instruments=inst_map)
-    active_aux_pollers_list: list[LiveAuxPollerProtocol] = []
-    custom_poll_streams_set: set[str] = set()
-    for poller in all_aux_pollers:
-        streams = poller.live_poll_streams()
-        if plan.required_streams & streams:
-            active_aux_pollers_list.append(poller)
-            custom_poll_streams_set.update(streams)
-    active_aux_pollers = tuple(active_aux_pollers_list)
+    active_poller_pairs = [
+        (p, s) for p in all_aux_pollers if plan.required_streams & (s := p.live_poll_streams())
+    ]
+    active_aux_pollers = tuple(p for p, _ in active_poller_pairs)
+    custom_poll_streams = frozenset().union(*(s for _, s in active_poller_pairs))
     base_tf_ns = parse_timeframe_ns(timeframe)
     has_htf_bars = any(parse_timeframe_ns(tf) != base_tf_ns for tf in plan.timeframes)
     sub_plan = build_live_subscription_plan(
@@ -601,7 +606,7 @@ def _run_node(
         settle_funding=settle_funding and mode == "paper",
         has_tradfi_adapters=bool(tradfi_adapters),
         has_oxarchive_adapter=ox_adapter is not None,
-        custom_aux_poll_streams=frozenset(custom_poll_streams_set),
+        custom_aux_poll_streams=custom_poll_streams,
         timeframe=timeframe,
         has_htf_bars=has_htf_bars,
     )
@@ -833,7 +838,7 @@ def _run_node(
             stop_callback=_safe_stop,
             sub_minute_bar_types=sub_minute_bar_types,
         )
-        bridge.last_aux.update({sym: dict(vals) for sym, vals in seeded_aux.items()})
+        bridge.last_aux.update(seeded_aux)
         bridge.last_prices.update(seeded_prices)
 
         node.add_actor(bridge)
@@ -914,9 +919,7 @@ def _run_node(
                 state_path,
                 {
                     "saved_at_utc": datetime.now(tz=UTC).isoformat(),
-                    **{
-                        k: (str(v) if isinstance(v, Path) else v) for k, v in asdict(result).items()
-                    },
+                    **asdict(result),
                     "coin_ids": [canonical_hl_coin(s) for s in traded_syms],
                 },
             )

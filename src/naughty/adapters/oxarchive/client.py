@@ -1,20 +1,21 @@
 """Pooled HTTP/1.1 cursor-paginated REST client for 0xArchive Hyperliquid / HIP-3 endpoints."""
 
-import bisect
 import math
 import threading
-import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, Self
+lazy import bisect
+lazy import urllib.parse
 lazy from pathlib import Path
 
-import httpx
-import numpy as np
-import polars as pl
+lazy import httpx
+lazy import numpy as np
+lazy import polars as pl
 
 from naughty.adapters._http import RetryPolicy, request_with_retry
 from naughty.adapters.base import (
+    _HOUR_NS,
     MAX_ALLOWED_RPS,
     AdapterRequestError,
     LiquidationTick,
@@ -22,20 +23,24 @@ from naughty.adapters.base import (
     aggregate_liquidations_1m,
     aggregate_trades_to_1m,
     align_l1_orderbook_causal,
+    coerce_row_list,
+    compute_impact_spread_bps,
+    extract_ts_ms,
     filter_and_dedup_trades,
     load_env_secret,
     package_version,
+    parse_finite_float,
     parse_liquidation_row,
-    parse_ts_ms,
+    parse_nonneg_float,
     timeframe_to_ns,
 )
-from naughty.adapters.oxarchive.books import (
+from naughty.adapters.oxarchive.ws import OXARCHIVE_API_KEY_ENV_NAMES
+lazy from naughty.adapters.oxarchive.books import (
     BOOK_MAX_STALE_MS,
     align_books_causal,
     parse_liq_book_snapshot,
     parse_trigger_book_snapshot,
 )
-from naughty.adapters.oxarchive.ws import OXARCHIVE_API_KEY_ENV_NAMES
 
 OXARCHIVE_BASE_URL: Final[str] = "https://api.0xarchive.io"
 OXARCHIVE_VERSION: Final[str] = "2026-10-01"
@@ -113,7 +118,6 @@ _S3_SKEW_STREAMS: Final[frozenset[str]] = frozenset({"s3_trigger_skew_2pct"})
 
 _BAR_15M_MS: Final[int] = 900_000
 _HOUR_MS: Final[int] = 3_600_000
-_HOUR_NS: Final[int] = 3_600_000_000_000
 _DAY_MS: Final[int] = 86_400_000
 _POS_MAX_STALE_MS: Final[int] = 2 * _HOUR_MS
 _BREADTH_MAX_STALE_MS: Final[int] = _HOUR_MS
@@ -203,36 +207,6 @@ def can_use_1h_fast_path(
     )
 
 
-def compute_impact_spread_bps(
-    impact_bid: float,
-    impact_ask: float,
-    *,
-    mid_px: float = math.nan,
-    mark_px: float = math.nan,
-) -> float:
-    """Compute round-trip L2 impact spread in bps: ``(ask - bid) / ref * 1e4``.
-
-    Reference price ``ref`` prefers ``mid_px > 0``, else ``mark_px > 0``, else ``0.5*(bid+ask)``.
-    """
-    if not (
-        math.isfinite(impact_bid)
-        and math.isfinite(impact_ask)
-        and impact_bid > 0.0
-        and impact_ask >= impact_bid
-    ):
-        return math.nan
-    if math.isfinite(mid_px) and mid_px > 0.0:
-        ref = mid_px
-    elif math.isfinite(mark_px) and mark_px > 0.0:
-        ref = mark_px
-    else:
-        ref = 0.5 * (impact_bid + impact_ask)
-    if not (math.isfinite(ref) and ref > 0.0):
-        return math.nan
-    spread_bps = (impact_ask - impact_bid) / ref * 1e4
-    return spread_bps if math.isfinite(spread_bps) else math.nan
-
-
 def _sanitize_scalar_cell(val: Any) -> int | float | str | None:
     """Coerce JSON scalar cells while mapping ``bool``, ``None``, and containers to ``None``."""
     if val is None or isinstance(val, bool):
@@ -247,17 +221,7 @@ def _sanitize_scalar_cell(val: Any) -> int | float | str | None:
 
 def _row_ts_ms(row: Mapping[str, Any]) -> int | None:
     """Extract UTC epoch ms from a 0xArchive row (``timestamp``, ``timestamp_ms``, ``t``)."""
-    for key in _TS_KEYS:
-        raw = _sanitize_scalar_cell(row.get(key))
-        if raw is None or (isinstance(raw, str) and not raw.strip()):
-            continue
-        if isinstance(raw, float) and not math.isfinite(raw):
-            continue
-        try:
-            return parse_ts_ms(raw)
-        except TypeError, ValueError:
-            continue
-    return None
+    return extract_ts_ms(row, _TS_KEYS)
 
 
 def _rows_to_polars(
@@ -384,7 +348,7 @@ def _pl_impact_spread_bps_expr(df: pl.DataFrame) -> pl.Expr:
 def _pl_oi_one_side_usd_expr(df: pl.DataFrame) -> pl.Expr:
     oi_usd_raw = _pl_coalesce_float(df, "open_interest_one_side_usd", "oi_one_side_usd")
     oi_c = _pl_coalesce_float(df, "open_interest", "oi")
-    mk = _pl_coalesce_float(df, "mark_price", "mark", "mark_px")
+    mk = _pl_coalesce_float(df, *_OI_MARK_KEYS)
     return (
         pl.when(oi_usd_raw.is_finite() & (oi_usd_raw > 0.0))
         .then(oi_usd_raw)
@@ -406,26 +370,12 @@ def _extract_latest_object(raw_data: Any) -> dict[str, Any] | None:
 
 
 def _safe_finite_float(val: Any, default: float = math.nan) -> float:
-    cell = _sanitize_scalar_cell(val)
-    if cell is None:
-        return default
-    try:
-        out = float(cell)
-    except TypeError, ValueError:
-        return default
-    return out if math.isfinite(out) else default
-
-
-def _safe_nonneg_float(val: Any, default: float = 0.0) -> float:
-    out = _safe_finite_float(val, default)
-    return out if out >= 0.0 else default
+    out = parse_finite_float(val)
+    return default if out is None else out
 
 
 def _first_present(row: Mapping[str, Any], *keys: str) -> Any:
-    for key in keys:
-        if (val := row.get(key)) is not None:
-            return val
-    return None
+    return next((val for key in keys if (val := row.get(key)) is not None), None)
 
 
 def _is_stale_row(
@@ -441,8 +391,8 @@ def _is_stale_row(
 
 def _parse_liq_vol_pair(row: Mapping[str, Any]) -> tuple[float, float]:
     return (
-        _safe_nonneg_float(_first_present(row, "long_usd", "long_liq_usd")),
-        _safe_nonneg_float(_first_present(row, "short_usd", "short_liq_usd")),
+        parse_nonneg_float(_first_present(row, "long_usd", "long_liq_usd")),
+        parse_nonneg_float(_first_present(row, "short_usd", "short_liq_usd")),
     )
 
 
@@ -506,15 +456,15 @@ def parse_oi_current_scalars(row: Mapping[str, Any] | None) -> dict[str, float]:
     elif "mark_px" in out:
         out["mid_px"] = out["mark_px"]
 
-    oi_usd = _safe_nonneg_float(row.get("open_interest_one_side_usd") or row.get("oi_one_side_usd"))
+    oi_usd = parse_nonneg_float(row.get("open_interest_one_side_usd") or row.get("oi_one_side_usd"))
     if oi_usd <= 0.0:
-        oi_c = _safe_nonneg_float(row.get("open_interest") or row.get("oi"))
+        oi_c = parse_nonneg_float(row.get("open_interest") or row.get("oi"))
         ref_mk = mk if math.isfinite(mk) and mk > 0.0 else 0.0
         if oi_c > 0.0 and ref_mk > 0.0:
             oi_usd = oi_c * 0.5 * ref_mk
     out["oi_one_side_usd"] = oi_usd
-    out["impact_bid"] = _safe_nonneg_float(_first_present(row, "impact_bid_price", "impact_bid"))
-    out["impact_ask"] = _safe_nonneg_float(_first_present(row, "impact_ask_price", "impact_ask"))
+    out["impact_bid"] = parse_nonneg_float(_first_present(row, "impact_bid_price", "impact_bid"))
+    out["impact_ask"] = parse_nonneg_float(_first_present(row, "impact_ask_price", "impact_ask"))
     return out
 
 
@@ -788,9 +738,8 @@ class OxArchiveClient:
             raise ValueError("api_key must be non-empty")
         self._api_key = resolved_key
         self._base_url = base_url.rstrip("/")
-        self._retries = max(1, int(retries))
         self._retry_policy = RetryPolicy(
-            retries=self._retries,
+            retries=max(1, int(retries)),
             status_backoff_factor=1.2,
             transport_backoff_factor=0.8,
             exponential=False,
@@ -841,11 +790,10 @@ class OxArchiveClient:
             with suppress(Exception):
                 client.close()
 
-    def __enter__(self) -> OxArchiveClient:
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-        del exc_type, exc, tb
+    def __exit__(self, *_: object) -> None:
         self.close()
 
     def _increment_requests(self) -> None:
@@ -906,13 +854,7 @@ class OxArchiveClient:
                 params["cursor"] = cursor
 
             res = self.get_json(path, params=params)
-            raw_data = res.get("data")
-            if isinstance(raw_data, Mapping):
-                batch: list[Any] = [raw_data]
-            elif isinstance(raw_data, list):
-                batch = raw_data
-            else:
-                batch = []
+            batch = coerce_row_list(res.get("data"))
             if not batch:
                 break
 
@@ -1016,15 +958,45 @@ class OxArchiveClient:
         """Fetch hourly OI/mark/oracle/impact snapshots via server-side ``interval=1h``."""
         return self._fetch_symbol_range("openinterest", symbol, start_ms, end_ms, interval="1h")
 
+    def _fetch_symbol_current(
+        self,
+        endpoint: str,
+        symbol: str,
+        suffix: str = "",
+        *,
+        params: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        res = self.get_json(self._symbol_path(endpoint, symbol, suffix), params=params)
+        return _extract_latest_object(res.get("data"))
+
+    def _fetch_levels_history(
+        self,
+        endpoint: str,
+        symbol: str,
+        suffix: str,
+        start_ms: int,
+        end_ms: int,
+        *,
+        range_pct: int = 6,
+        buckets: int = 24,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        return self.fetch_paginated(
+            self._symbol_path(endpoint, symbol, suffix),
+            start_ms,
+            end_ms,
+            limit=limit,
+            extra_params={"range_pct": int(range_pct), "buckets": int(buckets)},
+            inclusive_end=True,
+        )
+
     def fetch_open_interest_current(self, symbol: str) -> dict[str, Any] | None:
         """Fetch current OI/basis/impact BBO snapshot via ``/openinterest/{sym}/current``."""
-        res = self.get_json(self._symbol_path("openinterest", symbol, "/current"))
-        return _extract_latest_object(res.get("data"))
+        return self._fetch_symbol_current("openinterest", symbol, "/current")
 
     def fetch_positions_summary(self, symbol: str) -> dict[str, Any] | None:
         """Fetch latest positioning summary via ``/positions/{sym}/summary``."""
-        res = self.get_json(self._symbol_path("positions", symbol, "/summary"))
-        return _extract_latest_object(res.get("data"))
+        return self._fetch_symbol_current("positions", symbol, "/summary")
 
     def fetch_positions_summary_history(
         self, symbol: str, start_ms: int, end_ms: int, *, limit: int = 200
@@ -1144,11 +1116,12 @@ class OxArchiveClient:
         buckets: int = 24,
     ) -> dict[str, Any] | None:
         """Fetch current liquidation-levels book via ``/liquidations/{sym}/levels``."""
-        res = self.get_json(
-            self._symbol_path("liquidations", symbol, "/levels"),
+        return self._fetch_symbol_current(
+            "liquidations",
+            symbol,
+            "/levels",
             params={"range_pct": int(range_pct), "buckets": int(buckets)},
         )
-        return _extract_latest_object(res.get("data"))
 
     def fetch_liquidation_levels_history(
         self,
@@ -1161,13 +1134,15 @@ class OxArchiveClient:
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         """Fetch historical liquidation-levels books via ``/liquidations/{sym}/levels/history``."""
-        return self.fetch_paginated(
-            self._symbol_path("liquidations", symbol, "/levels/history"),
+        return self._fetch_levels_history(
+            "liquidations",
+            symbol,
+            "/levels/history",
             start_ms,
             end_ms,
+            range_pct=range_pct,
+            buckets=buckets,
             limit=limit,
-            extra_params={"range_pct": int(range_pct), "buckets": int(buckets)},
-            inclusive_end=True,
         )
 
     def fetch_trigger_levels(
@@ -1178,11 +1153,12 @@ class OxArchiveClient:
         buckets: int = 24,
     ) -> dict[str, Any] | None:
         """Fetch current pending trigger-levels book via ``/orders/{sym}/trigger-levels``."""
-        res = self.get_json(
-            self._symbol_path("orders", symbol, "/trigger-levels"),
+        return self._fetch_symbol_current(
+            "orders",
+            symbol,
+            "/trigger-levels",
             params={"range_pct": int(range_pct), "buckets": int(buckets)},
         )
-        return _extract_latest_object(res.get("data"))
 
     def fetch_trigger_levels_history(
         self,
@@ -1195,13 +1171,15 @@ class OxArchiveClient:
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         """Fetch historical trigger-levels books via ``/orders/{sym}/trigger-levels/history``."""
-        return self.fetch_paginated(
-            self._symbol_path("orders", symbol, "/trigger-levels/history"),
+        return self._fetch_levels_history(
+            "orders",
+            symbol,
+            "/trigger-levels/history",
             start_ms,
             end_ms,
+            range_pct=range_pct,
+            buckets=buckets,
             limit=limit,
-            extra_params={"range_pct": int(range_pct), "buckets": int(buckets)},
-            inclusive_end=True,
         )
 
     def fetch_liquidations_raw(
@@ -1295,20 +1273,18 @@ class OxArchiveClient:
         ) = None
         aux_cols: dict[str, np.ndarray] = {}
 
-        if is_1h:
-            candle_rows = self.fetch_candles_1h(symbol, start_aligned, bucket_end_ms)
-            if not candle_rows:
-                return _empty_enriched_frame(required_streams)
-            cand_ohlcv = _aggregate_candles(candle_rows, start_aligned, n_bars, bar_ms=_HOUR_MS)
-            if not bool(np.any(np.isfinite(cand_ohlcv[3]) & (cand_ohlcv[3] > 0.0))):
-                return _empty_enriched_frame(required_streams)
-            ohlcv = cand_ohlcv
-        elif not (required_streams & _RAW_TICK_L1_STREAMS):
-            candle_rows = self.fetch_candles_1m(symbol, start_aligned, bucket_end_ms)
+        if is_1h or not (required_streams & _RAW_TICK_L1_STREAMS):
+            candle_rows = (
+                self.fetch_candles_1h(symbol, start_aligned, bucket_end_ms)
+                if is_1h
+                else self.fetch_candles_1m(symbol, start_aligned, bucket_end_ms)
+            )
             if candle_rows:
-                cand_ohlcv = _aggregate_candles(candle_rows, start_aligned, n_bars)
+                cand_ohlcv = _aggregate_candles(candle_rows, start_aligned, n_bars, bar_ms=bar_ms)
                 if bool(np.any(np.isfinite(cand_ohlcv[3]) & (cand_ohlcv[3] > 0.0))):
                     ohlcv = cand_ohlcv
+            if is_1h and ohlcv is None:
+                return _empty_enriched_frame(required_streams)
 
         used_fast_candles = ohlcv is not None
         if ohlcv is None:
@@ -1366,24 +1342,18 @@ class OxArchiveClient:
             pre_seed_ms: int = 600_000,
             end_fetch_ms: int = end_aligned,
             bucket_close_ms: int | None = None,
-            include_oi_spread: bool = False,
-            include_oi_one_side: bool = False,
-            include_impact_spread_bps: bool = False,
+            derived: Sequence[tuple[str, tuple[str, ...], Callable[[pl.DataFrame], pl.Expr]]] = (),
         ) -> None:
             active = [(name, keys) for name, keys in specs if name in required_streams]
-            want_oi_spread = include_oi_spread and ("spread" in required_streams)
-            want_oi_one_side = include_oi_one_side and ("oi_one_side_usd" in required_streams)
-            want_impact_bps = include_impact_spread_bps and (
-                "impact_spread_bps" in required_streams
-            )
-            if not active and not want_oi_spread and not want_oi_one_side and not want_impact_bps:
+            active_derived = [
+                (name, cols, fn) for name, cols, fn in derived if name in required_streams
+            ]
+            if not active and not active_derived:
                 return
-            target_names = (
-                [name for name, _ in active]
-                + (["spread"] if want_oi_spread else [])
-                + (["oi_one_side_usd"] if want_oi_one_side else [])
-                + (["impact_spread_bps"] if want_impact_bps else [])
-            )
+            target_names = [
+                *(name for name, _ in active),
+                *(name for name, _, _ in active_derived),
+            ]
             for name in target_names:
                 aux_cols[name] = np.full(n_bars, np.nan, dtype=np.float64)
 
@@ -1393,9 +1363,7 @@ class OxArchiveClient:
             proj_cols = [
                 *_TS_KEYS,
                 *(*keys for _, keys in active),
-                *(_OI_SPREAD_COLS if want_oi_spread else ()),
-                *(_OI_ONE_SIDE_COLS if want_oi_one_side else ()),
-                *(_OI_IMPACT_SPREAD_COLS if want_impact_bps else ()),
+                *(*cols for _, cols, _ in active_derived),
             ]
             df = _rows_to_polars(rows, proj_cols)
             if df.is_empty():
@@ -1408,13 +1376,8 @@ class OxArchiveClient:
             select_exprs: list[pl.Expr] = [
                 ts_expr.alias("_tms"),
                 *(_pl_coalesce_float(df, *keys).alias(name) for name, keys in active),
+                *(fn(df).alias(name) for name, _, fn in active_derived),
             ]
-            if want_oi_spread:
-                select_exprs.append(_pl_oi_spread_expr(df).alias("spread"))
-            if want_oi_one_side:
-                select_exprs.append(_pl_oi_one_side_usd_expr(df).alias("oi_one_side_usd"))
-            if want_impact_bps:
-                select_exprs.append(_pl_impact_spread_bps_expr(df).alias("impact_spread_bps"))
 
             parsed = (
                 df.select(select_exprs)
@@ -1435,22 +1398,27 @@ class OxArchiveClient:
                     vals = parsed[name].to_numpy().astype(np.float64, copy=False)
                     aux_cols[name][valid_mask] = vals[valid_idx]
 
+        oi_derived: list[tuple[str, tuple[str, ...], Callable[[pl.DataFrame], pl.Expr]]] = [
+            ("oi_one_side_usd", _OI_ONE_SIDE_COLS, _pl_oi_one_side_usd_expr),
+            ("impact_spread_bps", _OI_IMPACT_SPREAD_COLS, _pl_impact_spread_bps_expr),
+        ]
+        if used_fast_candles:
+            oi_derived.append(("spread", _OI_SPREAD_COLS, _pl_oi_spread_expr))
+
         _populate_aligned(
             self.fetch_open_interest_1h if is_1h else self.fetch_open_interest_raw,
             (
                 ("oi", ("open_interest", "oi")),
                 ("oracle_px", ("oracle_price", "oracle", "oracle_px")),
-                ("mark_px", ("mark_price", "mark", "mark_px")),
-                ("mid_px", ("mid_price", "mid_px", "mid")),
+                ("mark_px", _OI_MARK_KEYS),
+                ("mid_px", _OI_MID_KEYS),
                 ("impact_bid", ("impact_bid_price", "impact_bid")),
                 ("impact_ask", ("impact_ask_price", "impact_ask")),
             ),
             pre_seed_ms=2 * _HOUR_MS if is_1h else 600_000,
             end_fetch_ms=bucket_end_ms if is_1h else end_aligned,
             bucket_close_ms=_HOUR_MS if is_1h else None,
-            include_oi_spread=used_fast_candles,
-            include_oi_one_side=True,
-            include_impact_spread_bps=True,
+            derived=oi_derived,
         )
         _populate_aligned(
             self.fetch_funding_1h if is_1h else self.fetch_funding_raw,
@@ -1463,34 +1431,40 @@ class OxArchiveClient:
             bucket_close_ms=_HOUR_MS if is_1h else None,
         )
 
-        if pos_req := [name for name in _POS_STREAMS if name in required_streams]:
-            for name in pos_req:
+        def _populate_ffill_snapshots(
+            rows: Sequence[Mapping[str, Any]],
+            parse_row: Callable[[Mapping[str, Any]], Mapping[str, float] | None],
+            targets: Sequence[str],
+            max_stale_ms: int,
+        ) -> None:
+            for name in targets:
                 aux_cols[name] = np.full(n_bars, np.nan, dtype=np.float64)
-            pos_rows = self.fetch_positions_summary_history(
-                symbol, start_aligned - 2 * _POS_MAX_STALE_MS, end_aligned
-            )
-            by_pos_ts: dict[int, dict[str, float]] = {}
-            for row in pos_rows:
-                tms = _row_ts_ms(row)
-                if tms is None:
-                    continue
-                parsed_pos = parse_position_summary_scalars(row, max_stale_ms=None)
-                if parsed_pos is not None:
-                    by_pos_ts[tms] = parsed_pos
-            if by_pos_ts:
-                pos_ts_list = sorted(by_pos_ts)
-                valid_pos, v_idx = _causal_ffill_indices(
-                    pos_ts_list, boundaries_ms, _POS_MAX_STALE_MS
+            by_ts: dict[int, Mapping[str, float]] = {}
+            for row in rows:
+                if (tms := _row_ts_ms(row)) is not None and (parsed := parse_row(row)) is not None:
+                    by_ts[tms] = parsed
+            if not by_ts:
+                return
+            ts_list = sorted(by_ts)
+            valid_mask, valid_idx = _causal_ffill_indices(ts_list, boundaries_ms, max_stale_ms)
+            if not np.any(valid_mask):
+                return
+            ordered = [by_ts[t] for t in ts_list]
+            for name in targets:
+                vals = np.fromiter(
+                    (item[name] for item in ordered), dtype=np.float64, count=len(ordered)
                 )
-                if np.any(valid_pos):
-                    ordered_pos = [by_pos_ts[t] for t in pos_ts_list]
-                    for name in pos_req:
-                        col_vals = np.fromiter(
-                            (item[name] for item in ordered_pos),
-                            dtype=np.float64,
-                            count=len(ordered_pos),
-                        )
-                        aux_cols[name][valid_pos] = col_vals[v_idx]
+                aux_cols[name][valid_mask] = vals[valid_idx]
+
+        if pos_req := [name for name in _POS_STREAMS if name in required_streams]:
+            _populate_ffill_snapshots(
+                self.fetch_positions_summary_history(
+                    symbol, start_aligned - 2 * _POS_MAX_STALE_MS, end_aligned
+                ),
+                lambda row: parse_position_summary_scalars(row, max_stale_ms=None),
+                pos_req,
+                _POS_MAX_STALE_MS,
+            )
 
         if "liq_buy_usd" in required_streams or "liq_sell_usd" in required_streams:
             if used_fast_candles:
@@ -1547,7 +1521,6 @@ class OxArchiveClient:
                 aux_cols[name] = arr
 
         if "vwap_breadth_pct" in required_streams:
-            aux_cols["vwap_breadth_pct"] = np.full(n_bars, np.nan, dtype=np.float64)
             b_rows = (
                 breadth_rows
                 if breadth_rows is not None
@@ -1555,22 +1528,16 @@ class OxArchiveClient:
                     start_aligned - _BREADTH_MAX_STALE_MS, end_aligned, interval="15m"
                 )
             )
-            by_b_ts: dict[int, float] = {}
-            for row in b_rows:
-                tms = _row_ts_ms(row)
-                val = parse_vwap_breadth_scalar(row, max_stale_ms=None)
-                if tms is not None and val is not None:
-                    by_b_ts[tms] = val
-            if by_b_ts:
-                b_ts_list = sorted(by_b_ts)
-                valid_b, b_idx = _causal_ffill_indices(
-                    b_ts_list, boundaries_ms, _BREADTH_MAX_STALE_MS
-                )
-                if np.any(valid_b):
-                    b_vals = np.fromiter(
-                        (by_b_ts[t] for t in b_ts_list), dtype=np.float64, count=len(b_ts_list)
-                    )
-                    aux_cols["vwap_breadth_pct"][valid_b] = b_vals[b_idx]
+            _populate_ffill_snapshots(
+                b_rows,
+                lambda row: (
+                    {"vwap_breadth_pct": v}
+                    if (v := parse_vwap_breadth_scalar(row, max_stale_ms=None)) is not None
+                    else None
+                ),
+                ("vwap_breadth_pct",),
+                _BREADTH_MAX_STALE_MS,
+            )
 
         want_fuel = not is_1h and bool(required_streams & _S2_FUEL_STREAMS)
         want_skew = not is_1h and bool(required_streams & _S3_SKEW_STREAMS)

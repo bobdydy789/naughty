@@ -1,10 +1,10 @@
 """Typed order, duration, price rule, sizing, risk, and mode specification value objects."""
 
-import math
 import re
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Final, Literal
+lazy import math
 lazy from collections.abc import Mapping, Sequence
 
 lazy from nautilus_trader.model import InstrumentId
@@ -28,6 +28,7 @@ from naughty.expr.validation import (
     require_bool_flag,
     require_finite_number,
     require_int_ge,
+    require_trimmed_str,
 )
 lazy from naughty.portfolio import (
     PortfolioModel,
@@ -61,12 +62,7 @@ def _require_type[T](val: object, cls: type[T], label: str | None = None) -> T:
 
 
 def _validate_strategy_name(name: str) -> str:
-    if not isinstance(name, str) or not name or name != name.strip():
-        raise InvalidExprError(
-            "Strategy name must be a non-empty string without surrounding whitespace, "
-            f"got {name!r}."
-        )
-    return name
+    return require_trimmed_str(name, "Strategy name")
 
 
 def _coerce_float_expr(val: object, context: str) -> Expr[float]:

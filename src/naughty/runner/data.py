@@ -1,6 +1,5 @@
 """OHLCV data ingestion, closed-bar HTF resampling, precision inference, and dataset assembly."""
 
-import io
 import logging
 import math
 import re
@@ -11,10 +10,12 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, TypeIs
+lazy import io
+lazy import time
 
 import numpy as np
-import polars as pl
-from nautilus_trader.model import (
+lazy import polars as pl
+lazy from nautilus_trader.model import (
     FIXED_PRECISION,
     FIXED_SCALAR,
     Bar,
@@ -26,9 +27,10 @@ from nautilus_trader.model import (
     QuoteTick,
     TradeTick,
 )
-from nautilus_trader.persistence import ParquetDataCatalog
+lazy from nautilus_trader.persistence import ParquetDataCatalog
 
-from naughty.expr import (
+from naughty.runner.venues import VenueSpec
+lazy from naughty.expr import (
     CompilationError,
     InvalidExprError,
     WallDurationInput,
@@ -37,17 +39,16 @@ from naughty.expr import (
     parse_wall_duration_ns,
     validate_symbol,
 )
-from naughty.runner.venues import (
+lazy from naughty.runner.venues import (
     _BAR_AGG_TO_UNIT,
     AssetClass,
     Fees,
     NautilusInstrument,
-    VenueSpec,
     make_bar_type,
     resolve_venue_spec,
 )
-from naughty.strategy import InstrumentsInput, StrategyPlan, resolve_instrument_map
-from naughty.streams import AUX_RESAMPLE_AGG, AdapterDataBundle
+lazy from naughty.strategy import InstrumentsInput, StrategyPlan, resolve_instrument_map
+lazy from naughty.streams import AUX_RESAMPLE_AGG, AdapterDataBundle
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -89,8 +90,6 @@ _EPOCH_SEC_CUTOFF: Final[int] = 100_000_000_000
 _EPOCH_MS_CUTOFF: Final[int] = 100_000_000_000_000
 _EPOCH_US_CUTOFF: Final[int] = 100_000_000_000_000_000
 _PRICE_SAMPLE_LIMIT: Final[int] = 256
-_FIXED_PRECISION: Final[int] = int(FIXED_PRECISION)
-_FIXED_SCALAR: Final[float] = float(FIXED_SCALAR)
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,17 +163,15 @@ def _datetime_to_utc_ns(dt_utc: datetime, *, frac: str | None = None) -> int:
     return secs * 1_000_000_000 + sub_ns
 
 
-def _date_to_bound_ns(d: date, *, bound: Literal["start", "end"]) -> int:
-    day_start_ns = (d - _EPOCH_DATE).days * _DAY_NS
-    return day_start_ns if bound == "start" else day_start_ns + _DAY_NS - 1
+def _to_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
 
 def _parse_bound_token(value: TimeBound, *, bound: str) -> date | tuple[datetime, str | None]:
     if type(value).__name__ == "NaTType":
         raise InvalidExprError(f"Invalid {bound} timestamp: NaT is not a valid time bound.")
     if isinstance(value, datetime):
-        dt_utc = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-        return dt_utc, None
+        return _to_utc(value), None
     if isinstance(value, date):
         return value
     if isinstance(value, str):
@@ -202,10 +199,7 @@ def _parse_bound_token(value: TimeBound, *, bound: str) -> date | tuple[datetime
             parsed_dt = datetime.fromisoformat(raw.replace(",", "."))
         except ValueError as exc:
             raise InvalidExprError(f"Invalid {bound} timestamp {value!r}: {exc}.") from exc
-        dt_utc = (
-            parsed_dt.replace(tzinfo=UTC) if parsed_dt.tzinfo is None else parsed_dt.astimezone(UTC)
-        )
-        return dt_utc, frac
+        return _to_utc(parsed_dt), frac
     raise InvalidExprError(
         f"Invalid {bound} bound type {type(value).__name__!r}; expected str, datetime, or date."
     )
@@ -216,7 +210,8 @@ def _parse_time_bound_ns(value: TimeBound, *, bound: Literal["start", "end"]) ->
     parsed = _parse_bound_token(value, bound=bound)
     if isinstance(parsed, tuple):
         return _datetime_to_utc_ns(parsed[0], frac=parsed[1])
-    return _date_to_bound_ns(parsed, bound=bound)
+    day_start_ns = (parsed - _EPOCH_DATE).days * _DAY_NS
+    return day_start_ns if bound == "start" else day_start_ns + _DAY_NS - 1
 
 
 def _parse_window_bounds_ns(
@@ -260,7 +255,7 @@ def _resolve_window_bounds_ns(
 
 def _utc_now_ns() -> int:
     """Return current UTC wall-clock timestamp in integer Unix nanoseconds."""
-    return _datetime_to_utc_ns(datetime.now(tz=UTC))
+    return time.time_ns()
 
 
 def _format_ns_utc_iso(ts_ns: int) -> str:
@@ -321,12 +316,6 @@ def _slice_bar_series(
     )
 
 
-def _tick_causal_ts_ns(tick: Any) -> int:
-    ts_ev = int(tick.ts_event)
-    ts_in = getattr(tick, "ts_init", None)
-    return max(ts_ev, int(ts_in)) if ts_in is not None else ts_ev
-
-
 def _slice_ticks_window(
     ticks: Sequence[Any],
     *,
@@ -336,12 +325,14 @@ def _slice_ticks_window(
     """Causally slice tick objects by ``max(ts_event, ts_init)`` to ``[start_ns, end_ns]``."""
     if not ticks or (start_ns is None and end_ns is None):
         return list(ticks)
-    return [
-        tick
-        for tick in ticks
-        for ts_ns in (_tick_causal_ts_ns(tick),)
-        if (start_ns is None or ts_ns >= start_ns) and (end_ns is None or ts_ns <= end_ns)
-    ]
+    out: list[Any] = []
+    for tick in ticks:
+        ts_ev = int(tick.ts_event)
+        ts_in = getattr(tick, "ts_init", None)
+        ts_ns = max(ts_ev, int(ts_in)) if ts_in is not None else ts_ev
+        if (start_ns is None or ts_ns >= start_ns) and (end_ns is None or ts_ns <= end_ns):
+            out.append(tick)
+    return out
 
 
 class QuantizedOhlcv(NamedTuple):
@@ -418,11 +409,7 @@ def _extract_col_timestamps_ns(series: pl.Series, ts_col: str) -> np.ndarray:
 
 def _extract_timestamps_ns(df: pl.DataFrame, *, shift_open_ns: int = 0) -> np.ndarray:
     lower_map = {c.lower(): c for c in df.columns}
-    ts_col: str | None = None
-    for cand in _TIMESTAMP_CANDIDATES:
-        if cand in lower_map:
-            ts_col = lower_map[cand]
-            break
+    ts_col = next((lower_map[c] for c in _TIMESTAMP_CANDIDATES if c in lower_map), None)
     if ts_col is None:
         raise CompilationError(
             f"DataFrame is missing a timestamp column; expected one of {_TIMESTAMP_CANDIDATES}, "
@@ -592,7 +579,7 @@ def _validate_or_normalize_bar_series(series: BarArraySeries) -> BarArraySeries:
     return _make_bar_series(ts, ohlcv_arrs, raw_aux, index=order)
 
 
-def _normalize_ohlcv_frame_window(
+def normalize_ohlcv_frame(
     source: SingleDataSource,
     *,
     timeframe: str,
@@ -600,7 +587,7 @@ def _normalize_ohlcv_frame_window(
     start_ns: int | None = None,
     end_ns: int | None = None,
 ) -> BarArraySeries:
-    """Normalize an OHLCV frame into sorted UTC ns arrays with optional ``[start, end]`` slice."""
+    """Normalize a single-symbol Polars/Pandas/Parquet frame into sorted UTC ns OHLCV arrays."""
     _validate_bar_timestamps(bar_timestamps)
     base_ns = parse_timeframe_ns(timeframe)
     df = _to_polars_frame(source)
@@ -648,20 +635,6 @@ def _normalize_ohlcv_frame_window(
     _validate_ohlcv_arrays(ohlcv)
     aux_cols = {raw_col: _extract_ordered_col(raw_col, fill_nan=True) for raw_col in aux_col_names}
     return _make_bar_series(ts, ohlcv, aux_cols)
-
-
-def normalize_ohlcv_frame(
-    source: SingleDataSource,
-    *,
-    timeframe: str,
-    bar_timestamps: BarTimestampAlignment = "close",
-) -> BarArraySeries:
-    """Normalize a single-symbol Polars/Pandas/Parquet frame into sorted UTC ns OHLCV arrays."""
-    return _normalize_ohlcv_frame_window(
-        source,
-        timeframe=timeframe,
-        bar_timestamps=bar_timestamps,
-    )
 
 
 def _align_reference_series_asof(
@@ -804,23 +777,12 @@ def resample_closed_bars(
     )
 
 
-def _precision_from_min_and_sample(min_px: float, sample: Sequence[float]) -> int:
-    observed = 2 if min_px >= 100.0 else (4 if min_px >= 1.0 else (6 if min_px >= 0.01 else 8))
-    for val in sample:
-        text = f"{val:.8f}".rstrip("0")
-        dot_idx = text.find(".")
-        if dot_idx >= 0 and (frac_len := len(text) - dot_idx - 1) > observed:
-            observed = frac_len
-            if observed >= 8:
-                return 8
-    return min(max(observed, 2), 8)
-
-
-def _infer_arrays_price_precision(*arrays: np.ndarray) -> int:
+def infer_price_precision(prices: np.ndarray, *more: np.ndarray) -> int:
+    """Infer tick decimal precision in ``[2, 8]`` from observed positive prices."""
     min_px = math.inf
     sample: list[float] = []
     remaining = _PRICE_SAMPLE_LIMIT
-    for arr in arrays:
+    for arr in (prices, *more):
         if arr.size == 0:
             continue
         arr_min = float(np.min(arr))
@@ -832,20 +794,25 @@ def _infer_arrays_price_precision(*arrays: np.ndarray) -> int:
             take = src[: min(src.size, remaining)].tolist()
             sample.extend(take)
             remaining -= len(take)
-    return _precision_from_min_and_sample(min_px, sample) if math.isfinite(min_px) else 4
-
-
-def infer_price_precision(prices: np.ndarray) -> int:
-    """Infer tick decimal precision in ``[2, 8]`` from observed positive prices."""
-    return _infer_arrays_price_precision(prices)
+    if not math.isfinite(min_px):
+        return 4
+    observed = 2 if min_px >= 100.0 else (4 if min_px >= 1.0 else (6 if min_px >= 0.01 else 8))
+    for val in sample:
+        text = f"{val:.8f}".rstrip("0")
+        dot_idx = text.find(".")
+        if dot_idx >= 0 and (frac_len := len(text) - dot_idx - 1) > observed:
+            observed = frac_len
+            if observed >= 8:
+                return 8
+    return min(max(observed, 2), 8)
 
 
 def _quantize_fixed_f64(arr: np.ndarray, precision: int) -> np.ndarray:
     """Vectorized 0-ULP replica of Nautilus ``Price(x, prec).as_double()`` / ``Quantity``."""
     scale = float(10**precision)
-    raw_mult = float(10 ** (_FIXED_PRECISION - precision))
+    raw_mult = float(10 ** (int(FIXED_PRECISION) - precision))
     return np.ascontiguousarray(
-        (np.floor(arr * scale + 0.5) * raw_mult) / _FIXED_SCALAR, dtype=np.float64
+        (np.floor(arr * scale + 0.5) * raw_mult) / float(FIXED_SCALAR), dtype=np.float64
     )
 
 
@@ -871,11 +838,12 @@ def _build_bars_from_series(
 
     p_prec = int(instrument.price_precision)
     s_prec = int(instrument.size_precision)
+    fixed_prec = int(FIXED_PRECISION)
     use_direct_ctor = (
-        0 <= p_prec <= _FIXED_PRECISION
-        and 0 <= s_prec <= _FIXED_PRECISION
-        and instrument.price_increment.raw == 10 ** (_FIXED_PRECISION - p_prec)
-        and instrument.size_increment.raw == 10 ** (_FIXED_PRECISION - s_prec)
+        0 <= p_prec <= fixed_prec
+        and 0 <= s_prec <= fixed_prec
+        and instrument.price_increment.raw == 10 ** (fixed_prec - p_prec)
+        and instrument.size_increment.raw == 10 ** (fixed_prec - s_prec)
     )
 
     _Bar = Bar
@@ -1032,7 +1000,7 @@ def _split_frame_or_single(
     avail_syms = {sym for sym, _ in items}
     out = {
         sym: {
-            timeframe: _normalize_ohlcv_frame_window(
+            timeframe: normalize_ohlcv_frame(
                 sub_df,
                 timeframe=timeframe,
                 bar_timestamps=bar_timestamps,
@@ -1237,7 +1205,7 @@ def _ingest_catalog(
                 if alias is not None and (tf := _bar_type_to_tf_str(bt)) is not None:
                     frames_by_alias_tf.setdefault((alias, tf), []).append(sub_df)
             for (alias, tf), frames in frames_by_alias_tf.items():
-                series_map[alias][tf] = _normalize_ohlcv_frame_window(
+                series_map[alias][tf] = normalize_ohlcv_frame(
                     frames[0] if len(frames) == 1 else pl.concat(frames),
                     timeframe=tf,
                     bar_timestamps=bar_timestamps,
@@ -1381,14 +1349,15 @@ def _collect_explicit_symbols(
     symbols: Sequence[str] | None,
     instruments: InstrumentsInput | None = None,
 ) -> list[str]:
-    parts: list[str] = []
-    if symbol is not None:
-        parts.append(validate_symbol(symbol))
-    if symbols is not None:
-        parts.extend(validate_symbol(s) for s in symbols)
-    if instruments is not None:
-        parts.extend(resolve_instrument_map(instruments))
-    return list(dict.fromkeys(parts))
+    return list(
+        dict.fromkeys(
+            [
+                *([] if symbol is None else [validate_symbol(symbol)]),
+                *(validate_symbol(s) for s in (symbols or ())),
+                *(resolve_instrument_map(instruments) if instruments is not None else ()),
+            ]
+        )
+    )
 
 
 def _load_adapter_bundles(
@@ -1508,7 +1477,7 @@ def _ingest_single_bar_source(
             start_ns=start_ns,
             end_ns=end_ns,
         )
-    return _normalize_ohlcv_frame_window(
+    return normalize_ohlcv_frame(
         src,
         timeframe=timeframe,
         bar_timestamps=bar_timestamps,
@@ -1767,7 +1736,7 @@ def _complete_timeframes(
                 )
         completed_series[alias] = sym_tfs
         if alias not in precisions:
-            precisions[alias] = _infer_arrays_price_precision(
+            precisions[alias] = infer_price_precision(
                 base_series.open, base_series.high, base_series.low, base_series.close
             )
     return completed_series
@@ -1879,9 +1848,8 @@ def _prepare_dataset(
             keep_syms=keep_syms,
         )
         user_syms = set(user_series)
-        for sym_k, tf_dict in user_series.items():
-            series_by_sym[sym_k] = dict(tf_dict)
-        precisions = dict(user_precs)
+        series_by_sym.update(user_series)
+        precisions = user_precs
 
     if keep_syms is not None:
         all_available = set(series_by_sym) | avail_user_syms
@@ -1896,7 +1864,7 @@ def _prepare_dataset(
             explicit_inst_map = {k: v for k, v in explicit_inst_map.items() if k in keep_syms}
         precisions = {k: v for k, v in precisions.items() if k in keep_syms}
         user_syms &= keep_syms
-        data_ticks = {k: v for k, v in data_ticks.items() if validate_symbol(k) in keep_syms}
+        data_ticks = {k: v for k, v in data_ticks.items() if k in keep_syms}
         merged_inst_specs = {k: v for k, v in merged_inst_specs.items() if k in keep_syms}
 
     if not series_by_sym:
@@ -1927,13 +1895,11 @@ def _prepare_dataset(
             )
         end_ns = max(tradable_max_ts)
         start_ns = end_ns - trailing_duration_ns
-        slice_targets = user_syms if data is not None else set(series_by_sym)
-        for sym_k in slice_targets:
-            if sym_k in series_by_sym:
-                series_by_sym[sym_k] = {
-                    tf_k: _slice_bar_series(bar_s, start_ns=start_ns, end_ns=end_ns)
-                    for tf_k, bar_s in series_by_sym[sym_k].items()
-                }
+        for sym_k in user_syms if data is not None else series_by_sym:
+            series_by_sym[sym_k] = {
+                tf_k: _slice_bar_series(bar_s, start_ns=start_ns, end_ns=end_ns)
+                for tf_k, bar_s in series_by_sym[sym_k].items()
+            }
     if data is not None and (start_ns is not None or end_ns is not None):
         for alias in inst_map:
             if alias in effective_refs:
@@ -2084,6 +2050,8 @@ def _prepare_execution_dataset(
 
 
 __all__ = [
+    "_DATA_FILE_SUFFIXES",
+    "_DAY_NS",
     "BarArraySeries",
     "BarSource",
     "BarTimestampAlignment",

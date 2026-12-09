@@ -1,20 +1,22 @@
 """Mode B two-phase sell-before-buy portfolio rebalancer & stop-cooldown FSM."""
 
 import math
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
+lazy from collections.abc import Mapping
 
 lazy from nautilus_trader.model import ClientOrderId
 
-from naughty.compiler._primitives import (
+lazy from naughty.compiler._primitives import (
     _QTY_EPS,
     _decode_opt_float,
     _encode_opt_float,
     _fmt_cid,
     _parse_cid,
+    _parse_int,
+    _parse_opt_int,
 )
-from naughty.strategy import StopCooldown
+lazy from naughty.strategy import StopCooldown
 
 
 class RebalancePhase(StrEnum):
@@ -54,17 +56,11 @@ class LegStopContext:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> LegStopContext:
-        sign_raw = raw.get("cooldown_from_sign", 0)
-        ts_raw = raw.get("cooldown_ts_event", -1)
         return cls(
             state=StopCooldownState(str(raw.get("state", StopCooldownState.ACTIVE.value))),
             rebalance_px=_decode_opt_float(raw.get("rebalance_px")),
-            cooldown_from_sign=(
-                int(sign_raw) if isinstance(sign_raw, int) and not isinstance(sign_raw, bool) else 0
-            ),
-            cooldown_ts_event=(
-                int(ts_raw) if isinstance(ts_raw, int) and not isinstance(ts_raw, bool) else -1
-            ),
+            cooldown_from_sign=_parse_int(raw.get("cooldown_from_sign"), 0),
+            cooldown_ts_event=_parse_int(raw.get("cooldown_ts_event"), -1),
             stop_close_order_id=_parse_cid(raw.get("stop_close_order_id")),
         )
 
@@ -105,21 +101,19 @@ class RebalancerContext:
     def load_from_dict(self, raw: Mapping[str, object]) -> None:
         if isinstance(phase_str := raw.get("phase"), str):
             self.phase = RebalancePhase(phase_str)
-        cycle_raw = raw.get("cycle_ts_event")
-        if isinstance(cycle_raw, int) and not isinstance(cycle_raw, bool):
-            self.cycle_ts_event = cycle_raw
+        if (cycle_ts := _parse_opt_int(raw.get("cycle_ts_event"))) is not None:
+            self.cycle_ts_event = cycle_ts
         self.pending_p1_ids = _parse_cid_set(raw.get("pending_p1_ids"))
         self.pending_p2_ids = _parse_cid_set(raw.get("pending_p2_ids"))
         p2_tgts_raw = raw.get("pending_p2_targets")
         self.pending_p2_targets = (
             [
-                (pair[0], float(pair[1]))
+                (leg_i, float(pair[1]))
                 for pair in p2_tgts_raw
                 if (
                     isinstance(pair, list)
                     and len(pair) == 2
-                    and isinstance(pair[0], int)
-                    and not isinstance(pair[0], bool)
+                    and (leg_i := _parse_opt_int(pair[0])) is not None
                     and isinstance(pair[1], int | float)
                     and not isinstance(pair[1], bool)
                 )

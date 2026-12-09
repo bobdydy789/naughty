@@ -2,7 +2,6 @@
 
 import math
 import operator
-from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from math import fmax as _fmax
@@ -11,8 +10,9 @@ from math import isfinite as _isfinite
 from math import isnan as _isnan
 from math import nan as _NAN
 from typing import Any, Final, Protocol
+lazy from collections.abc import Callable, Mapping
 
-import numpy as np
+lazy import numpy as np
 
 from naughty.compiler._primitives import (
     _COOLDOWN_NEVER_FIRED,
@@ -31,7 +31,6 @@ from naughty.compiler._primitives import (
     _resolve_field_col,
     _safe_scalar_pow,
 )
-from naughty.cs import CsExpr, CsOp, eval_cs_op
 from naughty.expr import (
     ARITHMETIC_BINARY_OPS,
     BarField,
@@ -56,15 +55,16 @@ from naughty.expr import (
     WhenExpr,
     parse_timeframe_ns,
 )
-from naughty.expr.ast import ValueWhenExpr
-from naughty.expr.session import _NO_SESSION, SessionRangeFieldExpr, SessionRangeNode
-from naughty.ta import (
+lazy from naughty.cs import CsExpr, CsOp, eval_cs_op
+lazy from naughty.expr.ast import ValueWhenExpr
+lazy from naughty.expr.session import _NO_SESSION, SessionRangeFieldExpr, SessionRangeNode
+lazy from naughty.strategy import SlotSpec, StrategyPlan
+lazy from naughty.ta import (
     MultiOutputRoot,
     OutputFieldExpr,
     RingBuffer,
     UdfExpr,
 )
-lazy from naughty.strategy import SlotSpec, StrategyPlan
 
 
 class _SlotExecutor(Protocol):
@@ -123,10 +123,7 @@ class _LiteralExec:
         step_active_tf: np.ndarray,
     ) -> None:
         del ohlcv_tf, step_active_tf
-        if self.is_bool:
-            bbuf[self.slot_id, :] = self.value
-        else:
-            fbuf[self.slot_id, :] = self.value
+        self.reset(fbuf, bbuf)
 
     def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
         if self.is_bool:
@@ -355,21 +352,18 @@ class _BinaryExec:
     left_slot_id: int
     right_slot_id: int
     op: BinaryOp
-    left_dtype: ExprDType
+    is_bool_in: bool
     is_vec: bool
     width: int
-    _is_bool_in: bool = field(init=False, repr=False)
     _is_arith: bool = field(init=False, repr=False)
     _use_vec: bool = field(init=False, repr=False)
     _scalar_fn: Callable[[Any, Any], Any] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        is_bool_in = self.left_dtype is ExprDType.BOOL
-        self._is_bool_in = is_bool_in
         self._is_arith = self.op in ARITHMETIC_BINARY_OPS
         self._use_vec = self.is_vec and self.width > 1
         self._scalar_fn = (
-            _SCALAR_BOOL_BINOPS[self.op] if is_bool_in else _SCALAR_FLOAT_BINOPS[self.op]
+            _SCALAR_BOOL_BINOPS[self.op] if self.is_bool_in else _SCALAR_FLOAT_BINOPS[self.op]
         )
 
     def step(
@@ -386,12 +380,12 @@ class _BinaryExec:
         w = self.width
         dst_buf = fbuf if self._is_arith else bbuf
         if self._use_vec:
-            src_buf = bbuf if self._is_bool_in else fbuf
+            src_buf = bbuf if self.is_bool_in else fbuf
             dst_buf[sid, :w] = _eval_binary_arr(
-                self.op, self._is_bool_in, src_buf[ls, :w], src_buf[rs, :w]
+                self.op, self.is_bool_in, src_buf[ls, :w], src_buf[rs, :w]
             )
             return
-        if self._is_bool_in:
+        if self.is_bool_in:
             out: float | bool = self._scalar_fn(bool(bbuf[ls, 0]), bool(bbuf[rs, 0]))
         else:
             out = self._scalar_fn(float(fbuf[ls, 0]), float(fbuf[rs, 0]))
@@ -790,7 +784,6 @@ class _CsExec:
     src_slot_id: int
     node: CsExpr[Any]
     universe_where_slot: int | None
-    apply_universe_where: bool
     num_tradable: int
     factor_slot_id: int | None = None
     where_slot_id: int | None = None
@@ -805,7 +798,7 @@ class _CsExec:
         del ohlcv_tf
         u = self.num_tradable
         mask = step_active_tf[:u]
-        if self.apply_universe_where and self.universe_where_slot is not None:
+        if self.universe_where_slot is not None:
             mask = mask & bbuf[self.universe_where_slot, :u]
         if self.where_slot_id is not None:
             mask = mask & bbuf[self.where_slot_id, :u]
@@ -847,48 +840,27 @@ class _NautilusScalarExec:
         sym_idx = self.sym_idx
         ref_indices = self.ref_indices
         simple_active = sym_idx is None and not ref_indices
-        if n_in == 1:
-            s0 = in_slots[0]
-            for idx, ind in enumerate(self.indicators):
-                out = _NAN
-                active = (
-                    (bool(step_active_tf[idx]) if is_vec else True)
-                    if simple_active
-                    else _lane_active(step_active_tf, idx, sym_idx, ref_indices, is_vec)
-                )
-                if active:
-                    v0 = float(fbuf[s0, idx])
+        for idx, ind in enumerate(self.indicators):
+            out = _NAN
+            active = (
+                (bool(step_active_tf[idx]) if is_vec else True)
+                if simple_active
+                else _lane_active(step_active_tf, idx, sym_idx, ref_indices, is_vec)
+            )
+            if active:
+                if n_in == 1:
+                    v0 = float(fbuf[in_slots[0], idx])
                     if _isfinite(v0):
                         ind.update_raw(v0)
                         if ind.initialized:
                             out = float(ind.value)
-                _write_slot(fbuf, sid, idx, out, is_vec)
-        elif n_in == 3:
-            s0, s1, s2 = in_slots
-            for idx, ind in enumerate(self.indicators):
-                out = _NAN
-                active = (
-                    (bool(step_active_tf[idx]) if is_vec else True)
-                    if simple_active
-                    else _lane_active(step_active_tf, idx, sym_idx, ref_indices, is_vec)
-                )
-                if active:
-                    v0, v1, v2 = float(fbuf[s0, idx]), float(fbuf[s1, idx]), float(fbuf[s2, idx])
-                    if _isfinite(v0) and _isfinite(v1) and _isfinite(v2):
-                        ind.update_raw(v0, v1, v2)
-                        if ind.initialized:
-                            out = float(ind.value)
-                _write_slot(fbuf, sid, idx, out, is_vec)
-        else:
-            for idx, ind in enumerate(self.indicators):
-                out = _NAN
-                if _lane_active(step_active_tf, idx, sym_idx, ref_indices, is_vec):
+                else:
                     vals = tuple(float(fbuf[s, idx]) for s in in_slots)
                     if all(_isfinite(v) for v in vals):
                         ind.update_raw(*vals)
                         if ind.initialized:
                             out = float(ind.value)
-                _write_slot(fbuf, sid, idx, out, is_vec)
+            _write_slot(fbuf, sid, idx, out, is_vec)
 
     def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
         del bbuf
@@ -930,22 +902,6 @@ class _MultiOutputRootExec:
                     self._write_nan(idx, fbuf)
                     continue
                 ind.update_raw(v0)
-            elif n_in == 2:
-                v0, v1 = float(fbuf[c_slots[0], idx]), float(fbuf[c_slots[1], idx])
-                if not (_isfinite(v0) and _isfinite(v1)):
-                    self._write_nan(idx, fbuf)
-                    continue
-                ind.update_raw(v0, v1)
-            elif n_in == 3:
-                v0, v1, v2 = (
-                    float(fbuf[c_slots[0], idx]),
-                    float(fbuf[c_slots[1], idx]),
-                    float(fbuf[c_slots[2], idx]),
-                )
-                if not (_isfinite(v0) and _isfinite(v1) and _isfinite(v2)):
-                    self._write_nan(idx, fbuf)
-                    continue
-                ind.update_raw(v0, v1, v2)
             else:
                 vals = tuple(float(fbuf[s, idx]) for s in c_slots)
                 if not all(_isfinite(v) for v in vals):
@@ -1023,14 +979,6 @@ class _StreamingExec:
                 out = _NAN
             elif n_in == 1:
                 out = ev.update(float(fbuf[in_slots[0], idx]))
-            elif n_in == 2:
-                out = ev.update(float(fbuf[in_slots[0], idx]), float(fbuf[in_slots[1], idx]))
-            elif n_in == 3:
-                out = ev.update(
-                    float(fbuf[in_slots[0], idx]),
-                    float(fbuf[in_slots[1], idx]),
-                    float(fbuf[in_slots[2], idx]),
-                )
             else:
                 out = ev.update(*(float(fbuf[s, idx]) for s in in_slots))
             _write_slot(fbuf, self.slot_id, idx, out, self.is_vec)
@@ -1164,9 +1112,7 @@ class CompiledTape:
         return True
 
     def dump_hold_state(self) -> dict[str, list[bool]]:
-        return {
-            str(sid): [bool(v) for v in ex.latches.tolist()] for sid, ex in self.hold_execs.items()
-        }
+        return {str(sid): ex.latches.tolist() for sid, ex in self.hold_execs.items()}
 
     def load_hold_state(self, raw: Mapping[str, object]) -> None:
         for sid_str, vals in raw.items():
@@ -1179,9 +1125,9 @@ class CompiledTape:
     def dump_cooldown_state(self) -> dict[str, dict[str, list[int] | list[bool]]]:
         return {
             str(sid): {
-                "step_counts": [int(v) for v in ex.step_counts.tolist()],
-                "last_fired": [int(v) for v in ex.last_fired.tolist()],
-                "outputs": [bool(self.bbuf[sid, idx]) for idx in range(ex.last_fired.shape[0])],
+                "step_counts": ex.step_counts.tolist(),
+                "last_fired": ex.last_fired.tolist(),
+                "outputs": self.bbuf[sid, : ex.last_fired.shape[0]].tolist(),
             }
             for sid, ex in self.cooldown_execs.items()
         }
@@ -1225,7 +1171,7 @@ class CompiledTape:
     def dump_session_range_state(self) -> dict[str, dict[str, list[int] | list[float | None]]]:
         return {
             str(sid): {
-                "last_session_ids": [int(v) for v in ex.last_session_ids.tolist()],
+                "last_session_ids": ex.last_session_ids.tolist(),
                 "running_high": [_encode_opt_float(float(v)) for v in ex.running_high.tolist()],
                 "running_low": [_encode_opt_float(float(v)) for v in ex.running_low.tolist()],
             }
@@ -1385,7 +1331,7 @@ def _build_slot_executor(
                 left_slot_id=slot.child_slots[0],
                 right_slot_id=slot.child_slots[1],
                 op=bop,
-                left_dtype=left_expr.dtype,
+                is_bool_in=left_expr.dtype is ExprDType.BOOL,
                 is_vec=is_vec,
                 width=width,
             )
@@ -1526,8 +1472,9 @@ def _build_slot_executor(
                 slot_id=sid,
                 src_slot_id=slot.child_slots[0],
                 node=expr,
-                universe_where_slot=plan.universe_where_slot,
-                apply_universe_where=(slot.tf_scope == plan.base_timeframe),
+                universe_where_slot=(
+                    plan.universe_where_slot if slot.tf_scope == plan.base_timeframe else None
+                ),
                 num_tradable=num_tradable,
                 factor_slot_id=fac_sid,
                 where_slot_id=where_sid,

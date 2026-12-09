@@ -4,15 +4,15 @@ Matches ``perp-barbell`` (``oxa-sleeves``) downstream fuel (±1.5% band) and
 pending trigger skew (±2.0% band) formulas with zero lookahead.
 """
 
-import bisect
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, Literal
+lazy import bisect
 
-import numpy as np
+lazy import numpy as np
 
-from naughty.adapters.base import parse_ts_ms
+from naughty.adapters.base import extract_ts_ms, parse_nonneg_float, parse_pos_float
 
 BOOK_MAX_STALE_MS: Final[int] = 30 * 60_000
 DEFAULT_FUEL_BAND_PCT: Final[float] = 0.015
@@ -64,58 +64,56 @@ class TriggerBookSnapshot:
     levels: tuple[TriggerBookLevel, ...] = ()
 
 
-def _safe_float(val: Any, default: float = 0.0) -> float:
-    if val is None or val == "" or isinstance(val, bool):
-        return default
-    try:
-        out = float(val)
-    except TypeError, ValueError:
-        return default
-    return out if math.isfinite(out) else default
-
-
-def _safe_nonneg(val: Any) -> float:
-    out = _safe_float(val, 0.0)
-    return out if out >= 0.0 else 0.0
-
-
 def _is_valid_price(val: float) -> bool:
     return math.isfinite(val) and val > 0.0
 
 
-def _extract_snap_ts_ms(raw: Mapping[str, Any]) -> int | None:
-    for key in _SNAP_TS_KEYS:
-        val = raw.get(key)
-        if val is None or isinstance(val, bool):
-            continue
-        if isinstance(val, str) and not val.strip():
-            continue
-        if isinstance(val, float) and not math.isfinite(val):
-            continue
-        try:
-            return parse_ts_ms(val)
-        except TypeError, ValueError:
-            continue
-    return None
-
-
-def _check_book_ts(
+def _parse_book_levels[T](
     raw: Any,
     *,
-    now_ms: int | None = None,
-    max_stale_ms: int | None = None,
-) -> tuple[bool, int | None]:
+    now_ms: int | None,
+    max_stale_ms: int | None,
+    parse_level: Callable[[Mapping[str, Any]], T | None],
+) -> tuple[int | None, tuple[T, ...]] | None:
     if not isinstance(raw, Mapping):
-        return False, None
-    ts_ms = _extract_snap_ts_ms(raw)
+        return None
+    ts_ms = extract_ts_ms(raw, _SNAP_TS_KEYS)
     if (
         now_ms is not None
         and max_stale_ms is not None
         and ts_ms is not None
         and (now_ms - ts_ms) > max_stale_ms
     ):
-        return False, None
-    return True, ts_ms
+        return None
+    raw_levels = raw.get("levels")
+    if not isinstance(raw_levels, Sequence) or isinstance(raw_levels, (str, bytes)):
+        return ts_ms, ()
+    levels = tuple(
+        lvl
+        for item in raw_levels
+        if isinstance(item, Mapping) and (lvl := parse_level(item)) is not None
+    )
+    return ts_ms, levels
+
+
+def _parse_liq_level(item: Mapping[str, Any]) -> LiqBookLevel | None:
+    if (px := parse_pos_float(item.get("price"))) is None:
+        return None
+    return LiqBookLevel(
+        price=px,
+        long_notional=parse_nonneg_float(item.get("long_notional")),
+        short_notional=parse_nonneg_float(item.get("short_notional")),
+    )
+
+
+def _parse_trigger_level(item: Mapping[str, Any]) -> TriggerBookLevel | None:
+    if (pb := parse_pos_float(item.get("price_bucket"))) is None:
+        return None
+    return TriggerBookLevel(
+        price_bucket=pb,
+        bid_size=parse_nonneg_float(item.get("bid_size")),
+        ask_size=parse_nonneg_float(item.get("ask_size")),
+    )
 
 
 def parse_liq_book_snapshot(
@@ -125,27 +123,14 @@ def parse_liq_book_snapshot(
     max_stale_ms: int | None = None,
 ) -> LiqBookSnapshot | None:
     """Parse one raw 0xArchive ``/liquidations/{sym}/levels`` snapshot dict."""
-    ok, ts_ms = _check_book_ts(raw, now_ms=now_ms, max_stale_ms=max_stale_ms)
-    if not ok:
+    parsed = _parse_book_levels(
+        raw, now_ms=now_ms, max_stale_ms=max_stale_ms, parse_level=_parse_liq_level
+    )
+    if parsed is None:
         return None
-    raw_levels = raw.get("levels")
-    levels: list[LiqBookLevel] = []
-    if isinstance(raw_levels, Sequence) and not isinstance(raw_levels, (str, bytes)):
-        for item in raw_levels:
-            if not isinstance(item, Mapping):
-                continue
-            px = _safe_float(item.get("price"), math.nan)
-            if not _is_valid_price(px):
-                continue
-            levels.append(
-                LiqBookLevel(
-                    price=px,
-                    long_notional=_safe_nonneg(item.get("long_notional")),
-                    short_notional=_safe_nonneg(item.get("short_notional")),
-                )
-            )
-    mid_px = _safe_nonneg(raw.get("mid_price") or raw.get("mark_price"))
-    return LiqBookSnapshot(snapshot_ts_ms=ts_ms, levels=tuple(levels), mid_price=mid_px)
+    ts_ms, levels = parsed
+    mid_px = parse_nonneg_float(raw.get("mid_price") or raw.get("mark_price"))
+    return LiqBookSnapshot(snapshot_ts_ms=ts_ms, levels=levels, mid_price=mid_px)
 
 
 def parse_trigger_book_snapshot(
@@ -155,29 +140,16 @@ def parse_trigger_book_snapshot(
     max_stale_ms: int | None = None,
 ) -> TriggerBookSnapshot | None:
     """Parse one raw 0xArchive ``/orders/{sym}/trigger-levels`` snapshot dict."""
-    ok, ts_ms = _check_book_ts(raw, now_ms=now_ms, max_stale_ms=max_stale_ms)
-    if not ok:
+    parsed = _parse_book_levels(
+        raw, now_ms=now_ms, max_stale_ms=max_stale_ms, parse_level=_parse_trigger_level
+    )
+    if parsed is None:
         return None
-    raw_levels = raw.get("levels")
-    levels: list[TriggerBookLevel] = []
-    if isinstance(raw_levels, Sequence) and not isinstance(raw_levels, (str, bytes)):
-        for item in raw_levels:
-            if not isinstance(item, Mapping):
-                continue
-            pb = _safe_float(item.get("price_bucket"), math.nan)
-            if not _is_valid_price(pb):
-                continue
-            levels.append(
-                TriggerBookLevel(
-                    price_bucket=pb,
-                    bid_size=_safe_nonneg(item.get("bid_size")),
-                    ask_size=_safe_nonneg(item.get("ask_size")),
-                )
-            )
+    ts_ms, levels = parsed
     return TriggerBookSnapshot(
         snapshot_ts_ms=ts_ms,
-        mid_price=_safe_nonneg(raw.get("mid_price")),
-        levels=tuple(levels),
+        mid_price=parse_nonneg_float(raw.get("mid_price")),
+        levels=levels,
     )
 
 
@@ -265,12 +237,8 @@ def align_books_causal(
     if n == 0 or (not compute_fuel and not compute_skew):
         return fuel_up, fuel_dn, trig_skew
 
-    liq_by_ts: dict[int, LiqBookSnapshot] = {
-        s.snapshot_ts_ms: s for s in liq_snapshots if s.snapshot_ts_ms is not None
-    }
-    trig_by_ts: dict[int, TriggerBookSnapshot] = {
-        s.snapshot_ts_ms: s for s in trigger_snapshots if s.snapshot_ts_ms is not None
-    }
+    liq_by_ts = {s.snapshot_ts_ms: s for s in liq_snapshots if s.snapshot_ts_ms is not None}
+    trig_by_ts = {s.snapshot_ts_ms: s for s in trigger_snapshots if s.snapshot_ts_ms is not None}
     liq_ts = sorted(liq_by_ts)
     trig_ts = sorted(trig_by_ts)
     if not liq_ts and not trig_ts:
@@ -296,11 +264,9 @@ def align_books_causal(
             if t_idx >= 0 and (ts_close - trig_ts[t_idx]) <= max_stale_ms:
                 tb = trig_ordered[t_idx]
                 if compute_skew:
-                    cached = skew_cache.get(t_idx)
-                    if cached is None:
-                        cached = compute_trigger_skew(tb, skew_band_pct)
-                        skew_cache[t_idx] = cached
-                    trig_skew[i] = cached
+                    if t_idx not in skew_cache:
+                        skew_cache[t_idx] = compute_trigger_skew(tb, skew_band_pct)
+                    trig_skew[i] = skew_cache[t_idx]
 
         if compute_fuel and ((lb is not None and lb.levels) or (tb is not None and tb.levels)):
             fuel_up[i] = compute_downstream_fuel(lb, tb, 1, px, fuel_band_pct)

@@ -1,18 +1,17 @@
 """Venue presets, fee/slippage models, bar types, and synthetic Nautilus instruments."""
 
 import math
-from dataclasses import dataclass, replace
-from decimal import Decimal
+from dataclasses import dataclass, fields, replace
 from enum import StrEnum
 from typing import Any, Final, assert_never
 lazy from collections.abc import Callable, Mapping
+lazy from decimal import Decimal
 
-import numpy as np
 from nautilus_trader.execution import FeeModel
-from nautilus_trader.model import (
-    AccountType,
+from nautilus_trader.model import AccountType, BarAggregation, OmsType
+lazy import numpy as np
+lazy from nautilus_trader.model import (
     AggregationSource,
-    BarAggregation,
     BarSpecification,
     BarType,
     CryptoPerpetual,
@@ -22,7 +21,6 @@ from nautilus_trader.model import (
     InstrumentId,
     LiquiditySide,
     Money,
-    OmsType,
     OrderType,
     Price,
     PriceType,
@@ -30,7 +28,7 @@ from nautilus_trader.model import (
     Symbol,
 )
 
-from naughty.expr import CompilationError, InvalidExprError, parse_timeframe_spec
+lazy from naughty.expr import CompilationError, InvalidExprError, parse_timeframe_spec
 
 type NautilusInstrument = CryptoPerpetual | CurrencyPair | Equity
 type FeeRateProvider = Callable[[str, int], float | None]
@@ -75,10 +73,6 @@ def _validate_bounded_float(
     return 0.0 if fval == 0.0 else fval
 
 
-def _validate_fee_float(value: object, name: str, lo: float, hi: float | None = None) -> float:
-    return _validate_bounded_float(value, "Fees", name, lo, hi)
-
-
 @dataclass(frozen=True, slots=True)
 class Fees:
     """Maker/taker commission rates in decimal ratio scale (maker permits rebates down to -5bps)."""
@@ -90,22 +84,23 @@ class Fees:
     max_spread_bps: float | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "maker", _validate_fee_float(self.maker, "maker", -0.0005, 1.0))
-        object.__setattr__(self, "taker", _validate_fee_float(self.taker, "taker", 0.0, 1.0))
         if not isinstance(self.include_spread, bool):
             raise InvalidExprError(
                 f"Fees.include_spread must be a bool, got {self.include_spread!r}."
             )
-        object.__setattr__(
-            self,
-            "stop_slip_offset",
-            _validate_fee_float(self.stop_slip_offset, "stop_slip_offset", 0.0),
-        )
+        for name, lo, hi in (
+            ("maker", -0.0005, 1.0),
+            ("taker", 0.0, 1.0),
+            ("stop_slip_offset", 0.0, None),
+        ):
+            object.__setattr__(
+                self, name, _validate_bounded_float(getattr(self, name), "Fees", name, lo, hi)
+            )
         if self.max_spread_bps is not None:
             object.__setattr__(
                 self,
                 "max_spread_bps",
-                _validate_fee_float(self.max_spread_bps, "max_spread_bps", 0.0),
+                _validate_bounded_float(self.max_spread_bps, "Fees", "max_spread_bps", 0.0),
             )
 
 
@@ -118,8 +113,6 @@ class FeeTierMode(StrEnum):
 
 
 def _validate_fee_tier_mode(value: object) -> FeeTierMode:
-    if isinstance(value, FeeTierMode):
-        return value
     if isinstance(value, str):
         try:
             return FeeTierMode(value)
@@ -215,46 +208,19 @@ class VenueSpec:
             raise InvalidExprError("VenueSpec margin_init and margin_maint must be in (0.0, 1.0].")
 
     def __reduce__(self) -> tuple[Any, ...]:
-        return (
-            _reconstruct_venue_spec,
-            (
-                self.name,
-                self.asset_class,
-                self.oms_type.name,
-                self.account_type.name,
-                self.base_currency,
-                self.fees,
-                self.margin_init,
-                self.margin_maint,
-                self.symbol_suffix,
-                self.allow_cash_borrowing,
-            ),
-        )
+        kw = {
+            f.name: getattr(self, f.name)
+            for f in fields(self)
+            if f.name not in ("oms_type", "account_type")
+        }
+        return (_reconstruct_venue_spec, (self.oms_type.name, self.account_type.name, kw))
 
 
-def _reconstruct_venue_spec(
-    name: str,
-    asset_class: AssetClass,
-    oms_name: str,
-    account_name: str,
-    base_currency: str,
-    fees: Fees,
-    margin_init: float,
-    margin_maint: float,
-    symbol_suffix: str,
-    allow_cash_borrowing: bool,
-) -> VenueSpec:
+def _reconstruct_venue_spec(oms_name: str, account_name: str, kwargs: dict[str, Any]) -> VenueSpec:
     return VenueSpec(
-        name=name,
-        asset_class=asset_class,
         oms_type=OmsType.from_str(oms_name),
         account_type=AccountType.from_str(account_name),
-        base_currency=base_currency,
-        fees=fees,
-        margin_init=margin_init,
-        margin_maint=margin_maint,
-        symbol_suffix=symbol_suffix,
-        allow_cash_borrowing=allow_cash_borrowing,
+        **kwargs,
     )
 
 
@@ -367,10 +333,7 @@ def build_synthetic_instrument(
 
     quote_code = venue_spec.base_currency.upper()
     upper_alias = alias.upper()
-    if upper_alias.endswith(quote_code) and len(upper_alias) > len(quote_code):
-        base_code = upper_alias[: -len(quote_code)]
-    else:
-        base_code = upper_alias
+    base_code = upper_alias.removesuffix(quote_code) or upper_alias
     base_ccy = Currency.from_str(base_code)
     size_inc = Quantity.from_str("0.000001")
     min_notional = Money(1.0, quote_ccy)
@@ -432,16 +395,15 @@ def _canonical_fee_coin(symbol: str) -> str:
     return s
 
 
-def _coerce_finite_float(raw: Any) -> float | None:
+def _order_ts_ns(order: Any) -> int:
+    return int(getattr(order, "ts_last", 0) or getattr(order, "ts_init", 0) or 0)
+
+
+def _coerce_finite_float(raw: Any, *, nonneg: bool = False) -> float | None:
     if raw is None or isinstance(raw, bool):
         return None
     fval = float(raw)
-    return fval if math.isfinite(fval) else None
-
-
-def _coerce_nonneg_float(raw: Any) -> float | None:
-    fval = _coerce_finite_float(raw)
-    return fval if fval is not None and fval >= 0.0 else None
+    return fval if math.isfinite(fval) and (not nonneg or fval >= 0.0) else None
 
 
 def _normalize_fee_schedule(
@@ -511,6 +473,21 @@ def _normalize_fee_schedule(
     return out
 
 
+def _asof_lookup(
+    entry: tuple[np.ndarray, np.ndarray] | None,
+    ts_ns: int,
+) -> bool | float | None:
+    if entry is None:
+        return None
+    ts_arr, val_arr = entry
+    if ts_arr.size == 0 or (idx := int(np.searchsorted(ts_arr, ts_ns, side="right")) - 1) < 0:
+        return None
+    if val_arr.dtype == np.bool_:
+        return bool(val_arr[idx])
+    val = float(val_arr[idx])
+    return val if math.isfinite(val) else None
+
+
 def _lookup_schedule_value(
     schedule: Mapping[str, tuple[np.ndarray, np.ndarray]],
     raw_sym: str,
@@ -524,34 +501,11 @@ def _lookup_schedule_value(
         entry = schedule.get(raw_sym)
     if entry is None and (upper := coin.upper()) != coin:
         entry = schedule.get(upper)
-    if entry is None:
-        return None
-    ts_arr, val_arr = entry
-    if ts_arr.size == 0:
-        return None
-    idx = int(np.searchsorted(ts_arr, ts_ns, side="right")) - 1
-    if idx < 0:
-        return None
-    if val_arr.dtype == np.bool_:
-        return bool(val_arr[idx])
-    val = float(val_arr[idx])
-    return val if math.isfinite(val) else None
+    return _asof_lookup(entry, ts_ns)
 
 
-def _reconstruct_tiered_fee_model(
-    config: TieredFeeConfig,
-    rate_provider: FeeRateProvider | None,
-    spread_provider: FeeSpreadProvider | None,
-    schedule_by_sym: dict[str, tuple[np.ndarray, np.ndarray]],
-    tier_schedule_by_sym: dict[str, tuple[np.ndarray, np.ndarray]],
-) -> TieredFeeModel:
-    return TieredFeeModel(
-        config,
-        rate_provider=rate_provider,
-        spread_provider=spread_provider,
-        schedule_by_sym=schedule_by_sym or None,
-        tier_schedule_by_sym=tier_schedule_by_sym or None,
-    )
+def _reconstruct_kw(cls: type[Any], kwargs: dict[str, Any]) -> Any:
+    return cls(**kwargs)
 
 
 class TieredFeeModel(FeeModel):
@@ -584,14 +538,14 @@ class TieredFeeModel(FeeModel):
             raise InvalidExprError(
                 f"TieredFeeModel.config must be a TieredFeeConfig, got {type(cfg).__name__!r}."
             )
-        if rate_provider is not None and not callable(rate_provider):
-            raise InvalidExprError(
-                f"TieredFeeModel.rate_provider must be callable or None, got {rate_provider!r}."
-            )
-        if spread_provider is not None and not callable(spread_provider):
-            raise InvalidExprError(
-                f"TieredFeeModel.spread_provider must be callable or None, got {spread_provider!r}."
-            )
+        for name, provider in (
+            ("rate_provider", rate_provider),
+            ("spread_provider", spread_provider),
+        ):
+            if provider is not None and not callable(provider):
+                raise InvalidExprError(
+                    f"TieredFeeModel.{name} must be callable or None, got {provider!r}."
+                )
         self._config = cfg
         self._majors_upper: frozenset[str] = frozenset(m.upper() for m in cfg.majors)
         self._rate_provider = rate_provider
@@ -690,10 +644,10 @@ class TieredFeeModel(FeeModel):
         schedule: Mapping[str, tuple[np.ndarray, np.ndarray]],
     ) -> float:
         cfg = self._config
-        if coin in cfg.majors or coin.upper() in self._majors_upper:
+        if coin.upper() in self._majors_upper:
             return cfg.major_rate
         if self._rate_provider is not None:
-            provided = _coerce_nonneg_float(self._rate_provider(coin, ts_ns))
+            provided = _coerce_finite_float(self._rate_provider(coin, ts_ns), nonneg=True)
             if provided is not None:
                 return provided
         val = _lookup_schedule_value(schedule, raw_sym, coin, ts_ns)
@@ -729,7 +683,7 @@ class TieredFeeModel(FeeModel):
                     and not self._schedule_by_sym
                     and self._rate_provider is not None
                 ):
-                    direct = _coerce_nonneg_float(self._rate_provider(coin, ts))
+                    direct = _coerce_finite_float(self._rate_provider(coin, ts), nonneg=True)
                     if direct is not None:
                         return direct
                 return self._tiered_rate(raw_sym, coin, ts, schedule=self._tier_schedule_by_sym)
@@ -744,44 +698,26 @@ class TieredFeeModel(FeeModel):
         _instrument: Any,
     ) -> Money:
         qty_f, px_f, mult, q_ccy = _extract_fill_context(_fill_quantity, _fill_px, _instrument)
-        ts_ns = int(getattr(_order, "ts_last", 0) or getattr(_order, "ts_init", 0) or 0)
-        rate = self.rate_for(str(_instrument.id), ts_ns=ts_ns)
+        rate = self.rate_for(str(_instrument.id), ts_ns=_order_ts_ns(_order))
         return Money(qty_f * px_f * mult * rate, q_ccy)
 
     def __reduce__(self) -> tuple[Any, ...]:
         return (
-            _reconstruct_tiered_fee_model,
+            _reconstruct_kw,
             (
-                self._config,
-                self._rate_provider,
-                self._spread_provider,
-                self._schedule_by_sym,
-                self._tier_schedule_by_sym,
+                TieredFeeModel,
+                {
+                    "config": self._config,
+                    "rate_provider": self._rate_provider,
+                    "spread_provider": self._spread_provider,
+                    "schedule_by_sym": self._schedule_by_sym or None,
+                    "tier_schedule_by_sym": self._tier_schedule_by_sym or None,
+                },
             ),
         )
 
     def __repr__(self) -> str:
         return f"TieredFeeModel(config={self._config!r})"
-
-
-def _reconstruct_spread_slip_fee_model(
-    maker: float,
-    taker: float,
-    include_spread: bool,
-    stop_slip_offset: float,
-    spread_series_by_inst: dict[str, tuple[np.ndarray, np.ndarray]],
-    quote_tick_insts: frozenset[str],
-    max_spread_bps: float | None,
-) -> _SpreadSlipFeeModel:
-    return _SpreadSlipFeeModel(
-        maker=maker,
-        taker=taker,
-        include_spread=include_spread,
-        stop_slip_offset=stop_slip_offset,
-        spread_series_by_inst=spread_series_by_inst,
-        quote_tick_insts=quote_tick_insts,
-        max_spread_bps=max_spread_bps,
-    )
 
 
 class _SpreadSlipFeeModel(FeeModel):
@@ -806,23 +742,14 @@ class _SpreadSlipFeeModel(FeeModel):
         self._spread_series = dict(spread_series_by_inst)
         self._quote_tick_insts = quote_tick_insts
         self._max_spread_bps = (
-            _validate_fee_float(max_spread_bps, "max_spread_bps", 0.0)
+            _validate_bounded_float(max_spread_bps, "Fees", "max_spread_bps", 0.0)
             if max_spread_bps is not None
             else None
         )
 
     def _lookup_spread(self, iid_str: str, ts_ns: int) -> float:
-        entry = self._spread_series.get(iid_str)
-        if entry is None:
-            return 0.0
-        ts_arr, sp_arr = entry
-        if ts_arr.size == 0:
-            return 0.0
-        idx = int(np.searchsorted(ts_arr, ts_ns, side="right")) - 1
-        if idx < 0:
-            return 0.0
-        val = float(sp_arr[idx])
-        return val if (math.isfinite(val) and val > 0.0) else 0.0
+        val = _asof_lookup(self._spread_series.get(iid_str), ts_ns)
+        return val if isinstance(val, float) and val > 0.0 else 0.0
 
     def get_commission(
         self,
@@ -838,8 +765,7 @@ class _SpreadSlipFeeModel(FeeModel):
 
         iid_str = str(_instrument.id)
         if self._include_spread and not is_maker and iid_str not in self._quote_tick_insts:
-            ts_ns = int(getattr(_order, "ts_last", 0) or getattr(_order, "ts_init", 0) or 0)
-            sp = self._lookup_spread(iid_str, ts_ns)
+            sp = self._lookup_spread(iid_str, _order_ts_ns(_order))
             if sp > 0.0:
                 if self._max_spread_bps is not None and px_f > 0.0:
                     sp = min(sp, px_f * self._max_spread_bps * 1e-4)
@@ -855,15 +781,18 @@ class _SpreadSlipFeeModel(FeeModel):
 
     def __reduce__(self) -> tuple[Any, ...]:
         return (
-            _reconstruct_spread_slip_fee_model,
+            _reconstruct_kw,
             (
-                self._maker,
-                self._taker,
-                self._include_spread,
-                self._stop_slip_offset,
-                self._spread_series,
-                self._quote_tick_insts,
-                self._max_spread_bps,
+                _SpreadSlipFeeModel,
+                {
+                    "maker": self._maker,
+                    "taker": self._taker,
+                    "include_spread": self._include_spread,
+                    "stop_slip_offset": self._stop_slip_offset,
+                    "spread_series_by_inst": self._spread_series,
+                    "quote_tick_insts": self._quote_tick_insts,
+                    "max_spread_bps": self._max_spread_bps,
+                },
             ),
         )
 
@@ -883,8 +812,7 @@ __all__ = [
     "TieredFeeModel",
     "VenueSpec",
     "_SpreadSlipFeeModel",
-    "_reconstruct_spread_slip_fee_model",
-    "_reconstruct_tiered_fee_model",
+    "_reconstruct_kw",
     "_reconstruct_venue_spec",
     "build_synthetic_instrument",
     "make_bar_type",

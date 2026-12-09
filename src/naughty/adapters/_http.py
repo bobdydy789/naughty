@@ -1,7 +1,5 @@
 """Shared HTTP retry/backoff, pooled client lifecycle, and atomic persistence helpers."""
 
-import email.utils
-import json
 import logging
 import math
 import os
@@ -12,12 +10,14 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC
 from typing import Any, Final, Self
+lazy import email.utils
+lazy import json
 lazy from collections.abc import Callable, Mapping
 lazy from pathlib import Path
 
-import httpx
+lazy import httpx
 
-from naughty.adapters.base import AdapterRequestError, TokenBucket
+from naughty.adapters.base import AdapterRequestError, TokenBucket, require_finite_float
 
 logger = logging.getLogger("naughty.adapters.http")
 
@@ -71,17 +71,12 @@ class RetryPolicy:
             raise ValueError(
                 f"Invalid delay bounds: min_delay={self.min_delay!r}, max_delay={self.max_delay!r}"
             )
-        if not math.isfinite(self.jitter) or self.jitter < 0.0:
-            raise ValueError(f"jitter must be finite and >= 0, got {self.jitter!r}")
-        if not math.isfinite(self.status_backoff_factor) or self.status_backoff_factor < 0.0:
-            raise ValueError(
-                f"status_backoff_factor must be finite and >= 0, got {self.status_backoff_factor!r}"
-            )
-        if not math.isfinite(self.transport_backoff_factor) or self.transport_backoff_factor < 0.0:
-            raise ValueError(
-                "transport_backoff_factor must be finite and >= 0, "
-                f"got {self.transport_backoff_factor!r}"
-            )
+        for name, val in (
+            ("jitter", self.jitter),
+            ("status_backoff_factor", self.status_backoff_factor),
+            ("transport_backoff_factor", self.transport_backoff_factor),
+        ):
+            require_finite_float(val, name, min_value=0.0)
 
 
 def compute_retry_delay(

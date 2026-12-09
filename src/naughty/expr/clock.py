@@ -2,10 +2,10 @@
 
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime
 from functools import lru_cache
 from typing import Final
 lazy from collections.abc import Sequence
+lazy from datetime import date, datetime
 lazy from zoneinfo import ZoneInfo
 
 lazy import numpy as np
@@ -15,12 +15,10 @@ from naughty.expr._tz_clock import (
     _EPOCH_ORDINAL,
     _as_1d_int64,
     _build_weekday_mask,
-    _dt_sec_of_day,
-    _exact_local_dt,
-    _fast_local_clock,
     _fast_local_clock_array,
     _is_non_str_seq,
     _is_strict_int,
+    _local_clock,
     _normalize_weekdays,
 )
 from naughty.expr.ast import Expr, ExprDType
@@ -240,9 +238,7 @@ class SessionClockExpr(Expr[bool]):
     sunday_start: str | None = None
     skip_half_hour: bool = False
     weekdays: tuple[int, ...] | None = None
-    _compiled: _CompiledSessionClock | None = field(
-        default=None, init=False, repr=False, compare=False
-    )
+    _compiled: _CompiledSessionClock = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         resolve_zoneinfo(self.tz)
@@ -286,12 +282,10 @@ class SessionClockExpr(Expr[bool]):
                 "weekdays",
                 _normalize_weekdays(self.weekdays, context="SessionClockExpr.weekdays"),
             )
-        self._get_compiled()
-
-    def _get_compiled(self) -> _CompiledSessionClock:
-        comp = self._compiled
-        if comp is None:
-            comp = _compile_session_clock_key(
+        object.__setattr__(
+            self,
+            "_compiled",
+            _compile_session_clock_key(
                 self.tz,
                 self.start,
                 self.end,
@@ -301,49 +295,25 @@ class SessionClockExpr(Expr[bool]):
                 self.sunday_start,
                 self.skip_half_hour,
                 self.weekdays,
-            )
-            object.__setattr__(self, "_compiled", comp)
-        return comp
+            ),
+        )
 
     @property
     def dtype(self) -> ExprDType:
         return ExprDType.BOOL
 
-    def _evaluate_exact_datetime(
-        self,
-        ts_event_ns: int,
-        tf_ns: int,
-        comp: _CompiledSessionClock,
-    ) -> bool:
-        dt_local = _exact_local_dt(comp.zone, ts_event_ns)
-        if _is_day_num_excluded(comp, dt_local.date().toordinal() - _EPOCH_ORDINAL):
-            return False
-        if not _matches_local_session_window(comp, dt_local.weekday(), _dt_sec_of_day(dt_local)):
-            return False
-        if comp.skip_half_hour:
-            open_ns = ts_event_ns - tf_ns if tf_ns > 0 else ts_event_ns
-            dt_open = _exact_local_dt(comp.zone, open_ns)
-            if (dt_open.minute % 30) == 0 and dt_open.second == 0:
-                return False
-        return True
-
     def evaluate_ts_ns(self, ts_event_ns: int, tf_ns: int = 0) -> bool:
         """Evaluate this DST-aware session clock causally for bar close ``ts_event_ns``."""
-        comp = self._get_compiled()
-        local = _fast_local_clock(comp.zone, ts_event_ns)
-        if local is not None:
-            day_num, sec_of_day = local
-            if _is_day_num_excluded(comp, day_num) or not _matches_local_session_window(
-                comp, (day_num + 3) % 7, sec_of_day
-            ):
-                return False
-            if not comp.skip_half_hour:
-                return True
-            open_ns = ts_event_ns - tf_ns if tf_ns > 0 else ts_event_ns
-            open_local = _fast_local_clock(comp.zone, open_ns)
-            if open_local is not None:
-                return (open_local[1] % _HALF_HOUR_SECONDS) != 0
-        return self._evaluate_exact_datetime(ts_event_ns, tf_ns, comp)
+        comp = self._compiled
+        day_num, sec_of_day = _local_clock(comp.zone, ts_event_ns)
+        if _is_day_num_excluded(comp, day_num) or not _matches_local_session_window(
+            comp, (day_num + 3) % 7, sec_of_day
+        ):
+            return False
+        if not comp.skip_half_hour:
+            return True
+        open_ns = ts_event_ns - tf_ns if tf_ns > 0 else ts_event_ns
+        return (_local_clock(comp.zone, open_ns)[1] % _HALF_HOUR_SECONDS) != 0
 
     def evaluate_ts_ns_array(self, ts_ns: np.ndarray, bar_tf_ns: int = 0) -> np.ndarray:
         """Vectorized evaluation over 1D ``int64`` ns timestamps matching ``evaluate_ts_ns``."""
@@ -351,7 +321,7 @@ class SessionClockExpr(Expr[bool]):
         if arr.shape[0] == 0:
             return np.empty(0, dtype=np.bool_)
 
-        comp = self._get_compiled()
+        comp = self._compiled
         day_num, sec_of_day, fast_ok = _fast_local_clock_array(comp.zone, arr)
         wd = (day_num + 3) % 7
 
@@ -387,7 +357,7 @@ class SessionClockExpr(Expr[bool]):
 
         if not bool(fast_ok.all()):
             for idx in np.flatnonzero(~fast_ok).tolist():
-                res[idx] = self._evaluate_exact_datetime(int(arr[idx]), bar_tf_ns, comp)
+                res[idx] = self.evaluate_ts_ns(int(arr[idx]), bar_tf_ns)
         return res
 
 

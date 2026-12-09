@@ -2,15 +2,14 @@
 
 import bisect
 import math
-from collections import deque
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Final
-lazy from collections.abc import Callable
+lazy from collections import deque
+lazy from collections.abc import Callable, Mapping
 
-import numpy as np
-from nautilus_trader.indicators import (
+lazy import numpy as np
+lazy from nautilus_trader.indicators import (
     DirectionalMovement,
     SimpleMovingAverage,
     WilderMovingAverage,
@@ -62,11 +61,13 @@ def _clamp_0_100(val: float) -> float:
     return 0.0 if val < 0.0 else (100.0 if val > 100.0 else val)
 
 
-def _safe_log_ratio(x: float, prev: float) -> float:
-    if x <= 0.0 or prev <= 0.0:
-        return _nan
-    ratio = x / prev
-    return _log(ratio) if (ratio > 0.0 and _isfinite(ratio)) else _nan
+def _bar_return(x: float, prev: float, is_log: bool) -> float:
+    if is_log:
+        if x <= 0.0 or prev <= 0.0:
+            return _nan
+        ratio = x / prev
+        return _log(ratio) if (ratio > 0.0 and _isfinite(ratio)) else _nan
+    return (x / prev - 1.0) if prev != 0.0 else _nan
 
 
 @dataclass(slots=True)
@@ -257,10 +258,7 @@ class StreamingRollingStats:
                     prev = ring.push(x)
                     if prev != prev:
                         return self._emit_nan()
-                    if is_log:
-                        out = _safe_log_ratio(x, prev)
-                    else:
-                        out = (x / prev - 1.0) if prev != 0.0 else _nan
+                    out = _bar_return(x, prev, is_log)
                     return self._emit(out) if _isfinite(out) else self._emit_nan()
 
                 return _update_ret, ring.reset
@@ -278,11 +276,7 @@ class StreamingRollingStats:
                     p = prev_px
                     prev_px = x
                     if p == p:
-                        r = (
-                            _safe_log_ratio(x, p)
-                            if is_log
-                            else ((x / p - 1.0) if p != 0.0 else _nan)
-                        )
+                        r = _bar_return(x, p, is_log)
                         if _isfinite(r):
                             zs.update_raw(r)
                             if zs.initialized:

@@ -2,29 +2,29 @@
 
 import atexit
 import logging
-import os
-import pickle
 import threading
 from collections.abc import Mapping
-from concurrent.futures import ProcessPoolExecutor
-from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, replace
 from typing import Any, Final
+lazy import os
+lazy import pickle
 lazy from collections.abc import Callable, Sequence
+lazy from concurrent.futures import ProcessPoolExecutor
+lazy from concurrent.futures.process import BrokenProcessPool
 lazy from types import SimpleNamespace
 
-import numpy as np
-import polars as pl
+lazy import numpy as np
+lazy import polars as pl
 lazy from nautilus_trader.execution import FeeModel
 
-from naughty.expr import (
+lazy from naughty.expr import (
     FfillLimitInput,
     InvalidExprError,
     WallDurationInput,
     parse_timeframe_ns,
     resolve_ffill_limit,
 )
-from naughty.runner.data import (
+lazy from naughty.runner.data import (
     BarTimestampAlignment,
     DataInput,
     TimeBound,
@@ -33,13 +33,14 @@ from naughty.runner.data import (
     _resolve_window_bounds_ns,
     _validate_bar_timestamps,
 )
-from naughty.runner.results import BacktestResult, SweepResult
-from naughty.runner.session import (
+lazy from naughty.runner.results import BacktestResult, SweepResult
+lazy from naughty.runner.session import (
     _ReusableBacktestSession,
     _validate_capital,
     execute_nautilus_backtest,
 )
-from naughty.strategy import (
+lazy from naughty.runner.venues import Fees, VenueSpec
+lazy from naughty.strategy import (
     InstrumentsInput,
     MissingBarPolicy,
     StalePositionPolicy,
@@ -47,7 +48,6 @@ from naughty.strategy import (
     StrategyPlan,
     StrategyTemplate,
 )
-lazy from naughty.runner.venues import Fees, VenueSpec
 
 logger = logging.getLogger(__name__)
 
@@ -71,20 +71,22 @@ _TRANSIENT_ADAPTER_ATTRS: Final[frozenset[str]] = frozenset(
 
 def _extract_object_state(obj: Any) -> dict[str, Any] | None:
     inst_dict = getattr(obj, "__dict__", None)
-    has_slots = any("__slots__" in cls.__dict__ for cls in type(obj).__mro__)
-    if not isinstance(inst_dict, dict) and not has_slots:
-        return None
+    has_dict = isinstance(inst_dict, dict)
     state: dict[str, Any] = (
         {
             k: v
             for k, v in inst_dict.items()
             if k not in _TRANSIENT_ADAPTER_ATTRS and not isinstance(v, _LOCK_TYPES)
         }
-        if isinstance(inst_dict, dict)
+        if has_dict
         else {}
     )
+    has_slots = False
     for cls in type(obj).__mro__:
-        slots = cls.__dict__.get("__slots__", ())
+        if "__slots__" not in cls.__dict__:
+            continue
+        has_slots = True
+        slots = cls.__dict__["__slots__"]
         for slot_name in (slots,) if isinstance(slots, str) else slots:
             if (
                 slot_name not in ("__dict__", "__weakref__")
@@ -94,7 +96,7 @@ def _extract_object_state(obj: Any) -> dict[str, Any] | None:
                 and not isinstance(val := getattr(obj, slot_name), _LOCK_TYPES)
             ):
                 state[slot_name] = val
-    return state
+    return state if (has_dict or has_slots) else None
 
 
 def _freeze_structural_value(val: Any, _depth: int = 0) -> Any:
@@ -473,22 +475,20 @@ def sweep[**P](
     )
 
     ref_tuple = tuple(sorted(dataset.reference_symbols))
-    indexed_items: list[_SweepIndexedItem] = []
-    for orig_idx, (params, strat) in enumerate(grid):
-        bound_plan = strat.inspect(
-            timeframe=timeframe,
-            instruments=dataset.instrument_id_strs,
-            symbol=symbol,
-            reference_only=ref_tuple,
+    indexed_items = [
+        _SweepIndexedItem(
+            orig_idx=orig_idx,
+            params=params,
+            strategy=strat,
+            bound_plan=strat.inspect(
+                timeframe=timeframe,
+                instruments=dataset.instrument_id_strs,
+                symbol=symbol,
+                reference_only=ref_tuple,
+            ),
         )
-        indexed_items.append(
-            _SweepIndexedItem(
-                orig_idx=orig_idx,
-                params=params,
-                strategy=strat,
-                bound_plan=bound_plan,
-            )
-        )
+        for orig_idx, (params, strat) in enumerate(grid)
+    ]
 
     shared_cfg = _SweepSharedConfig(
         dataset=dataset,
@@ -515,8 +515,7 @@ def sweep[**P](
     ):
         eff_workers = 1
     else:
-        cpu_cnt = os.process_cpu_count() or 1
-        eff_workers = min(max_workers if max_workers is not None else cpu_cnt, n_tasks)
+        eff_workers = min(max_workers or os.process_cpu_count() or 1, n_tasks)
 
     if eff_workers > 1:
         unpicklable = [

@@ -1,34 +1,42 @@
 """3-way replay & checkpoint parity verification across batch, hydrated, and restarted runs."""
 
-import copy
 import logging
-import math
-from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
-lazy from collections.abc import Sequence
+lazy import copy
+lazy import math
+lazy from collections.abc import Mapping, Sequence
+lazy from dataclasses import replace
 
-import numpy as np
-import polars as pl
+lazy import numpy as np
+lazy import polars as pl
 
-from naughty.adapters.hyperliquid import build_hl_fee_presets
-from naughty.compiler import BarrierPhase, FlushBatch, _is_timeframe_boundary
-from naughty.expr import (
+lazy from naughty.adapters.hyperliquid import build_hl_fee_presets
+lazy from naughty.compiler import BarrierPhase, FlushBatch, NaughtyStrategy, _is_timeframe_boundary
+lazy from naughty.expr import (
     CompilationError,
     FfillLimitInput,
     parse_timeframe_ns,
     resolve_ffill_limit,
 )
-from naughty.portfolio import model_history_window
-from naughty.runner.data import (
+lazy from naughty.portfolio import model_history_window
+lazy from naughty.runner.data import (
     BarArraySeries,
+    BarTimestampAlignment,
     _prepare_dataset,
+    _PreparedDataset,
     _validate_bar_timestamps,
 )
-from naughty.runner.session import execute_nautilus_backtest
-from naughty.runner.venues import resolve_venue_spec
-from naughty.strategy import MissingBarPolicy, StalePositionPolicy, StrategyMode
-from naughty.ta import (
+lazy from naughty.runner.session import execute_nautilus_backtest
+lazy from naughty.runner.venues import Fees, VenueSpec, resolve_venue_spec
+lazy from naughty.strategy import (
+    MissingBarPolicy,
+    StalePositionPolicy,
+    Strategy,
+    StrategyMode,
+    StrategyPlan,
+)
+lazy from naughty.ta import (
     AdxExpr,
     AtrExpr,
     BBandsNode,
@@ -41,10 +49,6 @@ from naughty.ta import (
     RmaExpr,
     RsiExpr,
 )
-lazy from naughty.compiler import NaughtyStrategy
-lazy from naughty.runner.data import BarTimestampAlignment, _PreparedDataset
-lazy from naughty.runner.venues import Fees, VenueSpec
-lazy from naughty.strategy import Strategy, StrategyPlan
 
 logger = logging.getLogger(__name__)
 
@@ -460,24 +464,22 @@ def _compare_step_traces(
     return max_diff
 
 
-_IIR_EXPR_TYPES = (
-    EmaExpr,
-    RmaExpr,
-    DemaExpr,
-    RsiExpr,
-    KamaExpr,
-    AtrExpr,
-    EwmaExpr,
-    AdxExpr,
-    MacdNode,
-    KeltnerNode,
-)
-
-
 def _plan_has_iir_indicator(plan: StrategyPlan) -> bool:
     """Return True if ``plan`` contains any infinite-impulse-response indicator slot."""
+    iir_types = (
+        EmaExpr,
+        RmaExpr,
+        DemaExpr,
+        RsiExpr,
+        KamaExpr,
+        AtrExpr,
+        EwmaExpr,
+        AdxExpr,
+        MacdNode,
+        KeltnerNode,
+    )
     return any(
-        isinstance(slot.expr, _IIR_EXPR_TYPES)
+        isinstance(slot.expr, iir_types)
         or (isinstance(slot.expr, BBandsNode) and slot.expr.ma == "ema")
         for slot in plan.slots
     )

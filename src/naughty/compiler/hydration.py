@@ -9,17 +9,21 @@ lazy import numpy as np
 lazy import polars as pl
 lazy from nautilus_trader.model import Bar, BarType
 
-from naughty.compiler._primitives import _EMPTY_FLOAT_MAP, _bar_snapshot_from_row
-from naughty.compiler.barrier import BarrierFSM, BarrierPhase
-from naughty.compiler.tape import (
+lazy from naughty.compiler._primitives import (
+    _bar_ohlcv_tuple,
+    _bar_snapshot_from_row,
+    _extract_sym_aux_frozen,
+)
+lazy from naughty.compiler.barrier import BarrierFSM, BarrierPhase
+lazy from naughty.compiler.tape import (
     BarFreshness,
     CompiledSubTape,
     CompiledTape,
     _TimeframeBridgeExec,
 )
-from naughty.expr import parse_timeframe_ns
-from naughty.portfolio import BarHistoryEntry, BarSnapshot, PortfolioModel
-from naughty.runner.data import normalize_ohlcv_frame, resample_closed_bars
+lazy from naughty.expr import parse_timeframe_ns
+lazy from naughty.portfolio import BarHistoryEntry, BarSnapshot, PortfolioModel
+lazy from naughty.runner.data import normalize_ohlcv_frame, resample_closed_bars
 lazy from naughty.strategy import MissingBarPolicy
 
 
@@ -52,16 +56,6 @@ def sync_timeframe_bridges(tape: CompiledTape) -> None:
     for ex in base_sub.executors:
         if isinstance(ex, _TimeframeBridgeExec):
             ex.step(tape.fbuf, tape.bbuf, ohlcv_base, active_base)
-
-
-def extract_sym_aux(tape: CompiledTape, ohlcv_tf: np.ndarray, sym_i: int) -> dict[str, float]:
-    if not tape.aux_name_to_col:
-        return {}
-    return {
-        sname: val
-        for sname, col_i in tape.aux_name_to_col.items()
-        if math.isfinite(val := float(ohlcv_tf[sym_i, col_i]))
-    }
 
 
 def populate_aux_for_step(
@@ -495,17 +489,7 @@ def ingest_historical_warmup_bars(
             restore_checkpoint = None
         ohlcv_tf = tape.ohlcv[tf_idx]
         active_tf = tape.step_active[tf_idx]
-        _write_ohlcv_row(
-            tape,
-            tf_idx,
-            sym_idx,
-            float(bar.open.as_double()),
-            float(bar.high.as_double()),
-            float(bar.low.as_double()),
-            float(bar.close.as_double()),
-            float(bar.volume.as_double()),
-            clear_missing=True,
-        )
+        _write_ohlcv_row(tape, tf_idx, sym_idx, *_bar_ohlcv_tuple(bar), clear_missing=True)
         active_tf.fill(False)
         active_tf[sym_idx] = True
         tape.ts_box[0] = bar_ts
@@ -524,8 +508,9 @@ def ingest_historical_warmup_bars(
             pending_model_ts = bar_ts
             sym = tape.all_symbols[sym_idx]
             pending_model_bars[sym] = _bar_snapshot_from_row(ohlcv_tf, sym_idx, is_ffilled=False)
-            sym_aux = extract_sym_aux(tape, ohlcv_tf, sym_idx)
-            pending_model_aux[sym] = frozendict(sym_aux) if sym_aux else _EMPTY_FLOAT_MAP
+            pending_model_aux[sym] = _extract_sym_aux_frozen(
+                tape.aux_name_to_col, ohlcv_tf, sym_idx
+            )
     _flush_pending_model()
     if restore_checkpoint is not None:
         restore_checkpoint()

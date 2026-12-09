@@ -11,17 +11,18 @@ Design invariants:
 - Zero overhead in backtests: ``NaughtyStrategy`` invokes the observer only when attached.
 """
 
-import contextlib
-import csv
-import json
 import math
-import sqlite3
-import threading
-import time
-from dataclasses import asdict, dataclass
-from pathlib import Path
+from dataclasses import dataclass
 from typing import Any, Final, Self
+lazy import contextlib
+lazy import csv
+lazy import json
+lazy import sqlite3
+lazy import threading
+lazy import time
 lazy from collections.abc import Mapping, Sequence
+lazy from dataclasses import asdict
+lazy from pathlib import Path
 
 lazy from nautilus_trader.model import (
     InstrumentId,
@@ -319,22 +320,20 @@ def _as_double(val: Any, default: float = 0.0) -> float:
     return out if math.isfinite(out) else default
 
 
-def _normalize_position_side(raw_side: Any, *, signed_qty: float | None = None) -> str:
+def _normalize_order_side(raw_side: Any) -> str:
     name = getattr(raw_side, "name", None)
-    text = str(name if name is not None else raw_side).upper()
+    return str(name if name is not None else raw_side).upper() or "UNKNOWN"
+
+
+def _normalize_position_side(raw_side: Any, *, signed_qty: float | None = None) -> str:
+    text = _normalize_order_side(raw_side)
     if text in ("BUY", "LONG"):
         return "LONG"
     if text in ("SELL", "SHORT"):
         return "SHORT"
     if signed_qty is not None:
         return "LONG" if signed_qty >= 0.0 else "SHORT"
-    return text or "UNKNOWN"
-
-
-def _normalize_order_side(raw_side: Any) -> str:
-    name = getattr(raw_side, "name", None)
-    text = str(name if name is not None else raw_side).upper()
-    return text or "UNKNOWN"
+    return text
 
 
 def _compute_position_mtm(
@@ -495,7 +494,7 @@ class LiveLedger:
         now_ns = int(started_at_ns) if started_at_ns is not None else time.time_ns()
         syms_json = json.dumps(list(symbols))
         refs_json = json.dumps(list(reference_symbols))
-        cap = float(initial_capital) if math.isfinite(float(initial_capital)) else 0.0
+        cap = _as_double(initial_capital, 0.0)
         with self._lock:
             if self._closed:
                 return
@@ -592,7 +591,7 @@ class LiveLedger:
     ) -> bool:
         """Persist one fill idempotently (keyed by ``event_id``). Returns True if newly inserted."""
         notional = abs(float(qty)) * float(multiplier) * float(price)
-        comm_f = float(commission) if math.isfinite(float(commission)) else 0.0
+        comm_f = _as_double(commission, 0.0)
         with self._lock:
             if self._closed:
                 return False
@@ -661,11 +660,7 @@ class LiveLedger:
         with self._lock:
             if self._closed:
                 return
-            eff_comm = (
-                float(commission)
-                if commission is not None and math.isfinite(float(commission))
-                else self._open_pos_commissions.get(position_id, 0.0)
-            )
+            eff_comm = _as_double(commission, self._open_pos_commissions.get(position_id, 0.0))
             self._open_pos_commissions[position_id] = eff_comm
             self._conn.execute(
                 """
@@ -734,7 +729,7 @@ class LiveLedger:
         NautilusTrader's ``PositionClosed.realized_pnl`` is already net of all position
         commissions, so ``net_pnl = realized_pnl`` and ``gross_pnl = realized_pnl + commission``.
         """
-        rpnl_f = float(realized_pnl) if math.isfinite(float(realized_pnl)) else 0.0
+        rpnl_f = _as_double(realized_pnl, 0.0)
         dur = (
             int(duration_ns) if duration_ns is not None else max(0, int(ts_closed) - int(ts_opened))
         )
@@ -742,11 +737,7 @@ class LiveLedger:
             if self._closed:
                 return
             tracked_comm = self._open_pos_commissions.pop(position_id, 0.0)
-            comm_f = (
-                float(commission)
-                if commission is not None and math.isfinite(float(commission))
-                else tracked_comm
-            )
+            comm_f = _as_double(commission, tracked_comm)
             net_pnl = rpnl_f
             gross_pnl = rpnl_f + comm_f
             self._conn.execute("DELETE FROM positions WHERE position_id = ?", (position_id,))
@@ -875,34 +866,16 @@ class LiveLedger:
                 or funding_pnl is None
                 or open_positions is None
             ):
-                pos_row = self._conn.execute(
-                    "SELECT COUNT(*), COALESCE(SUM(unrealized_pnl), 0.0), "
-                    "COALESCE(SUM(realized_pnl), 0.0) FROM positions"
-                ).fetchone()
-                trade_row = self._conn.execute(
-                    "SELECT COALESCE(SUM(net_pnl), 0.0) FROM trades"
-                ).fetchone()
-                fund_row = self._conn.execute(
-                    "SELECT COALESCE(SUM(cashflow), 0.0) FROM funding_settlements"
-                ).fetchone()
-                calc_open = int(pos_row[0]) if pos_row else 0
-                calc_upnl = float(pos_row[1]) if pos_row else 0.0
-                calc_open_rpnl = float(pos_row[2]) if pos_row else 0.0
-                calc_closed_rpnl = float(trade_row[0]) if trade_row else 0.0
-                calc_fund = float(fund_row[0]) if fund_row else 0.0
+                calc_rpnl, calc_upnl, calc_fund, calc_open = self._query_pnl_totals_locked()
                 if open_positions is None:
                     open_positions = calc_open
                 if unrealized_pnl is None:
                     unrealized_pnl = calc_upnl
                 if realized_pnl is None:
-                    realized_pnl = calc_closed_rpnl + calc_open_rpnl
+                    realized_pnl = calc_rpnl
                 if funding_pnl is None:
                     funding_pnl = calc_fund
-            cash_f = (
-                float(cash_balance)
-                if cash_balance is not None and math.isfinite(float(cash_balance))
-                else eq_f - float(unrealized_pnl)
-            )
+            cash_f = _as_double(cash_balance, eq_f - float(unrealized_pnl))
             self._conn.execute(
                 """
                 INSERT INTO equity_snapshots (
@@ -943,27 +916,26 @@ class LiveLedger:
             )
             self._conn.commit()
 
+    def _query_pnl_totals_locked(self) -> tuple[float, float, float, int]:
+        pos_row = self._conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(unrealized_pnl), 0.0), "
+            "COALESCE(SUM(realized_pnl), 0.0) FROM positions"
+        ).fetchone()
+        trade_row = self._conn.execute("SELECT COALESCE(SUM(net_pnl), 0.0) FROM trades").fetchone()
+        fund_row = self._conn.execute(
+            "SELECT COALESCE(SUM(cashflow), 0.0) FROM funding_settlements"
+        ).fetchone()
+        open_cnt = int(pos_row[0]) if pos_row else 0
+        upnl = float(pos_row[1]) if pos_row else 0.0
+        open_rpnl = float(pos_row[2]) if pos_row else 0.0
+        closed_rpnl = float(trade_row[0]) if trade_row else 0.0
+        funding = float(fund_row[0]) if fund_row else 0.0
+        return closed_rpnl + open_rpnl, upnl, funding, open_cnt
+
     def current_pnl_totals(self) -> tuple[float, float, float, int]:
         """Return ``(realized_pnl, unrealized_pnl, funding_pnl, open_positions)``."""
         with self._lock:
-            if self._closed:
-                return 0.0, 0.0, 0.0, 0
-            pos_row = self._conn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(unrealized_pnl), 0.0), "
-                "COALESCE(SUM(realized_pnl), 0.0) FROM positions"
-            ).fetchone()
-            trade_row = self._conn.execute(
-                "SELECT COALESCE(SUM(net_pnl), 0.0) FROM trades"
-            ).fetchone()
-            fund_row = self._conn.execute(
-                "SELECT COALESCE(SUM(cashflow), 0.0) FROM funding_settlements"
-            ).fetchone()
-            open_cnt = int(pos_row[0]) if pos_row else 0
-            upnl = float(pos_row[1]) if pos_row else 0.0
-            open_rpnl = float(pos_row[2]) if pos_row else 0.0
-            closed_rpnl = float(trade_row[0]) if trade_row else 0.0
-            funding = float(fund_row[0]) if fund_row else 0.0
-            return closed_rpnl + open_rpnl, upnl, funding, open_cnt
+            return (0.0, 0.0, 0.0, 0) if self._closed else self._query_pnl_totals_locked()
 
 
 # ---------------------------------------------------------------------------
@@ -1059,7 +1031,13 @@ class LiveLedgerObserver:
             multiplier=mult,
         )
 
-    def on_position_opened(self, event: PositionOpened, *, strategy: NaughtyStrategy) -> None:
+    def _upsert_position_event(
+        self,
+        event: PositionOpened | PositionChanged,
+        *,
+        strategy: NaughtyStrategy,
+        ts_opened: int,
+    ) -> None:
         iid = event.instrument_id
         sym = self._resolve_symbol(iid)
         mult = self._instrument_multiplier(strategy, iid)
@@ -1079,37 +1057,17 @@ class LiveLedgerObserver:
             mark_px=mark_px if mark_px > 0.0 else avg_open,
             realized_pnl=_as_double(event.realized_pnl, 0.0),
             commission=comm,
-            ts_opened=ts_ev,
+            ts_opened=ts_opened,
             ts_updated=ts_ev,
             multiplier=mult,
         )
         self._snapshot_equity(strategy, ts_ev)
 
+    def on_position_opened(self, event: PositionOpened, *, strategy: NaughtyStrategy) -> None:
+        self._upsert_position_event(event, strategy=strategy, ts_opened=int(event.ts_event))
+
     def on_position_changed(self, event: PositionChanged, *, strategy: NaughtyStrategy) -> None:
-        iid = event.instrument_id
-        sym = self._resolve_symbol(iid)
-        mult = self._instrument_multiplier(strategy, iid)
-        sqty = _as_double(event.signed_qty, 0.0)
-        avg_open = _as_double(event.avg_px_open, 0.0)
-        mark_px = _as_double(event.last_px, avg_open)
-        comm = self._position_commission(strategy, event.position_id)
-        ts_ev = int(event.ts_event)
-        self._ledger.upsert_position(
-            position_id=str(event.position_id),
-            instrument_id=str(iid),
-            symbol=sym,
-            side=_normalize_position_side(event.side, signed_qty=sqty),
-            qty=_as_double(event.quantity, abs(sqty)),
-            signed_qty=sqty,
-            avg_px_open=avg_open,
-            mark_px=mark_px if mark_px > 0.0 else avg_open,
-            realized_pnl=_as_double(event.realized_pnl, 0.0),
-            commission=comm,
-            ts_opened=int(event.ts_opened),
-            ts_updated=ts_ev,
-            multiplier=mult,
-        )
-        self._snapshot_equity(strategy, ts_ev)
+        self._upsert_position_event(event, strategy=strategy, ts_opened=int(event.ts_opened))
 
     def on_position_closed(self, event: PositionClosed, *, strategy: NaughtyStrategy) -> None:
         iid = event.instrument_id
@@ -1189,27 +1147,7 @@ class LiveLedgerReader:
         rows = self._conn.execute(
             "SELECT * FROM positions ORDER BY symbol ASC, ts_opened ASC"
         ).fetchall()
-        return tuple(
-            PositionRecord(
-                position_id=str(r["position_id"]),
-                instrument_id=str(r["instrument_id"]),
-                symbol=str(r["symbol"]),
-                side=str(r["side"]),
-                qty=float(r["qty"]),
-                signed_qty=float(r["signed_qty"]),
-                multiplier=float(r["multiplier"]),
-                avg_px_open=float(r["avg_px_open"]),
-                mark_px=float(r["mark_px"]),
-                notional=float(r["notional"]),
-                unrealized_pnl=float(r["unrealized_pnl"]),
-                unrealized_pnl_pct=float(r["unrealized_pnl_pct"]),
-                realized_pnl=float(r["realized_pnl"]),
-                commission=float(r["commission"]),
-                ts_opened=int(r["ts_opened"]),
-                ts_updated=int(r["ts_updated"]),
-            )
-            for r in rows
-        )
+        return tuple(PositionRecord(*r) for r in rows)
 
     def trades(
         self,
@@ -1226,26 +1164,7 @@ class LiveLedgerReader:
             sql += " LIMIT ?"
             params.append(int(limit))
         rows = self._conn.execute(sql, params).fetchall()
-        return tuple(
-            TradeRecord(
-                id=int(r["id"]),
-                position_id=str(r["position_id"]),
-                instrument_id=str(r["instrument_id"]),
-                symbol=str(r["symbol"]),
-                side=str(r["side"]),
-                qty=float(r["qty"]),
-                avg_px_open=float(r["avg_px_open"]),
-                avg_px_close=float(r["avg_px_close"]),
-                gross_pnl=float(r["gross_pnl"]),
-                commission=float(r["commission"]),
-                realized_pnl=float(r["realized_pnl"]),
-                net_pnl=float(r["net_pnl"]),
-                ts_opened=int(r["ts_opened"]),
-                ts_closed=int(r["ts_closed"]),
-                duration_ns=int(r["duration_ns"]),
-            )
-            for r in rows
-        )
+        return tuple(TradeRecord(*r) for r in rows)
 
     def fills(
         self,
@@ -1260,28 +1179,7 @@ class LiveLedgerReader:
             sql += " LIMIT ?"
             params.append(int(limit))
         rows = self._conn.execute(sql, params).fetchall()
-        return tuple(
-            FillRecord(
-                id=int(r["id"]),
-                event_id=str(r["event_id"]),
-                trade_id=str(r["trade_id"]),
-                client_order_id=str(r["client_order_id"]),
-                venue_order_id=str(r["venue_order_id"]),
-                position_id=str(r["position_id"]) if r["position_id"] is not None else None,
-                instrument_id=str(r["instrument_id"]),
-                symbol=str(r["symbol"]),
-                side=str(r["side"]),
-                order_type=str(r["order_type"]),
-                liquidity_side=str(r["liquidity_side"]),
-                qty=float(r["qty"]),
-                price=float(r["price"]),
-                notional=float(r["notional"]),
-                commission=float(r["commission"]),
-                commission_currency=str(r["commission_currency"]),
-                ts_event=int(r["ts_event"]),
-            )
-            for r in rows
-        )
+        return tuple(FillRecord(*r) for r in rows)
 
     def funding_settlements(
         self,
@@ -1294,32 +1192,7 @@ class LiveLedgerReader:
             f"SELECT * FROM funding_settlements {where} ORDER BY ts_event ASC, seq ASC",
             params,
         ).fetchall()
-        return tuple(
-            FundingRecord(
-                id=int(r["id"]),
-                seq=int(r["seq"]),
-                ts_event=int(r["ts_event"]),
-                symbol=str(r["symbol"]),
-                rate=float(r["rate"]),
-                signed_qty=float(r["signed_qty"]),
-                mark_price=float(r["mark_price"]),
-                cashflow=float(r["cashflow"]),
-                attributed_via_snapshot=bool(r["attributed_via_snapshot"]),
-            )
-            for r in rows
-        )
-
-    @staticmethod
-    def _row_to_equity_snapshot(r: sqlite3.Row) -> EquitySnapshotRecord:
-        return EquitySnapshotRecord(
-            ts_event=int(r["ts_event"]),
-            equity=float(r["equity"]),
-            cash_balance=float(r["cash_balance"]),
-            unrealized_pnl=float(r["unrealized_pnl"]),
-            realized_pnl=float(r["realized_pnl"]),
-            funding_pnl=float(r["funding_pnl"]),
-            open_positions=int(r["open_positions"]),
-        )
+        return tuple(FundingRecord(*r[:-1], bool(r[-1])) for r in rows)
 
     def equity_snapshots(
         self,
@@ -1332,23 +1205,23 @@ class LiveLedgerReader:
             f"SELECT * FROM equity_snapshots {where} ORDER BY ts_event ASC",
             params,
         ).fetchall()
-        return tuple(self._row_to_equity_snapshot(r) for r in rows)
+        return tuple(EquitySnapshotRecord(*r) for r in rows)
+
+    def _latest_equity(self, ts_ns: int, *, inclusive: bool) -> EquitySnapshotRecord | None:
+        op = "<=" if inclusive else "<"
+        row = self._conn.execute(
+            f"SELECT * FROM equity_snapshots WHERE ts_event {op} ? ORDER BY ts_event DESC LIMIT 1",
+            (int(ts_ns),),
+        ).fetchone()
+        return EquitySnapshotRecord(*row) if row is not None else None
 
     def latest_equity_before(self, ts_ns: int) -> EquitySnapshotRecord | None:
         """Return the latest equity snapshot strictly preceding ``ts_ns``."""
-        row = self._conn.execute(
-            "SELECT * FROM equity_snapshots WHERE ts_event < ? ORDER BY ts_event DESC LIMIT 1",
-            (int(ts_ns),),
-        ).fetchone()
-        return self._row_to_equity_snapshot(row) if row is not None else None
+        return self._latest_equity(ts_ns, inclusive=False)
 
     def latest_equity_at_or_before(self, ts_ns: int) -> EquitySnapshotRecord | None:
         """Return the latest equity snapshot at or preceding ``ts_ns``."""
-        row = self._conn.execute(
-            "SELECT * FROM equity_snapshots WHERE ts_event <= ? ORDER BY ts_event DESC LIMIT 1",
-            (int(ts_ns),),
-        ).fetchone()
-        return self._row_to_equity_snapshot(row) if row is not None else None
+        return self._latest_equity(ts_ns, inclusive=True)
 
     def latest_activity_ts_ns(self) -> int | None:
         """Return the latest recorded timestamp across ledger tables and session metadata."""
@@ -1424,24 +1297,21 @@ class LiveLedgerReader:
         else:
             equity = capital + net_pnl
 
+        fallback_capital = (
+            capital
+            if capital > 0.0
+            else (snapshots[0].equity if snapshots and snapshots[0].equity > 0.0 else 0.0)
+        )
         if duration_ns is not None and window_start_ns is not None:
             pre_snap = self.latest_equity_before(window_start_ns)
-            if pre_snap is not None and pre_snap.equity > 0.0:
-                base_capital = pre_snap.equity
-            elif capital > 0.0:
-                base_capital = capital
-            elif snapshots and snapshots[0].equity > 0.0:
-                base_capital = snapshots[0].equity
-            else:
-                base_capital = 0.0
+            base_capital = (
+                pre_snap.equity
+                if pre_snap is not None and pre_snap.equity > 0.0
+                else fallback_capital
+            )
             dd_initial_peak = base_capital if base_capital > 0.0 else None
         else:
-            if capital > 0.0:
-                base_capital = capital
-            elif snapshots and snapshots[0].equity > 0.0:
-                base_capital = snapshots[0].equity
-            else:
-                base_capital = 0.0
+            base_capital = fallback_capital
             dd_initial_peak = capital if capital > 0.0 else None
         inv_cap = (1.0 / base_capital) if base_capital > 0.0 else 0.0
 

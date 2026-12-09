@@ -1,27 +1,27 @@
 """Zero-dependency ANSI/Unicode table renderer and ``naughty report`` formatter."""
 
-import math
 import os
 import re
 import sys
-import time
-import unicodedata
-from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass
 from typing import Any, Final, Literal, TextIO
+lazy import math
+lazy import time
+lazy import unicodedata
 lazy from collections.abc import Sequence
+lazy from dataclasses import asdict
+lazy from datetime import UTC, datetime
 lazy from pathlib import Path
 
-from naughty.live.ledger import (
+from naughty.live.service import RunStatus
+lazy from naughty.live.ledger import (
     LEDGER_FILENAME,
+    LedgerReport,
     LiveLedgerReader,
+    PositionRecord,
+    TradeRecord,
 )
-from naughty.live.service import (
-    RunStatus,
-    inspect_run_status,
-)
-lazy from naughty.live.ledger import LedgerReport, PositionRecord, TradeRecord
-lazy from naughty.live.service import CommandRunner, RunInspection
+lazy from naughty.live.service import CommandRunner, RunInspection, inspect_run_status
 
 type ReportSection = Literal["all", "summary", "positions", "trades"]
 type CellAlign = Literal["left", "right"]
@@ -35,6 +35,14 @@ _ANSI_YELLOW: Final[str] = "\033[33m"
 _ANSI_CYAN: Final[str] = "\033[36m"
 
 _ANSI_SGR_RE: Final[re.Pattern[str]] = re.compile(r"\x1b\[[0-9;]*m")
+_STATUS_COLORS: Final[frozendict[RunStatus, str]] = frozendict(
+    {
+        RunStatus.RUNNING: f"{_ANSI_BOLD}{_ANSI_GREEN}",
+        RunStatus.STOPPED: _ANSI_CYAN,
+        RunStatus.STALE: f"{_ANSI_BOLD}{_ANSI_YELLOW}",
+        RunStatus.UNKNOWN: f"{_ANSI_BOLD}{_ANSI_RED}",
+    }
+)
 
 
 # ---------------------------------------------------------------------------
@@ -70,13 +78,11 @@ def strip_ansi(text: str) -> str:
 
 def display_width(text: str) -> int:
     """Compute visible terminal column width of ``text``, ignoring ANSI SGR codes."""
-    plain = strip_ansi(text)
-    width = 0
-    for ch in plain:
-        if unicodedata.combining(ch):
-            continue
-        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-    return width
+    return sum(
+        2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        for ch in strip_ansi(text)
+        if not unicodedata.combining(ch)
+    )
 
 
 def pad_cell(text: str, width: int, align: CellAlign = "left") -> str:
@@ -102,7 +108,7 @@ def render_table(
     if ncols == 0:
         return ""
     aligns: tuple[CellAlign, ...] = (
-        tuple(alignments) if alignments is not None else tuple("left" for _ in range(ncols))
+        tuple(alignments) if alignments is not None else ("left",) * ncols
     )
     if len(aligns) != ncols:
         raise ValueError(f"alignments length {len(aligns)} must match headers length {ncols}.")
@@ -110,20 +116,14 @@ def render_table(
     widths = [display_width(h) for h in headers]
     for row in rows:
         for i in range(min(ncols, len(row))):
-            w = display_width(row[i])
-            if w > widths[i]:
+            if (w := display_width(row[i])) > widths[i]:
                 widths[i] = w
 
-    if unicode:
-        tl, tm, tr = "┌", "┬", "┐"
-        ml, mm, mr = "├", "┼", "┤"
-        bl, bm, br = "└", "┴", "┘"
-        hz, vt = "─", "│"
-    else:
-        tl, tm, tr = "+", "+", "+"
-        ml, mm, mr = "+", "+", "+"
-        bl, bm, br = "+", "+", "+"
-        hz, vt = "-", "|"
+    tl, tm, tr, ml, mm, mr, bl, bm, br, hz, vt = (
+        ("┌", "┬", "┐", "├", "┼", "┤", "└", "┴", "┘", "─", "│")
+        if unicode
+        else ("+", "+", "+", "+", "+", "+", "+", "+", "+", "-", "|")
+    )
 
     def _rule(left: str, mid: str, right: str) -> str:
         return left + mid.join(hz * (w + 2) for w in widths) + right
@@ -169,10 +169,8 @@ def _fmt_duration_compact(duration_ns: int) -> str:
 def _fmt_usd(val: float, *, signed: bool = False) -> str:
     if not math.isfinite(val):
         return "n/a"
-    if signed:
-        sign = "+" if val > 0.0 else ("-" if val < 0.0 else "")
-        return f"{sign}${abs(val):,.2f}"
-    return f"-${abs(val):,.2f}" if val < 0.0 else f"${val:,.2f}"
+    sign = "+" if (signed and val > 0.0) else ("-" if val < 0.0 else "")
+    return f"{sign}${abs(val):,.2f}"
 
 
 def _fmt_pct(ratio: float, *, signed: bool = False) -> str:
@@ -219,16 +217,7 @@ def _color_side(side: str, *, color: bool) -> str:
 
 
 def _color_status(status: RunStatus, *, color: bool) -> str:
-    label = status.value.upper()
-    match status:
-        case RunStatus.RUNNING:
-            return _paint(label, f"{_ANSI_BOLD}{_ANSI_GREEN}", color=color)
-        case RunStatus.STOPPED:
-            return _paint(label, _ANSI_CYAN, color=color)
-        case RunStatus.STALE:
-            return _paint(label, f"{_ANSI_BOLD}{_ANSI_YELLOW}", color=color)
-        case RunStatus.UNKNOWN:
-            return _paint(label, f"{_ANSI_BOLD}{_ANSI_RED}", color=color)
+    return _paint(status.value.upper(), _STATUS_COLORS[status], color=color)
 
 
 def _parse_iso_to_ns(raw: str | None) -> int | None:
@@ -278,53 +267,53 @@ def build_run_report(
     db_path = inspection.state_dir / LEDGER_FILENAME
     eff_now_ns = int(now_ns) if now_ns is not None else time.time_ns()
 
+    manifest_stop_ns = (
+        _parse_iso_to_ns(inspection.manifest.stopped_at_utc)
+        if inspection.manifest is not None
+        else None
+    )
     with LiveLedgerReader(db_path) as reader:
         meta = reader.meta()
-        anchor_end_ns: int | None = None
-        if duration_ns is not None:
-            if inspection.status is RunStatus.RUNNING:
-                anchor_end_ns = eff_now_ns
-            elif meta is not None and meta.stopped_at_ns is not None:
-                anchor_end_ns = meta.stopped_at_ns
-            elif (
-                inspection.manifest is not None
-                and (m_stop := _parse_iso_to_ns(inspection.manifest.stopped_at_utc)) is not None
-            ):
-                anchor_end_ns = m_stop
-            else:
-                anchor_end_ns = reader.latest_activity_ts_ns() or eff_now_ns
-
+        known_end_ns: int | None = (
+            eff_now_ns
+            if inspection.status is RunStatus.RUNNING
+            else (
+                meta.stopped_at_ns
+                if meta is not None and meta.stopped_at_ns is not None
+                else manifest_stop_ns
+            )
+        )
+        anchor_end_ns = (
+            (
+                known_end_ns
+                if known_end_ns is not None
+                else (reader.latest_activity_ts_ns() or eff_now_ns)
+            )
+            if duration_ns is not None
+            else None
+        )
         ledger_report = reader.query_report(
             duration_ns=duration_ns,
             anchor_end_ns=anchor_end_ns,
         )
-        exported: dict[str, Path] | None = None
-        if export_csv_dir is not None:
-            exported = reader.export_csv(
+        exported = (
+            reader.export_csv(
                 export_csv_dir,
                 duration_ns=duration_ns,
                 anchor_end_ns=anchor_end_ns,
             )
+            if export_csv_dir is not None
+            else None
+        )
 
     started_ns: int | None = meta.started_at_ns if meta is not None else None
     if started_ns is None and inspection.manifest is not None:
         started_ns = _parse_iso_to_ns(inspection.manifest.started_at_utc)
-
-    end_ref_ns: int
-    if inspection.status is RunStatus.RUNNING:
-        end_ref_ns = eff_now_ns
-    elif meta is not None and meta.stopped_at_ns is not None:
-        end_ref_ns = meta.stopped_at_ns
-    elif (
-        inspection.manifest is not None
-        and (m_stop := _parse_iso_to_ns(inspection.manifest.stopped_at_utc)) is not None
-    ):
-        end_ref_ns = m_stop
-    elif meta is not None:
-        end_ref_ns = meta.updated_at_ns
-    else:
-        end_ref_ns = eff_now_ns
-
+    end_ref_ns = (
+        known_end_ns
+        if known_end_ns is not None
+        else (meta.updated_at_ns if meta is not None else eff_now_ns)
+    )
     uptime_ns = max(0, end_ref_ns - started_ns) if started_ns is not None else 0
 
     return RunReportData(
@@ -336,16 +325,19 @@ def build_run_report(
     )
 
 
+def _fmt_pnl_pair(val: float, pct: float) -> str:
+    return f"{_fmt_usd(val, signed=True)} ({_fmt_pct(pct, signed=True)})"
+
+
 def _format_summary_section(data: RunReportData, *, unicode: bool, color: bool) -> str:
     insp = data.inspection
-    meta = data.ledger.meta
     summ = data.ledger.summary
-    manifest = insp.manifest
+    src = data.ledger.meta or insp.manifest
 
     run_name = insp.name
-    mode = (meta.mode if meta else (manifest.mode if manifest else "unknown")).upper()
-    strategy_name = meta.strategy_name if meta else (manifest.strategy_name if manifest else "n/a")
-    timeframe = meta.timeframe if meta else (manifest.timeframe if manifest else "n/a")
+    mode = (src.mode if src else "unknown").upper()
+    strategy_name = src.strategy_name if src else "n/a"
+    timeframe = src.timeframe if src else "n/a"
     if data.duration_spec is not None and summ.window_start_ns is not None and summ.window_end_ns:
         window_str = (
             f"Last {data.duration_spec} "
@@ -355,18 +347,10 @@ def _format_summary_section(data: RunReportData, *, unicode: bool, color: bool) 
         window_str = "Full session"
 
     pf_str = "inf" if math.isinf(summ.profit_factor) else f"{summ.profit_factor:.2f}"
-    realized_txt = (
-        f"{_fmt_usd(summ.realized_pnl, signed=True)} "
-        f"({_fmt_pct(summ.realized_pnl_pct, signed=True)})"
-    )
-    unreal_txt = (
-        f"{_fmt_usd(summ.unrealized_pnl, signed=True)} "
-        f"({_fmt_pct(summ.unrealized_pnl_pct, signed=True)})"
-    )
-    funding_txt = (
-        f"{_fmt_usd(summ.funding_pnl, signed=True)} ({_fmt_pct(summ.funding_pnl_pct, signed=True)})"
-    )
-    net_txt = f"{_fmt_usd(summ.net_pnl, signed=True)} ({_fmt_pct(summ.net_pnl_pct, signed=True)})"
+    realized_txt = _fmt_pnl_pair(summ.realized_pnl, summ.realized_pnl_pct)
+    unreal_txt = _fmt_pnl_pair(summ.unrealized_pnl, summ.unrealized_pnl_pct)
+    funding_txt = _fmt_pnl_pair(summ.funding_pnl, summ.funding_pnl_pct)
+    net_txt = _fmt_pnl_pair(summ.net_pnl, summ.net_pnl_pct)
 
     rows = [
         ("Name", _paint(run_name, _ANSI_BOLD, color=color)),
@@ -526,7 +510,7 @@ def report_to_json_payload(
 ) -> dict[str, Any]:
     """Serialize ``RunReportData`` into a JSON-ready dictionary."""
     insp = data.inspection
-    meta = data.ledger.meta
+    src = data.ledger.meta or insp.manifest
     shown_trades = data.ledger.trades[:limit] if limit > 0 else data.ledger.trades
     payload: dict[str, Any] = {
         "run": {
@@ -535,20 +519,10 @@ def report_to_json_payload(
             "state_dir": str(insp.state_dir),
             "pid": insp.pid,
             "unit_name": insp.unit_name,
-            "mode": meta.mode if meta else (insp.manifest.mode if insp.manifest else None),
-            "strategy_name": (
-                meta.strategy_name
-                if meta
-                else (insp.manifest.strategy_name if insp.manifest else None)
-            ),
-            "timeframe": (
-                meta.timeframe if meta else (insp.manifest.timeframe if insp.manifest else None)
-            ),
-            "symbols": (
-                list(meta.symbols)
-                if meta
-                else (list(insp.manifest.symbols) if insp.manifest else [])
-            ),
+            "mode": src.mode if src else None,
+            "strategy_name": src.strategy_name if src else None,
+            "timeframe": src.timeframe if src else None,
+            "symbols": list(src.symbols) if src else [],
             "uptime_seconds": data.uptime_ns / 1_000_000_000.0,
             "duration": data.duration_spec,
         },

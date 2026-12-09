@@ -1,7 +1,7 @@
 """Public technical-analysis builder functions and ``Expr`` method registration."""
 
-import math
 from typing import overload
+lazy import math
 
 from naughty.expr import (
     Expr,

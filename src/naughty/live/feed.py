@@ -9,28 +9,27 @@ monotonic ``seq``/``source_seq`` with per-start ``source_epoch``, and transport-
 ownership (``account`` is optional and usually routed in trade-gw).
 """
 
-import asyncio
-import base64
-import concurrent.futures
-import contextlib
-import ipaddress
-import json
 import logging
 import math
-import re
-import secrets
-import threading
-import time
-from datetime import UTC, datetime
-from decimal import Decimal
-from http import HTTPStatus
 from typing import Any, Final, Literal, Protocol, Self, get_args, runtime_checkable
-from urllib.parse import urlsplit
+lazy import asyncio
+lazy import base64
+lazy import concurrent.futures
+lazy import contextlib
+lazy import ipaddress
+lazy import json
+lazy import re
+lazy import secrets
+lazy import threading
+lazy import time
 lazy from collections.abc import Mapping
+lazy from datetime import UTC, datetime
+lazy from decimal import Decimal
+lazy from http import HTTPStatus
+lazy from urllib.parse import urlsplit
 
-from websockets.asyncio.server import serve
-from websockets.exceptions import ConnectionClosed
-lazy from websockets.asyncio.server import ServerConnection
+lazy from websockets.asyncio.server import ServerConnection, serve
+lazy from websockets.exceptions import ConnectionClosed
 lazy from websockets.http11 import Request, Response
 
 logger = logging.getLogger(__name__)
@@ -316,7 +315,7 @@ class TradeGwSignalFeed:
                 "policy": {"exec_style": self._exec_style},
             },
         }
-        encoded = base64.urlsafe_b64encode(_dumps(bundle).encode("utf-8")).decode("ascii")
+        encoded = base64.urlsafe_b64encode(_dumps(bundle).encode()).decode("ascii")
         return f"naughty-import:v1:{encoded.rstrip('=')}"
 
     # -- lifecycle --------------------------------------------------------

@@ -1,61 +1,61 @@
 """Capability-driven live subscription planning and Nautilus auxiliary bridge DataActor."""
 
-import contextlib
 import logging
 import math
 import re
-import threading
 import time
-from collections import deque
-from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Final
-lazy from collections.abc import Callable
+lazy import contextlib
+lazy import threading
+lazy from collections import deque
+lazy from collections.abc import Callable, Mapping, Sequence
+lazy from dataclasses import asdict, replace
 lazy from pathlib import Path
 
-from nautilus_trader.adapters.hyperliquid import (
+from nautilus_trader.adapters.hyperliquid import HyperliquidAllDexsAssetCtxs
+from nautilus_trader.common import DataActor
+from nautilus_trader.model import DataType
+lazy from nautilus_trader.adapters.hyperliquid import (
     HYPERLIQUID_CLIENT_ID,
-    HyperliquidAllDexsAssetCtxs,
     HyperliquidOpenInterest,
 )
-from nautilus_trader.common import DataActor, DataActorConfig
-from nautilus_trader.model import (
+lazy from nautilus_trader.common import DataActorConfig
+lazy from nautilus_trader.model import (
     AggressorSide,
     Bar,
     BarType,
     CustomData,
-    DataType,
     InstrumentId,
     Price,
     Quantity,
 )
 lazy from nautilus_trader.trading import StrategyConfig as NautilusStrategyConfig
 
-from naughty.adapters.hyperliquid import (
+lazy from naughty.adapters.hyperliquid import (
     Hyperliquid,
     canonical_hl_coin,
     parse_all_dex_asset_ctx_entry,
 )
-from naughty.adapters.hyperliquid_ws import (
+lazy from naughty.adapters.hyperliquid_ws import (
     HyperliquidLiveTradeBarStream,
     SynthesizedBar,
     is_sub_minute_timeframe,
 )
-from naughty.adapters.tradfi import ParquetTradFi, YahooTradFi
-from naughty.expr import parse_timeframe_ns
-from naughty.funding import FundingLedgerFSM, floor_hour_ns
-from naughty.live.state import _JsonlEventLogger, save_strategy_state
-from naughty.streams import AUX_STREAM_DATA_TYPE, AuxStreamUpdate, LiveAuxPollerProtocol
 lazy from naughty.adapters.oxarchive import (
     OxArchive,
     OxArchiveLiveLiquidationStream,
 )
+lazy from naughty.adapters.tradfi import ParquetTradFi, YahooTradFi
+lazy from naughty.expr import parse_timeframe_ns
+lazy from naughty.funding import _HOUR_NS, FundingLedgerFSM, floor_hour_ns
 lazy from naughty.live.ledger import LiveLedger
+lazy from naughty.live.state import _JsonlEventLogger, save_strategy_state
+lazy from naughty.streams import AUX_STREAM_DATA_TYPE, AuxStreamUpdate, LiveAuxPollerProtocol
 
 logger = logging.getLogger(__name__)
 
-_HOUR_NS: Final[int] = 3_600 * 1_000_000_000
 _QUOTE_STREAMS: Final[frozenset[str]] = frozenset({"spread", "bid_sz", "ask_sz", "l1_depth_usd"})
 _TRADE_STREAMS: Final[frozenset[str]] = frozenset({"buy_vol", "sell_vol"})
 _ASSET_CTX_POLL_STREAMS: Final[frozenset[str]] = frozenset({"oi", "premium"})
@@ -683,6 +683,18 @@ class _LiveAuxBridgeActor(DataActor):
             or (self._sub_plan.poll_custom_aux and bool(self._custom_aux_pollers))
         )
 
+    def _enqueue_aux_updates(self, updates: Mapping[Any, Mapping[str, float]], ts_ns: int) -> None:
+        for sym, vals in updates.items():
+            if vals:
+                self._poll_queue.put(
+                    _PollQueueItem(
+                        kind=_PollPayloadKind.AUX,
+                        symbol=str(sym),
+                        ts_event=ts_ns,
+                        aux_values=dict(vals),
+                    )
+                )
+
     def _poll_custom_aux_once(self, entry: _ActiveAuxPoller) -> None:
         poll_ts_ns = time.time_ns()
         try:
@@ -696,18 +708,8 @@ class _LiveAuxBridgeActor(DataActor):
                 err_msg = _redact_poll_error(exc, entry.poller)
                 self._logger.log("poll_warning", source=entry.source_name, error=err_msg)
             return
-        if self._stop_event.is_set() or not updates:
-            return
-        for sym, vals in updates.items():
-            if vals:
-                self._poll_queue.put(
-                    _PollQueueItem(
-                        kind=_PollPayloadKind.AUX,
-                        symbol=str(sym),
-                        ts_event=poll_ts_ns,
-                        aux_values=dict(vals),
-                    )
-                )
+        if not self._stop_event.is_set() and updates:
+            self._enqueue_aux_updates(updates, poll_ts_ns)
 
     def _poll_loop(self) -> None:
         """Background daemon polling asset contexts, TradFi feeds, and custom aux pollers."""
@@ -734,16 +736,7 @@ class _LiveAuxBridgeActor(DataActor):
                         )
                         if self._stop_event.is_set():
                             break
-                        for sym, vals in ctxs.items():
-                            if vals:
-                                self._poll_queue.put(
-                                    _PollQueueItem(
-                                        kind=_PollPayloadKind.AUX,
-                                        symbol=sym,
-                                        ts_event=ts_ns,
-                                        aux_values=dict(vals),
-                                    )
-                                )
+                        self._enqueue_aux_updates(ctxs, ts_ns)
                     except Exception as exc:
                         if not self._stop_event.is_set():
                             self._logger.log(
@@ -898,24 +891,15 @@ class _LiveAuxBridgeActor(DataActor):
         inst: Any = None
         with contextlib.suppress(Exception):
             inst = self.cache.instrument(bar_type.instrument_id)
-        if inst is not None:
-            return Bar(
-                bar_type,
-                inst.make_price(sbar.open),
-                inst.make_price(sbar.high),
-                inst.make_price(sbar.low),
-                inst.make_price(sbar.close),
-                inst.make_qty(sbar.volume),
-                sbar.ts_event,
-                sbar.ts_event,
-            )
+        make_price = inst.make_price if inst is not None else lambda v: Price(v, 8)
+        make_qty = inst.make_qty if inst is not None else lambda v: Quantity(v, 8)
         return Bar(
             bar_type,
-            Price(sbar.open, 8),
-            Price(sbar.high, 8),
-            Price(sbar.low, 8),
-            Price(sbar.close, 8),
-            Quantity(sbar.volume, 8),
+            make_price(sbar.open),
+            make_price(sbar.high),
+            make_price(sbar.low),
+            make_price(sbar.close),
+            make_qty(sbar.volume),
             sbar.ts_event,
             sbar.ts_event,
         )
@@ -959,9 +943,9 @@ class _LiveAuxBridgeActor(DataActor):
             self._drain_poll_queue()
         payload = data.data if isinstance(data, CustomData) else data
         if isinstance(payload, HyperliquidOpenInterest):
-            sym = self._symbol_by_inst_id.get(payload.instrument_id)
-            if sym is None:
-                sym = self._symbol_by_inst_id_str.get(str(payload.instrument_id))
+            sym = self._symbol_by_inst_id.get(
+                payload.instrument_id
+            ) or self._symbol_by_inst_id_str.get(str(payload.instrument_id))
             if sym is None:
                 return
             try:
@@ -1158,10 +1142,11 @@ class _LiveAuxBridgeActor(DataActor):
         px = float(mark_price.value.as_double())
         self.last_prices.setdefault(sym, px)
         ts_ev = int(mark_price.ts_event)
-        if math.isfinite(px) and px > 0.0:
+        is_valid_px = math.isfinite(px) and px > 0.0
+        if is_valid_px:
             self._latest_marks[sym] = px
         self._emit_aux(sym, {"mark_px": px}, ts_event=ts_ev)
-        if self._ledger is not None and math.isfinite(px) and px > 0.0:
+        if self._ledger is not None and is_valid_px:
             self._dirty_marks[sym] = px
             now_mono = time.monotonic()
             if (now_mono - self._last_mark_sync_mono) >= 1.0:
@@ -1289,24 +1274,20 @@ class _LiveAuxBridgeActor(DataActor):
             return
         self._shutdown_done = True
         self._stop_event.set()
-        if (alert_name := self._max_seconds_alert_name) is not None:
-            self._max_seconds_alert_name = None
-            with contextlib.suppress(Exception):
-                self.clock.cancel_timer(alert_name)
-        if (timer_name := self._trade_bar_timer_name) is not None:
-            self._trade_bar_timer_name = None
-            with contextlib.suppress(Exception):
-                self.clock.cancel_timer(timer_name)
-        if self._trade_bar_stream is not None:
-            try:
-                self._trade_bar_stream.stop()
-            except Exception as exc:
-                self._logger.log("trade_bar_stream_stop_warning", reason=reason, error=str(exc))
-        if self._liq_stream is not None:
-            try:
-                self._liq_stream.stop()
-            except Exception as exc:
-                self._logger.log("liq_stream_stop_warning", reason=reason, error=str(exc))
+        for attr in ("_max_seconds_alert_name", "_trade_bar_timer_name"):
+            if (timer_name := getattr(self, attr)) is not None:
+                setattr(self, attr, None)
+                with contextlib.suppress(Exception):
+                    self.clock.cancel_timer(timer_name)
+        for stream, warn_event in (
+            (self._trade_bar_stream, "trade_bar_stream_stop_warning"),
+            (self._liq_stream, "liq_stream_stop_warning"),
+        ):
+            if stream is not None:
+                try:
+                    stream.stop()
+                except Exception as exc:
+                    self._logger.log(warn_event, reason=reason, error=str(exc))
         if self._poller_thread is not None and self._poller_thread.is_alive():
             self._poller_thread.join(timeout=_POLL_JOIN_TIMEOUT_SECS)
             if self._poller_thread.is_alive():

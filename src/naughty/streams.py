@@ -1,14 +1,14 @@
 """Pluggable auxiliary stream registry, standard stream leaves, and adapter protocols."""
 
-import json
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import cache
 from typing import Any, Final, Literal, Protocol, runtime_checkable
-lazy from collections.abc import Sequence
+lazy import json
+lazy from collections.abc import Mapping, Sequence
 
-from nautilus_trader.model import DataType, register_custom_data_class
+from nautilus_trader.model import DataType
 lazy import polars as pl
+lazy from nautilus_trader.model import register_custom_data_class
 
 from naughty.expr import StreamField, stream
 lazy from naughty.runner.venues import Fees, VenueSpec
@@ -175,7 +175,7 @@ class AuxStreamUpdate:
 
     @classmethod
     def from_json(cls, data: bytes | str | Mapping[str, Any]) -> AuxStreamUpdate:
-        return cls.from_dict(json.loads(data) if isinstance(data, (bytes, str)) else data)
+        return cls.from_dict(json.loads(data) if isinstance(data, bytes | str) else data)
 
     @classmethod
     def arrow_schema_py(cls) -> Any:

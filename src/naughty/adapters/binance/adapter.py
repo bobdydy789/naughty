@@ -1,6 +1,5 @@
 """Binance Vision historical data adapter and NautilusTrader Binance config helpers."""
 
-import math
 from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
@@ -17,9 +16,9 @@ from nautilus_trader.adapters.binance import (
     BinanceProductType,
     load_binance_instruments,
 )
-from nautilus_trader.model import AccountId
 lazy import httpx
 lazy import polars as pl
+lazy from nautilus_trader.model import AccountId
 
 from naughty.adapters._http import (
     PooledHttpClientMixin,
@@ -31,9 +30,13 @@ from naughty.adapters.base import (
     AdapterRequestError,
     BaseAdapter,
     is_tradfi_reference_symbol,
+    require_finite_float,
     timeframe_to_ns,
 )
-from naughty.adapters.binance.cache import (
+from naughty.expr import bps
+from naughty.runner.venues import PRESET_VENUES, Fees, VenueSpec
+from naughty.streams import AdapterCapabilities, AdapterDataBundle
+lazy from naughty.adapters.binance.cache import (
     filter_archive_keys,
     is_cache_hit,
     read_meta,
@@ -41,7 +44,7 @@ from naughty.adapters.binance.cache import (
     ts_window_expr,
     validate_binance_symbol_token,
 )
-from naughty.adapters.binance.parsers import (
+lazy from naughty.adapters.binance.parsers import (
     _FIVE_MIN_NS,
     _FUNDING_SCHEMA,
     _KLINE_SCHEMA,
@@ -54,9 +57,6 @@ from naughty.adapters.binance.parsers import (
     parse_s3_listing_xml,
     resample_binance_bars,
 )
-from naughty.expr import bps
-from naughty.runner.venues import PRESET_VENUES, Fees, VenueSpec
-from naughty.streams import AdapterCapabilities, AdapterDataBundle
 lazy from naughty.strategy import StrategyPlan
 
 BINANCE_VISION_BASE_URL: Final[str] = "https://data.binance.vision"
@@ -272,9 +272,7 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         self.market: BinanceMarket = _normalize_binance_market(market)
         self._name = f"binance_{self.market.value}"
 
-        if isinstance(timeout_s, bool) or not math.isfinite(float(timeout_s)) or timeout_s <= 0.0:
-            raise ValueError(f"timeout_s must be a positive finite float, got {timeout_s!r}")
-        self.timeout_s = float(timeout_s)
+        self.timeout_s = require_finite_float(timeout_s, "timeout_s", strict=True)
 
         if fees is not None and fee_preset is not None:
             raise ValueError("Specify either fees or fee_preset, not both.")

@@ -47,6 +47,7 @@ lazy from naughty.live.service import (
     sanitize_run_name,
     stop_run,
 )
+lazy from naughty.runner.data import _DATA_FILE_SUFFIXES
 lazy from naughty.strategy import Strategy, StrategyTemplate
 
 type _SubParsersAction = argparse._SubParsersAction[argparse.ArgumentParser]
@@ -62,7 +63,6 @@ _CONVENTIONAL_STRATEGY_NAMES: Final[tuple[str, ...]] = (
     "STRAT",
     "build_strategy",
 )
-_DATA_FILE_SUFFIXES: Final[frozenset[str]] = frozenset({".parquet", ".pq", ".csv"})
 _LITERAL_PARAMS: Final[frozendict[str, Any]] = frozendict(
     {"true": True, "false": False, "none": None}
 )
@@ -190,17 +190,22 @@ def _parse_cli_duration_ns(raw: str, flag_name: str = "--duration") -> int:
         ) from exc
 
 
+def _is_file_target(path_or_module: str) -> tuple[Path, bool]:
+    candidate = Path(path_or_module).expanduser()
+    is_path = (
+        candidate.is_file()
+        or path_or_module.endswith(".py")
+        or "/" in path_or_module
+        or "\\" in path_or_module
+        or _has_drive_prefix(path_or_module)
+    )
+    return candidate, is_path
+
+
 def _resolve_service_target_spec(target: str) -> str:
     """Resolve file-based target specs to absolute paths so systemd ExecStart is CWD-safe."""
     path_or_mod, attr_name = _split_target_spec(target)
-    candidate = Path(path_or_mod).expanduser()
-    is_path = (
-        candidate.is_file()
-        or path_or_mod.endswith(".py")
-        or "/" in path_or_mod
-        or "\\" in path_or_mod
-        or _has_drive_prefix(path_or_mod)
-    )
+    candidate, is_path = _is_file_target(path_or_mod)
     resolved_base = str(candidate.resolve()) if is_path else path_or_mod
     return f"{resolved_base}:{attr_name}" if attr_name is not None else resolved_base
 
@@ -446,14 +451,7 @@ def _temporary_sys_path(*entries: str) -> Generator[None]:
 
 
 def _import_target_module(path_or_module: str) -> ModuleType:
-    candidate = Path(path_or_module).expanduser()
-    is_path = (
-        candidate.is_file()
-        or path_or_module.endswith(".py")
-        or "/" in path_or_module
-        or "\\" in path_or_module
-        or _has_drive_prefix(path_or_module)
-    )
+    candidate, is_path = _is_file_target(path_or_module)
     if candidate.is_dir() and (is_path or not (candidate / "__init__.py").is_file()):
         raise CliError(
             f"Strategy target is a directory, not a Python file: {candidate}",
@@ -606,29 +604,22 @@ def _invoke_build_fee_model(
     except TypeError, ValueError:
         return factory()
 
+    kw_kinds = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
     pos_args: list[Any] = []
     kw_args: dict[str, Any] = {}
     has_var_kw = False
     for name, param in sig.parameters.items():
         if param.kind is inspect.Parameter.VAR_KEYWORD:
             has_var_kw = True
-        elif name == "strategy":
-            if param.kind is inspect.Parameter.POSITIONAL_ONLY:
-                pos_args.append(strategy)
-            elif param.kind in (
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                inspect.Parameter.KEYWORD_ONLY,
-            ):
+        elif name == "strategy" and param.kind is inspect.Parameter.POSITIONAL_ONLY:
+            pos_args.append(strategy)
+        elif param.kind in kw_kinds:
+            if name == "strategy":
                 kw_args["strategy"] = strategy
-        elif name in params and param.kind in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        ):
-            kw_args[name] = params[name]
+            elif name in params:
+                kw_args[name] = params[name]
     if has_var_kw:
-        for key, val in params.items():
-            if key not in kw_args:
-                kw_args[key] = val
+        kw_args = {**params, **kw_args}
     return factory(*pos_args, **kw_args)
 
 
@@ -975,10 +966,10 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
 
     signal_symbol_map: dict[str, str] | None = None
     signal_max_notional_usd: float | None = None
-    signal_port: int | None = None
-    signal_disconnect_ms: int | None = None
+    signal_port = 8765
+    signal_disconnect_ms = 30_000
     if is_signal_feed:
-        if args.port < 0 or args.port > 65_535:
+        if not (0 <= args.port <= 65_535):
             raise CliError(
                 f"--port must be between 0 and 65535, got {args.port!r}.",
                 exit_code=2,
@@ -1048,6 +1039,23 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
     if args.service:
         assert resolved_state_dir is not None
         service_target = _resolve_service_target_spec(args.target)
+        signal_service_kwargs: dict[str, Any] = (
+            {
+                "signal_host": args.host if args.host != "127.0.0.1" else None,
+                "signal_port": signal_port if signal_port != 8765 else None,
+                "signal_account": args.account,
+                "signal_advertise_url": args.advertise_url,
+                "signal_exec_style": args.exec_style if args.exec_style != "market" else None,
+                "signal_disconnect_flatten_after_ms": (
+                    signal_disconnect_ms if signal_disconnect_ms != 30_000 else None
+                ),
+                "signal_max_notional_usd": signal_max_notional_usd,
+                "signal_symbol_map": args.symbol_map,
+                "signal_no_announce": bool(args.no_announce),
+            }
+            if is_signal_feed
+            else {}
+        )
         exec_start = build_service_exec_start(
             mode=args.mode,
             target=service_target,
@@ -1067,21 +1075,7 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             account_address=getattr(args, "account_address", None),
             vault_address=getattr(args, "vault_address", None),
             confirm_live=bool(getattr(args, "confirm_live", False)),
-            signal_host=args.host if is_signal_feed and args.host != "127.0.0.1" else None,
-            signal_port=signal_port if is_signal_feed and signal_port != 8765 else None,
-            signal_account=getattr(args, "account", None) if is_signal_feed else None,
-            signal_advertise_url=getattr(args, "advertise_url", None) if is_signal_feed else None,
-            signal_exec_style=(
-                args.exec_style if is_signal_feed and args.exec_style != "market" else None
-            ),
-            signal_disconnect_flatten_after_ms=(
-                signal_disconnect_ms if is_signal_feed and signal_disconnect_ms != 30_000 else None
-            ),
-            signal_max_notional_usd=signal_max_notional_usd if is_signal_feed else None,
-            signal_symbol_map=args.symbol_map if is_signal_feed else None,
-            signal_no_announce=bool(getattr(args, "no_announce", False))
-            if is_signal_feed
-            else False,
+            **signal_service_kwargs,
         )
         install_res = install_and_start_service(
             name=run_name,
@@ -1163,16 +1157,14 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             live_res = nt.signal_feed(
                 loaded.strategy,
                 host=args.host,
-                port=signal_port if signal_port is not None else 8765,
+                port=signal_port,
                 account=args.account,
                 auth_token=auth_token,
                 symbol_map=signal_symbol_map,
                 max_notional_usd=signal_max_notional_usd,
                 advertise_url=args.advertise_url,
                 exec_style=args.exec_style,
-                disconnect_flatten_after_ms=(
-                    signal_disconnect_ms if signal_disconnect_ms is not None else 30_000
-                ),
+                disconnect_flatten_after_ms=signal_disconnect_ms,
                 announce=not bool(args.no_announce or args.json or args.quiet),
                 **common_kwargs,
                 capital=capital,
@@ -1199,16 +1191,19 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_run_dir_cli(target: str, *, hint: str) -> Path:
+    try:
+        return resolve_run_dir(target)
+    except FileNotFoundError as exc:
+        raise CliError(str(exc), hint=hint, exit_code=2) from exc
+
+
 def _cmd_stop(args: argparse.Namespace) -> int:
     timeout = _validate_positive_float(args.timeout, "--timeout")
-    try:
-        state_dir = resolve_run_dir(args.target)
-    except FileNotFoundError as exc:
-        raise CliError(
-            str(exc),
-            hint="Pass a run name from `naughty run --name/--service` or a valid --state-dir path.",
-            exit_code=2,
-        ) from exc
+    state_dir = _resolve_run_dir_cli(
+        args.target,
+        hint="Pass a run name from `naughty run --name/--service` or a valid --state-dir path.",
+    )
 
     res = stop_run(
         state_dir,
@@ -1252,14 +1247,10 @@ def _cmd_report(args: argparse.Namespace) -> int:
     duration_ns = (
         _parse_cli_duration_ns(args.duration, "--duration") if args.duration is not None else None
     )
-    try:
-        state_dir = resolve_run_dir(args.target)
-    except FileNotFoundError as exc:
-        raise CliError(
-            str(exc),
-            hint="Pass a run name or a state_dir containing ledger.db.",
-            exit_code=2,
-        ) from exc
+    state_dir = _resolve_run_dir_cli(
+        args.target,
+        hint="Pass a run name or a state_dir containing ledger.db.",
+    )
 
     db_path = state_dir / LEDGER_FILENAME
     if not db_path.is_file():
@@ -1334,7 +1325,19 @@ def _add_subparser(
     return parser
 
 
-def _add_live_session_flags(parser: argparse.ArgumentParser, default_trader_id: str) -> None:
+def _add_live_session_flags(
+    parser: argparse.ArgumentParser,
+    default_trader_id: str,
+    *,
+    with_capital: bool = False,
+) -> None:
+    if with_capital:
+        parser.add_argument(
+            "--capital",
+            type=float,
+            default=100_000.0,
+            help="Sandbox starting capital (default: `100000.0`).",
+        )
     parser.add_argument(
         "--name",
         help=(
@@ -1551,13 +1554,7 @@ def _build_parser() -> argparse.ArgumentParser:
         handler=_cmd_run_session,
         with_target=True,
     )
-    paper_p.add_argument(
-        "--capital",
-        type=float,
-        default=100_000.0,
-        help="Sandbox starting capital (default: `100000.0`).",
-    )
-    _add_live_session_flags(paper_p, "NAUGHTY-PAPER")
+    _add_live_session_flags(paper_p, "NAUGHTY-PAPER", with_capital=True)
 
     sf_p = _add_subparser(
         run_sub,
@@ -1576,12 +1573,6 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
         handler=_cmd_run_session,
         with_target=True,
-    )
-    sf_p.add_argument(
-        "--capital",
-        type=float,
-        default=100_000.0,
-        help="Sandbox starting capital (default: `100000.0`).",
     )
     sf_p.add_argument(
         "--host", default="127.0.0.1", help="WebSocket bind host (default: `127.0.0.1`)."
@@ -1624,7 +1615,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Suppress printing the `naughty-import:v1` token on start.",
     )
-    _add_live_session_flags(sf_p, "NAUGHTY-SIGNAL")
+    _add_live_session_flags(sf_p, "NAUGHTY-SIGNAL", with_capital=True)
 
     live_p = _add_subparser(
         run_sub,
@@ -1739,16 +1730,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     try:
         return int(handler(args))
-    except CliError as exc:
+    except (CliError, ServiceError) as exc:
         if debug_enabled and exc.__cause__ is not None:
             traceback.print_exception(exc.__cause__)
         _print_error(str(exc), hint=exc.hint)
-        return exc.exit_code
-    except ServiceError as exc:
-        if debug_enabled and exc.__cause__ is not None:
-            traceback.print_exception(exc.__cause__)
-        _print_error(str(exc), hint=exc.hint)
-        return 1
+        return exc.exit_code if isinstance(exc, CliError) else 1
     except (NaughtyError, ValueError, RuntimeError) as exc:
         if debug_enabled:
             traceback.print_exception(exc)

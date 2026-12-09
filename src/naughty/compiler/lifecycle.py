@@ -1,20 +1,12 @@
 """Mode A per-symbol OMS lifecycle state machine."""
 
 import math
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
+lazy from collections.abc import Mapping
 
-from nautilus_trader.model import ClientOrderId, OrderSide
+lazy from nautilus_trader.model import ClientOrderId, OrderSide
 
-from naughty.compiler._primitives import (
-    _QTY_EPS,
-    _decode_opt_float,
-    _encode_opt_float,
-    _fmt_cid,
-    _next_flatten_ts_ns,
-    _parse_cid,
-)
 from naughty.strategy import (
     DurationKind,
     DurationSpec,
@@ -26,6 +18,16 @@ from naughty.strategy import (
     StopAnchor,
 )
 from naughty.strategy.specs import EntryConflictPolicy, _resolve_directional_pair
+lazy from naughty.compiler._primitives import (
+    _QTY_EPS,
+    _decode_opt_float,
+    _encode_opt_float,
+    _fmt_cid,
+    _next_flatten_ts_ns,
+    _parse_cid,
+    _parse_int,
+    _parse_opt_int,
+)
 
 
 class LifecycleState(StrEnum):
@@ -159,7 +161,6 @@ class LifecycleContext:
     flatten_deadline_ns: int | None = None
     scale_out_done: bool = False
     scale_out_order_id: ClientOrderId | None = None
-    scale_out_ts_event: int = 0
     be_moved: bool = False
     be_price: float = math.nan
     frozen_risk: FrozenRiskSpec = field(default_factory=FrozenRiskSpec)
@@ -186,7 +187,6 @@ class LifecycleContext:
         self.flatten_deadline_ns = None
         self.scale_out_done = False
         self.scale_out_order_id = None
-        self.scale_out_ts_event = 0
         self.be_moved = False
         self.be_price = math.nan
         self.frozen_risk = FrozenRiskSpec()
@@ -223,7 +223,6 @@ class LifecycleContext:
             "flatten_deadline_ns": self.flatten_deadline_ns,
             "scale_out_done": self.scale_out_done,
             "scale_out_order_id": _fmt_cid(self.scale_out_order_id),
-            "scale_out_ts_event": self.scale_out_ts_event,
             "be_moved": self.be_moved,
             "be_price": _encode_opt_float(self.be_price),
             "frozen_risk": self.frozen_risk.to_dict(),
@@ -238,14 +237,6 @@ class LifecycleContext:
         prot_raw = raw.get("protected_qty", filled_f)
         prot_f = float(prot_raw) if isinstance(prot_raw, int | float) else filled_f
 
-        def _as_opt_int(key: str) -> int | None:
-            v = raw.get(key)
-            return int(v) if isinstance(v, int) and not isinstance(v, bool) else None
-
-        def _as_int(key: str, default: int = 0) -> int:
-            v = _as_opt_int(key)
-            return default if v is None else v
-
         return cls(
             state=LifecycleState(str(raw.get("state", LifecycleState.FLAT_READY.value))),
             side=_parse_side(raw.get("side")),
@@ -254,7 +245,7 @@ class LifecycleContext:
             entry_order_id=_parse_cid(raw.get("entry_order_id")),
             oco_side=_parse_side(raw.get("oco_side")),
             oco_entry_order_id=_parse_cid(raw.get("oco_entry_order_id")),
-            oco_entry_deadline_ns=_as_opt_int("oco_entry_deadline_ns"),
+            oco_entry_deadline_ns=_parse_opt_int(raw.get("oco_entry_deadline_ns")),
             oco_frozen_risk=(
                 FrozenRiskSpec.from_dict(oco_fr_raw) if isinstance(oco_fr_raw, Mapping) else None
             ),
@@ -262,18 +253,17 @@ class LifecycleContext:
             tp_order_id=_parse_cid(raw.get("tp_order_id")),
             trail_order_id=_parse_cid(raw.get("trail_order_id")),
             exit_order_id=_parse_cid(raw.get("exit_order_id")),
-            entry_submitted_ts=_as_int("entry_submitted_ts"),
-            entry_bars_elapsed=_as_int("entry_bars_elapsed"),
-            entry_deadline_ns=_as_opt_int("entry_deadline_ns"),
-            opened_ts_event=_as_int("opened_ts_event"),
-            hold_bars_elapsed=_as_int("hold_bars_elapsed"),
+            entry_submitted_ts=_parse_int(raw.get("entry_submitted_ts")),
+            entry_bars_elapsed=_parse_int(raw.get("entry_bars_elapsed")),
+            entry_deadline_ns=_parse_opt_int(raw.get("entry_deadline_ns")),
+            opened_ts_event=_parse_int(raw.get("opened_ts_event")),
+            hold_bars_elapsed=_parse_int(raw.get("hold_bars_elapsed")),
             filled_qty=filled_f,
             protected_qty=prot_f,
             avg_entry_px=_decode_opt_float(raw.get("avg_entry_px")),
-            flatten_deadline_ns=_as_opt_int("flatten_deadline_ns"),
+            flatten_deadline_ns=_parse_opt_int(raw.get("flatten_deadline_ns")),
             scale_out_done=bool(raw.get("scale_out_done", False)),
             scale_out_order_id=_parse_cid(raw.get("scale_out_order_id")),
-            scale_out_ts_event=_as_int("scale_out_ts_event"),
             be_moved=bool(raw.get("be_moved", False)),
             be_price=_decode_opt_float(raw.get("be_price")),
             frozen_risk=(
@@ -681,7 +671,6 @@ class LifecycleFSM:
                 if self.ctx.scale_out_order_id == cid:
                     self.ctx.scale_out_order_id = None
                     self.ctx.scale_out_done = False
-                    self.ctx.scale_out_ts_event = 0
                     return UnfilledTerminationOutcome.RECOVER_SCALE_OUT
                 self._clear_protection_cid(cid)
                 return UnfilledTerminationOutcome.NONE
