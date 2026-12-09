@@ -1,13 +1,11 @@
-"""Black-box CLI behavioral tests and dynamic fee configuration coverage.
+"""Black-box CLI behavioral tests for ``naughty.cli.main([...])``.
 
-Exercises ``naughty.cli.main([...])`` end-to-end across:
+Exercises the command-line interface end-to-end across:
 - Version, help examples, color/formatting env handling, and bundled agent skill parity.
 - ``init`` project scaffolding, ``--force``, ``--skill-only``, and interactive TTY/non-TTY guards.
 - ``backtest`` execution, parameter overrides, CSV/Parquet/directory data inputs, ``--duration``
-  anchoring/conflicts, and strict RFC 8259 JSON output.
-- Dynamic fee configuration: ``TieredFeeConfig``, ``TieredFeeModel`` (flat, causal tiered,
-  empirical spread with clipping & causal fallback, pickle/sweep parity), ``Fees.max_spread_bps``,
-  and CLI ``FEE_MODEL`` / ``build_fee_model`` discovery across backtest/paper/signal-feed/live.
+  window slicing, and strict RFC 8259 JSON output.
+- CLI ``FEE_MODEL`` / ``build_fee_model`` discovery across backtest/paper/signal-feed/live.
 - ``run`` subcommands (``dry``, ``paper``, ``signal-feed``, ``live``) including safety gates,
   ``--service`` systemd unit installation with secret guards, ``stop --clean`` state preservation,
   and ``report`` (sections, limits, duration windows, ANSI alignment, JSON, CSV).
@@ -18,24 +16,16 @@ from __future__ import annotations
 
 import io
 import json
-import pickle
 import runpy
 import threading
 import tomllib
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 
-import numpy as np
-import polars as pl
 import pytest
-from nautilus_trader.execution import FeeModel
-from nautilus_trader.model import InstrumentId
 
 import naughty as nt
 from naughty import cli
-from naughty.expr import InvalidExprError, close
 from naughty.live import (
     LEDGER_FILENAME,
     CommandResult,
@@ -46,18 +36,7 @@ from naughty.live import (
     mark_manifest_started,
     mark_manifest_stopped,
 )
-from naughty.runner import (
-    PRESET_VENUES,
-    Fees,
-    FeeTierMode,
-    TieredFeeConfig,
-    TieredFeeModel,
-    build_synthetic_instrument,
-    run,
-    sweep,
-)
-from naughty.strategy import Range, Strategy, strategy
-from naughty.ta import sma
+from naughty.runner import TieredFeeModel
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -65,6 +44,8 @@ if TYPE_CHECKING:
     from _pytest.capture import CaptureFixture
     from _pytest.monkeypatch import MonkeyPatch
     from _pytest.tmpdir import TempPathFactory
+
+    from naughty.strategy import Strategy
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -76,45 +57,6 @@ class _FakeStream(io.StringIO):
 
     def isatty(self) -> bool:
         return self._tty
-
-
-@strategy
-def _sweep_fee_template(
-    fast_n: Annotated[int, Range(2, 4, 1)] = 2,
-    slow_n: Annotated[int, Range(4, 6, 2)] = 4,
-) -> Strategy:
-    return (
-        Strategy(f"ma_{fast_n}_{slow_n}")
-        .long(
-            enter=sma(close, fast_n) > sma(close, slow_n),
-            exit=sma(close, fast_n) < sma(close, slow_n),
-        )
-        .size(pct_equity=0.5)
-    )
-
-
-def _make_ohlcv_df(prices: list[float], *, spread: list[float] | None = None) -> pl.DataFrame:
-    base_dt = datetime(2025, 1, 1, 0, 0, tzinfo=UTC)
-    data: dict[str, Any] = {
-        "timestamp": [base_dt + timedelta(hours=i + 1) for i in range(len(prices))],
-        "open": [p - 0.25 for p in prices],
-        "high": [p + 1.0 for p in prices],
-        "low": [p - 1.0 for p in prices],
-        "close": prices,
-        "volume": [100.0] * len(prices),
-    }
-    if spread is not None:
-        data["spread"] = spread
-    return pl.DataFrame(data)
-
-
-def _make_hl_instrument(coin: str) -> Any:
-    return build_synthetic_instrument(
-        alias=coin,
-        instrument_id=InstrumentId.from_str(f"{coin}-USD-PERP.HYPERLIQUID"),
-        venue_spec=PRESET_VENUES["HYPERLIQUID_PERP"],
-        price_precision=2,
-    )
 
 
 def _fake_live_result(
@@ -425,8 +367,11 @@ def test_cli_backtest_data_formats_params_duration_and_direct_script(
     assert equities[1] == pytest.approx(equities[0])
     assert equities[2] == pytest.approx(equities[0])
 
-    # --duration works on offline dataset
-    assert cli.main(["backtest", str(strat_file), "--duration", "5d", "--quiet"]) == 0
+    # --duration 5d actually slices the 300-hour starter dataset to the trailing 5 days
+    assert cli.main(["backtest", str(strat_file), "--duration", "5d", "--json"]) == 0
+    dur_payload = json.loads(capsys.readouterr().out, parse_constant=_reject_nonstandard)
+    assert dur_payload["metrics"]["trade_count"] < payload["metrics"]["trade_count"]
+    assert dur_payload["final_equity"] != pytest.approx(payload["final_equity"])
 
     # Starter strategy script runs directly via __main__
     runpy.run_path(str(strat_file), run_name="__main__")
@@ -434,184 +379,8 @@ def test_cli_backtest_data_formats_params_duration_and_direct_script(
 
 
 # ---------------------------------------------------------------------------
-# 4. Dynamic Fee Configuration (TieredFeeModel, Fees.max_spread_bps & CLI Discovery)
+# 4. CLI Dynamic Fee Discovery (FEE_MODEL / build_fee_model)
 # ---------------------------------------------------------------------------
-
-
-def test_dynamic_fee_models_causality_spread_clipping_and_sweep_pickling(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """TieredFeeConfig/TieredFeeModel enforce strict causality, spread caps, and sweep pickling."""
-    # Config defaults, immutability, coercion & validation
-    cfg = TieredFeeConfig()
-    assert cfg.mode is FeeTierMode.TIERED and cfg.majors == frozenset({"BTC", "ETH"})
-    with pytest.raises(AttributeError):
-        cast("Any", cfg).top_n = 10
-    coerced = TieredFeeConfig(
-        mode=cast("Any", "empirical_spread"),
-        majors=cast("Any", [" BTC ", "ETH"]),
-        major_rate=-0.0,
-        max_spread_bps=-0.0,
-    )
-    assert coerced.mode is FeeTierMode.EMPIRICAL_SPREAD and coerced.major_rate == 0.0
-    assert pickle.loads(pickle.dumps(coerced)) == coerced
-    for bad_kw in (
-        {"mode": "unknown"},
-        {"majors": "BTC"},
-        {"top_n": -1},
-        {"major_rate": 1.0},
-        {"max_spread_bps": float("nan")},
-    ):
-        with pytest.raises(InvalidExprError):
-            TieredFeeConfig(**cast("Any", bad_kw))
-
-    # Flat mode
-    flat = TieredFeeModel.flat(0.0006)
-    assert isinstance(flat, FeeModel)
-    sol_inst = _make_hl_instrument("SOL")
-    assert float(
-        flat.get_commission(SimpleNamespace(ts_last=10), 5.0, 200.0, sol_inst).as_double()
-    ) == pytest.approx(0.6)
-
-    # Tiered mode: strict causality, duplicate timestamp last-write, case-preserving provider
-    sol_ts = np.array([3_000, 1_000, 2_000, 2_000], dtype=np.int64)
-    sol_top = np.array([False, True, True, False], dtype=np.bool_)
-    seen: list[tuple[str, int]] = []
-
-    def _prov(coin: str, ts_ns: int) -> float | None:
-        seen.append((coin, ts_ns))
-        return 0.00065 if coin == "kPEPE" and ts_ns >= 1_500 else None
-
-    tiered = TieredFeeModel.tiered(
-        majors=frozenset({"BTC", "ETH"}),
-        major_rate=0.0004,
-        top_n_rate=0.0007,
-        other_rate=0.0012,
-        rate_provider=_prov,
-        schedule_by_sym={"SOL": (sol_ts, sol_top)},
-    )
-    assert tiered.rate_for("BTC-USD-PERP.HYPERLIQUID", ts_ns=0) == pytest.approx(0.0004)
-    assert tiered.rate_for("SOL", ts_ns=999) == pytest.approx(0.0012)
-    assert tiered.rate_for("SOL", ts_ns=1_500) == pytest.approx(0.0007)
-    assert tiered.rate_for("SOL", ts_ns=2_000) == pytest.approx(0.0012)
-    assert tiered.rate_for("kPEPE-USD-PERP.HYPERLIQUID", ts_ns=1_500) == pytest.approx(0.00065)
-    assert ("kPEPE", 1_500) in seen
-
-    # Empirical spread mode: clipping (negative -> 0, spike -> cap) + causal tiered fallback
-    emp = TieredFeeModel.empirical_spread(
-        taker_rate=0.00045,
-        max_spread_bps=100.0,
-        major_rate=0.0005,
-        top_n_rate=0.0007,
-        other_rate=0.0010,
-        schedule_by_sym={
-            "BTC": (np.array([1_000, 2_000, 3_000], dtype=np.int64), np.array([4.0, -3.0, 500.0])),
-            "SOL": (np.array([1_000, 2_000], dtype=np.int64), np.array([20.0, float("nan")])),
-        },
-        tier_schedule_by_sym={
-            "SOL": (np.array([1_500], dtype=np.int64), np.array([True], dtype=np.bool_)),
-        },
-    )
-    assert emp.rate_for("BTC", ts_ns=999) == pytest.approx(0.0005)
-    assert emp.rate_for("BTC", ts_ns=1_500) == pytest.approx(0.00045 + 0.5 * 4.0 * 1e-4)
-    assert emp.rate_for("BTC", ts_ns=2_500) == pytest.approx(0.00045)
-    assert emp.rate_for("BTC", ts_ns=3_000) == pytest.approx(0.00045 + 0.5 * 100.0 * 1e-4)
-    assert emp.rate_for("SOL", ts_ns=2_000) == pytest.approx(0.0007)
-    assert pickle.loads(pickle.dumps(emp)).rate_for("BTC", ts_ns=1_500) == pytest.approx(
-        emp.rate_for("BTC", ts_ns=1_500)
-    )
-
-    # Multisymbol backtest distinguishes major < top_n < other cost tiers
-    prices = [100.0, 102.0, 105.0, 103.0, 101.0, 106.0, 110.0, 108.0]
-    df = _make_ohlcv_df(prices)
-    t0_ns = int(df.get_column("timestamp").dt.epoch("ns")[0])
-    strat = (
-        Strategy("tier_e2e")
-        .long(enter=close > close.lag(1), exit=close < close.lag(1))
-        .size(pct_equity=0.5)
-    )
-    tier_bt_model = TieredFeeModel.tiered(
-        majors=frozenset({"BTC"}),
-        major_rate=0.0005,
-        top_n_rate=0.0050,
-        other_rate=0.0200,
-        schedule_by_sym={
-            "SOL": (np.array([t0_ns], dtype=np.int64), np.array([True], dtype=np.bool_))
-        },
-    )
-    eq_btc = run(
-        strat, data={"BTC": df}, timeframe="1h", venue="HYPERLIQUID_PERP", fee_model=tier_bt_model
-    ).final_equity
-    eq_sol = run(
-        strat, data={"SOL": df}, timeframe="1h", venue="HYPERLIQUID_PERP", fee_model=tier_bt_model
-    ).final_equity
-    eq_doge = run(
-        strat, data={"DOGE": df}, timeframe="1h", venue="HYPERLIQUID_PERP", fee_model=tier_bt_model
-    ).final_equity
-    assert eq_btc > eq_sol > eq_doge
-
-    # Fees.max_spread_bps caps extreme spread spikes in backtest
-    df_spike = _make_ohlcv_df(prices, spread=[10.0] * len(prices))
-    eq_uncapped = run(
-        strat,
-        data={"BTC": df_spike},
-        timeframe="1h",
-        capital=10_000.0,
-        venue="HYPERLIQUID_PERP",
-        fees=Fees(taker=0.00045, include_spread=True),
-    ).final_equity
-    eq_capped = run(
-        strat,
-        data={"BTC": df_spike},
-        timeframe="1h",
-        capital=10_000.0,
-        venue="HYPERLIQUID_PERP",
-        fees=Fees(taker=0.00045, include_spread=True, max_spread_bps=20.0),
-    ).final_equity
-    assert eq_capped > eq_uncapped + 50.0
-
-    # Parallel sweep parity for picklable TieredFeeModel + graceful serial fallback for closures
-    seq_res = sweep(
-        _sweep_fee_template,
-        data={"BTC": df},
-        timeframe="1h",
-        capital=10_000.0,
-        where=lambda p: bool(p.fast_n == 2),
-        max_workers=1,
-        venue="HYPERLIQUID_PERP",
-        fee_model=tier_bt_model,
-    )
-    par_res = sweep(
-        _sweep_fee_template,
-        data={"BTC": df},
-        timeframe="1h",
-        capital=10_000.0,
-        where=lambda p: bool(p.fast_n == 2),
-        max_workers=2,
-        venue="HYPERLIQUID_PERP",
-        fee_model=tier_bt_model,
-    )
-    for r_s, r_p in zip(seq_res.results, par_res.results, strict=True):
-        assert r_s.final_equity == pytest.approx(r_p.final_equity)
-
-    live_rate = 0.0030
-    closure_model = TieredFeeModel.tiered(
-        majors=frozenset(), rate_provider=lambda _c, _t: live_rate
-    )
-    caplog.clear()
-    with caplog.at_level("WARNING", logger="naughty.runner.sweep"):
-        closure_par = sweep(
-            _sweep_fee_template,
-            data={"BTC": df},
-            timeframe="1h",
-            capital=10_000.0,
-            where=lambda p: bool(p.fast_n == 2),
-            max_workers=2,
-            venue="HYPERLIQUID_PERP",
-            fee_model=closure_model,
-        )
-    assert any("TieredFeeModel" in rec.message for rec in caplog.records)
-    assert len(closure_par) == 2
 
 
 def test_cli_dynamic_fee_discovery_precedence_wiring_and_validation(

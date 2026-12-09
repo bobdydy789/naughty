@@ -8,13 +8,14 @@ import math
 import pickle
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
 import numpy as np
 import pandas as pd
 import polars as pl
 import pytest
-from nautilus_trader.execution import DefaultFillModel, MakerTakerFeeModel
+from nautilus_trader.execution import DefaultFillModel, FeeModel, MakerTakerFeeModel
 from nautilus_trader.model import (
     CryptoPerpetual,
     CurrencyPair,
@@ -24,12 +25,10 @@ from nautilus_trader.model import (
 from nautilus_trader.persistence import ParquetDataCatalog
 
 import naughty as nt
-from conftest import run_engine
+from conftest import make_hl_instrument
 from naughty.adapters import Hyperliquid, OxArchive, ParquetTradFi
-from naughty.adapters.base import AdapterCapabilities, BaseAdapter
+from naughty.adapters.base import AdapterCapabilities, BaseAdapter, synthesize_ticks_from_bars
 from naughty.expr import CompilationError, InvalidExprError, parse_wall_duration_ns
-from naughty.funding import FundingSettlementRecord
-from naughty.live import LEDGER_FILENAME, LiveLedger, LiveLedgerObserver, LiveLedgerReader
 from naughty.portfolio import (
     BarSnapshot,
     CausalBarRollup,
@@ -45,7 +44,9 @@ from naughty.runner import (
     PRESET_VENUES,
     AssetClass,
     Fees,
+    FeeTierMode,
     SweepResult,
+    TieredFeeConfig,
     TieredFeeModel,
     VenueSpec,
     build_synthetic_instrument,
@@ -354,8 +355,8 @@ def test_single_asset_mode_a_backtest_outcomes_and_reports(tmp_path: Path) -> No
     assert len(html_text) > 1_000 and "plotly" in html_text.lower()
 
 
-def test_venues_cash_mtm_rth_annualization_and_tiered_fees(tmp_path: Path) -> None:
-    """Verify CASH vs MARGIN venues, RTH equity annualization, presets, and TieredFeeModel."""
+def test_venues_cash_mtm_rth_annualization_and_presets(tmp_path: Path) -> None:
+    """Verify CASH vs MARGIN venues, RTH equity annualization, presets, and instrument builders."""
     # 1. BINANCE_SPOT (CASH): buy 1 BTC @ 50_000 (0.1% fee = 50), mark @ 52_000 -> 101_950
     spot_df = pl.DataFrame(
         {
@@ -410,7 +411,111 @@ def test_venues_cash_mtm_rth_annualization_and_tiered_fees(tmp_path: Path) -> No
         expected_ratio, rel=1e-11
     )
 
-    # 3. TieredFeeModel regimes, empirical_spread clipping/fallback, and Fees spread/stop_slip
+    # 3. Venue presets, synthetic instruments, precision inference, pickle & validation errors
+    perp = resolve_venue_spec("binance_perp")
+    assert pickle.loads(pickle.dumps(perp)) == perp
+    assert resolve_venue_spec("HYPERLIQUID_HIP3").fees.maker < 0.0
+    assert infer_price_precision(np.array([50_000.0, 50_100.25])) == 2
+    assert infer_price_precision(np.array([0.00001234])) == 8
+    assert isinstance(
+        build_synthetic_instrument(
+            alias="BTCUSDT",
+            instrument_id=InstrumentId.from_str("BTCUSDT-PERP.BINANCE"),
+            venue_spec=PRESET_VENUES["BINANCE_PERP"],
+            price_precision=2,
+        ),
+        CryptoPerpetual,
+    )
+    assert isinstance(
+        build_synthetic_instrument(
+            alias="ETHUSDT",
+            instrument_id=InstrumentId.from_str("ETHUSDT.BINANCE"),
+            venue_spec=PRESET_VENUES["BINANCE_SPOT"],
+            price_precision=2,
+        ),
+        CurrencyPair,
+    )
+    assert isinstance(
+        build_synthetic_instrument(
+            alias="AAPL",
+            instrument_id=InstrumentId.from_str("AAPL.NASDAQ"),
+            venue_spec=PRESET_VENUES["NASDAQ"],
+            price_precision=2,
+        ),
+        Equity,
+    )
+    with pytest.raises(CompilationError, match="Unknown venue preset"):
+        resolve_venue_spec("NO_SUCH_VENUE")
+    with pytest.raises(InvalidExprError, match="maker"):
+        Fees(maker=-0.001)
+    with pytest.raises(InvalidExprError, match="margin"):
+        VenueSpec(name="X", asset_class=AssetClass.CRYPTO_PERP, margin_init=0.0)
+
+
+def test_tiered_fee_config_regimes_empirical_spread_and_slippage() -> None:
+    """Verify TieredFeeConfig, flat/tiered/empirical_spread regimes, and Fees spread/slippage."""
+    # 1. Config defaults, immutability, coercion, pickle & validation
+    cfg = TieredFeeConfig()
+    assert cfg.mode is FeeTierMode.TIERED
+    assert cfg.majors == frozenset({"BTC", "ETH"})
+    with pytest.raises(AttributeError):
+        cast("Any", cfg).top_n = 10
+    coerced = TieredFeeConfig(
+        mode=cast("Any", "empirical_spread"),
+        majors=cast("Any", [" BTC ", "ETH"]),
+        major_rate=-0.0,
+        max_spread_bps=-0.0,
+    )
+    assert coerced.mode is FeeTierMode.EMPIRICAL_SPREAD
+    assert coerced.major_rate == 0.0
+    assert pickle.loads(pickle.dumps(coerced)) == coerced
+    for bad_kw in (
+        {"mode": "unknown"},
+        {"majors": "BTC"},
+        {"top_n": -1},
+        {"major_rate": 1.0},
+        {"max_spread_bps": float("nan")},
+    ):
+        with pytest.raises(InvalidExprError):
+            TieredFeeConfig(**cast("Any", bad_kw))
+
+    # 2. Flat mode + causal tiered mode (duplicate ts last-write, case-preserving provider)
+    flat = TieredFeeModel.flat(0.0006)
+    assert isinstance(flat, FeeModel)
+    sol_inst = make_hl_instrument("SOL")
+    assert float(
+        flat.get_commission(SimpleNamespace(ts_last=10), 5.0, 200.0, sol_inst).as_double()
+    ) == pytest.approx(0.6)
+
+    seen_provider: list[tuple[str, int]] = []
+
+    def _rate_provider(coin: str, ts_ns: int) -> float | None:
+        seen_provider.append((coin, ts_ns))
+        return 0.00065 if coin == "kPEPE" and ts_ns >= 1_500 else None
+
+    causal_tiered = TieredFeeModel.tiered(
+        majors=frozenset({"BTC", "ETH"}),
+        major_rate=0.0004,
+        top_n_rate=0.0007,
+        other_rate=0.0012,
+        rate_provider=_rate_provider,
+        schedule_by_sym={
+            "SOL": (
+                np.array([3_000, 1_000, 2_000, 2_000], dtype=np.int64),
+                np.array([False, True, True, False], dtype=np.bool_),
+            )
+        },
+    )
+    assert causal_tiered.rate_for("BTC-USD-PERP.HYPERLIQUID", ts_ns=0) == pytest.approx(0.0004)
+    assert causal_tiered.rate_for("SOL", ts_ns=999) == pytest.approx(0.0012)
+    assert causal_tiered.rate_for("SOL", ts_ns=1_500) == pytest.approx(0.0007)
+    assert causal_tiered.rate_for("SOL", ts_ns=2_000) == pytest.approx(0.0012)
+    assert causal_tiered.rate_for("kPEPE-USD-PERP.HYPERLIQUID", ts_ns=1_500) == pytest.approx(
+        0.00065
+    )
+    assert ("kPEPE", 1_500) in seen_provider
+
+    # 3. Backtest distinguishes major < top_n < other cost tiers
     flat_prices = pl.DataFrame(
         {
             "timestamp": [_T0_DT + timedelta(hours=i + 1) for i in range(6)],
@@ -421,9 +526,18 @@ def test_venues_cash_mtm_rth_annualization_and_tiered_fees(tmp_path: Path) -> No
             "volume": [100.0] * 6,
         }
     )
+    t0_ns = int(flat_prices.get_column("timestamp").dt.epoch("ns")[0])
     buy_strat = nt.Strategy("fee_check").long(enter=close > 0.0, exit=False).size(qty=10.0)
-    tiered = TieredFeeModel.tiered(majors=frozenset({"BTC"}), major_rate=0.0005, other_rate=0.0020)
-    res_major = nt.run(
+    tiered = TieredFeeModel.tiered(
+        majors=frozenset({"BTC"}),
+        major_rate=0.0005,
+        top_n_rate=0.0010,
+        other_rate=0.0020,
+        schedule_by_sym={
+            "SOL": (np.array([t0_ns], dtype=np.int64), np.array([True], dtype=np.bool_))
+        },
+    )
+    eq_major = nt.run(
         buy_strat,
         data=flat_prices,
         timeframe="1h",
@@ -431,8 +545,17 @@ def test_venues_cash_mtm_rth_annualization_and_tiered_fees(tmp_path: Path) -> No
         venue="HYPERLIQUID_PERP",
         capital=10_000.0,
         fee_model=tiered,
-    )
-    res_other = nt.run(
+    ).final_equity
+    eq_top_n = nt.run(
+        buy_strat,
+        data=flat_prices,
+        timeframe="1h",
+        symbol="SOL",
+        venue="HYPERLIQUID_PERP",
+        capital=10_000.0,
+        fee_model=tiered,
+    ).final_equity
+    eq_other = nt.run(
         buy_strat,
         data=flat_prices,
         timeframe="1h",
@@ -440,12 +563,13 @@ def test_venues_cash_mtm_rth_annualization_and_tiered_fees(tmp_path: Path) -> No
         venue="HYPERLIQUID_PERP",
         capital=10_000.0,
         fee_model=tiered,
-    )
-    # 10 units @ 100 = 1000 notional: BTC pays 0.50, ALT pays 2.00
-    assert 10_000.0 - res_major.final_equity == pytest.approx(0.50, abs=1e-4)
-    assert 10_000.0 - res_other.final_equity == pytest.approx(2.00, abs=1e-4)
+    ).final_equity
+    # 10 units @ 100 = 1000 notional: BTC pays 0.50, SOL pays 1.00, ALT pays 2.00
+    assert 10_000.0 - eq_major == pytest.approx(0.50, abs=1e-4)
+    assert 10_000.0 - eq_top_n == pytest.approx(1.00, abs=1e-4)
+    assert 10_000.0 - eq_other == pytest.approx(2.00, abs=1e-4)
 
-    # Empirical spread clipping + causal fallback to tier schedule + pickle round-trip
+    # 4. Empirical spread clipping + causal fallback to tier schedule + pickle round-trip
     emp_model = TieredFeeModel.empirical_spread(
         taker_rate=0.00045,
         max_spread_bps=100.0,
@@ -472,7 +596,7 @@ def test_venues_cash_mtm_rth_annualization_and_tiered_fees(tmp_path: Path) -> No
     assert emp_restored.rate_for("SOL", ts_ns=2_000) == pytest.approx(0.0007)
     assert emp_restored.rate_for("DOGE", ts_ns=2_000) == pytest.approx(0.0010)
 
-    # Fees(include_spread=True, stop_slip_offset=..., max_spread_bps=...) end-to-end execution costs
+    # 5. Fees(include_spread=True, stop_slip_offset=..., max_spread_bps=...) end-to-end costs
     sl_prices = [100.0, 100.0, 100.0, 100.0, 99.0, 85.0, 85.0]
     sl_df = pl.DataFrame(
         {
@@ -514,46 +638,6 @@ def test_venues_cash_mtm_rth_annualization_and_tiered_fees(tmp_path: Path) -> No
     assert (eq_base - eq_sp) == pytest.approx(20.0, abs=1e-4)
     assert (eq_sp - eq_sl) == pytest.approx(15.0, abs=1e-4)
     assert eq_cap > eq_sp + 15.0
-
-    # 4. Venue presets, synthetic instruments, precision inference, pickle & validation errors
-    perp = resolve_venue_spec("binance_perp")
-    assert pickle.loads(pickle.dumps(perp)) == perp
-    assert resolve_venue_spec("HYPERLIQUID_HIP3").fees.maker < 0.0
-    assert infer_price_precision(np.array([50_000.0, 50_100.25])) == 2
-    assert infer_price_precision(np.array([0.00001234])) == 8
-    assert isinstance(
-        build_synthetic_instrument(
-            alias="BTCUSDT",
-            instrument_id=InstrumentId.from_str("BTCUSDT-PERP.BINANCE"),
-            venue_spec=PRESET_VENUES["BINANCE_PERP"],
-            price_precision=2,
-        ),
-        CryptoPerpetual,
-    )
-    assert isinstance(
-        build_synthetic_instrument(
-            alias="ETHUSDT",
-            instrument_id=InstrumentId.from_str("ETHUSDT.BINANCE"),
-            venue_spec=PRESET_VENUES["BINANCE_SPOT"],
-            price_precision=2,
-        ),
-        CurrencyPair,
-    )
-    assert isinstance(
-        build_synthetic_instrument(
-            alias="AAPL",
-            instrument_id=InstrumentId.from_str("AAPL.NASDAQ"),
-            venue_spec=PRESET_VENUES["NASDAQ"],
-            price_precision=2,
-        ),
-        Equity,
-    )
-    with pytest.raises(CompilationError, match="Unknown venue preset"):
-        resolve_venue_spec("NO_SUCH_VENUE")
-    with pytest.raises(InvalidExprError, match="maker"):
-        Fees(maker=-0.001)
-    with pytest.raises(InvalidExprError, match="margin"):
-        VenueSpec(name="X", asset_class=AssetClass.CRYPTO_PERP, margin_init=0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -756,6 +840,14 @@ def test_data_containers_resampling_and_validation_errors(tmp_path: Path) -> Non
         resample_closed_bars(base_1h, base_timeframe="4h", target_timeframe="1h")
 
 
+@pytest.fixture(scope="module")
+def five_min_window_df() -> pl.DataFrame:
+    return _make_5m_window_df(
+        with_aux=True,
+        day_offsets={date(2026, 8, 4): 10_000.0, date(2026, 8, 5): 0.0, date(2026, 8, 6): 20_000.0},
+    )
+
+
 @pytest.mark.parametrize(
     ("start_arg", "end_arg", "ref_start", "ref_end", "expected_len"),
     [
@@ -773,6 +865,7 @@ def test_data_containers_resampling_and_validation_errors(tmp_path: Path) -> Non
     ],
 )
 def test_data_window_bounds_parity_and_mtf_causality(
+    five_min_window_df: pl.DataFrame,
     start_arg: Any,
     end_arg: Any,
     ref_start: datetime | None,
@@ -780,10 +873,7 @@ def test_data_window_bounds_parity_and_mtf_causality(
     expected_len: int,
 ) -> None:
     """Window slicing on nt.run matches pre-filtered data identically with zero HTF/aux leak."""
-    full_df = _make_5m_window_df(
-        with_aux=True,
-        day_offsets={date(2026, 8, 4): 10_000.0, date(2026, 8, 5): 0.0, date(2026, 8, 6): 20_000.0},
-    )
+    full_df = five_min_window_df
     htf_close = close.tf("15m")
     strat = (
         nt.Strategy("window_mtf")
@@ -807,6 +897,66 @@ def test_data_window_bounds_parity_and_mtf_causality(
     if start_arg == "2026-08-05" and end_arg == "2026-08-05":
         valid_htf = res_win.watched()["htf_c"].drop_nulls().drop_nans()
         assert float(np.max(valid_htf.to_numpy())) < 500.0
+
+
+def test_user_bundle_tick_window_slicing() -> None:
+    """Window slicing on a user-supplied AdapterDataBundle(ticks=...) slices ticks causally."""
+    full_df = _make_wave_df(
+        48,
+        start_dt=datetime(2026, 8, 4, 0, 0, tzinfo=UTC),
+        step=timedelta(hours=1),
+        base_price=100.0,
+    ).with_columns(
+        pl.lit(0.5).alias("spread"),
+        pl.lit(10.0).alias("bid_sz"),
+        pl.lit(10.0).alias("ask_sz"),
+    )
+    inst_id = InstrumentId.from_str("BTC-PERP.BINANCE")
+    full_ticks = synthesize_ticks_from_bars(
+        full_df.with_columns(pl.col("timestamp").dt.epoch("ns").alias("ts_event")),
+        inst_id,
+        price_precision=2,
+        size_precision=3,
+    )
+    day5_df = _filter_df_window(full_df, _DAY5_START, _DAY5_END)
+    day5_ticks = synthesize_ticks_from_bars(
+        day5_df.with_columns(pl.col("timestamp").dt.epoch("ns").alias("ts_event")),
+        inst_id,
+        price_precision=2,
+        size_precision=3,
+    )
+
+    strat = (
+        nt.Strategy("tick_window_slice")
+        .long(
+            enter=close > sma(3),
+            exit=close < sma(3),
+            order=nt.Order.limit(at=close - 0.5, post_only=True, expire="2b"),
+        )
+        .size(qty=1.0)
+    )
+    bundle_full = AdapterDataBundle(
+        bars={"BTC": {"1h": full_df}},
+        ticks={"BTC": full_ticks},
+        venue_spec=PRESET_VENUES["BINANCE_PERP"],
+    )
+    bundle_day5 = AdapterDataBundle(
+        bars={"BTC": {"1h": day5_df}},
+        ticks={"BTC": day5_ticks},
+        venue_spec=PRESET_VENUES["BINANCE_PERP"],
+    )
+    res_sliced = nt.run(
+        strat,
+        data=bundle_full,
+        timeframe="1h",
+        start="2026-08-05",
+        end="2026-08-05",
+        settle_funding=False,
+    )
+    res_ref = nt.run(strat, data=bundle_day5, timeframe="1h", settle_funding=False)
+    assert res_sliced.equity_curve().height == day5_df.height
+    assert res_sliced.equity_curve().equals(res_ref.equity_curve())
+    assert res_sliced.trades().drop("position_id").equals(res_ref.trades().drop("position_id"))
 
 
 def test_data_window_errors_and_symbol_scoping() -> None:
@@ -967,8 +1117,10 @@ def test_duration_parsing_and_backtest_anchoring(monkeypatch: pytest.MonkeyPatch
 # ---------------------------------------------------------------------------
 
 
-def test_parameter_sweep_serial_vs_multiprocess_filtering_best_and_validation() -> None:
-    """nt.sweep produces identical results across 1 vs 2 workers, respects where/best/errors."""
+def test_parameter_sweep_serial_vs_multiprocess_filtering_best_and_validation(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """nt.sweep produces identical results across 1 vs 2 workers, windows, closures, and errors."""
     df = _make_wave_df(60, base_price=100.0, trend=0.1, amp=8.0, period=18.0)
 
     def _where(p: Any) -> bool:
@@ -1009,7 +1161,33 @@ def test_parameter_sweep_serial_vs_multiprocess_filtering_best_and_validation() 
         min(float(r.diagnose()["max_drawdown"]) for r in seq.results)
     )
 
-    # Picklable TieredFeeModel runs in parallel without warning; closure falls back cleanly
+    # Sweep with start/end matches pre-filtered data identically across every grid trial
+    win_start = datetime(2025, 1, 2, 0, 0, tzinfo=UTC)
+    win_end = datetime(2025, 1, 3, 0, 0, tzinfo=UTC)
+    sw_win = nt.sweep(
+        _sweep_momentum_template,
+        data=df,
+        timeframe="1h",
+        capital=10_000.0,
+        where=_where,
+        start=win_start,
+        end=win_end,
+        max_workers=1,
+    )
+    sw_prefiltered = nt.sweep(
+        _sweep_momentum_template,
+        data=_filter_df_window(df, win_start, win_end),
+        timeframe="1h",
+        capital=10_000.0,
+        where=_where,
+        max_workers=1,
+    )
+    np.testing.assert_allclose(
+        sw_win.to_polars()["final_equity"].to_numpy(),
+        sw_prefiltered.to_polars()["final_equity"].to_numpy(),
+    )
+
+    # Picklable TieredFeeModel runs in parallel without warning; closure falls back with warning
     picklable_fee = TieredFeeModel.tiered(
         majors=frozenset({"BTC"}), major_rate=0.0005, other_rate=0.0015
     )
@@ -1037,6 +1215,25 @@ def test_parameter_sweep_serial_vs_multiprocess_filtering_best_and_validation() 
         par_tiered.to_polars()["final_equity"].to_numpy(),
         seq_tiered.to_polars()["final_equity"].to_numpy(),
     )
+
+    live_rate = 0.0030
+    closure_model = TieredFeeModel.tiered(
+        majors=frozenset(), rate_provider=lambda _c, _t: live_rate
+    )
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="naughty.runner.sweep"):
+        closure_par = nt.sweep(
+            _sweep_momentum_template,
+            data=df,
+            timeframe="1h",
+            symbol="BTC",
+            capital=10_000.0,
+            where=_where,
+            max_workers=2,
+            fee_model=closure_model,
+        )
+    assert any("TieredFeeModel" in rec.message for rec in caplog.records)
+    assert len(closure_par) == 3
 
     # Unpicklable Nautilus fill/fee models fall back cleanly to serial execution when max_workers=2
     fallback = nt.sweep(
@@ -1180,9 +1377,13 @@ def test_cross_venue_adapters_causal_reference_tick_resolution_and_sweep_dedup(
     res_tick = nt.run(
         tick_strat, timeframe="3m", symbol="xyz:XYZ100", start="2026-06-02", end="2026-06-02"
     )
-    assert res_tick.diagnose()["strategy_name"] == "cme_tick"
+    tick_diag = res_tick.diagnose()
+    assert tick_diag["strategy_name"] == "cme_tick"
+    assert tick_diag["trade_count"] >= 1
+    assert res_tick.trades().height == tick_diag["trade_count"]
+    assert math.isfinite(res_tick.final_equity) and res_tick.final_equity > 0.0
 
-    # Sweep auto-loads via adapters: vix_cap=0.70 blocks trades, 0.80 executes trades
+    # Sweep auto-loads via adapters: vix_cap=0.70 blocks trades, 0.80 executes trades for all fast_n
     sw = nt.sweep(
         cme_lead_hl,
         timeframe="3m",
@@ -1191,10 +1392,14 @@ def test_cross_venue_adapters_causal_reference_tick_resolution_and_sweep_dedup(
         end="2026-06-02",
         max_workers=1,
     )
-    by_cap = {
-        float(r["vix_cap"]): int(r["trade_count"]) for r in sw.to_polars().iter_rows(named=True)
+    by_params = {
+        (int(r["fast_n"]), float(r["vix_cap"])): int(r["trade_count"])
+        for r in sw.to_polars().iter_rows(named=True)
     }
-    assert by_cap[0.70] == 0 and by_cap[0.80] >= 1
+    assert len(by_params) == 4
+    for fast_n in (3, 5):
+        assert by_params[(fast_n, 0.70)] == 0
+        assert by_params[(fast_n, 0.80)] >= 1
 
     # Per-trial fresh adapter instances with identical state are deduplicated to 1 load per sweep
     spy_df = pl.DataFrame(
@@ -1601,8 +1806,8 @@ def test_causal_bar_rollup_ohlcv_ffill_gap_flush_and_json_checkpoint() -> None:
     assert pend is not None and pend[0] == h22 + _HOUR_NS
 
 
-def test_composite_portfolio_mixed_tf_backtest_caps_pause_and_vol_allocator() -> None:
-    """Mixed-TF CompositePortfolioModel + EwmaVolTargetAllocator end-to-end backtest & parity."""
+def test_composite_portfolio_mixed_tf_backtest_caps_and_pause() -> None:
+    """Mixed-TF CompositePortfolioModel enforces caps, exclusions, and exit-only pause."""
     # 1. Mixed-TF (1m + 1h) desk end-to-end via nt.run()
     n_bars = 121  # 00:00..02:00 UTC -> 3 exact hourly boundaries
     ts_ms = [(_T0_NS + i * _MIN_NS) // 1_000_000 for i in range(n_bars)]
@@ -1662,7 +1867,59 @@ def test_composite_portfolio_mixed_tf_backtest_caps_pause_and_vol_allocator() ->
     assert bounce.contexts[-1].actual_weights["BTC"] == pytest.approx(0.20, abs=0.02)
     assert bounce.contexts[-1].actual_weights["ALT"] == pytest.approx(-0.20, abs=0.02)
 
-    # 2. Composite + EwmaVolTargetAllocator over 9 UTC days with 3-way parity verification
+    # 2. Exit-only pause gate blocks increases/opens, permits reductions, and persists state
+    pause_sleeve = _StatefulTestSleeve(
+        [
+            {"BTC": 0.30, "ETH": 0.0},
+            {"BTC": 0.50, "ETH": 0.25},  # paused: BTC stays capped at 0.30, flat ETH stays 0.0
+            {"BTC": 0.10, "ETH": -0.20},  # paused: BTC reduces to 0.10, flat ETH stays 0.0
+            {"BTC": -0.10, "ETH": 0.0},  # paused: sign flip clamps to 0.0
+        ]
+    )
+    comp_pause = CompositePortfolioModel(
+        [SleeveSpec("main", pause_sleeve, timeframe="1m")], base_timeframe="1m"
+    )
+    base_ctx = PortfolioContext(
+        ts_event=_T0_NS,
+        symbols=("BTC", "ETH"),
+        close={"BTC": 100.0, "ETH": 50.0},
+        volume={"BTC": 10.0, "ETH": 10.0},
+        aux={"BTC": {}, "ETH": {}},
+        positions={"BTC": 0.0, "ETH": 0.0},
+        actual_weights={"BTC": 0.0, "ETH": 0.0},
+        equity=100_000.0,
+        active_mask={"BTC": True, "ETH": True},
+        bars={
+            "BTC": BarSnapshot(100.0, 100.0, 100.0, 100.0, 10.0),
+            "ETH": BarSnapshot(50.0, 50.0, 50.0, 50.0, 10.0),
+        },
+    )
+    assert comp_pause.target_weights(base_ctx) == pytest.approx({"BTC": 0.30})
+    comp_pause.paused = True
+    assert comp_pause.target_weights(base_ctx) == pytest.approx({"BTC": 0.30})
+    assert comp_pause.target_weights(base_ctx) == pytest.approx({"BTC": 0.10})
+    assert comp_pause.target_weights(base_ctx) == {}
+    saved_pause = comp_pause.save_state()
+    restored_pause = CompositePortfolioModel(
+        [SleeveSpec("main", _StatefulTestSleeve(), timeframe="1m")], base_timeframe="1m"
+    )
+    restored_pause.load_state(saved_pause)
+    assert restored_pause.paused is True
+
+    # 3. Per-sleeve exclude_symbols isolation
+    excl_a = _StatefulTestSleeve([{"ETH": 0.25, "BTC": 0.50}], exclude_symbols=frozenset({"BTC"}))
+    excl_b = _StatefulTestSleeve([{"BTC": 0.30, "ETH": 0.10}])
+    comp_excl = CompositePortfolioModel(
+        [SleeveSpec("no_btc", excl_a, timeframe="1m"), SleeveSpec("all", excl_b, timeframe="1m")],
+        base_timeframe="1m",
+    )
+    w_excl = comp_excl.target_weights(base_ctx)
+    assert excl_a.contexts[-1].symbols == ("ETH",)
+    assert w_excl == pytest.approx({"BTC": 0.30, "ETH": 0.35})
+
+
+def test_composite_portfolio_ewma_vol_allocator_3way_parity() -> None:
+    """CompositePortfolioModel + EwmaVolTargetAllocator passes 3-way parity over 9 UTC days."""
     n_days = 9
     n_h = n_days * 24
     ts_h = [_T0_DT + timedelta(hours=i + 1) for i in range(n_h)]
@@ -1729,44 +1986,6 @@ def test_composite_portfolio_mixed_tf_backtest_caps_pause_and_vol_allocator() ->
     res_alloc = nt.run(alloc_strat, data=alloc_data, timeframe="1h", capital=100_000.0)
     assert res_alloc.equity_curve().height == n_h
     assert allocator.completed_days >= 6
-    # Per-sleeve exclude_symbols isolation + uncopyable PortfolioModel parity error guard
-    excl_a = _StatefulTestSleeve([{"ETH": 0.25, "BTC": 0.50}], exclude_symbols=frozenset({"BTC"}))
-    excl_b = _StatefulTestSleeve([{"BTC": 0.30, "ETH": 0.10}])
-    comp_excl = CompositePortfolioModel(
-        [SleeveSpec("no_btc", excl_a, timeframe="1m"), SleeveSpec("all", excl_b, timeframe="1m")],
-        base_timeframe="1m",
-    )
-    ctx_excl = PortfolioContext(
-        ts_event=_T0_NS,
-        symbols=("BTC", "ETH"),
-        close={"BTC": 100.0, "ETH": 50.0},
-        volume={"BTC": 10.0, "ETH": 10.0},
-        aux={"BTC": {}, "ETH": {}},
-        positions={"BTC": 0.0, "ETH": 0.0},
-        actual_weights={"BTC": 0.0, "ETH": 0.0},
-        equity=100_000.0,
-        active_mask={"BTC": True, "ETH": True},
-        bars={
-            "BTC": BarSnapshot(100.0, 100.0, 100.0, 100.0, 10.0),
-            "ETH": BarSnapshot(50.0, 50.0, 50.0, 50.0, 10.0),
-        },
-    )
-    w_excl = comp_excl.target_weights(ctx_excl)
-    assert excl_a.contexts[-1].symbols == ("ETH",)
-    assert w_excl == pytest.approx({"BTC": 0.30, "ETH": 0.35})
-
-    class _UncopyableModel(_StatefulTestSleeve):
-        def __deepcopy__(self, _memo: object) -> _UncopyableModel:
-            raise TypeError("cannot deepcopy lock")
-
-    with pytest.raises(CompilationError, match="could not be deep-copied"):
-        nt.verify_parity(
-            nt.Strategy("uncopyable").weights(model=_UncopyableModel([{"BTC": 0.2}]), every="1h"),
-            data={"BTC": alloc_data["BTC"].head(12)},
-            timeframe="1h",
-            warmup_bars=2,
-            restart_bar=6,
-        )
 
 
 def test_subhourly_funding_live_guard_missing_boundary_and_spot_zero() -> None:
@@ -1871,12 +2090,12 @@ def test_subhourly_funding_live_guard_missing_boundary_and_spot_zero() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6. Multi-Month Reports, Zero-Trade Fallback & LiveLedger Report Slicing
+# 6. Multi-Month Reports & Zero-Trade Fallback
 # ---------------------------------------------------------------------------
 
 
-def test_multi_month_zero_trade_and_live_ledger_reports(tmp_path: Path) -> None:
-    """Verify multi-month breakdown, zero-trade tearsheet, and LiveLedger report + CSV export."""
+def test_multi_month_and_zero_trade_reports(tmp_path: Path) -> None:
+    """Verify multi-month breakdown and zero-trade tearsheet/summary rendering."""
     # 1. Multi-month backtest produces accurate monthly breakdown
     daily_df = _make_wave_df(
         75,
@@ -1905,177 +2124,3 @@ def test_multi_month_zero_trade_and_live_ledger_reports(tmp_path: Path) -> None:
     assert "zero_trade" in res_zero.summary()
     zero_html = res_zero.tearsheet(tmp_path / "zero_tearsheet.html")
     assert zero_html.is_file() and zero_html.stat().st_size > 1_000
-
-    # 3. LiveLedger window slicing, pre-window drawdown baseline, MTM, and CSV export
-    db_path = tmp_path / LEDGER_FILENAME
-    t0 = 1_700_000_000 * 1_000_000_000
-    with LiveLedger(db_path) as ledger:
-        ledger.record_session_start(
-            run_name="behavior-ledger",
-            mode="paper",
-            strategy_name="demo",
-            trader_id="NAUGHTY-PAPER",
-            timeframe="1h",
-            environment="mainnet",
-            symbols=("BTC", "ETH"),
-            initial_capital=50_000.0,
-            started_at_ns=t0,
-        )
-        ledger.record_equity_snapshot(ts_event=t0 + 10 * _HOUR_NS, equity=60_000.0)
-        ledger.record_fill(
-            event_id="ev-1",
-            trade_id="tr-1",
-            client_order_id="o-1",
-            venue_order_id="v-1",
-            position_id="BTC-P",
-            instrument_id="BTC-USD-PERP.HYPERLIQUID",
-            symbol="BTC",
-            side="SELL",
-            order_type="MARKET",
-            liquidity_side="TAKER",
-            qty=2.0,
-            price=200.0,
-            commission=2.0,
-            commission_currency="USDC",
-            ts_event=t0 + 38 * _HOUR_NS,
-        )
-        ledger.close_position(
-            position_id="BTC-P",
-            instrument_id="BTC-USD-PERP.HYPERLIQUID",
-            symbol="BTC",
-            side="SHORT",
-            qty=2.0,
-            avg_px_open=200.0,
-            avg_px_close=210.0,
-            realized_pnl=-22.0,
-            commission=2.0,
-            ts_opened=t0 + 38 * _HOUR_NS,
-            ts_closed=t0 + 40 * _HOUR_NS,
-        )
-        ledger.record_funding(
-            FundingSettlementRecord(
-                seq=1,
-                ts_event=t0 + 40 * _HOUR_NS,
-                symbol="ETH",
-                rate=0.0002,
-                signed_qty=-1.0,
-                mark_price=3_000.0,
-                cashflow=5.0,
-                attributed_via_snapshot=False,
-            )
-        )
-        ledger.upsert_position(
-            position_id="ETH-P",
-            instrument_id="ETH-USD-PERP.HYPERLIQUID",
-            symbol="ETH",
-            side="SHORT",
-            qty=1.0,
-            signed_qty=-1.0,
-            avg_px_open=3_000.0,
-            mark_px=3_000.0,
-            realized_pnl=-1.5,
-            commission=1.5,
-            ts_opened=t0 + 42 * _HOUR_NS,
-            ts_updated=t0 + 42 * _HOUR_NS,
-        )
-        assert ledger.update_mark_prices({"ETH": 2_900.0}, ts_updated=t0 + 46 * _HOUR_NS) == 1
-        ledger.record_equity_snapshot(ts_event=t0 + 46 * _HOUR_NS, equity=54_000.0)
-        ledger.record_session_stop(stopped_at_ns=t0 + 48 * _HOUR_NS)
-
-    with LiveLedgerReader(db_path) as rdr:
-        win = rdr.query_report(duration_ns=24 * _HOUR_NS)
-        assert win.summary.closed_trades == 1
-        assert win.summary.realized_pnl == pytest.approx(-23.5)
-        assert win.summary.unrealized_pnl == pytest.approx(100.0)
-        assert win.summary.funding_pnl == pytest.approx(5.0)
-        # Pre-window peak was 60_000, in-window dropped to 54_000 -> 10% drawdown
-        assert win.summary.max_drawdown == pytest.approx(0.10)
-        exported = rdr.export_csv(tmp_path / "csv_out", duration_ns=24 * _HOUR_NS)
-        assert set(exported) == {"summary", "positions", "trades", "fills", "equity"}
-        assert all(p.is_file() for p in exported.values())
-
-    # 4. LiveLedgerObserver attached to a real compiled Nautilus run with fees & scale-out:
-    #    verifies exact PnL/commission parity with nt.run() (zero commission double-counting)
-    px_seq = (
-        [100.0] * 5
-        + [110.0] * 3
-        + [120.0] * 3
-        + [130.0] * 3
-        + [100.0] * 4
-        + [115.0] * 3
-        + [95.0] * 3
-    )
-    obs_df = pl.DataFrame(
-        {
-            "timestamp": [
-                datetime(2026, 1, 1, 0, 0, tzinfo=UTC) + timedelta(hours=i)
-                for i in range(len(px_seq))
-            ],
-            "open": px_seq,
-            "high": [p + 1.0 for p in px_seq],
-            "low": [p - 1.0 for p in px_seq],
-            "close": px_seq,
-            "volume": [100.0] * len(px_seq),
-        }
-    )
-    obs_strat = (
-        nt.Strategy("obs_scaleout_parity")
-        .long(enter=close >= 110.0, exit=close <= 105.0)
-        .size(qty=2.0)
-        .scale_out(fraction=0.5, target=nt.PriceRule.from_kwargs(at=120.0))
-    )
-    bt_res = nt.run(
-        obs_strat,
-        data=obs_df,
-        timeframe="1h",
-        symbol="BTC",
-        venue="HYPERLIQUID_PERP",
-        capital=10_000.0,
-        fees=Fees(maker=-0.0001, taker=0.001),
-        settle_funding=False,
-    )
-    iid_btc = InstrumentId.from_str("BTC-USD-PERP.HYPERLIQUID")
-    inst_btc = build_synthetic_instrument(
-        alias="BTC",
-        instrument_id=iid_btc,
-        venue_spec=resolve_venue_spec("HYPERLIQUID_PERP", fees=Fees(maker=-0.0001, taker=0.001)),
-        price_precision=2,
-    )
-    assert isinstance(inst_btc, CryptoPerpetual)
-    obs_bars = series_to_nautilus_bars(
-        normalize_ohlcv_frame(obs_df, timeframe="1h"), instrument=inst_btc, timeframe="1h"
-    )
-    compiled = obs_strat.compile(instruments={"BTC": str(iid_btc)}, timeframe="1h")
-    obs_db = tmp_path / "obs_ledger.db"
-    with LiveLedger(obs_db) as obs_ledger:
-        obs_ledger.record_session_start(
-            run_name="obs-parity",
-            mode="paper",
-            strategy_name=obs_strat.name,
-            trader_id="NAUGHTY-PAPER",
-            timeframe="1h",
-            environment="mainnet",
-            symbols=("BTC",),
-            initial_capital=10_000.0,
-            started_at_ns=int(datetime(2026, 1, 1, 0, 0, tzinfo=UTC).timestamp() * 1e9),
-        )
-        compiled.naughty_set_observer(
-            LiveLedgerObserver(obs_ledger, symbol_by_inst_id={iid_btc: "BTC"})
-        )
-        run_engine(
-            compiled,
-            instruments=[inst_btc],
-            bars=obs_bars,
-            capital=10_000.0,
-            base_currency_code="USDC",
-            maker_fee="-0.0001",
-            taker_fee="0.001",
-        )
-    with LiveLedgerReader(obs_db) as obs_rdr:
-        obs_rep = obs_rdr.query_report()
-        assert len(obs_rep.trades) == bt_res.trades().height == 2
-        assert len(obs_rep.fills) == 5
-        assert obs_rep.summary.realized_pnl == pytest.approx(
-            bt_res.final_equity - 10_000.0, abs=1e-4
-        )
-        assert obs_rep.summary.equity == pytest.approx(bt_res.final_equity, abs=1e-4)

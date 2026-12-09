@@ -24,8 +24,10 @@ from naughty.compiler._primitives import (
     _safe_cancel_order,
     _unit_notional,
 )
-from naughty.compiler.invariants import (
+lazy from naughty.compiler.invariants import (
     check_mode_b_cooldown_enforcement,
+    check_mode_b_leg_invariant,
+    check_mode_b_phase_invariant,
     check_mode_b_phase_order,
     check_mode_b_rebalancer_invariant,
     check_order_invariants,
@@ -158,11 +160,15 @@ class _ModeBExecutor:
             return
         ctx.timeout_alert_name = None
         if ctx.phase is RebalancePhase.PHASE1_REDUCING:
-            for cid in list(ctx.pending_p1_ids):
-                _safe_cancel_order(self._host, cid)
+            stale_p1 = list(ctx.pending_p1_ids)
             ctx.pending_p1_ids.clear()
+            ctx.dispatching_batch = True
+            try:
+                for cid in stale_p1:
+                    _safe_cancel_order(self._host, cid)
+            finally:
+                ctx.dispatching_batch = False
             self.execute_phase2_increases(precomp=precomp, is_live=is_live)
-        check_mode_b_rebalancer_invariant(ctx)
 
     def on_order_filled(
         self, cid: ClientOrderId, *, precomp: PrecomputedTapeState, is_live: bool
@@ -177,7 +183,8 @@ class _ModeBExecutor:
         if self._rebalancer.on_order_terminal(cid):
             self.cancel_rebalance_timeout_timer()
             self.execute_phase2_increases(precomp=precomp, is_live=is_live)
-        check_mode_b_rebalancer_invariant(self._rebalancer.ctx)
+            return
+        check_mode_b_phase_invariant(self._rebalancer.ctx)
 
     def evaluate(self, ts_event: int, *, precomp: PrecomputedTapeState, is_live: bool) -> None:
         # 1. Emergency .stop_loss(...) on every base step
@@ -452,22 +459,22 @@ class _ModeBExecutor:
 
             if not self._rebalancer.ctx.pending_p1_ids:
                 self.execute_phase2_increases(precomp=precomp, is_live=is_live)
-            elif self._rebalance_timeout_ns > 0:
-                alert_name = f"naughty_rebal_timeout_{ts_event}"
-                _cancel_timer_if_active(self._host.clock, alert_name)
-                self._host.clock.set_time_alert_ns(
-                    alert_name,
-                    int(self._host.clock.timestamp_ns()) + self._rebalance_timeout_ns,
-                    self._timeout_cb,
-                )
-                self._rebalancer.ctx.timeout_alert_name = alert_name
-            check_mode_b_rebalancer_invariant(self._rebalancer.ctx)
+            else:
+                if self._rebalance_timeout_ns > 0:
+                    alert_name = f"naughty_rebal_timeout_{ts_event}"
+                    _cancel_timer_if_active(self._host.clock, alert_name)
+                    self._host.clock.set_time_alert_ns(
+                        alert_name,
+                        int(self._host.clock.timestamp_ns()) + self._rebalance_timeout_ns,
+                        self._timeout_cb,
+                    )
+                    self._rebalancer.ctx.timeout_alert_name = alert_name
+                check_mode_b_rebalancer_invariant(self._rebalancer.ctx)
         else:
             self._rebalancer.start_phase2_direct(ts_event=ts_event, p2_targets=p2_targets)
             submitted_any = self.execute_phase2_increases(precomp=precomp, is_live=is_live)
             if submitted_any:
                 self._diagnostics["rebalances"] += 1
-            check_mode_b_rebalancer_invariant(self._rebalancer.ctx)
 
     def execute_phase2_increases(self, *, precomp: PrecomputedTapeState, is_live: bool) -> bool:
         """Size and submit Phase 2 increase orders against realized post-Phase-1 equity."""
@@ -478,6 +485,7 @@ class _ModeBExecutor:
 
         if not targets:
             ctx.phase = RebalancePhase.IDLE
+            check_mode_b_phase_invariant(ctx)
             return False
 
         realized_eq = self._valuation.compute_portfolio_equity(
@@ -487,6 +495,7 @@ class _ModeBExecutor:
         )
         if realized_eq <= 0.0:
             ctx.phase = RebalancePhase.IDLE
+            check_mode_b_phase_invariant(ctx)
             return False
 
         p2_orders: list[tuple[int, float, Any]] = []
@@ -528,6 +537,7 @@ class _ModeBExecutor:
 
         if not p2_orders:
             ctx.phase = RebalancePhase.IDLE
+            check_mode_b_phase_invariant(ctx)
             return False
 
         self._valuation.invalidate_step_equity()
@@ -606,23 +616,24 @@ class _ModeBExecutor:
             meta = self._valuation.get_inst_meta(idx, self._host.cache)
             if meta is None:
                 continue
-            self._host.cancel_all_orders(iid)
             stop_ord = _build_reduce_only_market(self._host.order_factory, meta, iid, net_pos)
             if stop_ord is None:
                 continue
-            self._valuation.invalidate_step_equity()
-            self._diagnostics["stop_hits"] += 1
             check_order_invariants(
                 stop_ord,
                 expected_side=OrderSide.SELL if net_qty > 0.0 else OrderSide.BUY,
                 expected_reduce_only=True,
-                context=f"{self._tradable_symbols[idx]}:emergency_stop",
+                context=self._tradable_symbols[idx],
+                detail="emergency_stop",
             )
+            self._valuation.invalidate_step_equity()
+            self._diagnostics["stop_hits"] += 1
             self._rebalancer.trigger_leg_stop(
                 leg_idx=idx,
                 position_sign=1 if net_qty > 0.0 else -1,
                 ts_event=ts_event,
                 close_order_id=stop_ord.client_order_id,
             )
-            check_mode_b_rebalancer_invariant(self._rebalancer.ctx)
+            check_mode_b_leg_invariant(leg_ctx, idx=idx)
+            self._host.cancel_all_orders(iid)
             self._host.submit_order(stop_ord)

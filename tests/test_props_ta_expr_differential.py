@@ -144,7 +144,8 @@ def _assert_conditioned_close_nan(
                     if ys is not None:
                         y_amp = max(1.0, peak_y_span / max(math.sqrt(m2), 1e-15))
                         cond = max(cond, cond * min(y_amp, 1e4))
-                    win_tol = max(base_tol, 1e-12 * cond)
+                    # Cap tolerance at 1e-2 so Welford resync regressions cannot go vacuous.
+                    win_tol = min(1e-2, max(base_tol, 1e-12 * cond))
 
         if math.isnan(e_v):
             assert math.isnan(a_v), f"index {i}: expected NaN, got {a_v!r}"
@@ -187,6 +188,26 @@ def _ref_wma(arr: np.ndarray, period: int) -> np.ndarray:
     return out
 
 
+def _ref_dema(arr: np.ndarray, period: int) -> np.ndarray:
+    alpha = 2.0 / (period + 1.0)
+    e1 = _ref_sma_seeded_ewm(arr, period, alpha)
+    e2 = np.full(arr.shape[0], np.nan, dtype=np.float64)
+    if arr.shape[0] >= period:
+        e2[period - 1 :] = _ref_sma_seeded_ewm(e1[period - 1 :], period, alpha)
+    return 2.0 * e1 - e2
+
+
+def _ref_hma(arr: np.ndarray, period: int) -> np.ndarray:
+    n = arr.shape[0]
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n < period:
+        return out
+    diff_w = 2.0 * _ref_wma(arr, period // 2) - _ref_wma(arr, period)
+    sqrt_p = max(1, int(math.sqrt(period)))
+    out[period - 1 :] = _ref_wma(diff_w[period - 1 :], sqrt_p)
+    return out
+
+
 def _ref_true_range(highs: np.ndarray, lows: np.ndarray, closes: np.ndarray) -> np.ndarray:
     prev_c = np.concatenate(([closes[0]], closes[:-1]))
     tr = np.maximum(highs - lows, np.maximum(np.abs(highs - prev_c), np.abs(lows - prev_c)))
@@ -209,7 +230,7 @@ def _ref_rsi(closes: np.ndarray, period: int) -> np.ndarray:
         g = float(avg_g[i])
         loss = float(avg_l[i])
         if g + loss == 0.0:
-            out[i + 1] = 100.0 if loss == 0.0 and g > 0.0 else 50.0
+            out[i + 1] = 50.0
         elif loss == 0.0:
             out[i + 1] = 100.0
         else:
@@ -471,13 +492,23 @@ def _ref_masked_stat(
 # Hypothesis strategies
 # ---------------------------------------------------------------------------
 
-_FINITE_VAL = st.floats(
-    min_value=-1e4,
-    max_value=1e4,
-    allow_nan=False,
-    allow_infinity=False,
-    allow_subnormal=False,
-).filter(lambda x: x == 0.0 or abs(x) >= 1e-100)
+_FINITE_VAL = st.one_of(
+    st.just(0.0),
+    st.floats(
+        min_value=-1e4,
+        max_value=-1e-100,
+        allow_nan=False,
+        allow_infinity=False,
+        allow_subnormal=False,
+    ),
+    st.floats(
+        min_value=1e-100,
+        max_value=1e4,
+        allow_nan=False,
+        allow_infinity=False,
+        allow_subnormal=False,
+    ),
+)
 _POS_PRICE = st.floats(min_value=1.0, max_value=1e4, allow_nan=False, allow_infinity=False)
 _MAYBE_NAN_VAL = st.one_of(
     _FINITE_VAL,
@@ -713,19 +744,92 @@ def test_prop_streaming_ewma_differential_and_reset(
     _assert_exact_with_nan(replay, got)
 
 
+@st.composite
+def _paired_series_with_regimes(
+    draw: st.DrawFn,
+    *,
+    min_size: int = 2,
+    max_size: int = 40,
+    allow_nonfinite: bool = True,
+) -> tuple[list[float], list[float]]:
+    n = draw(st.integers(min_value=min_size, max_value=max_size))
+    xs = draw(_series_with_regimes(min_size=n, max_size=n, allow_nonfinite=allow_nonfinite))
+    ys = draw(_series_with_regimes(min_size=n, max_size=n, allow_nonfinite=allow_nonfinite))
+    return xs, ys
+
+
+@st.composite
+def _ohlc_bars_for_adx(
+    draw: st.DrawFn,
+    *,
+    min_bars: int = 2,
+    max_bars: int = 45,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    n = draw(st.integers(min_value=min_bars, max_value=max_bars))
+    flat_bars = draw(st.booleans())
+    if flat_bars:
+        base = draw(
+            st.floats(min_value=1.0, max_value=500.0, allow_nan=False, allow_infinity=False)
+        )
+        closes = np.full(n, base, dtype=np.float64)
+        highs = closes.copy()
+        lows = closes.copy()
+    else:
+        deltas = draw(
+            st.lists(
+                st.floats(min_value=-5.0, max_value=5.0, allow_nan=False, allow_infinity=False),
+                min_size=n,
+                max_size=n,
+            )
+        )
+        up_sp = draw(
+            st.lists(
+                st.floats(min_value=0.0, max_value=3.0, allow_nan=False, allow_infinity=False),
+                min_size=n,
+                max_size=n,
+            )
+        )
+        dn_sp = draw(
+            st.lists(
+                st.floats(min_value=0.0, max_value=3.0, allow_nan=False, allow_infinity=False),
+                min_size=n,
+                max_size=n,
+            )
+        )
+        closes = 100.0 + np.cumsum(np.asarray(deltas, dtype=np.float64))
+        highs = closes + np.asarray(up_sp, dtype=np.float64)
+        lows = closes - np.asarray(dn_sp, dtype=np.float64)
+    # Inject arbitrary non-finite values across any of high/low/close at Hypothesis-chosen indices
+    corruptions = draw(
+        st.lists(
+            st.tuples(
+                st.integers(min_value=0, max_value=n - 1),
+                st.sampled_from(["h", "l", "c"]),
+                st.sampled_from([math.nan, math.inf, -math.inf]),
+            ),
+            max_size=3,
+        )
+    )
+    for idx, field, bad_val in corruptions:
+        if field == "h":
+            highs[idx] = bad_val
+        elif field == "l":
+            lows[idx] = bad_val
+        else:
+            closes[idx] = bad_val
+    return highs, lows, closes, flat_bars
+
+
 @settings(max_examples=60, deadline=None)
 @given(
     window=st.integers(min_value=2, max_value=12),
-    xs=_series_with_regimes(min_size=2, max_size=40, allow_nonfinite=True),
-    ys=_series_with_regimes(min_size=2, max_size=40, allow_nonfinite=True),
+    pair=_paired_series_with_regimes(min_size=2, max_size=40, allow_nonfinite=True),
 )
 def test_prop_streaming_rolling_beta_differential_and_linear_recovery(
     window: int,
-    xs: list[float],
-    ys: list[float],
+    pair: tuple[list[float], list[float]],
 ) -> None:
-    n = min(len(xs), len(ys))
-    xs, ys = xs[:n], ys[:n]
+    xs, ys = pair
 
     ev = StreamingRollingBeta(window=window)
     got = np.array([ev.update(y_v, x_v) for y_v, x_v in zip(ys, xs, strict=True)], dtype=np.float64)
@@ -758,32 +862,17 @@ def test_prop_streaming_rolling_beta_differential_and_linear_recovery(
                     assert got_lin[i] == pytest.approx(-2.25, rel=lin_tol, abs=lin_tol)
 
 
-@settings(max_examples=50, deadline=None)
+@settings(max_examples=60, deadline=None)
 @given(
     period=st.integers(min_value=1, max_value=10),
-    n_bars=st.integers(min_value=2, max_value=45),
-    seed=st.integers(min_value=0, max_value=10_000),
-    inject_nan=st.booleans(),
-    flat_bars=st.booleans(),
+    bars=_ohlc_bars_for_adx(min_bars=2, max_bars=45),
 )
 def test_prop_streaming_adx_differential_bounds_and_nan_gating(
     period: int,
-    n_bars: int,
-    seed: int,
-    inject_nan: bool,
-    flat_bars: bool,
+    bars: tuple[np.ndarray, np.ndarray, np.ndarray, bool],
 ) -> None:
-    rng = np.random.default_rng(seed)
-    if flat_bars:
-        closes = np.full(n_bars, 100.0, dtype=np.float64)
-        highs = closes.copy()
-        lows = closes.copy()
-    else:
-        closes = 100.0 + np.cumsum(rng.normal(0.0, 1.5, size=n_bars))
-        highs = closes + rng.uniform(0.0, 2.5, size=n_bars)
-        lows = closes - rng.uniform(0.0, 2.5, size=n_bars)
-    if inject_nan and n_bars >= 3:
-        highs[n_bars // 2] = math.nan
+    highs, lows, closes, flat_bars = bars
+    n_bars = closes.shape[0]
 
     ev = StreamingAdx(period=period)
     got = np.empty(n_bars, dtype=np.float64)
@@ -811,18 +900,16 @@ def test_prop_streaming_adx_differential_bounds_and_nan_gating(
 @given(
     window=st.integers(min_value=2, max_value=14),
     min_periods=st.integers(min_value=1, max_value=14),
-    xs=_series_with_regimes(min_size=3, max_size=35, allow_nonfinite=True),
-    ys=_series_with_regimes(min_size=3, max_size=35, allow_nonfinite=True),
+    pair=_paired_series_with_regimes(min_size=3, max_size=35, allow_nonfinite=True),
 )
 def test_prop_streaming_udf_expanding_window_readonly_and_checkpoint(
     window: int,
     min_periods: int,
-    xs: list[float],
-    ys: list[float],
+    pair: tuple[list[float], list[float]],
 ) -> None:
     mp = min(min_periods, window)
-    n = min(len(xs), len(ys))
-    xs, ys = xs[:n], ys[:n]
+    xs, ys = pair
+    n = len(xs)
     seen_lengths: list[int] = []
 
     @indicator(window="win", min_periods="mp")
@@ -980,6 +1067,8 @@ def test_prop_end_to_end_ta_differential_vs_numpy_pandas(
             bb_eu=bb_e0.upper,
             bb_em=bb_e0.mid,
             bb_el=bb_e0.lower,
+            bb_ew=bb_e0.width,
+            bb_epb=bb_e0.pct_b,
             dc_u=dc.upper,
             dc_m=dc.middle,
             dc_l=dc.lower,
@@ -1025,13 +1114,16 @@ def test_prop_end_to_end_ta_differential_vs_numpy_pandas(
     vwma_ref = ((s_c * s_v).rolling(period).sum() / s_v.rolling(period).sum()).to_numpy()
     _assert_array_close_nan(w["vwma_v"].to_numpy(), vwma_ref)
 
-    # Constant-series fixed-point invariant for DEMA, HMA, KAMA
+    # DEMA, HMA differential checks + KAMA finiteness/bounds & constant-series fixed point
+    _assert_array_close_nan(w["dema_v"].to_numpy(), _ref_dema(c, period), rtol=1e-9, atol=1e-9)
+    _assert_array_close_nan(w["hma_v"].to_numpy(), _ref_hma(c, period), rtol=1e-9, atol=1e-9)
+    kama_got = w["kama_v"].to_numpy()
+    kama_fin = kama_got[np.isfinite(kama_got)]
+    assert kama_fin.size > 0
+    assert float(np.min(kama_fin)) >= float(np.min(c)) - 1e-9
+    assert float(np.max(kama_fin)) <= float(np.max(c)) + 1e-9
     if bool(np.all(c == c[0])):
-        for col in ("dema_v", "hma_v", "kama_v"):
-            vals_col = w[col].to_numpy()
-            fin = vals_col[np.isfinite(vals_col)]
-            if fin.size > 0:
-                np.testing.assert_allclose(fin, c[0], rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(kama_fin, c[0], rtol=1e-9, atol=1e-9)
 
     # ATR (wilder, sma, ema) and ADX
     tr = _ref_true_range(h, lo, c)
@@ -1089,20 +1181,36 @@ def test_prop_end_to_end_ta_differential_vs_numpy_pandas(
     _assert_array_close_nan(w["bb_em"].to_numpy(), bb_em_ref)
     bb_eu = w["bb_eu"].to_numpy()
     bb_el = w["bb_el"].to_numpy()
+    bb_ew = w["bb_ew"].to_numpy()
+    bb_epb = w["bb_epb"].to_numpy()
     fin_e = np.isfinite(bb_em_ref)
     assert bool(np.all(bb_eu[fin_e] >= bb_em_ref[fin_e] - 1e-12))
     assert bool(np.all(bb_el[fin_e] <= bb_em_ref[fin_e] + 1e-12))
+    np.testing.assert_allclose(
+        bb_eu[fin_e] - bb_em_ref[fin_e], bb_em_ref[fin_e] - bb_el[fin_e], rtol=1e-9, atol=1e-9
+    )
+    if bool(np.all(c == c[0])):
+        np.testing.assert_array_equal(bb_eu[fin_e], c[0])
+        np.testing.assert_array_equal(w["bb_em"].to_numpy()[fin_e], c[0])
+        np.testing.assert_array_equal(bb_el[fin_e], c[0])
+        np.testing.assert_array_equal(bb_ew[fin_e], 0.0)
+        assert bool(np.all(np.isnan(bb_epb)))
 
-    # Donchian & Keltner ordering
+    # Donchian & Keltner exact middle + symmetric channel ordering
     dc_u_ref = s_h.rolling(period).max().to_numpy()
     dc_l_ref = s_l.rolling(period).min().to_numpy()
     _assert_array_close_nan(w["dc_u"].to_numpy(), dc_u_ref)
     _assert_array_close_nan(w["dc_l"].to_numpy(), dc_l_ref)
     _assert_array_close_nan(w["dc_m"].to_numpy(), 0.5 * (dc_u_ref + dc_l_ref))
     kc_u, kc_m, kc_l = w["kc_u"].to_numpy(), w["kc_m"].to_numpy(), w["kc_l"].to_numpy()
+    kc_mid_ref = _ref_sma_seeded_ewm((h + lo + c) / 3.0, period, 2.0 / (period + 1.0))
+    _assert_array_close_nan(kc_m, kc_mid_ref, rtol=1e-9, atol=1e-9)
     fin_kc = np.isfinite(kc_m)
     assert bool(np.all(kc_u[fin_kc] >= kc_m[fin_kc] - 1e-12))
     assert bool(np.all(kc_m[fin_kc] >= kc_l[fin_kc] - 1e-12))
+    np.testing.assert_allclose(
+        kc_u[fin_kc] - kc_m[fin_kc], kc_m[fin_kc] - kc_l[fin_kc], rtol=1e-10, atol=1e-10
+    )
 
     # MACD (line, signal, hist)
     slow_p = period + 2
@@ -1130,6 +1238,13 @@ def test_prop_end_to_end_ta_differential_vs_numpy_pandas(
         if bool(np.any(pos_span)):
             exp_k = 100.0 * (c[pos_span] - dc_l_ref[pos_span]) / hl_span[pos_span]
             _assert_array_close_nan(st_k_got[pos_span], exp_k, rtol=1e-9, atol=1e-9)
+        d_num = pd.Series(c - dc_l_ref).rolling(3).sum().to_numpy()
+        d_den = pd.Series(hl_span).rolling(3).sum().to_numpy()
+        pos_d = fin_sk & np.isfinite(d_den) & (d_den > 1e-9)
+        if bool(np.any(pos_d)):
+            _assert_array_close_nan(
+                st_d_got[pos_d], 100.0 * d_num[pos_d] / d_den[pos_d], rtol=1e-9, atol=1e-9
+            )
 
     # Rolling stats & beta
     c_list = c.tolist()
@@ -1482,7 +1597,6 @@ def test_ta_call_overloads_aliases_ewma_decay_and_bbands_pct_b_scoping() -> None
 
 def test_ta_cooldown_min_periods_and_pow_nan_3way_verify_parity() -> None:
     """Verify exact 3-way batch/streaming/checkpoint parity across TA, UDF min_periods, cooldown."""
-    rng = np.random.default_rng(77)
     n_bars = 55
     ts = [_T0 + timedelta(hours=i + 1) for i in range(n_bars)]
 
@@ -1531,7 +1645,6 @@ def test_ta_cooldown_min_periods_and_pow_nan_3way_verify_parity() -> None:
             cd_flag=cd_enter,
         )
     )
-    del rng
     report = nt.verify_parity(
         strat,
         data={"BTC": _make(11), "ETH": _make(22)},
@@ -1572,3 +1685,49 @@ def test_bbands_pct_b_flat_plateau_after_trend_emits_nan() -> None:
     assert float(w["lo"][-1]) == 341.88
     assert float(w["w"][-1]) == 0.0
     assert math.isnan(float(w["pb"][-1]))
+
+    # Pure-constant EMA BBands emits exact zero-spread bands & NaN %B (no ~1 ULP drift),
+    # whereas post-trend EMA plateau preserves asymptotic exponential decay.
+    const_ema = [6823.52] * 18
+    ts_e = [_T0 + timedelta(hours=i + 1) for i in range(len(const_ema))]
+    df_const = pl.DataFrame(
+        {
+            "timestamp": ts_e,
+            "open": const_ema,
+            "high": const_ema,
+            "low": const_ema,
+            "close": const_ema,
+            "volume": [1.0] * len(const_ema),
+        }
+    )
+    bb_e = bbands(close, 12, 2.0, ddof=1, ma="ema")
+    w_e = nt.run(
+        nt.Strategy("bb_ema_const")
+        .long(enter=close < 0.0)
+        .size(qty=1.0)
+        .watch(u=bb_e.upper, m=bb_e.mid, lo=bb_e.lower, w=bb_e.width, pb=bb_e.pct_b),
+        data=df_const,
+        timeframe="1h",
+    ).watched()
+    assert float(w_e["u"][-1]) == 6823.52
+    assert float(w_e["m"][-1]) == 6823.52
+    assert float(w_e["lo"][-1]) == 6823.52
+    assert float(w_e["w"][-1]) == 0.0
+    assert math.isnan(float(w_e["pb"][-1]))
+
+    trend_ema = [6900.0] + [6823.52] * 17
+    df_decay = df_const.with_columns(
+        pl.Series("open", trend_ema),
+        pl.Series("high", trend_ema),
+        pl.Series("low", trend_ema),
+        pl.Series("close", trend_ema),
+    )
+    w_decay = nt.run(
+        nt.Strategy("bb_ema_decay")
+        .long(enter=close < 0.0)
+        .size(qty=1.0)
+        .watch(u=bb_e.upper, lo=bb_e.lower),
+        data=df_decay,
+        timeframe="1h",
+    ).watched()
+    assert float(w_decay["u"][-1]) > float(w_decay["lo"][-1])

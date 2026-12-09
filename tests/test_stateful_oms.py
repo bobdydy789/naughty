@@ -1,7 +1,5 @@
 """Executable-TLA+ Hypothesis stateful OMS tests and black-box BacktestEngine OMS behaviors."""
 
-from __future__ import annotations
-
 import math
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -36,6 +34,7 @@ from nautilus_trader.model import (
     OrderDenied,
     OrderExpired,
     OrderFilled,
+    OrderListId,
     OrderRejected,
     OrderSide,
     OrderStatus,
@@ -45,6 +44,7 @@ from nautilus_trader.model import (
     Quantity,
     StrategyId,
     Symbol,
+    TimeInForce,
     TradeId,
     TraderId,
     Venue,
@@ -52,7 +52,6 @@ from nautilus_trader.model import (
 )
 
 import naughty as nt
-import naughty.cs
 from conftest import (
     HOUR_NS,
     T0_NS,
@@ -77,6 +76,8 @@ from naughty.compiler.invariants import (
     check_mode_a_slot_cap,
     check_mode_a_transition,
     check_mode_b_cooldown_enforcement,
+    check_mode_b_leg_invariant,
+    check_mode_b_phase_invariant,
     check_mode_b_phase_order,
     check_mode_b_rebalancer_invariant,
     check_oco_entry_pair,
@@ -948,12 +949,28 @@ class ModeAOmsStateMachine(RuleBasedStateMachine):
             return
         occupied = 0
         for lfsm in self.strat.lifecycle_fsms:
-            check_mode_a_lifecycle_invariant(lfsm.ctx, symbol=lfsm.symbol)
+            ctx = lfsm.ctx
+            check_mode_a_lifecycle_invariant(ctx, symbol=lfsm.symbol)
             if lfsm.occupies_slot:
                 occupied += 1
-            # OCO mutual exclusion: once open, no sibling OCO entry remains on lifecycle
-            if lfsm.ctx.state is LifecycleState.OPEN_PROTECTED:
-                assert lfsm.ctx.oco_entry_order_id is None
+            # Exchange ground-truth cross-checks
+            iid = self.insts[lfsm.symbol].id
+            net_qty = float(self.ex.net_pos[iid])
+            if ctx.state is LifecycleState.OPEN_PROTECTED:
+                assert abs(net_qty) > 1e-12
+                assert (net_qty > 0.0) == (ctx.side is OrderSide.BUY)
+            for cid in (
+                ctx.sl_order_id,
+                ctx.tp_order_id,
+                ctx.trail_order_id,
+                ctx.exit_order_id,
+                ctx.scale_out_order_id,
+            ):
+                if cid is not None and (rec := self.ex.orders.get(cid)) is not None:
+                    assert rec.is_reduce_only is True
+            for cid in (ctx.entry_order_id, ctx.oco_entry_order_id):
+                if cid is not None and (rec := self.ex.orders.get(cid)) is not None:
+                    assert rec.is_reduce_only is False
         check_mode_a_slot_cap(occupied_count=occupied, max_slots=self.max_slots)
 
 
@@ -1060,11 +1077,14 @@ class ModeBOmsStateMachine(RuleBasedStateMachine):
             )
 
     @precondition(lambda self: self.ex is not None and bool(self.ex.open_cids()))
-    @rule(pick=st.integers(min_value=0, max_value=10))
-    def fill_open_order(self, pick: int) -> None:
+    @rule(
+        pick=st.integers(min_value=0, max_value=10),
+        frac=st.sampled_from([0.5, 1.0]),
+    )
+    def fill_open_order(self, pick: int, frac: float) -> None:
         assert self.ex is not None and self.strat is not None
         cids = self.ex.open_cids()
-        self.ex.deliver_fill(self.strat, cids[pick % len(cids)], fraction=1.0)
+        self.ex.deliver_fill(self.strat, cids[pick % len(cids)], fraction=frac)
 
     @precondition(lambda self: self.ex is not None and bool(self.ex.open_cids()))
     @rule(
@@ -1075,6 +1095,22 @@ class ModeBOmsStateMachine(RuleBasedStateMachine):
         assert self.ex is not None and self.strat is not None
         cids = self.ex.open_cids()
         self.ex.deliver_terminal_nonfill(self.strat, cids[pick % len(cids)], kind=kind)
+
+    @precondition(
+        lambda self: (
+            self.ex is not None
+            and any(rec.is_open and rec.pending_cancel for rec in self.ex.orders.values())
+        )
+    )
+    @rule(pick=st.integers(min_value=0, max_value=10))
+    def settle_pending_cancel_or_race_fill(self, pick: int) -> None:
+        assert self.ex is not None and self.strat is not None
+        pending = [cid for cid, rec in self.ex.orders.items() if rec.is_open and rec.pending_cancel]
+        cid = pending[pick % len(pending)]
+        if pick % 3 == 0:
+            self.ex.deliver_fill(self.strat, cid, fraction=1.0)
+        else:
+            self.ex.deliver_terminal_nonfill(self.strat, cid, kind="cancel")
 
     @precondition(lambda self: self.ex is not None and bool(self.ex.timers))
     @rule()
@@ -1618,45 +1654,106 @@ def test_mode_b_sell_before_buy_cash_account_cooldown_mtf_and_reset() -> None:
 
 
 def test_runtime_invariants_reject_violated_trading_laws() -> None:
-    """Every runtime OMS invariant raises OmsInvariantError when a trading law is broken."""
-    # 1. Non-finite / non-positive order size & wrong reduce_only
+    """Every runtime OMS invariant raises OmsInvariantError on each independent failure mode."""
     inst = make_linear_perp("BTCUSDT")
     clk = Clock.new_test()
     of = OrderFactory(TraderId("T-1"), StrategyId("S-1"), clk)
     valid_ord = of.market(
         instrument_id=inst.id, order_side=OrderSide.BUY, quantity=Quantity.from_str("1.000")
     )
+
+    # 1. check_order_invariants: missing/invalid qty, price, trigger_price, trailing_offset,
+    #    and missing/mismatched side or reduce_only
     with pytest.raises(OmsInvariantError, match="reduce_only"):
         check_order_invariants(valid_ord, expected_reduce_only=True)
     with pytest.raises(OmsInvariantError, match="side mismatch"):
         check_order_invariants(valid_ord, expected_side=OrderSide.SELL)
 
-    class _BadOrder:
-        quantity = -1.0
-        price = float("nan")
-        side = OrderSide.BUY
-        is_reduce_only = False
+    class _StubOrder:
+        def __init__(self, **attrs: Any) -> None:
+            for k, v in attrs.items():
+                setattr(self, k, v)
 
+    with pytest.raises(OmsInvariantError, match="missing"):
+        check_order_invariants(_StubOrder(side=OrderSide.BUY, is_reduce_only=False))
     with pytest.raises(OmsInvariantError, match="quantity"):
-        check_order_invariants(_BadOrder())
+        check_order_invariants(_StubOrder(quantity=-1.0, side=OrderSide.BUY, is_reduce_only=False))
+    with pytest.raises(OmsInvariantError, match="price"):
+        check_order_invariants(_StubOrder(quantity=1.0, price=float("nan")))
+    with pytest.raises(OmsInvariantError, match="trigger_price"):
+        check_order_invariants(_StubOrder(quantity=1.0, trigger_price=0.0))
+    with pytest.raises(OmsInvariantError, match="trailing_offset"):
+        check_order_invariants(_StubOrder(quantity=1.0, trailing_offset=float("inf")))
+    with pytest.raises(OmsInvariantError, match="side mismatch"):
+        check_order_invariants(_StubOrder(quantity=1.0), expected_side=OrderSide.BUY)
+    with pytest.raises(OmsInvariantError, match="reduce_only"):
+        check_order_invariants(_StubOrder(quantity=1.0), expected_reduce_only=True)
 
-    # 2. OCO mutual exclusion on same-side pair
-    o1 = of.limit(
+    # 2. check_oco_entry_pair: length, opposite sides, distinct CIDs, OCO contingency, links
+    o_buy = of.limit(
         instrument_id=inst.id,
         order_side=OrderSide.BUY,
         quantity=Quantity.from_str("1.000"),
         price=Price.from_str("100.00"),
     )
-    o2 = of.limit(
+    o_buy2 = of.limit(
         instrument_id=inst.id,
         order_side=OrderSide.BUY,
         quantity=Quantity.from_str("1.000"),
         price=Price.from_str("99.00"),
     )
+    o_sell = of.limit(
+        instrument_id=inst.id,
+        order_side=OrderSide.SELL,
+        quantity=Quantity.from_str("1.000"),
+        price=Price.from_str("101.00"),
+    )
+    with pytest.raises(OmsInvariantError, match="exactly 2 legs"):
+        check_oco_entry_pair([o_buy], symbol="BTCUSDT")
     with pytest.raises(OmsInvariantError, match="opposite sides"):
-        check_oco_entry_pair([o1, o2], symbol="BTCUSDT")
+        check_oco_entry_pair([o_buy, o_buy2], symbol="BTCUSDT")
+    dup_cid = ClientOrderId("O-DUP")
+    with pytest.raises(OmsInvariantError, match="distinct non-None client_order_ids"):
+        check_oco_entry_pair(
+            [
+                _StubOrder(
+                    quantity=1.0, side=OrderSide.BUY, is_reduce_only=False, client_order_id=dup_cid
+                ),
+                _StubOrder(
+                    quantity=1.0, side=OrderSide.SELL, is_reduce_only=False, client_order_id=dup_cid
+                ),
+            ]
+        )
+    # Missing contingency_type (None) must NOT silently pass
+    with pytest.raises(OmsInvariantError, match="OCO contingency_type"):
+        check_oco_entry_pair([o_buy, o_sell], symbol="BTCUSDT")
+    # Missing linked_order_ids (None) must NOT silently pass
+    cid_a, cid_b = ClientOrderId("O-A"), ClientOrderId("O-B")
+    with pytest.raises(OmsInvariantError, match="missing link"):
+        check_oco_entry_pair(
+            [
+                _StubOrder(
+                    quantity=1.0,
+                    side=OrderSide.BUY,
+                    is_reduce_only=False,
+                    client_order_id=cid_a,
+                    contingency_type=ContingencyType.OCO,
+                    linked_order_ids=None,
+                ),
+                _StubOrder(
+                    quantity=1.0,
+                    side=OrderSide.SELL,
+                    is_reduce_only=False,
+                    client_order_id=cid_b,
+                    contingency_type=ContingencyType.OCO,
+                    linked_order_ids=[cid_a],
+                ),
+            ]
+        )
 
     # 3. Directional SL/TP side check
+    with pytest.raises(OmsInvariantError, match="Entry reference price"):
+        check_mode_a_risk_prices(side=OrderSide.BUY, entry_ref_px=0.0, sl_f=95.0, tp_f=110.0)
     with pytest.raises(OmsInvariantError, match="adverse side"):
         check_mode_a_risk_prices(side=OrderSide.BUY, entry_ref_px=100.0, sl_f=105.0, tp_f=110.0)
     with pytest.raises(OmsInvariantError, match="favorable side"):
@@ -1670,28 +1767,112 @@ def test_runtime_invariants_reject_violated_trading_laws() -> None:
     with pytest.raises(OmsInvariantError, match="slot cap"):
         check_mode_a_slot_cap(occupied_count=3, max_slots=2, pre_occupied=2)
 
-    # 5. Mode A illegal transition & structural LifecycleContext violations
+    # 5. Mode A illegal transition & structural LifecycleContext violations across all states
     with pytest.raises(OmsInvariantError, match="Illegal Mode A lifecycle transition"):
         check_mode_a_transition(LifecycleState.FLAT_READY, LifecycleState.EXITING)
 
-    bad_ctx = LifecycleContext(
-        state=LifecycleState.OPEN_PROTECTED,
-        side=OrderSide.BUY,
-        oco_entry_order_id=ClientOrderId("O-OCO-1"),
-        oco_side=OrderSide.SELL,
-        filled_qty=1.0,
-    )
+    with pytest.raises(OmsInvariantError, match="lockout_side"):
+        check_mode_a_lifecycle_invariant(
+            LifecycleContext(state=LifecycleState.FLAT_READY, lockout_side=OrderSide.BUY)
+        )
+    with pytest.raises(OmsInvariantError, match="must not hold tracked orders"):
+        check_mode_a_lifecycle_invariant(
+            LifecycleContext(state=LifecycleState.FLAT_READY, sl_order_id=ClientOrderId("O-SL"))
+        )
+    with pytest.raises(OmsInvariantError, match="pre-submitted bracket children"):
+        check_mode_a_lifecycle_invariant(
+            LifecycleContext(
+                state=LifecycleState.ENTRY_WORKING,
+                side=OrderSide.BUY,
+                entry_order_id=ClientOrderId("O-E1"),
+                oco_side=OrderSide.SELL,
+                oco_entry_order_id=ClientOrderId("O-E2"),
+                sl_order_id=ClientOrderId("O-SL"),
+            )
+        )
     with pytest.raises(OmsInvariantError, match="OCO mutual exclusion"):
-        check_mode_a_lifecycle_invariant(bad_ctx, symbol="BTCUSDT")
+        check_mode_a_lifecycle_invariant(
+            LifecycleContext(
+                state=LifecycleState.OPEN_PROTECTED,
+                side=OrderSide.BUY,
+                oco_entry_order_id=ClientOrderId("O-OCO-1"),
+                oco_side=OrderSide.SELL,
+                filled_qty=1.0,
+            ),
+            symbol="BTCUSDT",
+        )
+    with pytest.raises(OmsInvariantError, match="be_price"):
+        check_mode_a_lifecycle_invariant(
+            LifecycleContext(
+                state=LifecycleState.OPEN_PROTECTED,
+                side=OrderSide.BUY,
+                filled_qty=1.0,
+                be_moved=True,
+                be_price=float("nan"),
+            )
+        )
+    with pytest.raises(OmsInvariantError, match="Duplicate ClientOrderId"):
+        check_mode_a_lifecycle_invariant(
+            LifecycleContext(
+                state=LifecycleState.OPEN_PROTECTED,
+                side=OrderSide.BUY,
+                filled_qty=1.0,
+                sl_order_id=dup_cid,
+                tp_order_id=dup_cid,
+            )
+        )
+    with pytest.raises(OmsInvariantError, match="Duplicate ClientOrderId"):
+        check_mode_a_lifecycle_invariant(
+            LifecycleContext(
+                state=LifecycleState.OPEN_PROTECTED,
+                side=OrderSide.BUY,
+                filled_qty=1.0,
+                sl_order_id=ClientOrderId("O-1"),
+                tp_order_id=dup_cid,
+                trail_order_id=dup_cid,
+            )
+        )
+    with pytest.raises(OmsInvariantError, match="non-None exit_order_id"):
+        check_mode_a_lifecycle_invariant(LifecycleContext(state=LifecycleState.EXITING))
+    with pytest.raises(OmsInvariantError, match="pending_reverse_side"):
+        check_mode_a_lifecycle_invariant(
+            LifecycleContext(state=LifecycleState.REVERSING, exit_order_id=ClientOrderId("O-EX"))
+        )
 
-    # 6. Mode B rebalancer, cooldown, and Phase 2 during cooldown violations
-    bad_rctx = RebalancerContext(
-        phase=RebalancePhase.IDLE,
-        pending_p1_ids={ClientOrderId("O-P1")},
-        legs=[LegStopContext()],
-    )
+    # 6. Mode B phase, leg, full rebalancer, cooldown, and Phase 2 during cooldown violations
     with pytest.raises(OmsInvariantError, match="IDLE"):
-        check_mode_b_rebalancer_invariant(bad_rctx)
+        check_mode_b_rebalancer_invariant(
+            RebalancerContext(
+                phase=RebalancePhase.IDLE,
+                pending_p1_ids={ClientOrderId("O-P1")},
+                legs=[LegStopContext()],
+            )
+        )
+    with pytest.raises(OmsInvariantError, match="overlap"):
+        check_mode_b_phase_invariant(
+            RebalancerContext(
+                phase=RebalancePhase.PHASE1_REDUCING,
+                pending_p1_ids={dup_cid},
+                pending_p2_ids={dup_cid},
+            )
+        )
+    with pytest.raises(OmsInvariantError, match="PHASE1_REDUCING requires non-empty"):
+        check_mode_b_phase_invariant(RebalancerContext(phase=RebalancePhase.PHASE1_REDUCING))
+    with pytest.raises(OmsInvariantError, match="out of range"):
+        check_mode_b_rebalancer_invariant(
+            RebalancerContext(
+                phase=RebalancePhase.PHASE1_REDUCING,
+                pending_p1_ids={ClientOrderId("O-P1")},
+                pending_p2_targets=[(5, 0.25)],
+                legs=[LegStopContext()],
+            )
+        )
+    with pytest.raises(OmsInvariantError, match="rebalance_px"):
+        check_mode_b_leg_invariant(LegStopContext(rebalance_px=-1.0), idx=0)
+    with pytest.raises(OmsInvariantError, match="cooldown_from_sign=0"):
+        check_mode_b_leg_invariant(
+            LegStopContext(state=StopCooldownState.ACTIVE, cooldown_from_sign=1), idx=0
+        )
 
     with pytest.raises(OmsInvariantError, match="COOLDOWN_SIGN_FLIP"):
         check_mode_b_cooldown_enforcement(
@@ -1715,6 +1896,38 @@ def test_runtime_invariants_reject_violated_trading_laws() -> None:
             leg_ctx=cd_leg,
             symbol="ETHUSDT",
         )
+    with pytest.raises(OmsInvariantError, match="unexpected phase"):
+        check_mode_b_phase_order(
+            valid_ord,
+            phase=RebalancePhase.IDLE,
+            leg_ctx=LegStopContext(),
+            symbol="ETHUSDT",
+        )
+    # Valid OCO pair passes check_oco_entry_pair cleanly
+    ol_id = OrderListId("OL-1")
+    oco_b = _StubOrder(
+        quantity=1.0,
+        price=100.0,
+        side=OrderSide.BUY,
+        is_reduce_only=False,
+        client_order_id=cid_a,
+        contingency_type=ContingencyType.OCO,
+        linked_order_ids=[cid_b],
+        order_list_id=ol_id,
+        time_in_force=TimeInForce.GTC,
+    )
+    oco_s = _StubOrder(
+        quantity=1.0,
+        price=101.0,
+        side=OrderSide.SELL,
+        is_reduce_only=False,
+        client_order_id=cid_b,
+        contingency_type=ContingencyType.OCO,
+        linked_order_ids=[cid_a],
+        order_list_id=ol_id,
+        time_in_force=TimeInForce.GTC,
+    )
+    check_oco_entry_pair([oco_b, oco_s], symbol="BTCUSDT")
 
 
 def test_mode_a_regressions_stop_bracket_stray_oco_and_reconcile() -> None:
@@ -1790,7 +2003,6 @@ def test_mode_a_regressions_stop_bracket_stray_oco_and_reconcile() -> None:
 
 def test_mode_a_public_nt_run_cooldown_integration() -> None:
     """Public nt.run() integration verifies CooldownExpr end-to-end without private helpers."""
-    ts0 = pl.datetime(2025, 1, 1, 1, 0, time_zone="UTC")
     n = 10
     df = pl.DataFrame(
         {
@@ -1807,7 +2019,6 @@ def test_mode_a_public_nt_run_cooldown_integration() -> None:
             "volume": [1000.0] * n,
         }
     )
-    del ts0
     spec = (
         Strategy("cd_run")
         .long(enter=(close > 100.0).cooldown(3), exit=close > 104.0, reenter="immediate")
@@ -1816,3 +2027,377 @@ def test_mode_a_public_nt_run_cooldown_integration() -> None:
     res = nt.run(spec, data=df, symbol="BTCUSDT", timeframe="1h", capital=10_000.0)
     assert res.final_equity > 0.0
     assert math.isfinite(res.final_equity)
+
+
+# ============================================================================
+# 7. Hardening Regressions: Delayed PositionClosed, Reconciliation, Sync Cancels & Trailing Stop
+# ============================================================================
+
+
+def test_mode_a_recover_flat_position_on_unfilled_exit_and_reverse() -> None:
+    """Unfilled exit termination when already flat recovers cleanly without OmsInvariantError."""
+    btc = make_linear_perp("BTCUSDT")
+
+    # 1. EXITING + rejected exit order while exchange position is already flat
+    exit_spec = (
+        Strategy("recover_flat_exit")
+        .long(enter=close > 100.0, exit=close < 98.0, reenter="on_reset")
+        .size(qty=2.0)
+        .stop_loss(pct=0.05)
+    )
+    ex, strat = _build_sim_strategy(exit_spec, {"BTCUSDT": btc})
+    strat.on_start()
+    ts1 = T0_NS + HOUR_NS
+    ex.clock.set_time(ts1)
+    ex.last_px[btc.id] = 105.0
+    strat.on_bar(make_bars(btc, [(ts1, 105.0, 106.0, 104.0, 105.0, 100.0)])[0])
+    ex.deliver_fill(strat, ex.open_cids()[0])
+
+    ts2 = T0_NS + 2 * HOUR_NS
+    ex.clock.set_time(ts2)
+    ex.last_px[btc.id] = 97.0
+    strat.on_bar(make_bars(btc, [(ts2, 97.0, 98.0, 96.0, 97.0, 100.0)])[0])
+    exit_cid = strat.lifecycle_fsms[0].ctx.exit_order_id
+    assert strat.lifecycle_fsms[0].ctx.state is LifecycleState.EXITING
+    assert exit_cid is not None
+
+    # Exchange is already flat before PositionClosed arrives; reduce-only close is rejected
+    ex.net_pos[btc.id] = Decimal(0)
+    ex.deliver_terminal_nonfill(strat, exit_cid, kind="reject")
+    assert strat.lifecycle_fsms[0].ctx.state is LifecycleState.FLAT_LOCKOUT
+    assert strat.lifecycle_fsms[0].ctx.lockout_side is OrderSide.BUY
+    check_mode_a_lifecycle_invariant(strat.lifecycle_fsms[0].ctx, symbol="BTCUSDT")
+
+    # 2. REVERSING + canceled exit order while exchange is already flat launches reverse entry
+    rev_spec = (
+        Strategy("recover_flat_rev")
+        .long(enter=close > 100.0, on_opposite="reverse")
+        .short(enter=close < 98.0, on_opposite="reverse")
+        .size(qty=2.0)
+    )
+    ex_r, strat_r = _build_sim_strategy(rev_spec, {"BTCUSDT": btc})
+    strat_r.on_start()
+    ex_r.clock.set_time(ts1)
+    ex_r.last_px[btc.id] = 105.0
+    strat_r.on_bar(make_bars(btc, [(ts1, 105.0, 106.0, 104.0, 105.0, 100.0)])[0])
+    ex_r.deliver_fill(strat_r, ex_r.open_cids()[0])
+
+    ex_r.clock.set_time(ts2)
+    ex_r.last_px[btc.id] = 97.0
+    strat_r.on_bar(make_bars(btc, [(ts2, 97.0, 98.0, 96.0, 97.0, 100.0)])[0])
+    rev_exit_cid = strat_r.lifecycle_fsms[0].ctx.exit_order_id
+    assert strat_r.lifecycle_fsms[0].ctx.state is LifecycleState.REVERSING
+    assert rev_exit_cid is not None
+
+    ex_r.net_pos[btc.id] = Decimal(0)
+    ex_r.deliver_terminal_nonfill(strat_r, rev_exit_cid, kind="cancel")
+    assert strat_r.lifecycle_fsms[0].ctx.state is LifecycleState.ENTRY_WORKING
+    assert strat_r.lifecycle_fsms[0].ctx.side is OrderSide.SELL
+    check_mode_a_lifecycle_invariant(strat_r.lifecycle_fsms[0].ctx, symbol="BTCUSDT")
+
+
+def test_mode_a_reconcile_exit_protection_stale_entry_and_oco_sibling_race() -> None:
+    """Reconciliation re-attaches protection after lost exit, clears stale entry, tracks OCO."""
+    btc = make_linear_perp("BTCUSDT")
+
+    # 1. Exit order vanished offline while position stays open -> re-attach SL protection
+    spec1 = (
+        Strategy("rec_exit_prot")
+        .long(enter=close > 100.0, exit=close < 98.0)
+        .size(qty=2.0)
+        .stop_loss(pct=0.05)
+    )
+    ex1, strat1 = _build_sim_strategy(spec1, {"BTCUSDT": btc})
+    strat1.on_start()
+    ts1, ts2 = T0_NS + HOUR_NS, T0_NS + 2 * HOUR_NS
+    ex1.clock.set_time(ts1)
+    ex1.last_px[btc.id] = 105.0
+    strat1.on_bar(make_bars(btc, [(ts1, 105.0, 106.0, 104.0, 105.0, 100.0)])[0])
+    ex1.deliver_fill(strat1, ex1.open_cids()[0])
+    ex1.clock.set_time(ts2)
+    ex1.last_px[btc.id] = 97.0
+    strat1.on_bar(make_bars(btc, [(ts2, 97.0, 98.0, 96.0, 97.0, 100.0)])[0])
+    assert strat1.lifecycle_fsms[0].ctx.state is LifecycleState.EXITING
+    blob1 = strat1.on_save()
+    for rec in ex1.orders.values():
+        rec.is_open = False
+
+    _, fresh1 = _build_sim_strategy(spec1, {"BTCUSDT": btc}, exchange=ex1)
+    fresh1.on_load(blob1)
+    fresh1.on_start()
+    ctx1 = fresh1.lifecycle_fsms[0].ctx
+    assert ctx1.state is LifecycleState.OPEN_PROTECTED
+    assert ctx1.sl_order_id is not None
+    assert ex1.cache.is_order_open(ctx1.sl_order_id)
+
+    # 2. Partial entry_order_id in OPEN_PROTECTED vanished offline -> cleared on restart
+    spec2 = (
+        Strategy("rec_stale_partial")
+        .long(enter=close > 100.0, order=Order.limit(pct=0.01, expire="1b"))
+        .size(qty=4.0)
+        .stop_loss(pct=0.05)
+        .take_profit(pct=0.04, dynamic=True)
+    )
+    ex2, strat2 = _build_sim_strategy(spec2, {"BTCUSDT": btc})
+    strat2.on_start()
+    ex2.clock.set_time(ts1)
+    ex2.last_px[btc.id] = 105.0
+    strat2.on_bar(make_bars(btc, [(ts1, 105.0, 106.0, 104.0, 105.0, 100.0)])[0])
+    entry_cid = ex2.open_cids()[0]
+    ex2.deliver_fill(strat2, entry_cid, fraction=0.5)
+    assert strat2.lifecycle_fsms[0].ctx.state is LifecycleState.OPEN_PROTECTED
+    assert strat2.lifecycle_fsms[0].ctx.entry_order_id == entry_cid
+    blob2 = strat2.on_save()
+    # Entry remainder expired offline before restart
+    ex2.orders[entry_cid].is_open = False
+
+    _, fresh2 = _build_sim_strategy(spec2, {"BTCUSDT": btc}, exchange=ex2)
+    fresh2.on_load(blob2)
+    fresh2.on_start()
+    assert fresh2.lifecycle_fsms[0].ctx.entry_order_id is None
+    # Dynamic TP still fires on next bar (not blocked by stale CANCEL_EXPIRED_ENTRY)
+    ex2.clock.set_time(ts2)
+    ex2.last_px[btc.id] = 112.0
+    fresh2.on_bar(make_bars(btc, [(ts2, 110.0, 113.0, 109.0, 112.0, 100.0)])[0])
+    assert fresh2.lifecycle_fsms[0].ctx.state is LifecycleState.EXITING
+
+    # 3. Post-restart OCO sibling cancel-in-flight race fill is tracked and handled
+    #    both from ENTRY_WORKING and from already-OPEN_PROTECTED (partial fill -> reload -> flip)
+    oco_spec = (
+        Strategy("rec_oco_sib")
+        .long(enter=close == 100.0, order=Order.stop(pct=0.01))
+        .short(enter=close == 100.0, order=Order.stop(pct=0.01))
+        .entry_conflict("oco")
+        .size(qty=2.0)
+        .stop_loss(pct=0.04)
+    )
+    ex3, strat3 = _build_sim_strategy(oco_spec, {"BTCUSDT": btc})
+    strat3.on_start()
+    ex3.clock.set_time(ts1)
+    ex3.last_px[btc.id] = 100.0
+    strat3.on_bar(make_bars(btc, [(ts1, 100.0, 101.0, 99.0, 100.0, 100.0)])[0])
+    buy_cid, sell_cid = ex3.open_cids()
+    blob3 = strat3.on_save()
+    # Offline: buy leg filled, opening +2 position; sell sibling remains open on exchange
+    ex3.orders[buy_cid].is_open = False
+    ex3.net_pos[btc.id] = Decimal("2.000")
+    ex3.avg_entry[btc.id] = 101.0
+    ex3.pos_opened_ts[btc.id] = ts1
+
+    _, fresh3 = _build_sim_strategy(oco_spec, {"BTCUSDT": btc}, exchange=ex3)
+    fresh3.on_load(blob3)
+    fresh3.on_start()
+    assert fresh3.lifecycle_fsms[0].ctx.state is LifecycleState.OPEN_PROTECTED
+    assert ex3.orders[sell_cid].pending_cancel is True
+    # Sell sibling partially race-fills before cancel lands -> tracked & shrinks filled_qty/SL
+    ex3.deliver_fill(fresh3, sell_cid, fraction=0.5)
+    assert fresh3.lifecycle_fsms[0].ctx.filled_qty == pytest.approx(1.0)
+    sl_cid3 = fresh3.lifecycle_fsms[0].ctx.sl_order_id
+    assert sl_cid3 is not None
+    assert float(ex3.orders[sl_cid3].quantity) == pytest.approx(1.0)
+
+    # 4. Already-OPEN_PROTECTED partial BUY fill -> save/reload -> SELL OCO sibling full race fill
+    #    flips position short; reconcile must track & cancel the sibling so OMS exits cleanly
+    ex4, strat4 = _build_sim_strategy(oco_spec, {"BTCUSDT": btc})
+    strat4.on_start()
+    ex4.clock.set_time(ts1)
+    ex4.last_px[btc.id] = 100.0
+    strat4.on_bar(make_bars(btc, [(ts1, 100.0, 101.0, 99.0, 100.0, 100.0)])[0])
+    buy_cid4, sell_cid4 = ex4.open_cids()
+    ex4.deliver_fill(strat4, buy_cid4, fraction=0.25)  # +0.5 long, sell_cid4 pending cancel
+    assert strat4.lifecycle_fsms[0].ctx.state is LifecycleState.OPEN_PROTECTED
+    blob4 = strat4.on_save()
+    _, fresh4 = _build_sim_strategy(oco_spec, {"BTCUSDT": btc}, exchange=ex4)
+    fresh4.on_load(blob4)
+    fresh4.on_start()
+    ex4.deliver_fill(fresh4, sell_cid4, fraction=1.0)  # flips net_pos to -1.5 short
+    ctx4 = fresh4.lifecycle_fsms[0].ctx
+    assert ctx4.state is LifecycleState.EXITING
+    assert ctx4.side is OrderSide.SELL
+    assert ctx4.exit_order_id is not None
+    assert ex4.orders[ctx4.exit_order_id].is_reduce_only is True
+    assert ex4.orders[ctx4.exit_order_id].side is OrderSide.BUY
+    check_mode_a_lifecycle_invariant(ctx4, symbol="BTCUSDT")
+
+
+def test_mode_a_stray_flatten_blocks_concurrent_entry_and_retries_after_reject() -> None:
+    """In-flight stray flatten blocks concurrent entries and retries on next bar if rejected."""
+    btc = make_linear_perp("BTCUSDT")
+    spec = (
+        Strategy("stray_retry")
+        .long(enter=close == 100.0, order=Order.stop(pct=0.01), reenter="on_reset")
+        .short(enter=(close == 100.0) | (close < 99.0), order=Order.stop(pct=0.01))
+        .entry_conflict("oco")
+        .size(qty=2.0)
+        .stop_loss(pct=0.03)
+    )
+    ex, strat = _build_sim_strategy(spec, {"BTCUSDT": btc})
+    strat.on_start()
+    ts1 = T0_NS + HOUR_NS
+    ex.clock.set_time(ts1)
+    ex.last_px[btc.id] = 100.0
+    strat.on_bar(make_bars(btc, [(ts1, 100.0, 101.0, 99.0, 100.0, 100.0)])[0])
+    buy_cid, sell_cid = ex.open_cids()
+    ex.deliver_fill(strat, buy_cid)
+    sl_cid = next(c for c in ex.open_cids() if c != sell_cid)
+    ex.deliver_fill(strat, sl_cid)
+    assert strat.lifecycle_fsms[0].ctx.state is LifecycleState.FLAT_LOCKOUT
+
+    # Late OCO sibling race-fills -> submits tracked stray flatten
+    before = len(ex.submitted_log)
+    ex.deliver_fill(strat, sell_cid)
+    stray_ords = [o for _, o in ex.submitted_log[before:]]
+    assert len(stray_ords) == 1
+    stray_cid = stray_ords[0].client_order_id
+
+    # Next bar signals short entry (not locked out), but MUST NOT enter while stray flatten is open
+    ts2 = T0_NS + 2 * HOUR_NS
+    ex.clock.set_time(ts2)
+    ex.last_px[btc.id] = 98.0
+    before2 = len(ex.submitted_log)
+    strat.on_bar(make_bars(btc, [(ts2, 98.0, 99.0, 97.0, 98.0, 100.0)])[0])
+    assert len(ex.submitted_log) == before2
+
+    # Reject stray flatten -> next bar automatically retries flattening without opening new entry
+    ex.deliver_terminal_nonfill(strat, stray_cid, kind="reject")
+    ts3 = T0_NS + 3 * HOUR_NS
+    ex.clock.set_time(ts3)
+    ex.last_px[btc.id] = 98.0
+    before3 = len(ex.submitted_log)
+    strat.on_bar(make_bars(btc, [(ts3, 98.0, 99.0, 97.0, 98.0, 100.0)])[0])
+    retry_ords = [o for _, o in ex.submitted_log[before3:]]
+    assert len(retry_ords) == 1
+    assert retry_ords[0].is_reduce_only is True
+    assert retry_ords[0].side is OrderSide.BUY
+    ex.deliver_fill(strat, retry_ords[0].client_order_id)
+    assert ex.net_pos[btc.id] == Decimal(0)
+
+
+def test_mode_b_sync_cancel_races_in_timeout_and_emergency_stop() -> None:
+    """Synchronous cancel callbacks in Mode B timeout & emergency stop never corrupt Phase 2."""
+    btc = make_linear_perp("BTCUSDT")
+    eth = make_linear_perp("ETHUSDT")
+    ts1, ts2 = T0_NS + HOUR_NS, T0_NS + 2 * HOUR_NS
+
+    # 1. Timeout alert with synchronous cancel_order must launch Phase 2 exactly once
+    w_btc = when(close.on("BTCUSDT") > 100.0, 0.5).otherwise(0.0)
+    w_eth = when(close.on("BTCUSDT") > 100.0, 0.0).otherwise(0.5)
+    spec_to = Strategy("mb_sync_to").weights({"BTCUSDT": w_btc, "ETHUSDT": w_eth}, drift=0.01)
+    ex_to, strat_to = _build_sim_strategy(spec_to, {"BTCUSDT": btc, "ETHUSDT": eth})
+    orig_cancel = strat_to.cancel_order
+
+    def sync_cancel(client_order_id: ClientOrderId, *args: Any, **kwargs: Any) -> None:
+        orig_cancel(client_order_id, *args, **kwargs)
+        ex_to.deliver_terminal_nonfill(strat_to, client_order_id, kind="cancel")
+
+    strat_to.cancel_order = sync_cancel
+    strat_to.on_start()
+    ex_to.clock.set_time(ts1)
+    ex_to.last_px[btc.id] = 105.0
+    ex_to.last_px[eth.id] = 100.0
+    strat_to.on_bar(make_bars(btc, [(ts1, 105.0, 106.0, 104.0, 105.0, 100.0)])[0])
+    strat_to.on_bar(make_bars(eth, [(ts1, 100.0, 101.0, 99.0, 100.0, 100.0)])[0])
+    for cid in list(ex_to.open_cids()):
+        ex_to.deliver_fill(strat_to, cid)
+
+    ex_to.clock.set_time(ts2)
+    ex_to.last_px[btc.id] = 95.0
+    ex_to.last_px[eth.id] = 100.0
+    strat_to.on_bar(make_bars(btc, [(ts2, 95.0, 96.0, 94.0, 95.0, 100.0)])[0])
+    strat_to.on_bar(make_bars(eth, [(ts2, 100.0, 101.0, 99.0, 100.0, 100.0)])[0])
+    assert strat_to.rebalancer_fsm.ctx.phase is RebalancePhase.PHASE1_REDUCING
+    name, (alert_ns, cb) = next(iter(ex_to.timers.items()))
+    ex_to.timers.pop(name)
+    cb(TimeEvent(name, UUID4(), alert_ns, alert_ns))
+    assert strat_to.rebalancer_fsm.ctx.phase is RebalancePhase.PHASE2_INCREASING
+    assert len(strat_to.rebalancer_fsm.ctx.pending_p2_ids) == 1
+    check_mode_b_rebalancer_invariant(strat_to.rebalancer_fsm.ctx)
+
+    # 2. Emergency stop with synchronous cancel_all_orders during P1 sign-flip blocks P2 increase
+    w_flip = when(close.on("BTCUSDT") > 100.0, 0.5).otherwise(-0.5)
+    spec_es = (
+        Strategy("mb_sync_es")
+        .weights({"BTCUSDT": w_flip}, every="2h", drift=0.01)
+        .stop_loss(pct=0.05, ref="rebalance_px", cooldown="next_rebalance")
+    )
+    ex_es, strat_es = _build_sim_strategy(spec_es, {"BTCUSDT": btc})
+    orig_cancel_all = strat_es.cancel_all_orders
+
+    def sync_cancel_all(instrument_id: InstrumentId, *args: Any, **kwargs: Any) -> None:
+        orig_cancel_all(instrument_id, *args, **kwargs)
+        for cid in [
+            c for c, r in list(ex_es.orders.items()) if r.is_open and r.iid == instrument_id
+        ]:
+            ex_es.deliver_terminal_nonfill(strat_es, cid, kind="cancel")
+
+    strat_es.cancel_all_orders = sync_cancel_all
+    strat_es.on_start()
+    for hour, px in ((2, 105.0),):
+        t = T0_NS + hour * HOUR_NS
+        ex_es.clock.set_time(t)
+        ex_es.last_px[btc.id] = px
+        strat_es.on_bar(make_bars(btc, [(t, px, px + 1.0, px - 1.0, px, 100.0)])[0])
+    for cid in list(ex_es.open_cids()):
+        ex_es.deliver_fill(strat_es, cid)
+
+    t4 = T0_NS + 4 * HOUR_NS
+    ex_es.clock.set_time(t4)
+    ex_es.last_px[btc.id] = 100.0
+    strat_es.on_bar(make_bars(btc, [(t4, 100.0, 101.0, 99.0, 100.0, 100.0)])[0])
+    assert strat_es.rebalancer_fsm.ctx.phase is RebalancePhase.PHASE1_REDUCING
+
+    t5 = T0_NS + 5 * HOUR_NS
+    ex_es.clock.set_time(t5)
+    ex_es.last_px[btc.id] = 90.0
+    before_es = len(ex_es.submitted_log)
+    strat_es.on_bar(make_bars(btc, [(t5, 90.0, 91.0, 89.0, 90.0, 100.0)])[0])
+    new_es = [o for _, o in ex_es.submitted_log[before_es:]]
+    assert len(new_es) == 1
+    assert new_es[0].is_reduce_only is True
+    assert strat_es.rebalancer_fsm.ctx.legs[0].state is StopCooldownState.COOLDOWN_NEXT_REBALANCE
+    check_mode_b_rebalancer_invariant(strat_es.rebalancer_fsm.ctx)
+
+
+def test_mode_a_trailing_stop_pct_and_offset_runtime_e2e() -> None:
+    """Mode A trailing_stop(pct=...) and trailing_stop(offset=...) spawn, trail, and trigger."""
+    btc = make_linear_perp("BTCUSDT")
+
+    # 1. Percentage trailing stop (BASIS_POINTS)
+    pct_spec = (
+        Strategy("trail_pct_e2e")
+        .long(enter=close > 100.0, reenter="on_reset")
+        .size(qty=2.0)
+        .trailing_stop(pct=0.05)
+    )
+    pct_strat = compile_strategy(pct_spec, instruments={"BTCUSDT": btc.id}, timeframe="1h")
+    pct_bars = make_bars(
+        btc,
+        [
+            (T0_NS + 1 * HOUR_NS, 101.0, 102.0, 100.0, 101.0, 1000.0),  # enter long @ 101
+            (T0_NS + 2 * HOUR_NS, 101.0, 120.0, 101.0, 118.0, 1000.0),  # rallies -> trail rises
+            (T0_NS + 3 * HOUR_NS, 118.0, 119.0, 108.0, 109.0, 1000.0),  # drops >5% -> trail hit
+        ],
+    )
+    pct_res = run_engine(pct_strat, instruments=[btc], bars=pct_bars, capital=100_000.0)
+    assert pct_res["diagnostics"]["trail_hits"] == 1
+    assert pct_res["net_positions"]["BTCUSDT.BINANCE"] == 0.0
+
+    # 2. Price-offset trailing stop (PRICE) on short side
+    off_spec = (
+        Strategy("trail_off_e2e")
+        .short(enter=close < 100.0, reenter="on_reset")
+        .size(qty=2.0)
+        .trailing_stop(offset=4.0)
+    )
+    off_strat = compile_strategy(off_spec, instruments={"BTCUSDT": btc.id}, timeframe="1h")
+    off_bars = make_bars(
+        btc,
+        [
+            (T0_NS + 1 * HOUR_NS, 99.0, 100.0, 98.0, 99.0, 1000.0),  # enter short @ 99
+            (T0_NS + 2 * HOUR_NS, 99.0, 99.0, 85.0, 86.0, 1000.0),  # drops -> trail lowers
+            (T0_NS + 3 * HOUR_NS, 86.0, 95.0, 86.0, 94.0, 1000.0),  # rebounds >$4 -> trail hit
+        ],
+    )
+    off_res = run_engine(off_strat, instruments=[btc], bars=off_bars, capital=100_000.0)
+    assert off_res["diagnostics"]["trail_hits"] == 1
+    assert off_res["net_positions"]["BTCUSDT.BINANCE"] == 0.0

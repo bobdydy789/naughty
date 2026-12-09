@@ -286,7 +286,7 @@ def _scale_waterfill_1d(active: np.ndarray, *, gross: float, max_abs: float | No
         return active * scale
 
     cap = max_abs
-    cap_tol = cap + _WATERFILL_EPS
+    cap_tol = cap * (1.0 + _WATERFILL_EPS)
     max_w = float(np.maximum.reduce(abs_active)) * scale
     if max_w <= cap_tol:
         w = active * scale
@@ -380,7 +380,12 @@ def _unit_factor_1d(factor: np.ndarray) -> tuple[np.ndarray | None, float]:
     return scaled / norm_s, max_f * norm_s
 
 
-def _project_neutral_unconstrained_1d(active: np.ndarray, u: np.ndarray) -> np.ndarray:
+def _project_neutral_unconstrained_1d(
+    active: np.ndarray,
+    u: np.ndarray,
+    *,
+    preserve_scale: bool = True,
+) -> np.ndarray:
     """Two-pass Gram-Schmidt orthogonal projection of ``active`` onto ``dot(w, u) == 0``."""
     m = active.shape[0]
     max_x = float(np.maximum.reduce(np.abs(active)))
@@ -391,6 +396,8 @@ def _project_neutral_unconstrained_1d(active: np.ndarray, u: np.ndarray) -> np.n
     w_s -= float(np.dot(u, w_s)) * u
     if float(np.maximum.reduce(np.abs(w_s))) <= _NEUTRALIZE_COLLINEAR_EPS:
         return np.zeros(m, dtype=np.float64)
+    if not preserve_scale:
+        return w_s if bool(np.all(np.isfinite(w_s))) else np.zeros(m, dtype=np.float64)
     out = w_s * max_x
     return out if bool(np.all(np.isfinite(out))) else np.zeros(m, dtype=np.float64)
 
@@ -429,28 +436,35 @@ def _project_neutral_capped_1d(
 
     # Exact O(log(2m)) binary search over sorted piecewise-linear kinks avoids bracket blowup
     # when tiny factor components (e.g. 1e-43) create extreme outer kinks (+/-1e42).
+    bracketed = False
     if kinks.size >= 2:
         idx_lo = 0
         idx_hi = int(kinks.size) - 1
-        r_lo = float(np.dot(u, np.clip(y - float(kinks[idx_lo]) * u, -cap, cap)))
+        k_lo = float(kinks[idx_lo])
+        w_lo = np.clip(y - k_lo * u, -cap, cap)
+        r_lo = float(np.dot(u, w_lo))
         if abs(r_lo) <= tol:
-            return np.clip(y - float(kinks[idx_lo]) * u, -cap, cap)
-        r_hi = float(np.dot(u, np.clip(y - float(kinks[idx_hi]) * u, -cap, cap)))
+            return w_lo
+        k_hi = float(kinks[idx_hi])
+        w_hi = np.clip(y - k_hi * u, -cap, cap)
+        r_hi = float(np.dot(u, w_hi))
         if abs(r_hi) <= tol:
-            return np.clip(y - float(kinks[idx_hi]) * u, -cap, cap)
+            return w_hi
         if r_lo >= 0.0 >= r_hi:
             while idx_hi - idx_lo > 1:
                 mid_idx = (idx_lo + idx_hi) >> 1
                 k_mid = float(kinks[mid_idx])
-                r_mid = float(np.dot(u, np.clip(y - k_mid * u, -cap, cap)))
+                w_mid = np.clip(y - k_mid * u, -cap, cap)
+                r_mid = float(np.dot(u, w_mid))
                 if abs(r_mid) <= tol:
-                    return np.clip(y - k_mid * u, -cap, cap)
+                    return w_mid
                 if r_mid > 0.0:
                     idx_lo, r_lo = mid_idx, r_mid
                 else:
                     idx_hi, r_hi = mid_idx, r_mid
             lo = float(kinks[idx_lo])
             hi = float(kinks[idx_hi])
+            bracketed = True
             denom = r_lo - r_hi
             if denom > 0.0:
                 frac = r_lo / denom
@@ -459,28 +473,30 @@ def _project_neutral_capped_1d(
                     lo + diff_lh * frac if math.isfinite(diff_lh) else lo * (1.0 - frac) + hi * frac
                 )
                 w = np.clip(y - lam * u, -cap, cap)
-                if abs(float(np.dot(u, w))) <= tol:
+                r = float(np.dot(u, w))
+                if abs(r) <= tol:
                     return w
         else:
-            lo = float(kinks[0])
-            hi = float(kinks[-1])
+            lo = k_lo
+            hi = k_hi
     else:
         lo = lam - max(1.0, abs(lam), cap)
         hi = lam + max(1.0, abs(lam), cap)
 
-    # Guarantee phi(lo) >= 0 >= phi(hi) even under extreme scaling
-    span = max(1.0, abs(hi - lo), cap)
-    while float(np.dot(u, np.clip(y - lo * u, -cap, cap))) < 0.0:
-        lo -= span
-        span *= 2.0
-        if not math.isfinite(lo):
-            return np.zeros(y.shape[0], dtype=np.float64)
-    span = max(1.0, abs(hi - lo), cap)
-    while float(np.dot(u, np.clip(y - hi * u, -cap, cap))) > 0.0:
-        hi += span
-        span *= 2.0
-        if not math.isfinite(hi):
-            return np.zeros(y.shape[0], dtype=np.float64)
+    if not bracketed:
+        # Guarantee phi(lo) >= 0 >= phi(hi) even under extreme scaling
+        span = max(1.0, abs(hi - lo), cap)
+        while float(np.dot(u, np.clip(y - lo * u, -cap, cap))) < 0.0:
+            lo -= span
+            span *= 2.0
+            if not math.isfinite(lo):
+                return np.zeros(y.shape[0], dtype=np.float64)
+        span = max(1.0, abs(hi - lo), cap)
+        while float(np.dot(u, np.clip(y - hi * u, -cap, cap))) > 0.0:
+            hi += span
+            span *= 2.0
+            if not math.isfinite(hi):
+                return np.zeros(y.shape[0], dtype=np.float64)
 
     if r > 0.0 and lam > lo:
         lo = lam
@@ -549,17 +565,25 @@ def _neutralize_1d(
             return active.clip(-max_abs, max_abs)
         return active.copy()
 
-    x0 = _project_neutral_unconstrained_1d(active, u)
+    x0 = _project_neutral_unconstrained_1d(active, u, preserve_scale=gross is None)
     if gross is None:
         if max_abs is None or float(np.maximum.reduce(np.abs(x0))) <= max_abs:
             return x0
         return _project_neutral_capped_1d(x0, u, max_abs, f_norm)
 
-    l1 = float(np.add.reduce(np.abs(x0)))
+    abs_x0 = np.abs(x0)
+    l1 = float(np.add.reduce(abs_x0))
     if l1 == 0.0 or not math.isfinite(l1):
         return np.zeros(m, dtype=np.float64)
 
     alpha_0 = gross / l1
+    if not math.isfinite(alpha_0):
+        max_x0 = float(np.maximum.reduce(abs_x0))
+        if max_x0 == 0.0 or not math.isfinite(max_x0):
+            return np.zeros(m, dtype=np.float64)
+        x0 = x0 / max_x0
+        l1 = float(np.add.reduce(np.abs(x0)))
+        alpha_0 = gross / l1
     w0 = x0 * alpha_0
     if max_abs is None or float(np.maximum.reduce(np.abs(w0))) <= max_abs:
         return w0
@@ -830,7 +854,7 @@ def _scale_waterfill_2d(
     cap = max_abs
     ok_norm = ok & (~subnormal_ov)
     max_w = abs_c.max(axis=1) * scale
-    needs_wf = ok_norm & (max_w > cap + _WATERFILL_EPS)
+    needs_wf = ok_norm & (max_w > cap * (1.0 + _WATERFILL_EPS))
     if bool(needs_wf.any()):
         for r in np.flatnonzero(needs_wf):
             rv = valid[r]
@@ -1000,21 +1024,31 @@ def _neutralize_2d(
     proj2 = (u * ws).sum(axis=1)
     ws = ws - proj2[:, None] * u
     collinear = good_f & (np.abs(ws).max(axis=1) <= _NEUTRALIZE_COLLINEAR_EPS)
-    w = np.where((has_x & (~collinear))[:, None], ws * safe_mx[:, None], 0.0)
-    w = np.where(np.isfinite(w), w, 0.0)
-
-    if gross is not None:
-        l1 = np.abs(w).sum(axis=1)
+    active_row = has_x & (~collinear)
+    if gross is None:
+        w = np.where(active_row[:, None], ws * safe_mx[:, None], 0.0)
+        w = np.where(np.isfinite(w), w, 0.0)
+        sub_ov = np.zeros(t_len, dtype=np.bool_)
+    else:
+        # Keep unit-rescaled ``ws`` directly to prevent subnormal ``gross / l1`` overflow.
+        # Match 1D ``_scale_waterfill_1d`` on zero-factor rows whose raw L1 overflows to inf.
+        raw_l1_ok = good_f | np.isfinite(np.abs(x_c).sum(axis=1))
+        ws_clean = np.where((active_row & raw_l1_ok)[:, None], ws, 0.0)
+        l1 = np.abs(ws_clean).sum(axis=1)
         ok_l1 = (l1 > 0.0) & np.isfinite(l1)
-        w = np.where(ok_l1[:, None], w * (gross / np.where(ok_l1, l1, 1.0))[:, None], 0.0)
+        raw_scale = np.where(ok_l1, gross / np.where(ok_l1, l1, 1.0), 0.0)
+        sub_ov = ok_l1 & (~np.isfinite(raw_scale))
+        scale = np.where(sub_ov, 0.0, raw_scale)
+        w = ws_clean * scale[:, None]
 
     out = np.where(valid, w, math.nan)
+    needs_1d = sub_ov
     if max_abs is not None:
-        needs_cap = has_valid & (np.abs(w).max(axis=1) > max_abs)
-        if bool(needs_cap.any()):
-            for r in np.flatnonzero(needs_cap):
-                rv = valid[r]
-                out[r, rv] = _neutralize_1d(vals[r, rv], fac[r, rv], gross=gross, max_abs=max_abs)
+        needs_1d = needs_1d | (has_valid & (np.abs(w).max(axis=1) > max_abs))
+    if bool(needs_1d.any()):
+        for r in np.flatnonzero(needs_1d):
+            rv = valid[r]
+            out[r, rv] = _neutralize_1d(vals[r, rv], fac[r, rv], gross=gross, max_abs=max_abs)
     return out
 
 

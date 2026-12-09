@@ -80,6 +80,7 @@ class BinanceMarket(StrEnum):
 
 type BinanceMarketLiteral = BinanceMarket | Literal["usdm", "coinm", "spot"]
 type BinanceEnvironmentLiteral = Literal["live", "mainnet", "testnet", "demo"]
+type BinanceSpotMarketDataModeLiteral = Literal["json", "sbe"]
 
 _MARKET_PRODUCT_TYPES: Final[frozendict[BinanceMarket, BinanceProductType]] = frozendict(
     {
@@ -101,6 +102,12 @@ _BINANCE_ENVIRONMENTS: Final[frozendict[str, BinanceEnvironment]] = frozendict(
         "mainnet": BinanceEnvironment.LIVE,
         "testnet": BinanceEnvironment.TESTNET,
         "demo": BinanceEnvironment.DEMO,
+    }
+)
+_BINANCE_SPOT_MARKET_DATA_MODES: Final[frozendict[str, BinanceSpotMarketDataMode]] = frozendict(
+    {
+        "json": BinanceSpotMarketDataMode.Json,
+        "sbe": BinanceSpotMarketDataMode.Sbe,
     }
 )
 
@@ -141,6 +148,16 @@ def _normalize_binance_environment(
     )
 
 
+def _normalize_binance_spot_market_data_mode(
+    mode: BinanceSpotMarketDataMode | BinanceSpotMarketDataModeLiteral | None,
+) -> BinanceSpotMarketDataMode | None:
+    if mode is None or isinstance(mode, BinanceSpotMarketDataMode):
+        return mode
+    if (resolved := _BINANCE_SPOT_MARKET_DATA_MODES.get(str(mode).strip().lower())) is not None:
+        return resolved
+    raise ValueError(f"spot_market_data_mode must be 'json', 'sbe', or None, got {mode!r}")
+
+
 def canonical_binance_symbol(symbol: str) -> str:
     """Return the raw uppercase Binance symbol identifier (e.g. ``'XAUUSDT'``, ``'BTCUSDT'``)."""
     return symbol.strip().upper().removesuffix(".BINANCE").removesuffix("-PERP")
@@ -175,7 +192,9 @@ def build_nautilus_binance_configs(
     api_key: str | None = None,
     api_secret: str | None = None,
     us: bool = False,
-    spot_market_data_mode: BinanceSpotMarketDataMode | None = None,
+    spot_market_data_mode: BinanceSpotMarketDataMode
+    | BinanceSpotMarketDataModeLiteral
+    | None = None,
     base_url_http: str | None = None,
     base_url_ws: str | None = None,
     base_url_ws_trading: str | None = None,
@@ -191,10 +210,11 @@ def build_nautilus_binance_configs(
     product_type = _MARKET_PRODUCT_TYPES[_normalize_binance_market(market)]
     nt_env = _normalize_binance_environment(environment)
     resolved_acct = account_id if isinstance(account_id, AccountId) else AccountId(str(account_id))
+    norm_spot_mode = _normalize_binance_spot_market_data_mode(spot_market_data_mode)
     resolved_spot_mode = (
         BinanceSpotMarketDataMode.Json
-        if (spot_market_data_mode is None and us and product_type == BinanceProductType.SPOT)
-        else spot_market_data_mode
+        if (norm_spot_mode is None and us and product_type == BinanceProductType.SPOT)
+        else norm_spot_mode
     )
     return BinanceClientConfigs(
         data=BinanceDataClientConfig(
@@ -384,7 +404,9 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         api_key: str | None = None,
         api_secret: str | None = None,
         us: bool = False,
-        spot_market_data_mode: BinanceSpotMarketDataMode | None = None,
+        spot_market_data_mode: BinanceSpotMarketDataMode
+        | BinanceSpotMarketDataModeLiteral
+        | None = None,
         base_url_http: str | None = None,
         base_url_ws: str | None = None,
         base_url_ws_trading: str | None = None,
@@ -426,6 +448,9 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         api_key: str | None = None,
         api_secret: str | None = None,
         us: bool = False,
+        spot_market_data_mode: BinanceSpotMarketDataMode
+        | BinanceSpotMarketDataModeLiteral
+        | None = None,
         load_ids: Sequence[str] | None = None,
         query_commission_rates: bool = False,
     ) -> list[object]:
@@ -445,6 +470,7 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
             api_key=api_key,
             api_secret=api_secret,
             us=us,
+            spot_market_data_mode=spot_market_data_mode,
             instrument_provider=provider_cfg,
         ).data
         return await load_binance_instruments(cfg)
@@ -700,6 +726,8 @@ __all__ = [
     "BinanceEnvironmentLiteral",
     "BinanceMarket",
     "BinanceMarketLiteral",
+    "BinanceSpotMarketDataMode",
+    "BinanceSpotMarketDataModeLiteral",
     "BinanceVision",
     "build_binance_fee_presets",
     "build_nautilus_binance_configs",

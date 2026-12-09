@@ -32,6 +32,10 @@ lazy from naughty.adapters.binance import (
     canonical_binance_symbol,
     resolve_binance_instrument_id,
 )
+lazy from naughty.adapters.binance.adapter import (
+    BinanceSpotMarketDataMode,
+    BinanceSpotMarketDataModeLiteral,
+)
 lazy from naughty.adapters.hyperliquid import (
     HYPERLIQUID_LIVE_STREAMS,
     HYPERLIQUID_MAINNET_WS_URL,
@@ -85,6 +89,8 @@ __all__ = [
     "BinanceEnvironmentLiteral",
     "BinanceMarket",
     "BinanceMarketLiteral",
+    "BinanceSpotMarketDataMode",
+    "BinanceSpotMarketDataModeLiteral",
     "BinanceVision",
     "HLEnvironment",
     "HLFeePreset",

@@ -176,7 +176,7 @@ def _cs_matrix_and_mask(
     n_cols = draw(st.integers(min_value=min_cols, max_value=max_cols))
     rows: list[list[float]] = []
     for _ in range(t_len):
-        kind = draw(st.sampled_from(["mixed", "constant", "ties", "all_nan"]))
+        kind = draw(st.sampled_from(["mixed", "constant", "ties", "subnormal", "all_nan"]))
         if kind == "constant":
             v = draw(
                 st.floats(
@@ -197,6 +197,16 @@ def _cs_matrix_and_mask(
                     )
                 )
             )
+        elif kind == "subnormal":
+            rows.append(
+                draw(
+                    st.lists(
+                        st.sampled_from([-1e-323, -5e-324, 0.0, 5e-324, 1e-323, math.nan]),
+                        min_size=n_cols,
+                        max_size=n_cols,
+                    )
+                )
+            )
         elif kind == "all_nan":
             rows.append([math.nan] * n_cols)
         else:
@@ -209,6 +219,66 @@ def _cs_matrix_and_mask(
         draw(st.lists(st.booleans(), min_size=n_cols, max_size=n_cols)) for _ in range(t_len)
     ]
     return mat, np.asarray(mask_rows, dtype=np.bool_)
+
+
+@st.composite
+def _cs_pair_and_mask(
+    draw: st.DrawFn,
+    *,
+    min_rows: int = 1,
+    max_rows: int = 6,
+    min_cols: int = 2,
+    max_cols: int = 10,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Generate aligned ``(values, factor, optional_mask)`` sharing exact ``(T, N)`` shape."""
+    t_len = draw(st.integers(min_value=min_rows, max_value=max_rows))
+    n_cols = draw(st.integers(min_value=min_cols, max_value=max_cols))
+
+    def _draw_mat() -> np.ndarray:
+        rows: list[list[float]] = []
+        for _ in range(t_len):
+            kind = draw(st.sampled_from(["mixed", "constant", "ties", "subnormal", "all_nan"]))
+            if kind == "constant":
+                v = draw(
+                    st.floats(
+                        min_value=-50.0, max_value=50.0, allow_nan=False, allow_infinity=False
+                    )
+                )
+                rows.append([v] * n_cols)
+            elif kind == "ties":
+                rows.append(
+                    draw(
+                        st.lists(
+                            st.sampled_from([-2.0, 0.0, 2.0, math.nan]),
+                            min_size=n_cols,
+                            max_size=n_cols,
+                        )
+                    )
+                )
+            elif kind == "subnormal":
+                rows.append(
+                    draw(
+                        st.lists(
+                            st.sampled_from([-1e-323, -5e-324, 0.0, 5e-324, 1e-323, math.nan]),
+                            min_size=n_cols,
+                            max_size=n_cols,
+                        )
+                    )
+                )
+            elif kind == "all_nan":
+                rows.append([math.nan] * n_cols)
+            else:
+                rows.append(draw(st.lists(_CS_ELEM, min_size=n_cols, max_size=n_cols)))
+        return np.asarray(rows, dtype=np.float64)
+
+    mat = _draw_mat()
+    fac = _draw_mat()
+    if not draw(st.booleans()):
+        return mat, fac, None
+    mask_rows = [
+        draw(st.lists(st.booleans(), min_size=n_cols, max_size=n_cols)) for _ in range(t_len)
+    ]
+    return mat, fac, np.asarray(mask_rows, dtype=np.bool_)
 
 
 @settings(max_examples=60, deadline=None)
@@ -311,8 +381,12 @@ def test_prop_cs_1d_2d_parity_and_invariants_all_ops(
                     if n_val > 0:
                         wv = out_1d[valid]
                         av = row_v[valid]
-                        assert float(np.min(wv)) >= float(np.min(av)) - 1e-12
-                        assert float(np.max(wv)) <= float(np.max(av)) + 1e-12
+                        lo_q, hi_q = np.quantile(av, [p_win, 1.0 - p_win])
+                        np.testing.assert_allclose(
+                            wv, np.clip(av, lo_q, hi_q), rtol=1e-11, atol=1e-11
+                        )
+                        order = np.argsort(av, kind="mergesort")
+                        assert bool(np.all(np.diff(wv[order]) >= -1e-12))
 
                 elif node.op in (CsOp.TOP, CsOp.BOTTOM):
                     assert out_1d.dtype == np.bool_
@@ -365,10 +439,9 @@ def test_prop_cs_1d_2d_parity_and_invariants_all_ops(
                         assert bool(np.all(np.isnan(out_1d[~active_lanes])))
 
 
-@settings(max_examples=50, deadline=None)
+@settings(max_examples=60, deadline=None)
 @given(
-    mat_mask=_cs_matrix_and_mask(min_rows=1, max_rows=6, min_cols=2, max_cols=10),
-    fac_mask=_cs_matrix_and_mask(min_rows=1, max_rows=6, min_cols=2, max_cols=10),
+    pair_mask=_cs_pair_and_mask(min_rows=1, max_rows=6, min_cols=2, max_cols=10),
     gross_opt=st.one_of(
         st.none(), st.floats(min_value=0.2, max_value=2.0, allow_nan=False, allow_infinity=False)
     ),
@@ -377,25 +450,19 @@ def test_prop_cs_1d_2d_parity_and_invariants_all_ops(
     ),
 )
 def test_prop_cs_neutralize_orthogonality_caps_and_1d_2d_parity(
-    mat_mask: tuple[np.ndarray, np.ndarray | None],
-    fac_mask: tuple[np.ndarray, np.ndarray | None],
+    pair_mask: tuple[np.ndarray, np.ndarray, np.ndarray | None],
     gross_opt: float | None,
     cap_opt: float | None,
 ) -> None:
-    mat, mask = mat_mask
-    fac, _ = fac_mask
-    t_len = min(mat.shape[0], fac.shape[0])
-    n_cols = min(mat.shape[1], fac.shape[1])
-    mat = mat[:t_len, :n_cols]
-    fac = fac[:t_len, :n_cols]
-    mask_trim = None if mask is None else mask[:t_len, :n_cols]
+    mat, fac, mask = pair_mask
+    t_len = mat.shape[0]
 
     node = close.cs.neutralize(volume, gross=gross_opt, max_abs=cap_opt)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        out_2d = eval_cs_op_2d(node, mat, mask_trim, factor_2d=fac)
+        out_2d = eval_cs_op_2d(node, mat, mask, factor_2d=fac)
         for r in range(t_len):
-            row_m = None if mask_trim is None else mask_trim[r]
+            row_m = None if mask is None else mask[r]
             out_1d = eval_cs_op(node, mat[r], row_m, factor=fac[r])
             np.testing.assert_allclose(out_2d[r], out_1d, equal_nan=True, rtol=1e-11, atol=1e-11)
 
@@ -411,8 +478,11 @@ def test_prop_cs_neutralize_orthogonality_caps_and_1d_2d_parity(
                 assert abs(float(np.dot(wv, fv))) <= 1e-10 * scale_ref
                 if cap_opt is not None:
                     assert float(np.max(np.abs(wv))) <= cap_opt + 1e-10
-                if gross_opt is not None and cap_opt is None and float(np.sum(np.abs(wv))) > 0.0:
-                    assert float(np.sum(np.abs(wv))) == pytest.approx(gross_opt, rel=1e-9, abs=1e-9)
+                if gross_opt is not None:
+                    l1_w = float(np.sum(np.abs(wv)))
+                    assert l1_w <= gross_opt + 1e-9
+                    if cap_opt is None and l1_w > 0.0:
+                        assert l1_w == pytest.approx(gross_opt, rel=1e-9, abs=1e-9)
 
 
 def test_cs_edge_cases_ties_waterfill_overflow_nulls_and_neutralize_identities() -> None:
@@ -542,9 +612,17 @@ def test_cs_scale_subnormal_l1_overflow_preserves_zeros_and_gross() -> None:
     np.testing.assert_allclose(m_1d, [0.0, 0.0, 1.5, 1.5, 1.0], rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(m_2d[0], m_1d, equal_nan=True, rtol=1e-12, atol=1e-12)
 
+    # Tiny relative waterfill cap (< 1e-15) still pins infeasible entries accurately
+    tiny_node = close.cs.scale(gross=1e-16, max_abs=1e-17)
+    tiny_v = np.array([[10.0, 1.0, 1.0]], dtype=np.float64)
+    np.testing.assert_allclose(eval_cs_op(tiny_node, tiny_v[0]), [1e-17, 1e-17, 1e-17], rtol=1e-12)
+    np.testing.assert_allclose(
+        eval_cs_op_2d(tiny_node, tiny_v)[0], [1e-17, 1e-17, 1e-17], rtol=1e-12
+    )
+
 
 def test_cs_neutralize_capped_tiny_factor_entry_preserves_orthogonality() -> None:
-    """Capped neutralize preserves dot(w, factor) == 0 even with a 5.5e-43 factor entry."""
+    """Capped neutralize keeps dot(w, factor) == 0 on tiny factors, subnormals, and large norms."""
     vals = np.array([[1.0, 1.0, 1.0, 1.0]], dtype=np.float64)
     fac = np.array([[0.0, 2.0, 5.5e-43, -1.0]], dtype=np.float64)
     for gross_opt in (None, 1.0):
@@ -554,6 +632,32 @@ def test_cs_neutralize_capped_tiny_factor_entry_preserves_orthogonality() -> Non
         np.testing.assert_allclose(w_2d[0], w_1d, equal_nan=True, rtol=1e-12, atol=1e-12)
         assert float(np.max(np.abs(w_1d))) <= 0.5 + 1e-12
         assert abs(float(np.dot(w_1d, fac[0]))) <= 1e-12
+
+    # Subnormal neutralize(gross=...) keeps finiteness & 1D/2D parity for nonzero and zero factors
+    sub_mat = np.array([[5e-324, -5e-324, 0.0], [5e-324, 0.0, 0.0]], dtype=np.float64)
+    sub_fac = np.array([[1.0, 1.0, 1.0], [0.0, 0.0, 0.0]], dtype=np.float64)
+    for max_abs, exp0, exp1 in (
+        (None, [0.5, -0.5, 0.0], [1.0, 0.0, 0.0]),
+        (0.4, [0.4, -0.4, 0.0], [0.4, 0.0, 0.0]),
+    ):
+        node = close.cs.neutralize(volume, gross=1.0, max_abs=max_abs)
+        w2 = eval_cs_op_2d(node, sub_mat, factor_2d=sub_fac)
+        w1_0 = eval_cs_op(node, sub_mat[0], factor=sub_fac[0])
+        w1_1 = eval_cs_op(node, sub_mat[1], factor=sub_fac[1])
+        np.testing.assert_allclose(w1_0, exp0, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(w1_1, exp1, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(w2[0], w1_0, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(w2[1], w1_1, rtol=1e-12, atol=1e-12)
+
+    # Large factor norm (f_norm ~ 1e6 -> tol ~ 1e-20) exercises post-kink fallback without collapse
+    hi_vals = np.array([[12.0, -7.0, 3.5, -1.2, 8.8]], dtype=np.float64)
+    hi_fac = np.array([[1e6, -2.5e6, 5e-10, 8e5, -4e5]], dtype=np.float64)
+    hi_node = close.cs.neutralize(volume, gross=1.0, max_abs=0.35)
+    w_hi_1d = eval_cs_op(hi_node, hi_vals[0], factor=hi_fac[0])
+    w_hi_2d = eval_cs_op_2d(hi_node, hi_vals, factor_2d=hi_fac)
+    np.testing.assert_allclose(w_hi_2d[0], w_hi_1d, rtol=1e-12, atol=1e-12)
+    assert float(np.max(np.abs(w_hi_1d))) <= 0.35 + 1e-12
+    assert abs(float(np.dot(w_hi_1d, hi_fac[0]))) <= 1e-9 * float(np.linalg.norm(hi_fac[0]))
 
 
 def test_cs_e2e_where_neutralize_warmup_ref_exclusion_and_3way_parity() -> None:
@@ -762,7 +866,7 @@ def test_stale_bars_and_active_age_ffill_skip_scoping_and_3way_parity() -> None:
     use_weekdays=st.booleans(),
     use_holidays=st.booleans(),
     bar_mins=st.sampled_from([0, 3, 15, 30]),
-    seed=st.integers(min_value=0, max_value=10_000),
+    minute_offsets=st.lists(st.integers(min_value=-180, max_value=360), min_size=4, max_size=12),
 )
 def test_prop_session_clock_and_range_scalar_vs_vectorized_parity(
     tz: str,
@@ -772,10 +876,9 @@ def test_prop_session_clock_and_range_scalar_vs_vectorized_parity(
     use_weekdays: bool,
     use_holidays: bool,
     bar_mins: int,
-    seed: int,
+    minute_offsets: list[int],
 ) -> None:
     """Scalar vs vectorized session clock & range ID parity across DST, holidays, negative ts."""
-    rng = np.random.default_rng(seed)
     start_s = f"{start_h:02d}:00"
     end_s = f"{end_h:02d}:30"
     weekdays = (0, 1, 2, 3, 4) if use_weekdays else None
@@ -802,11 +905,7 @@ def test_prop_session_clock_and_range_scalar_vs_vectorized_parity(
         datetime(2026, 7, 3, 10, 0, tzinfo=UTC),
         datetime(2026, 11, 1, 3, 0, tzinfo=UTC),
     )
-    samples = [
-        _ns(a + timedelta(minutes=int(off)))
-        for a in anchors
-        for off in rng.integers(-180, 360, size=8)
-    ]
+    samples = [_ns(a + timedelta(minutes=off)) for a in anchors for off in minute_offsets]
     samples.extend(
         [
             -86_400 * _NS_PER_SEC,  # pre-epoch fallback
@@ -1021,26 +1120,30 @@ def test_weekday_mask_and_masked_stats_weekend_filtering_inf_guard_and_parity() 
 # ---------------------------------------------------------------------------
 
 
+_VW_SRC_ELEM = st.one_of(
+    st.floats(min_value=-100.0, max_value=100.0, allow_nan=False, allow_infinity=False).map(
+        lambda x: round(x, 2)
+    ),
+    st.sampled_from([math.nan, math.inf, -math.inf]),
+)
+
+
 @settings(max_examples=12, deadline=None)
 @given(
-    n_bars=st.integers(min_value=6, max_value=24),
-    seed=st.integers(min_value=0, max_value=10_000),
+    rows=st.lists(
+        st.tuples(st.booleans(), st.booleans(), _VW_SRC_ELEM),
+        min_size=6,
+        max_size=24,
+    ),
 )
-def test_prop_value_when_differential_vs_state_machine_reference(n_bars: int, seed: int) -> None:
+def test_prop_value_when_differential_vs_state_machine_reference(
+    rows: list[tuple[bool, bool, float]],
+) -> None:
     """Differential test for value_when (latch, reset, same-bar conflict, NaN/inf source guard)."""
-    rng = np.random.default_rng(seed)
-    when_b = rng.random(n_bars) > 0.55
-    reset_b = rng.random(n_bars) > 0.75
-    raw_src = np.round(rng.uniform(-100.0, 100.0, size=n_bars), 2)
-    # Inject NaN and +/-inf into source
-    for i in range(n_bars):
-        pick = rng.random()
-        if pick < 0.15:
-            raw_src[i] = math.nan
-        elif pick < 0.20:
-            raw_src[i] = math.inf
-        elif pick < 0.25:
-            raw_src[i] = -math.inf
+    n_bars = len(rows)
+    when_b = np.array([r[0] for r in rows], dtype=np.bool_)
+    reset_b = np.array([r[1] for r in rows], dtype=np.bool_)
+    raw_src = np.array([r[2] for r in rows], dtype=np.float64)
 
     ts = [_START + timedelta(hours=i + 1) for i in range(n_bars)]
     df = _make_df(

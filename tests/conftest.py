@@ -1,8 +1,10 @@
 """Shared pytest configuration, teardown hooks, and reusable test builders."""
 
+import asyncio
 import gc
 import math
-from datetime import datetime, timedelta
+import time
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
@@ -30,14 +32,17 @@ from nautilus_trader.model import (
     Symbol,
 )
 
+from naughty.runner import Fees, build_synthetic_instrument, resolve_venue_spec
+
 if TYPE_CHECKING:
-    from collections.abc import Generator, Mapping, Sequence
+    from collections.abc import Callable, Generator, Mapping, Sequence
 
     from naughty.compiler import NaughtyStrategy
 
 T0_NS = 1_704_067_200_000_000_000  # 2024-01-01T00:00:00Z (divisible by 1h, 4h, 1d)
 MIN_NS = 60_000_000_000
 HOUR_NS = 3_600_000_000_000
+DAY_NS = 86_400_000_000_000
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -281,3 +286,78 @@ def run_engine(
         }
     finally:
         engine.dispose()
+
+
+def make_hl_instrument(
+    coin: str = "BTC",
+    *,
+    fees: Fees | None = None,
+    price_precision: int = 2,
+) -> CryptoPerpetual:
+    """Build a synthetic Hyperliquid USDT/USDC perpetual test instrument."""
+    venue_spec = resolve_venue_spec("HYPERLIQUID_PERP", fees=fees)
+    inst = build_synthetic_instrument(
+        alias=coin,
+        instrument_id=InstrumentId.from_str(f"{coin}-USD-PERP.HYPERLIQUID"),
+        venue_spec=venue_spec,
+        price_precision=price_precision,
+    )
+    assert isinstance(inst, CryptoPerpetual)
+    return inst
+
+
+def make_ohlcv_df(
+    prices: Sequence[float],
+    *,
+    start_dt: datetime = datetime(2025, 1, 1, 0, 0, tzinfo=UTC),
+    step: timedelta = timedelta(hours=1),
+    volume: float = 100.0,
+    spread: Sequence[float] | None = None,
+    aux_cols: Mapping[str, Sequence[float]] | None = None,
+) -> pl.DataFrame:
+    """Build a timestamped Polars OHLCV DataFrame from a close-price sequence."""
+    data: dict[str, Any] = {
+        "timestamp": [start_dt + step * (i + 1) for i in range(len(prices))],
+        "open": [float(p) - 0.25 for p in prices],
+        "high": [float(p) + 1.0 for p in prices],
+        "low": [float(p) - 1.0 for p in prices],
+        "close": [float(p) for p in prices],
+        "volume": [float(volume)] * len(prices),
+    }
+    if spread is not None:
+        data["spread"] = [float(s) for s in spread]
+    if aux_cols is not None:
+        for col, vals in aux_cols.items():
+            data[col] = [float(v) for v in vals]
+    return pl.DataFrame(data)
+
+
+def wait_until(
+    predicate: Callable[[], bool],
+    *,
+    timeout: float = 3.0,
+    interval: float = 0.01,
+) -> bool:
+    """Poll ``predicate`` until it returns ``True`` or ``timeout`` seconds elapse."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
+async def async_wait_until(
+    predicate: Callable[[], bool],
+    *,
+    max_wait: float = 3.0,
+    interval: float = 0.01,
+) -> None:
+    """Async-poll ``predicate`` until ``True`` or raise ``TimeoutError``."""
+    steps = max(1, int(max_wait / interval))
+    for _ in range(steps):
+        if predicate():
+            return
+        await asyncio.sleep(interval)
+    if not predicate():
+        raise TimeoutError("Timed out waiting for condition.")

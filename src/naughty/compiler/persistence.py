@@ -18,6 +18,10 @@ lazy from naughty.compiler._primitives import (
 )
 lazy from naughty.compiler.barrier import BarrierFSM, BarrierPhase
 lazy from naughty.compiler.hydration import sync_timeframe_bridges
+lazy from naughty.compiler.invariants import (
+    check_mode_a_lifecycle_invariant,
+    check_mode_b_rebalancer_invariant,
+)
 lazy from naughty.compiler.lifecycle import LifecycleContext, LifecycleFSM, LifecycleState
 lazy from naughty.compiler.precompute import PrecomputedTapeState, sync_precomp_final_state_to_tape
 lazy from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM
@@ -155,6 +159,7 @@ def reconcile_open_state(
     strategy_id: StrategyId,
     cancel_order_cb: Callable[[ClientOrderId | None], None] | None = None,
     protect_position_cb: Callable[[int], None] | None = None,
+    track_canceling_oco_cb: Callable[[ClientOrderId, int], None] | None = None,
 ) -> None:
     """Reconcile persisted/fresh OMS FSM state against live venue open positions and orders."""
     del loaded_from_state
@@ -176,7 +181,12 @@ def reconcile_open_state(
                 changed_stops = True
         if changed_stops:
             rebalancer.rebuild_stop_index()
+        check_mode_b_rebalancer_invariant(ctx)
         return
+
+    resolved_track_oco = track_canceling_oco_cb or getattr(
+        getattr(cancel_order_cb, "__self__", None), "track_canceling_oco_sibling", None
+    )
 
     for idx, iid in enumerate(tradable_inst_ids):
         lfsm = lifecycles[idx]
@@ -196,6 +206,7 @@ def reconcile_open_state(
                 parsed_ts if parsed_ts is not None and parsed_ts > 0 else int(clock.timestamp_ns())
             )
             was_entry_working = lctx.state is LifecycleState.ENTRY_WORKING
+            recovered_from_exit = False
 
             if was_entry_working:
                 sibling_cid = (
@@ -203,14 +214,11 @@ def reconcile_open_state(
                     if (lctx.oco_side is side and lctx.oco_entry_order_id is not None)
                     else lfsm.clear_oco_entry()
                 )
-                if (
-                    sibling_cid is not None
-                    and sibling_cid in open_by_cid
-                    and cancel_order_cb is not None
-                ):
-                    cancel_order_cb(sibling_cid)
-                if lctx.entry_order_id is not None and lctx.entry_order_id not in open_by_cid:
-                    lctx.entry_order_id = None
+                if sibling_cid is not None and sibling_cid in open_by_cid:
+                    if callable(resolved_track_oco):
+                        resolved_track_oco(sibling_cid, idx)
+                    if cancel_order_cb is not None:
+                        cancel_order_cb(sibling_cid)
                 lctx.opened_ts_event = opened_ts
                 lctx.hold_bars_elapsed = 0
                 if lfsm._session_flatten is not None and opened_ts > 0:
@@ -226,21 +234,31 @@ def reconcile_open_state(
                     lctx.filled_qty = abs(net_qty)
                     lctx.avg_entry_px = avg_px
                     order_to_tradable_idx[lctx.exit_order_id] = idx
-                    if cancel_order_cb is not None:
-                        for o in open_orders:
-                            if o.client_order_id != lctx.exit_order_id:
+                    for o in open_orders:
+                        if o.client_order_id != lctx.exit_order_id:
+                            if not bool(o.is_reduce_only) and callable(resolved_track_oco):
+                                resolved_track_oco(o.client_order_id, idx)
+                            if cancel_order_cb is not None:
                                 cancel_order_cb(o.client_order_id)
+                    check_mode_a_lifecycle_invariant(lctx, symbol=lfsm.symbol)
                     continue
                 # Exit order disappeared offline while position remains open: recover protection
                 lctx.exit_order_id = None
                 lctx.pending_reverse_side = None
                 lctx.state = LifecycleState.OPEN_PROTECTED
+                recovered_from_exit = True
 
             lctx.side = side
             lctx.filled_qty = abs(net_qty)
             lctx.avg_entry_px = avg_px
 
-            for attr in ("sl_order_id", "tp_order_id", "trail_order_id", "scale_out_order_id"):
+            for attr in (
+                "entry_order_id",
+                "sl_order_id",
+                "tp_order_id",
+                "trail_order_id",
+                "scale_out_order_id",
+            ):
                 cid = getattr(lctx, attr)
                 if cid is not None and cid not in open_by_cid:
                     setattr(lctx, attr, None)
@@ -248,14 +266,20 @@ def reconcile_open_state(
             for o in open_orders:
                 cid = o.client_order_id
                 order_to_tradable_idx[cid] = idx
-                if o.order_type is OrderType.STOP_MARKET and bool(o.is_reduce_only):
+                if not bool(o.is_reduce_only):
+                    if cid != lctx.entry_order_id:
+                        if callable(resolved_track_oco):
+                            resolved_track_oco(cid, idx)
+                        if cancel_order_cb is not None:
+                            cancel_order_cb(cid)
+                elif o.order_type is OrderType.STOP_MARKET:
                     lctx.sl_order_id = cid
-                elif o.order_type is OrderType.LIMIT and bool(o.is_reduce_only):
+                elif o.order_type is OrderType.LIMIT:
                     lctx.tp_order_id = cid
                 elif o.order_type is OrderType.TRAILING_STOP_MARKET:
                     lctx.trail_order_id = cid
 
-            if was_entry_working and protect_position_cb is not None:
+            if (was_entry_working or recovered_from_exit) and protect_position_cb is not None:
                 protect_position_cb(idx)
         elif lctx.state is LifecycleState.ENTRY_WORKING:
             primary_open = lctx.entry_order_id is not None and lctx.entry_order_id in open_by_cid
@@ -283,9 +307,13 @@ def reconcile_open_state(
                             cancel_order_cb(stale_cid)
                 lctx.clear_position_fields()
                 lctx.state = LifecycleState.FLAT_READY
-        elif lctx.state not in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT):
-            if cancel_order_cb is not None:
-                for stale_cid in lctx.tracked_order_ids():
-                    if stale_cid in open_by_cid:
-                        cancel_order_cb(stale_cid)
-            lfsm.on_position_flat()
+        else:
+            for o in open_orders:
+                if not bool(o.is_reduce_only) and callable(resolved_track_oco):
+                    resolved_track_oco(o.client_order_id, idx)
+                if cancel_order_cb is not None:
+                    cancel_order_cb(o.client_order_id)
+            if lctx.state not in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT):
+                lfsm.on_position_flat()
+
+        check_mode_a_lifecycle_invariant(lctx, symbol=lfsm.symbol)

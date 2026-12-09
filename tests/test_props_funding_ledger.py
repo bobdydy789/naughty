@@ -15,7 +15,6 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import naughty as nt
-from naughty.cs import eval_cs_op
 from naughty.funding import (
     AdvanceClockEvent,
     FundingLedgerFSM,
@@ -146,7 +145,7 @@ def test_prop_hourly_and_multihour_funding_rates_preserved_without_mutation(
     rate=st.floats(min_value=-0.02, max_value=0.02, allow_nan=False, allow_infinity=False).filter(
         lambda r: abs(r) >= 1e-6
     ),
-    shuffle_seed=st.integers(min_value=0, max_value=10_000),
+    data=st.data(),
 )
 def test_prop_subhourly_continuous_funding_settles_at_most_once_per_crossed_hour(
     step_min: int,
@@ -154,7 +153,7 @@ def test_prop_subhourly_continuous_funding_settles_at_most_once_per_crossed_hour
     n_bars: int,
     drop_every: int,
     rate: float,
-    shuffle_seed: int,
+    data: st.DataObject,
 ) -> None:
     """Sub-hourly continuous funding never over-settles within a UTC hour and is perm-invariant."""
     tf_ns = step_min * _MIN_NS
@@ -187,8 +186,7 @@ def test_prop_subhourly_continuous_funding_settles_at_most_once_per_crossed_hour
             assert nz_idx.size == 0
 
     # Invariant 4: Permutation invariance on unsorted inputs.
-    rng = np.random.default_rng(shuffle_seed)
-    perm = rng.permutation(ts.size)
+    perm = np.asarray(data.draw(st.permutations(range(ts.size))), dtype=np.intp)
     resolved_perm = resolve_funding_settlement_rates(ts[perm], rates[perm], timeframe_ns=tf_ns)
     assert resolved_perm is not None
     np.testing.assert_array_equal(resolved_perm, resolved[perm])
@@ -357,6 +355,14 @@ def test_prop_funding_ledger_fsm_conservation_idempotency_and_json_roundtrip(
             _, hour_idx, sym, rate, mark_px, cur_qty = op
             ts_ev = _T0_NS + hour_idx * _HOUR_NS
             before_state = fsm.state
+            matched_snap = (
+                next(
+                    (snap for snap in before_state.pending_snapshots if ts_ev <= snap.cutoff_ns),
+                    None,
+                )
+                if before_state.phase is FundingLedgerPhase.AWAITING_DELAYED_SETTLEMENT
+                else None
+            )
             rec = fsm.settle(
                 ts_event=ts_ev,
                 symbol=sym,
@@ -364,18 +370,33 @@ def test_prop_funding_ledger_fsm_conservation_idempotency_and_json_roundtrip(
                 mark_price=mark_px,
                 current_qty=cur_qty,
             )
-            if rec is not None:
-                emitted.append(rec)
-                # Duplicate settlement of same (symbol, ts_event) must be strictly idempotent
-                dup_state, dup_rec = step_funding_ledger(
-                    fsm.state,
-                    FundingSettlementEvent(ts_ev, sym, rate, mark_px, cur_qty),
-                )
-                assert dup_rec is None
-                assert dup_state == fsm.state
-            elif ts_ev <= before_state.settled_ts_for(sym):
-                # Stale/duplicate settlement never mutates state
+            stale_sym = ts_ev <= before_state.settled_ts_for(sym)
+            stale_wm = matched_snap is None and ts_ev <= before_state.watermark_ns
+            if stale_sym or stale_wm:
+                assert rec is None
                 assert fsm.state == before_state
+            else:
+                expected_qty = (
+                    matched_snap.qty_for(sym)
+                    if matched_snap is not None
+                    else float(cur_qty.get(sym, 0.0))
+                )
+                if expected_qty == 0.0:
+                    assert rec is None
+                else:
+                    assert rec is not None
+                    assert rec.attributed_via_snapshot is (matched_snap is not None)
+                    assert rec.signed_qty == expected_qty
+                    expected_cf = -expected_qty * mark_px * rate
+                    assert math.isclose(rec.cashflow, expected_cf, rel_tol=1e-11, abs_tol=1e-11)
+                    emitted.append(rec)
+                    # Duplicate settlement of same (symbol, ts_event) must be strictly idempotent
+                    dup_state, dup_rec = step_funding_ledger(
+                        fsm.state,
+                        FundingSettlementEvent(ts_ev, sym, rate, mark_px, cur_qty),
+                    )
+                    assert dup_rec is None
+                    assert dup_state == fsm.state
         else:
             _, hour_idx, sec_off, cur_qty = op
             now_ns = _T0_NS + hour_idx * _HOUR_NS + sec_off * 1_000_000_000
@@ -716,24 +737,70 @@ def test_prop_live_ledger_accounting_conservation(
             )
             cur_r, cur_u, cur_f, cur_open = ledger.current_pnl_totals()
             assert cur_open == len(open_positions)
+            assert math.isclose(cur_u, expected_unrealized, rel_tol=1e-9, abs_tol=1e-9)
+            assert math.isclose(cur_f, expected_funding, rel_tol=1e-9, abs_tol=1e-9)
             assert math.isclose(cur_r + cur_u + cur_f, expected_net, rel_tol=1e-9, abs_tol=1e-9)
+
+            # Query report BEFORE recording any equity snapshot so equity is derived from SQL tables
+            with LiveLedgerReader(db_path) as rdr_live:
+                rep_derived = rdr_live.query_report()
+                for tr in rep_derived.trades:
+                    assert math.isclose(
+                        tr.gross_pnl - tr.commission, tr.net_pnl, rel_tol=1e-9, abs_tol=1e-9
+                    )
+                assert math.isclose(
+                    rep_derived.summary.fees, expected_fees, rel_tol=1e-9, abs_tol=1e-9
+                )
+                assert math.isclose(
+                    rep_derived.summary.unrealized_pnl,
+                    expected_unrealized,
+                    rel_tol=1e-9,
+                    abs_tol=1e-9,
+                )
+                assert math.isclose(
+                    rep_derived.summary.funding_pnl, expected_funding, rel_tol=1e-9, abs_tol=1e-9
+                )
+                assert math.isclose(
+                    rep_derived.summary.net_pnl, expected_net, rel_tol=1e-9, abs_tol=1e-9
+                )
+                assert math.isclose(
+                    rep_derived.summary.capital + rep_derived.summary.net_pnl,
+                    capital + expected_net,
+                    rel_tol=1e-9,
+                    abs_tol=1e-9,
+                )
+                # Before any equity snapshot, report equity reflects session_meta.last_equity
+                assert math.isclose(rep_derived.summary.equity, capital, rel_tol=1e-9, abs_tol=1e-9)
+
+            # Mark-to-market price shift updates SQL unrealized PnL & derived equity consistently
+            if open_positions:
+                shifted_marks = {
+                    syms[idx]: open_positions[idx][3] * 1.05 for idx in range(len(open_positions))
+                }
+                updated = ledger.update_mark_prices(
+                    shifted_marks, ts_updated=_T0_NS + 39 * _HOUR_NS
+                )
+                assert updated == len(open_positions)
+                expected_unrealized = sum(
+                    (qty if side == "LONG" else -qty) * (mark_px * 1.05 - open_px)
+                    for side, qty, open_px, mark_px, _ in open_positions
+                )
+                expected_net = (
+                    expected_gross_closed - expected_fees + expected_unrealized + expected_funding
+                )
+                cur_r, cur_u, cur_f, _ = ledger.current_pnl_totals()
+                assert math.isclose(cur_u, expected_unrealized, rel_tol=1e-9, abs_tol=1e-9)
+                assert math.isclose(cur_r + cur_u + cur_f, expected_net, rel_tol=1e-9, abs_tol=1e-9)
+
             ledger.record_equity_snapshot(
                 ts_event=_T0_NS + 40 * _HOUR_NS,
-                equity=capital + expected_net,
+                equity=capital + cur_r + cur_u + cur_f,
             )
 
         with LiveLedgerReader(db_path) as rdr:
             rep = rdr.query_report()
-            for tr in rep.trades:
-                assert math.isclose(
-                    tr.gross_pnl - tr.commission, tr.net_pnl, rel_tol=1e-9, abs_tol=1e-9
-                )
-            assert math.isclose(rep.summary.fees, expected_fees, rel_tol=1e-9, abs_tol=1e-9)
             assert math.isclose(
                 rep.summary.unrealized_pnl, expected_unrealized, rel_tol=1e-9, abs_tol=1e-9
-            )
-            assert math.isclose(
-                rep.summary.funding_pnl, expected_funding, rel_tol=1e-9, abs_tol=1e-9
             )
             assert math.isclose(rep.summary.net_pnl, expected_net, rel_tol=1e-9, abs_tol=1e-9)
             assert math.isclose(
@@ -996,51 +1063,3 @@ def test_prop_ewma_vol_target_allocator_bounds_causality_and_vol_target(
             max(0.0, (sa * va) ** 2 + (sb * vb) ** 2 + 2.0 * rho * sa * va * sb * vb)
         )
         assert math.isclose(port_vol, target_vol, rel_tol=1e-7, abs_tol=1e-9)
-
-
-@settings(max_examples=80, deadline=None)
-@given(
-    n_syms=st.integers(min_value=3, max_value=8),
-    seed=st.integers(min_value=0, max_value=50_000),
-    gross=st.floats(min_value=0.2, max_value=2.0, allow_nan=False, allow_infinity=False),
-    max_abs=st.floats(min_value=0.1, max_value=1.0, allow_nan=False, allow_infinity=False),
-)
-def test_prop_cs_scale_and_neutralize_weight_cap_and_factor_conservation(
-    n_syms: int,
-    seed: int,
-    gross: float,
-    max_abs: float,
-) -> None:
-    """Cross-sectional .cs.scale and .cs.neutralize conserve gross, max_abs, and neutrality."""
-    rng = np.random.default_rng(seed)
-    vals = rng.normal(0.0, 3.0, size=n_syms)
-    factor = rng.normal(0.5, 2.0, size=n_syms)
-    mask = rng.random(n_syms) > 0.2
-
-    # 1. cs.scale(gross, max_abs)
-    w_scale = eval_cs_op(nt.close.cs.scale(gross=gross, max_abs=max_abs), vals, mask)
-    assert np.all(np.isfinite(w_scale))
-    assert np.all(w_scale[~mask] == 0.0)
-    assert float(np.max(np.abs(w_scale))) <= max_abs + 1e-11
-    gross_s = float(np.sum(np.abs(w_scale)))
-    assert gross_s <= gross + 1e-11
-    active_nz = int(np.sum(mask & (np.abs(vals) > 1e-12)))
-    if active_nz > 0 and active_nz * max_abs >= gross + 1e-9:
-        assert math.isclose(gross_s, gross, rel_tol=1e-9, abs_tol=1e-9)
-
-    # 2. cs.neutralize(factor, gross, max_abs)
-    w_neu = eval_cs_op(
-        nt.close.cs.neutralize(nt.volume, gross=gross, max_abs=max_abs),
-        vals,
-        mask,
-        factor=factor,
-    )
-    fin = np.isfinite(w_neu)
-    if np.any(fin):
-        assert float(np.max(np.abs(w_neu[fin]))) <= max_abs + 1e-11
-        assert float(np.sum(np.abs(w_neu[fin]))) <= gross + 1e-11
-        norm_scale = max(
-            1.0,
-            float(np.linalg.norm(w_neu[fin])) * float(np.linalg.norm(factor[fin])),
-        )
-        assert abs(float(np.dot(w_neu[fin], factor[fin]))) <= 1e-10 * norm_scale

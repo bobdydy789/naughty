@@ -552,3 +552,44 @@ def test_compile_strategy_public_contract_and_input_validation() -> None:
         )
     with pytest.raises(InvalidExprError, match="strategy_id"):
         compile_strategy(spec, instruments=["BTCUSDT.BINANCE"], timeframe="1h", strategy_id="   ")
+
+
+def test_cse_slot_deduplication_scope_isolation_and_dynamic_expr_sizing() -> None:
+    """CSE deduplicates identical subexpressions, isolates scopes, and lowers dynamic size exprs."""
+    shared_ma = sma(close, 5)
+    strat = (
+        Strategy("cse_and_dynamic_size")
+        .long(
+            enter=(shared_ma > 100.0) & (sma(close, 5).on("ETHUSDT") > 50.0),
+            exit=(shared_ma < 95.0) | (sma(close, 5).tf("4h") < 90.0),
+        )
+        .size(pct_equity=0.10 + (shared_ma * 0.0))
+        .watch(ma_base=shared_ma, ma_dup=sma(close, 5))
+    )
+    plan = strat.inspect(
+        timeframe="1h",
+        instruments=["BTCUSDT.BINANCE", "ETHUSDT.BINANCE"],
+    )
+    # Base-TF sma(close, 5) shares one CSE slot while .on() and .tf("4h") stay isolated
+    assert plan.watch_slots["ma_base"] == plan.watch_slots["ma_dup"]
+    base_sma_slots = [
+        slot
+        for slot in plan.slots
+        if (
+            slot.tf_scope == "1h"
+            and slot.symbol_scope is None
+            and slot.expr.cse_key() == shared_ma.cse_key()
+        )
+    ]
+    assert len(base_sma_slots) == 1
+    assert any(slot.symbol_scope == "ETHUSDT" for slot in plan.slots)
+    assert any(slot.tf_scope == "4h" for slot in plan.slots)
+
+    # Dynamic expression sizing lowers to a dedicated size slot and compiles cleanly
+    assert plan.size_slot is not None
+    compiled = strat.compile(
+        instruments=["BTCUSDT.BINANCE", "ETHUSDT.BINANCE"],
+        timeframe="1h",
+    )
+    assert isinstance(compiled, NaughtyStrategy)
+    assert compiled.naughty_plan.size_slot == plan.size_slot

@@ -612,45 +612,75 @@ def _make_nautilus_scalar_indicator(expr: Any) -> Any:
 
 @dataclass(slots=True)
 class _FlatGuardedBollingerBands:
-    """Wrap SMA ``BollingerBands`` so constant windows emit exact zero-spread bands.
+    """Wrap ``BollingerBands`` so constant windows emit exact zero-spread bands.
 
-    Eliminates ~1 ULP running-sum drift in Rust SMA-based ``BollingerBands`` on flat plateaus
-    after a trend, ensuring ``upper == middle == lower == x``, ``width == 0.0``, and ``%B == NaN``.
+    Eliminates ~1 ULP running-sum drift in Rust ``BollingerBands``:
+    - For ``ma="sma"`` (``_pure_const_only=False``): any flat run of length ``>= period`` emits
+      ``upper == middle == lower == x``, ``width == 0.0`` (``NaN`` if ``x == 0.0``), ``%B == NaN``.
+    - For ``ma="ema"`` (``_pure_const_only=True``): only pure constant series from bar 0 emit exact
+      zero-spread bands, preserving asymptotic exponential decay on post-trend plateaus.
     """
 
     _inner: BollingerBands
     _period: int
+    _pure_const_only: bool = False
+    _inner_update: Any = None
+    initialized: bool = False
     _prev_x: float = _NAN
     _flat_run: int = 0
+    _all_const: bool = True
+    _flat_active: bool = False
 
-    @property
-    def initialized(self) -> bool:
-        return bool(self._inner.initialized)
+    def __post_init__(self) -> None:
+        self._inner_update = self._inner.update_raw
 
     @property
     def upper(self) -> float:
-        return self._prev_x if self._flat_run >= self._period else float(self._inner.upper)
+        return self._prev_x if self._flat_active else float(self._inner.upper)
 
     @property
     def middle(self) -> float:
-        return self._prev_x if self._flat_run >= self._period else float(self._inner.middle)
+        return self._prev_x if self._flat_active else float(self._inner.middle)
 
     @property
     def lower(self) -> float:
-        return self._prev_x if self._flat_run >= self._period else float(self._inner.lower)
+        return self._prev_x if self._flat_active else float(self._inner.lower)
+
+    def extract_with_width(self) -> tuple[float, float, float, float]:
+        if self._flat_active:
+            x = self._prev_x
+            return (x, x, x, _NAN if (x == 0.0 or not _isfinite(x)) else 0.0)
+        inner = self._inner
+        u = float(inner.upper)
+        m = float(inner.middle)
+        lo = float(inner.lower)
+        return (u, m, lo, compute_bbands_width(u, m, lo))
 
     def update_raw(self, value: float) -> None:
-        self._inner.update_raw(value)
+        self._inner_update(value)
         if value == self._prev_x:
-            self._flat_run += 1
+            run = self._flat_run + 1
+            self._flat_run = run
+            if run >= self._period and (self._all_const or not self._pure_const_only):
+                self._flat_active = True
         else:
+            if self._flat_run > 0:
+                self._all_const = False
             self._prev_x = value
             self._flat_run = 1
+            self._flat_active = (self._period == 1) and (
+                self._all_const or not self._pure_const_only
+            )
+        if not self.initialized and self._inner.initialized:
+            self.initialized = True
 
     def reset(self) -> None:
         self._inner.reset()
+        self.initialized = False
         self._prev_x = _NAN
         self._flat_run = 0
+        self._all_const = True
+        self._flat_active = False
 
 
 def _make_multi_output_spec(
@@ -661,13 +691,13 @@ def _make_multi_output_spec(
         bb_ma = MovingAverageType.Exponential if is_ema else MovingAverageType.Simple
         p = expr.period
         k_eff = expr.k * math.sqrt(p / (p - 1)) if (expr.ddof == 1 and p >= 2) else expr.k
-        if is_ema:
-            return _MultiKind.BBANDS, 4, p, lambda: BollingerBands(p, k_eff, bb_ma)
         return (
             _MultiKind.BBANDS,
             4,
             p,
-            lambda: _FlatGuardedBollingerBands(BollingerBands(p, k_eff, bb_ma), p),
+            lambda: _FlatGuardedBollingerBands(
+                BollingerBands(p, k_eff, bb_ma), p, _pure_const_only=is_ema
+            ),
         )
     if isinstance(expr, KeltnerNode):
         p, m, ap = expr.period, expr.mult, expr.atr_period
@@ -698,6 +728,8 @@ def _make_multi_output_spec(
 def _extract_multi_output_values(kind: _MultiKind, ind: Any) -> tuple[float, ...]:
     match kind:
         case _MultiKind.BBANDS:
+            if isinstance(ind, _FlatGuardedBollingerBands):
+                return ind.extract_with_width()
             u, m, lo = float(ind.upper), float(ind.middle), float(ind.lower)
             return (u, m, lo, compute_bbands_width(u, m, lo))
         case _MultiKind.MACD:
