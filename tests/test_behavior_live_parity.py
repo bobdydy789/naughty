@@ -1,19 +1,4 @@
-"""Black-box behavioral & differential parity tests for live runtime, ledger, feed, and services.
-
-Covers public interfaces across ``naughty`` and ``naughty.live``:
-- Differential 3-way replay & checkpoint parity (``verify_parity``) using Hypothesis + targeted
-  cases across Mode A, Mode B stateful ``PortfolioModel``, funding, and liquidation streams.
-- Live SQLite WAL ledger (``LiveLedger``, ``LiveLedgerObserver``, ``LiveLedgerReader``) accounting
-  conservation, real-engine scale-out parity, WAL concurrency, windowing, CSV export, and
-  ``StateDirLock`` / ``strategy_state.json`` recovery invariants.
-- Public subscription plans (``build_live_subscription_plan``), ``nt.paper()`` / ``nt.live()`` /
-  ``nt.signal_feed()`` lifecycle orchestration, warmup/reload, guards, and TradFi reference bar
-  hydration idempotency.
-- ``TradeGwSignalFeed`` WebSocket protocol, monotonic replay, bearer auth, slow-client backpressure,
-  fanout, and real-engine zero-bar-lag position publishing.
-- Systemd ``--user`` service unit generation, secret/injection hardening, ``stop_run`` (including
-  real subprocess SIGTERM/SIGKILL), and ANSI/Unicode report table formatting.
-"""
+"""Black-box behavioral & differential parity tests for live runtime, ledger, feed, and services."""
 
 from __future__ import annotations
 
@@ -48,21 +33,14 @@ from nautilus_trader.adapters.hyperliquid import (
     HyperliquidAllDexsAssetCtxs,
     HyperliquidOpenInterest,
 )
-from nautilus_trader.backtest import BacktestEngine
-from nautilus_trader.config import BacktestEngineConfig, LoggerConfig
-from nautilus_trader.execution import DefaultFillModel, MakerTakerFeeModel
+from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.infrastructure import RedisCacheConfig
 from nautilus_trader.live import LiveExecutionEngineConfig
 from nautilus_trader.model import (
-    AccountType,
     AggressorSide,
     BarType,
-    CryptoPerpetual,
-    Currency,
     CustomData,
     InstrumentId,
-    Money,
-    OmsType,
     Price,
     Quantity,
 )
@@ -77,8 +55,11 @@ from conftest import (
     async_wait_until,
     make_bar_df,
     make_bars_from_closes,
+    make_fill_kwargs,
     make_hl_instrument,
     run_engine,
+    start_ledger_session,
+    upsert_open_position,
     wait_until,
 )
 from naughty.adapters.base import LiquidationSide, LiquidationTick
@@ -134,8 +115,12 @@ type _LedgerScenario = tuple[
 ]
 
 _NS_PER_SEC = 1_000_000_000
-_NS_PER_HOUR = 3_600 * _NS_PER_SEC
 _LEDGER_SEQ = itertools.count(1)
+_BTC_IID = InstrumentId.from_str("BTC-USD-PERP.HYPERLIQUID")
+_ETH_IID = InstrumentId.from_str("ETH-USD-PERP.HYPERLIQUID")
+_XYZ_IID = InstrumentId.from_str("xyz:XYZ100-USD-PERP.HYPERLIQUID")
+_BTC_1H_BT = BarType.from_str("BTC-USD-PERP.HYPERLIQUID-1-HOUR-LAST-EXTERNAL")
+_ETH_1H_BT = BarType.from_str("ETH-USD-PERP.HYPERLIQUID-1-HOUR-LAST-EXTERNAL")
 
 
 @pytest.fixture
@@ -175,32 +160,6 @@ def _make_hourly_df(
     )
 
 
-def _hl_btc_perp(*, fees: nt.Fees | None = None) -> CryptoPerpetual:
-    return make_hl_instrument("BTC", fees=fees, price_precision=2)
-
-
-def _start_session(
-    ledger: nt.LiveLedger,
-    run_name: str,
-    capital: float,
-    started_at_ns: int,
-    symbols: tuple[str, ...] = ("BTC",),
-    timeframe: str = "1h",
-    strategy_name: str = "demo",
-) -> None:
-    ledger.record_session_start(
-        run_name=run_name,
-        mode="paper",
-        strategy_name=strategy_name,
-        trader_id="NAUGHTY-PAPER",
-        timeframe=timeframe,
-        environment="mainnet",
-        symbols=symbols,
-        initial_capital=capital,
-        started_at_ns=started_at_ns,
-    )
-
-
 def _mark_started(
     state_dir: Path,
     name: str,
@@ -221,31 +180,55 @@ def _mark_started(
     )
 
 
-def _upsert_open(
-    ledger: nt.LiveLedger,
-    pid: str,
-    sym: str,
-    sqty: float,
-    px: float,
-    rpnl: float,
-    comm: float,
-    ts_o: int,
-    ts_u: int,
-) -> None:
-    ledger.upsert_position(
-        position_id=pid,
-        instrument_id=f"{sym}-USD-PERP.HYPERLIQUID",
-        symbol=sym,
-        side="LONG" if sqty >= 0 else "SHORT",
-        qty=abs(sqty),
-        signed_qty=sqty,
-        avg_px_open=px,
-        mark_px=px,
-        realized_pnl=rpnl,
-        commission=comm,
-        ts_opened=ts_o,
-        ts_updated=ts_u,
+def _bar_ev(bar_type: BarType, ts_event: int, close_px: float) -> SimpleNamespace:
+    return SimpleNamespace(bar_type=bar_type, ts_event=ts_event, close=close_px)
+
+
+def _px_ev(instrument_id: InstrumentId, value: str, ts_event: int) -> SimpleNamespace:
+    return SimpleNamespace(
+        instrument_id=instrument_id, value=Price.from_str(value), ts_event=ts_event
     )
+
+
+def _quote_ev(
+    instrument_id: InstrumentId,
+    bid: str,
+    ask: str,
+    bid_sz: str,
+    ask_sz: str,
+    ts_event: int,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        instrument_id=instrument_id,
+        bid_price=Price.from_str(bid),
+        ask_price=Price.from_str(ask),
+        bid_size=Quantity.from_str(bid_sz),
+        ask_size=Quantity.from_str(ask_sz),
+        ts_event=ts_event,
+    )
+
+
+def _ctx_entry(
+    iid: InstrumentId,
+    *,
+    dex: str,
+    oi_val: str,
+    mark: str = "50100.0",
+    oracle: str = "50000.0",
+    prem: str = "0.0042",
+) -> dict[str, str]:
+    return {
+        "dex": dex,
+        "instrument_id": str(iid),
+        "mark_price": mark,
+        "oracle_price": oracle,
+        "prev_day_price": oracle,
+        "funding_rate": "0.0001",
+        "open_interest": oi_val,
+        "premium": prem,
+        "day_ntl_volume": "1000000",
+        "day_base_volume": "20",
+    }
 
 
 class _StatefulMomentumModel:
@@ -269,10 +252,12 @@ class _StatefulMomentumModel:
         if self.steps < 3:
             return dict.fromkeys(ctx.symbols, 0.0)
         out: dict[str, float] = {}
-        for s in ctx.symbols:
-            c, e = ctx.close.get(s, math.nan), self.ema.get(s, math.nan)
-            out[s] = (
-                max(-0.5, min(0.5, (c - e) / e * 10.0)) if (math.isfinite(c) and e > 0) else 0.0
+        for sym in ctx.symbols:
+            px, ema_val = ctx.close.get(sym, math.nan), self.ema.get(sym, math.nan)
+            out[sym] = (
+                max(-0.5, min(0.5, (px - ema_val) / ema_val * 10.0))
+                if (math.isfinite(px) and ema_val > 0)
+                else 0.0
             )
         return out
 
@@ -311,7 +296,8 @@ class _CountingPortfolioModel:
         return {"bars_seen": self.bars_seen, "last_ts": self.last_ts, "target": self.target}
 
     def load_state(self, state: Mapping[str, Any]) -> None:
-        self.bars_seen, self.last_ts = int(state.get("bars_seen", 0)), int(state.get("last_ts", -1))
+        self.bars_seen = int(state.get("bars_seen", 0))
+        self.last_ts = int(state.get("last_ts", -1))
         if isinstance(raw_t := state.get("target"), Mapping):
             self.target = {str(k): float(v) for k, v in raw_t.items()}
 
@@ -348,6 +334,62 @@ class _RecordingFeed:
     ) -> int:
         self.calls.append((dict(targets), dict(prices) if prices is not None else None, ts_ns))
         return len(targets)
+
+
+class _StubAuxPoller:
+    """Configurable custom aux poller double for bridge polling tests."""
+
+    def __init__(
+        self,
+        name: str,
+        stream: str,
+        interval: float = 60.0,
+        *,
+        poll_fn: Callable[[], Mapping[str, Mapping[str, float]]] | None = None,
+        api_key: str | None = None,
+    ) -> None:
+        self.name = name
+        self._streams = frozenset({stream})
+        self._interval = interval
+        self._poll_fn = poll_fn
+        if api_key is not None:
+            self.api_key = api_key
+
+    def live_poll_streams(self) -> frozenset[str]:
+        return self._streams
+
+    def live_poll_interval_secs(self, required_streams: frozenset[str]) -> float:
+        del required_streams
+        return self._interval
+
+    def poll_live_aux(
+        self,
+        symbols: Sequence[str],
+        required_streams: frozenset[str],
+        *,
+        now_ms: int | None = None,
+    ) -> Mapping[str, Mapping[str, float]]:
+        del symbols, required_streams, now_ms
+        return self._poll_fn() if self._poll_fn is not None else {}
+
+
+class _DrainableStream[T]:
+    """Minimal start/stop/drain stream double for liquidation and sub-minute bar tests."""
+
+    def __init__(self, items: list[T] | None = None) -> None:
+        self.items = items if items is not None else []
+        self.started = self.stopped = 0
+
+    def start(self) -> None:
+        self.started += 1
+
+    def stop(self) -> None:
+        self.stopped += 1
+
+    def drain(self) -> list[T]:
+        out = list(self.items)
+        self.items.clear()
+        return out
 
 
 def _patch_live_node(
@@ -403,12 +445,20 @@ class _BridgeTestHarness(_LiveAuxBridgeActor):
         self.timers: list[tuple[str, int, Any]] = []
         self.canceled_timers: list[str] = []
 
-    def set_hooks(
+    def configure_for_test(
         self,
         *,
+        strategy_name: str = "test_bridge",
+        compiled_strategy: Any = None,
+        symbol_by_inst_id: Mapping[InstrumentId, str] | None = None,
+        traded_symbols: tuple[str, ...] | None = None,
+        timeframe: str = "1h",
+        hl_adapter: Any = None,
+        event_logger: Any = None,
         instruments: Mapping[InstrumentId, Any] | None = None,
         open_positions_fn: Callable[[], list[Any]] | None = None,
         clock_ts_ns: int | None = None,
+        **extra: Any,
     ) -> _BridgeTestHarness:
         if instruments is not None:
             self._instruments = dict(instruments)
@@ -416,101 +466,73 @@ class _BridgeTestHarness(_LiveAuxBridgeActor):
             self._open_positions_fn = open_positions_fn
         if clock_ts_ns is not None:
             self.clock_ts_ns = clock_ts_ns
+        sym_map = dict(symbol_by_inst_id) if symbol_by_inst_id is not None else {_BTC_IID: "BTC"}
+        self.configure(
+            compiled_strategy=compiled_strategy,
+            symbol_by_inst_id=sym_map,
+            hl_adapter=hl_adapter if hl_adapter is not None else nt.Hyperliquid(hip3=False),
+            tradfi_adapters=extra.pop("tradfi_adapters", ()),
+            event_logger=event_logger if event_logger is not None else _JsonlEventLogger(None),
+            mode=extra.pop("mode", "paper"),
+            strategy_name=strategy_name,
+            trader_id=extra.pop("trader_id", "NAUGHTY-TEST"),
+            timeframe=timeframe,
+            traded_symbols=traded_symbols
+            if traded_symbols is not None
+            else tuple(sym_map.values()),
+            reference_symbols=extra.pop("reference_symbols", ()),
+            **extra,
+        )
         return self
 
     @property
     def cache(self) -> Any:
         instruments = self._instruments
-        open_positions_fn = self._open_positions_fn
         return SimpleNamespace(
             instrument=lambda iid: instruments.get(iid, True) if instruments else True,
-            positions_open=open_positions_fn,
+            positions_open=self._open_positions_fn,
         )
 
     @property
     def clock(self) -> Any:
-        harness = self
-
-        class _Clock:
-            def timestamp_ns(self) -> int:
-                return harness.clock_ts_ns
-
-            def set_time_alert_ns(self, *, name: str, alert_time_ns: int, callback: Any) -> None:
-                harness.alerts.append((name, alert_time_ns, callback))
-
-            def set_timer_ns(self, *, name: str, interval_ns: int, callback: Any) -> None:
-                harness.timers.append((name, interval_ns, callback))
-
-            def cancel_timer(self, name: str) -> None:
-                harness.canceled_timers.append(name)
-
-        return _Clock()
+        return SimpleNamespace(
+            timestamp_ns=lambda: self.clock_ts_ns,
+            set_time_alert_ns=lambda *, name, alert_time_ns, callback: self.alerts.append(
+                (name, alert_time_ns, callback)
+            ),
+            set_timer_ns=lambda *, name, interval_ns, callback: self.timers.append(
+                (name, interval_ns, callback)
+            ),
+            cancel_timer=self.canceled_timers.append,
+        )
 
     def is_running(self) -> bool:
         return self.running
 
-    def subscribe_quotes(
-        self,
-        instrument_id: Any,
-        client_id: Any = None,
-        params: Any = None,
-    ) -> None:
-        del client_id, params
-        self.subscriptions.append(("quotes", instrument_id))
+    def _sub(self, kind: str, target: Any) -> None:
+        self.subscriptions.append((kind, target))
 
-    def subscribe_trades(
-        self,
-        instrument_id: Any,
-        client_id: Any = None,
-        params: Any = None,
-    ) -> None:
-        del client_id, params
-        self.subscriptions.append(("trades", instrument_id))
+    def subscribe_quotes(self, instrument_id: Any, *_a: Any, **_kw: Any) -> None:
+        self._sub("quotes", instrument_id)
 
-    def subscribe_mark_prices(
-        self,
-        instrument_id: Any,
-        client_id: Any = None,
-        params: Any = None,
-    ) -> None:
-        del client_id, params
-        self.subscriptions.append(("mark_prices", instrument_id))
+    def subscribe_trades(self, instrument_id: Any, *_a: Any, **_kw: Any) -> None:
+        self._sub("trades", instrument_id)
 
-    def subscribe_index_prices(
-        self,
-        instrument_id: Any,
-        client_id: Any = None,
-        params: Any = None,
-    ) -> None:
-        del client_id, params
-        self.subscriptions.append(("index_prices", instrument_id))
+    def subscribe_mark_prices(self, instrument_id: Any, *_a: Any, **_kw: Any) -> None:
+        self._sub("mark_prices", instrument_id)
 
-    def subscribe_funding_rates(
-        self,
-        instrument_id: Any,
-        client_id: Any = None,
-        params: Any = None,
-    ) -> None:
-        del client_id, params
-        self.subscriptions.append(("funding_rates", instrument_id))
+    def subscribe_index_prices(self, instrument_id: Any, *_a: Any, **_kw: Any) -> None:
+        self._sub("index_prices", instrument_id)
 
-    def subscribe_data(
-        self,
-        data_type: Any,
-        client_id: Any = None,
-        params: Any = None,
-    ) -> None:
+    def subscribe_funding_rates(self, instrument_id: Any, *_a: Any, **_kw: Any) -> None:
+        self._sub("funding_rates", instrument_id)
+
+    def subscribe_data(self, data_type: Any, client_id: Any = None, params: Any = None) -> None:
         del params
-        self.subscriptions.append(("data", (data_type, client_id)))
+        self._sub("data", (data_type, client_id))
 
-    def subscribe_bars(
-        self,
-        bar_type: Any,
-        client_id: Any = None,
-        params: Any = None,
-    ) -> None:
-        del client_id, params
-        self.subscriptions.append(("bars", bar_type))
+    def subscribe_bars(self, bar_type: Any, *_a: Any, **_kw: Any) -> None:
+        self._sub("bars", bar_type)
 
     def publish_data(self, data_type: Any, data: Any) -> None:
         self.published.append((data_type, data))
@@ -546,8 +568,8 @@ def _price_and_aux_stream(draw: st.DrawFn) -> _ParityStream:
         )
 
     px, closes = 100.0, []
-    for r in _fin(-0.04, 0.04):
-        px = max(10.0, px * (1.0 + r))
+    for ret in _fin(-0.04, 0.04):
+        px = max(10.0, px * (1.0 + ret))
         closes.append(round(px, 4))
     warmup = draw(st.integers(min_value=8, max_value=n_bars - 8))
     restart = draw(st.integers(min_value=warmup + 2, max_value=n_bars - 2))
@@ -579,10 +601,12 @@ def test_differential_parity_mode_a_random_bar_funding_liq_streams(stream: _Pari
         restart_bar=restart_bar,
         capital=100_000.0,
     )
-    assert isinstance(report, nt.ParityReport) and report.passed is True, report.summary()
+    assert isinstance(report, nt.ParityReport)
+    assert report.passed is True, report.summary()
     assert report.mode is nt.StrategyMode.MODE_A
     assert report.compared_bars == len(closes) - warmup_bars
-    assert report.max_abs_diff <= 1e-9 and report.mismatches == ()
+    assert report.max_abs_diff <= 1e-9
+    assert report.mismatches == ()
     if report.trade_parity_checked:
         assert report.batch_trades == report.hydrated_trades
 
@@ -615,7 +639,8 @@ def test_differential_parity_mode_b_stateful_model_random_streams(stream: _Parit
     assert report.passed is True, report.summary()
     assert report.mode is nt.StrategyMode.MODE_B
     assert report.compared_bars == len(closes) - warmup_bars
-    assert report.max_abs_diff <= 1e-9 and report.mismatches == ()
+    assert report.max_abs_diff <= 1e-9
+    assert report.mismatches == ()
 
 
 def test_verify_parity_detects_broken_checkpoint_and_validates_inputs() -> None:
@@ -628,8 +653,10 @@ def test_verify_parity_detects_broken_checkpoint_and_validates_inputs() -> None:
         model=_StatefulMomentumModel(alpha=0.3, broken_save=True)
     )
     report = nt.verify_parity(broken, data=data, timeframe="1h", warmup_bars=10, restart_bar=26)
-    assert report.passed is False and any(m.startswith("checkpoint ") for m in report.mismatches)
-    assert report.max_abs_diff > 1e-6 and "FAILED" in report.summary()
+    assert report.passed is False
+    assert any(m.startswith("checkpoint ") for m in report.mismatches)
+    assert report.max_abs_diff > 1e-6
+    assert "FAILED" in report.summary()
 
     good = (
         nt.Strategy("open_ts_parity")
@@ -690,13 +717,13 @@ def _ledger_scenario(draw: st.DrawFn) -> _LedgerScenario:
     )
     opened = [
         (
-            s,
+            sym,
             draw(st.sampled_from((-1.0, 1.0))) * draw(_fin(0.1, 5.0)),
             draw(px),
             draw(px),
             draw(_fin(-50.0, 50.0)),
         )
-        for s in open_syms
+        for sym in open_syms
     ]
     fundings = draw(
         st.lists(
@@ -721,30 +748,20 @@ def test_ledger_accounting_conservation_and_idempotency_property(
     exp_closed = exp_fees = exp_funding = exp_open_rpnl = exp_open_upnl = 0.0
 
     with nt.LiveLedger(db_path) as ledger:
-        _start_session(
-            ledger, "prop-ledger", capital, t0, ("BTC", "ETH", "SOL", "ARB"), strategy_name="prop"
+        start_ledger_session(
+            ledger,
+            "prop-ledger",
+            capital,
+            t0,
+            symbols=("BTC", "ETH", "SOL", "ARB"),
+            strategy_name="prop",
         )
         for idx, (sym, qty, entry_px, exit_px, comm) in enumerate(closed):
-            ts_o, ts_c = t0 + (idx * 2 + 1) * _NS_PER_HOUR, t0 + (idx * 2 + 2) * _NS_PER_HOUR
+            ts_o, ts_c = t0 + (idx * 2 + 1) * HOUR_NS, t0 + (idx * 2 + 2) * HOUR_NS
             realized, iid = qty * (exit_px - entry_px) - comm, f"{sym}-USD-PERP.HYPERLIQUID"
-            fill_kw: dict[str, Any] = {
-                "event_id": f"fill-{idx}",
-                "trade_id": f"tr-{idx}",
-                "client_order_id": f"c-{idx}",
-                "venue_order_id": f"v-{idx}",
-                "position_id": f"P-{idx}",
-                "instrument_id": iid,
-                "symbol": sym,
-                "side": "BUY",
-                "order_type": "MARKET",
-                "liquidity_side": "TAKER",
-                "qty": qty,
-                "price": entry_px,
-                "commission": comm,
-                "commission_currency": "USDC",
-                "ts_event": ts_o,
-            }
-            assert ledger.record_fill(**fill_kw) is True and ledger.record_fill(**fill_kw) is False
+            fill_kw = make_fill_kwargs(idx, sym, qty, entry_px, comm, ts_o)
+            assert ledger.record_fill(**fill_kw) is True
+            assert ledger.record_fill(**fill_kw) is False
             ledger.close_position(
                 position_id=f"P-{idx}",
                 instrument_id=iid,
@@ -763,26 +780,28 @@ def test_ledger_accounting_conservation_and_idempotency_property(
 
         marks: dict[str, float] = {}
         for idx, (sym, sqty, entry_px, mark_val, open_rpnl) in enumerate(opened):
-            ts_o = t0 + (20 + idx) * _NS_PER_HOUR
-            _upsert_open(ledger, f"OPEN-{sym}", sym, sqty, entry_px, open_rpnl, 0.0, ts_o, ts_o)
+            ts_o = t0 + (20 + idx) * HOUR_NS
+            upsert_open_position(
+                ledger, f"OPEN-{sym}", sym, sqty, entry_px, open_rpnl, 0.0, ts_o, ts_o
+            )
             marks[sym] = mark_val
             exp_open_rpnl += open_rpnl
             exp_open_upnl += sqty * (mark_val - entry_px)
 
         if marks:
-            assert ledger.update_mark_prices(marks, ts_updated=t0 + 40 * _NS_PER_HOUR) == len(marks)
+            assert ledger.update_mark_prices(marks, ts_updated=t0 + 40 * HOUR_NS) == len(marks)
 
         for idx, (sym, rate, sqty, mpx) in enumerate(fundings, start=1):
             cf = -sqty * mpx * rate
             rec = nt.FundingSettlementRecord(
-                idx, t0 + idx * _NS_PER_HOUR, sym, rate, sqty, mpx, cf, False
+                idx, t0 + idx * HOUR_NS, sym, rate, sqty, mpx, cf, False
             )
             ledger.record_funding(rec)
             ledger.record_funding(rec)
             exp_funding += cf
 
         exp_net = exp_closed + exp_open_rpnl + exp_open_upnl + exp_funding
-        ledger.record_equity_snapshot(ts_event=t0 + 50 * _NS_PER_HOUR, equity=capital + exp_net)
+        ledger.record_equity_snapshot(ts_event=t0 + 50 * HOUR_NS, equity=capital + exp_net)
 
     with nt.LiveLedgerReader(db_path) as rdr:
         rep = rdr.query_report()
@@ -815,21 +834,28 @@ def test_ledger_accounting_conservation_and_idempotency_property(
 
 def test_ledger_observer_nautilus_pnl_and_commission_parity(tmp_path: Path) -> None:
     """Real Nautilus run with fees + scale-out matches LiveLedgerObserver with zero double-count."""
-    prices = [100.0] * 5 + [110.0] * 3 + [120.0] * 3 + [130.0] * 3 + [100.0] * 4 + [115.0] * 3
-    prices += [95.0] * 3
+    prices = (
+        [100.0] * 5
+        + [110.0] * 3
+        + [120.0] * 3
+        + [130.0] * 3
+        + [100.0] * 4
+        + [115.0] * 3
+        + [95.0] * 3
+    )
     strat = (
         nt.Strategy("ledger_parity")
         .long(enter=close >= 110.0, exit=close <= 105.0)
         .size(qty=2.0)
         .scale_out(fraction=0.5, target=nt.PriceRule.from_kwargs(at=120.0))
     )
-    inst = _hl_btc_perp(fees=nt.Fees(maker=-0.0001, taker=0.001))
+    inst = make_hl_instrument("BTC", fees=nt.Fees(maker=-0.0001, taker=0.001))
     bars = make_bars_from_closes(inst, prices, start_ns=T0_NS, step_ns=HOUR_NS, volume=250.0)
     compiled = strat.compile(instruments={"BTC": str(inst.id)}, timeframe="1h")
 
     db_path = tmp_path / LEDGER_FILENAME
     with nt.LiveLedger(db_path) as ledger:
-        _start_session(ledger, "parity", 10_000.0, T0_NS, strategy_name=strat.name)
+        start_ledger_session(ledger, "parity", 10_000.0, T0_NS, strategy_name=strat.name)
         compiled.naughty_set_observer(
             LiveLedgerObserver(ledger, symbol_by_inst_id={inst.id: "BTC"})
         )
@@ -871,7 +897,7 @@ def test_ledger_wal_concurrency_window_baseline_and_csv_export(tmp_path: Path) -
             assert str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
             assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 1
 
-        _start_session(writer, "wal-win", 80_000.0, t0, ("BTC", "ETH"))
+        start_ledger_session(writer, "wal-win", 80_000.0, t0, symbols=("BTC", "ETH"))
         errors: list[Exception] = []
         done = threading.Event()
 
@@ -905,43 +931,27 @@ def test_ledger_wal_concurrency_window_baseline_and_csv_export(tmp_path: Path) -
             th.join()
         assert not errors
 
-        writer.record_equity_snapshot(ts_event=t0 + 10 * _NS_PER_HOUR, equity=100_000.0)
-        writer.record_equity_snapshot(ts_event=t0 + 26 * _NS_PER_HOUR, equity=90_000.0)
-        _upsert_open(
-            writer,
-            "OLD",
-            "BTC",
-            1.0,
-            50_000.0,
-            -50.0,
-            50.0,
-            t0 + 5 * _NS_PER_HOUR,
-            t0 + 26 * _NS_PER_HOUR,
+        writer.record_equity_snapshot(ts_event=t0 + 10 * HOUR_NS, equity=100_000.0)
+        writer.record_equity_snapshot(ts_event=t0 + 26 * HOUR_NS, equity=90_000.0)
+        upsert_open_position(
+            writer, "OLD", "BTC", 1.0, 50_000.0, -50.0, 50.0, t0 + 5 * HOUR_NS, t0 + 26 * HOUR_NS
         )
-        _upsert_open(
-            writer,
-            "NEW",
-            "ETH",
-            1.0,
-            3_000.0,
-            -10.0,
-            10.0,
-            t0 + 25 * _NS_PER_HOUR,
-            t0 + 26 * _NS_PER_HOUR,
+        upsert_open_position(
+            writer, "NEW", "ETH", 1.0, 3_000.0, -10.0, 10.0, t0 + 25 * HOUR_NS, t0 + 26 * HOUR_NS
         )
-        writer.record_session_stop(stopped_at_ns=t0 + 36 * _NS_PER_HOUR)
+        writer.record_session_stop(stopped_at_ns=t0 + 36 * HOUR_NS)
 
     with nt.LiveLedgerReader(db_path) as rdr:
-        win = rdr.query_report(duration_ns=24 * _NS_PER_HOUR)
+        win = rdr.query_report(duration_ns=24 * HOUR_NS)
         assert win.summary.max_drawdown == pytest.approx(0.10)
         assert win.summary.realized_pnl == pytest.approx(-10.0)
         assert win.summary.realized_pnl_pct == pytest.approx(-10.0 / 100_000.0)
 
-        empty_win = rdr.query_report(duration_ns=2 * _NS_PER_HOUR)
+        empty_win = rdr.query_report(duration_ns=2 * HOUR_NS)
         assert empty_win.equity_snapshots == ()
         assert empty_win.summary.equity == pytest.approx(90_000.0)
 
-        exported = rdr.export_csv(tmp_path / "csv_out", duration_ns=24 * _NS_PER_HOUR)
+        exported = rdr.export_csv(tmp_path / "csv_out", duration_ns=24 * HOUR_NS)
         assert set(exported) == {"summary", "positions", "trades", "fills", "equity"}
         assert all(p.is_file() for p in exported.values())
         with exported["positions"].open(encoding="utf-8") as fh:
@@ -975,7 +985,7 @@ def test_state_dir_lock_and_strategy_state_recovery_roundtrip(tmp_path: Path) ->
         return (
             nt.Strategy("persist_test")
             .weights(model=model, every="1h")
-            .compile(instruments={"BTC": "BTC-USD-PERP.HYPERLIQUID"}, timeframe="1h")
+            .compile(instruments={"BTC": str(_BTC_IID)}, timeframe="1h")
         )
 
     model_a = _CountingPortfolioModel({"BTC": 0.4})
@@ -990,16 +1000,19 @@ def test_state_dir_lock_and_strategy_state_recovery_roundtrip(tmp_path: Path) ->
 
     state_file = tmp_path / "strategy_state.json"
     save_strategy_state(state_file, compiled_a, ledger_a)
-    assert state_file.is_file() and list(tmp_path.glob("*.tmp*")) == []
+    assert state_file.is_file()
+    assert list(tmp_path.glob("*.tmp*")) == []
 
     loaded_bytes, loaded_ledger = load_strategy_state(state_file)
-    assert loaded_bytes is not None and loaded_ledger is not None
+    assert loaded_bytes is not None
+    assert loaded_ledger is not None
     assert loaded_ledger.state == ledger_a.state
     assert loaded_ledger.phase is nt.FundingLedgerPhase.AWAITING_DELAYED_SETTLEMENT
 
     model_b = _CountingPortfolioModel({"BTC": 0.0})
     _compile_model(model_b).on_load(loaded_bytes)
-    assert model_b.bars_seen == 5 and model_b.last_ts == model_a.last_ts
+    assert model_b.bars_seen == 5
+    assert model_b.last_ts == model_a.last_ts
 
 
 # ---------------------------------------------------------------------------
@@ -1014,21 +1027,32 @@ def test_capability_gated_subscription_plan_matrix() -> None:
         funding_rates=False
     )
     f_only = plan(frozenset({"funding"}), min_resolution="bar", settle_funding=True)
-    assert f_only.funding_rates and not (
+    assert f_only.funding_rates
+    assert not (
         f_only.quotes or f_only.trades or f_only.asset_ctxs_ws or f_only.needs_poller_thread
     )
+
     oi_p = plan(frozenset({"oi"}), settle_funding=False)
-    assert oi_p.asset_ctxs_ws and not oi_p.poll_asset_ctxs and not oi_p.needs_poller_thread
+    assert oi_p.asset_ctxs_ws
+    assert not oi_p.poll_asset_ctxs
+    assert not oi_p.needs_poller_thread
+
     prem_p = plan(frozenset({"premium"}), settle_funding=False)
-    assert prem_p.asset_ctxs_ws and prem_p.mark_prices and prem_p.index_prices
+    assert prem_p.asset_ctxs_ws
+    assert prem_p.mark_prices
+    assert prem_p.index_prices
+
     tick_p = plan(frozenset(), min_resolution="tick", settle_funding=False)
-    assert tick_p.quotes and tick_p.trades
+    assert tick_p.quotes
+    assert tick_p.trades
+
     assert plan(
         frozenset({"liq_buy_usd"}), settle_funding=False, has_oxarchive_adapter=True
     ).liquidations
     assert not plan(
         frozenset({"liq_buy_usd"}), settle_funding=False, has_oxarchive_adapter=False
     ).liquidations
+
     cust_on = plan(
         frozenset({"vwap_breadth_pct"}),
         settle_funding=False,
@@ -1039,12 +1063,17 @@ def test_capability_gated_subscription_plan_matrix() -> None:
         settle_funding=False,
         custom_aux_poll_streams=frozenset({"vwap_breadth_pct"}),
     )
-    assert cust_on.poll_custom_aux and cust_on.needs_poller_thread
-    assert not cust_off.poll_custom_aux and not cust_off.needs_poller_thread
+    assert cust_on.poll_custom_aux
+    assert cust_on.needs_poller_thread
+    assert not cust_off.poll_custom_aux
+    assert not cust_off.needs_poller_thread
+
     sub = plan(frozenset({"buy_vol"}), settle_funding=False, timeframe="15s", has_htf_bars=False)
     sub_htf = plan(frozenset({"buy_vol"}), settle_funding=False, timeframe="15s", has_htf_bars=True)
-    assert sub.synthesize_sub_minute_bars and not sub.trades
-    assert sub_htf.synthesize_sub_minute_bars and sub_htf.trades
+    assert sub.synthesize_sub_minute_bars
+    assert not sub.trades
+    assert sub_htf.synthesize_sub_minute_bars
+    assert sub_htf.trades
 
 
 @pytest.mark.usefixtures("_collect_pyo3_before_threads")
@@ -1089,8 +1118,6 @@ def test_paper_lifecycle_warmup_reload_and_lock_preservation(
     )
     assert isinstance(archive, nt.WarmupAdapterProtocol)
 
-    btc_bt = BarType.from_str("BTC-USD-PERP.HYPERLIQUID-1-HOUR-LAST-EXTERNAL")
-    eth_bt = BarType.from_str("ETH-USD-PERP.HYPERLIQUID-1-HOUR-LAST-EXTERNAL")
     captured_steps: list[tuple[int, dict[str, float]]] = []
     node_running, stop_ev = threading.Event(), threading.Event()
 
@@ -1098,8 +1125,8 @@ def test_paper_lifecycle_warmup_reload_and_lock_preservation(
         node_running.set()
         for step_h, btc_px, eth_px in ((10, 60_000.0, 3_000.0), (11, 60_500.0, 3_050.0)):
             ts = T0_NS + step_h * HOUR_NS
-            actors[0].on_bar(SimpleNamespace(bar_type=btc_bt, ts_event=ts, close=btc_px))
-            actors[0].on_bar(SimpleNamespace(bar_type=eth_bt, ts_event=ts, close=eth_px))
+            actors[0].on_bar(_bar_ev(_BTC_1H_BT, ts, btc_px))
+            actors[0].on_bar(_bar_ev(_ETH_1H_BT, ts, eth_px))
         assert stop_flag.wait(timeout=3.0)
 
     _patch_live_node(monkeypatch, on_run=_drive_bars)
@@ -1195,7 +1222,8 @@ def test_live_node_guards_builder_knobs_and_universe_exclusion(
         cache_database_config=RedisCacheConfig(),
         exec_engine_config=LiveExecutionEngineConfig(reconciliation=False),
     )
-    assert live_res.mode == "live" and live_res.warmup_bars_loaded == 0
+    assert live_res.mode == "live"
+    assert live_res.warmup_bars_loaded == 0
     assert "warmup_native_request_bars" in [
         json.loads(line)["event"]
         for line in (live_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
@@ -1205,23 +1233,15 @@ def test_live_node_guards_builder_knobs_and_universe_exclusion(
     assert "with_cache_database_factory" in call_names
 
     # Parameter validation & unsupported auxiliary sub-minute timeframe guards
-    for val in (0.0, -1.0, math.nan, math.inf, True):
-        with pytest.raises(ValueError, match="max_seconds"):
-            nt.paper(pure_hl, timeframe="1m", symbol="BTC", max_seconds=cast("Any", val))
-    for val in (0, -5, True):
-        with pytest.raises(ValueError, match="timeout_connection_secs"):
-            nt.paper(
-                pure_hl, timeframe="1m", symbol="BTC", timeout_connection_secs=cast("Any", val)
-            )
-    for val in (-1, True):
-        with pytest.raises(ValueError, match="reconciliation_lookback_mins"):
-            nt.live(
-                pure_hl,
-                timeframe="1m",
-                symbol="BTC",
-                confirm_live=True,
-                reconciliation_lookback_mins=cast("Any", val),
-            )
+    for runner_fn, extra_kw, bad_vals, match in (
+        (cast("Any", nt.paper), {}, (0.0, -1.0, math.nan, math.inf, True), "max_seconds"),
+        (cast("Any", nt.paper), {}, (0, -5, True), "timeout_connection_secs"),
+        (cast("Any", nt.live), {"confirm_live": True}, (-1, True), "reconciliation_lookback_mins"),
+    ):
+        for val in bad_vals:
+            with pytest.raises(ValueError, match=match):
+                runner_fn(pure_hl, timeframe="1m", symbol="BTC", **extra_kw, **{match: val})
+
     multi_sub = (
         nt.Strategy("multi_sub")
         .use(nt.Hyperliquid(hip3=False))
@@ -1281,14 +1301,12 @@ def test_bridge_on_start_ws_asset_ctxs_dex_filtering_premium_and_funding_cutoff(
     tmp_path: Path,
 ) -> None:
     """Bridge subscribes per plan, filters DEX mismatches, preserves premium, and settles :00."""
-    btc_iid = InstrumentId.from_str("BTC-USD-PERP.HYPERLIQUID")
-    xyz_iid = InstrumentId.from_str("xyz:XYZ100-USD-PERP.HYPERLIQUID")
     t06 = 1_735_689_600_000_000_000  # 2025-01-01T00:00:00Z
     t07 = t06 + HOUR_NS
 
-    live_positions: list[Any] = [SimpleNamespace(instrument_id=btc_iid, signed_qty=2.0)]
+    live_positions: list[Any] = [SimpleNamespace(instrument_id=_BTC_IID, signed_qty=2.0)]
     dispatch_order: list[str] = []
-    stop_called = 0
+    stop_calls: list[int] = []
 
     strat = (
         nt.Strategy("bridge_ws_funding")
@@ -1306,7 +1324,7 @@ def test_bridge_on_start_ws_asset_ctxs_dex_filtering_premium_and_funding_cutoff(
         .size(qty=1.0)
     )
     compiled = strat.compile(
-        instruments={"BTC": str(btc_iid), "xyz:XYZ100": str(xyz_iid)},
+        instruments={"BTC": str(_BTC_IID), "xyz:XYZ100": str(_XYZ_IID)},
         timeframe="1h",
     )
     orig_set_aux = compiled.naughty_set_aux
@@ -1323,12 +1341,9 @@ def test_bridge_on_start_ws_asset_ctxs_dex_filtering_premium_and_funding_cutoff(
     events_path = tmp_path / "events.jsonl"
 
     with nt.LiveLedger(db_path) as live_ledger:
-        _start_session(live_ledger, "bridge-ws", 10_000.0, t06, ("BTC", "xyz:XYZ100"))
+        start_ledger_session(live_ledger, "bridge-ws", 10_000.0, t06, symbols=("BTC", "xyz:XYZ100"))
 
-        bridge = _BridgeTestHarness().set_hooks(
-            open_positions_fn=lambda: list(live_positions),
-            clock_ts_ns=t06,
-        )
+        bridge = _BridgeTestHarness()
         orig_pub = bridge.publish_data
 
         def _spy_pub(data_type: Any, data: Any) -> None:
@@ -1336,32 +1351,23 @@ def test_bridge_on_start_ws_asset_ctxs_dex_filtering_premium_and_funding_cutoff(
             orig_pub(data_type, data)
 
         bridge.publish_data = _spy_pub  # type: ignore[method-assign]
-
-        def _on_stop_cb() -> None:
-            nonlocal stop_called
-            stop_called += 1
-
         event_log = _JsonlEventLogger(events_path)
-        bridge.configure(
-            compiled_strategy=compiled,
-            symbol_by_inst_id={btc_iid: "BTC", xyz_iid: "xyz:XYZ100"},
-            hl_adapter=nt.Hyperliquid(hip3=True),
-            tradfi_adapters=(),
-            event_logger=event_log,
-            mode="paper",
+        bridge.configure_for_test(
             strategy_name="bridge_ws_funding",
+            compiled_strategy=compiled,
+            symbol_by_inst_id={_BTC_IID: "BTC", _XYZ_IID: "xyz:XYZ100"},
+            hl_adapter=nt.Hyperliquid(hip3=True),
+            event_logger=event_log,
             trader_id="NAUGHTY-BRIDGE",
-            timeframe="1h",
-            traded_symbols=("BTC", "xyz:XYZ100"),
-            reference_symbols=(),
+            open_positions_fn=lambda: list(live_positions),
+            clock_ts_ns=t06,
             funding_ledger=ledger_fsm,
             ledger=live_ledger,
             strategy_state_path=state_file,
             max_seconds=30.0,
-            stop_callback=_on_stop_cb,
+            stop_callback=lambda: stop_calls.append(1),
         )
 
-        # on_start subscribes according to capability plan and schedules max_seconds alert
         bridge.on_start()
         sub_kinds = {kind for kind, _ in bridge.subscriptions}
         assert {"quotes", "trades", "mark_prices", "index_prices", "funding_rates", "data"} <= (
@@ -1372,100 +1378,58 @@ def test_bridge_on_start_ws_asset_ctxs_dex_filtering_premium_and_funding_cutoff(
 
         # HyperliquidOpenInterest routes into aux + triggers synchronous set_aux before publish_data
         dispatch_order.clear()
-        oi_msg = HyperliquidOpenInterest(
-            instrument_id=btc_iid,
-            open_interest=Decimal("1234.5"),
-            ts_event=t06 + 100,
-            ts_init=t06 + 100,
+        bridge.on_data(
+            HyperliquidOpenInterest(
+                instrument_id=_BTC_IID,
+                open_interest=Decimal("1234.5"),
+                ts_event=t06 + 100,
+                ts_init=t06 + 100,
+            )
         )
-        bridge.on_data(oi_msg)
         assert bridge.last_aux["BTC"]["oi"] == pytest.approx(1234.5)
         assert dispatch_order[:2] == ["naughty_set_aux", "publish_data"]
 
         # HyperliquidAllDexsAssetCtxs filters DEX mismatches and preserves exchange premium
-        def _ctx_entry(
-            iid: InstrumentId,
-            *,
-            dex: str,
-            oi_val: str,
-            mark: str = "50100.0",
-            oracle: str = "50000.0",
-            prem: str = "0.0042",
-        ) -> dict[str, str]:
-            return {
-                "dex": dex,
-                "instrument_id": str(iid),
-                "mark_price": mark,
-                "oracle_price": oracle,
-                "prev_day_price": oracle,
-                "funding_rate": "0.0001",
-                "open_interest": oi_val,
-                "premium": prem,
-                "day_ntl_volume": "1000000",
-                "day_base_volume": "20",
-            }
-
-        ctx_msg = HyperliquidAllDexsAssetCtxs(
-            entries=[
-                # Mismatched: core BTC tagged with dex="xyz" -> dropped
-                _ctx_entry(btc_iid, dex="xyz", oi_val="9999.0", prem="0.99"),
-                # Mismatched: HIP-3 xyz:XYZ100 tagged with core dex="" -> dropped
-                _ctx_entry(xyz_iid, dex="", oi_val="8888.0", prem="0.88"),
-                # Valid core BTC with authoritative exchange premium
-                _ctx_entry(btc_iid, dex="", oi_val="2500.0", prem="0.0042"),
-                # Valid HIP-3 xyz:XYZ100
-                _ctx_entry(
-                    xyz_iid,
-                    dex="xyz",
-                    oi_val="420.0",
-                    mark="20050.0",
-                    oracle="20000.0",
-                    prem="0.0025",
-                ),
-            ],
-            ts_event=t06 + 200,
-            ts_init=t06 + 200,
+        bridge.on_data(
+            HyperliquidAllDexsAssetCtxs(
+                entries=[
+                    _ctx_entry(_BTC_IID, dex="xyz", oi_val="9999.0", prem="0.99"),
+                    _ctx_entry(_XYZ_IID, dex="", oi_val="8888.0", prem="0.88"),
+                    _ctx_entry(_BTC_IID, dex="", oi_val="2500.0", prem="0.0042"),
+                    _ctx_entry(
+                        _XYZ_IID,
+                        dex="xyz",
+                        oi_val="420.0",
+                        mark="20050.0",
+                        oracle="20000.0",
+                        prem="0.0025",
+                    ),
+                ],
+                ts_event=t06 + 200,
+                ts_init=t06 + 200,
+            )
         )
-        bridge.on_data(ctx_msg)
         assert bridge.last_aux["BTC"]["oi"] == pytest.approx(2500.0)
         assert bridge.last_aux["BTC"]["premium"] == pytest.approx(0.0042)
         assert bridge.last_aux["xyz:XYZ100"]["oi"] == pytest.approx(420.0)
 
         # Unrelated quote tick must NOT overwrite authoritative exchange premium
-        bridge.on_quote(
-            SimpleNamespace(
-                instrument_id=btc_iid,
-                bid_price=Price.from_str("50099.00"),
-                ask_price=Price.from_str("50101.00"),
-                bid_size=Quantity.from_str("3.0"),
-                ask_size=Quantity.from_str("2.0"),
-                ts_event=t06 + 300,
-            )
-        )
+        bridge.on_quote(_quote_ev(_BTC_IID, "50099.00", "50101.00", "3.0", "2.0", t06 + 300))
         assert bridge.last_aux["BTC"]["premium"] == pytest.approx(0.0042)
 
         # Updating mark_px and oracle_px synthesizes fresh premium = (mark - oracle) / oracle
-        bridge.on_index_price(
-            SimpleNamespace(
-                instrument_id=btc_iid, value=Price.from_str("50000.00"), ts_event=t06 + 400
-            )
-        )
-        bridge.on_mark_price(
-            SimpleNamespace(
-                instrument_id=btc_iid, value=Price.from_str("50500.00"), ts_event=t06 + 500
-            )
-        )
+        bridge.on_index_price(_px_ev(_BTC_IID, "50000.00", t06 + 400))
+        bridge.on_mark_price(_px_ev(_BTC_IID, "50500.00", t06 + 500))
         assert bridge.last_aux["BTC"]["premium"] == pytest.approx(0.01)
         assert (bridge.mark_updates, bridge.index_updates) == (1, 1)
 
         # :00 bar captures pre-rebalance qty=2.0 before rebalance changes live_positions to 0.5
-        btc_bt = BarType.from_str("BTC-USD-PERP.HYPERLIQUID-1-HOUR-LAST-EXTERNAL")
-        bridge.on_bar(SimpleNamespace(bar_type=btc_bt, ts_event=t06, close=50_500.0))
-        live_positions[:] = [SimpleNamespace(instrument_id=btc_iid, signed_qty=0.5)]
+        bridge.on_bar(_bar_ev(_BTC_1H_BT, t06, 50_500.0))
+        live_positions[:] = [SimpleNamespace(instrument_id=_BTC_IID, signed_qty=0.5)]
 
         # Delayed funding rate settles against pre-rebalance snapshot qty=2.0 and writes checkpoint
         bridge.on_funding_rate(
-            SimpleNamespace(instrument_id=btc_iid, rate=Decimal("0.001"), ts_event=t06 + 10_000)
+            SimpleNamespace(instrument_id=_BTC_IID, rate=Decimal("0.001"), ts_event=t06 + 10_000)
         )
         assert bridge.funding_updates == 1
         assert ledger_fsm.cumulative_funding == pytest.approx(-2.0 * 50_500.0 * 0.001)
@@ -1473,9 +1437,9 @@ def test_bridge_on_start_ws_asset_ctxs_dex_filtering_premium_and_funding_cutoff(
         assert state_file.is_file()
 
         # Alert callback triggers stop_callback; on_stop cancels timers and logs session_stop
-        bridge.on_bar(SimpleNamespace(bar_type=btc_bt, ts_event=t07, close=50_600.0))
+        bridge.on_bar(_bar_ev(_BTC_1H_BT, t07, 50_600.0))
         alert_cb(None)
-        assert stop_called == 1
+        assert len(stop_calls) == 1
         bridge._max_seconds_alert_name = alert_name
         bridge.on_stop()
         event_log.close()
@@ -1493,11 +1457,8 @@ def test_bridge_quote_trade_htf_flow_liquidation_bucketing_and_nonfinite_filter(
     tmp_path: Path,
 ) -> None:
     """Bridge buckets base/HTF trades & liquidations causally, resets per bar, and drops NaN/inf."""
-    btc_iid = InstrumentId.from_str("BTC-USD-PERP.HYPERLIQUID")
-    eth_iid = InstrumentId.from_str("ETH-USD-PERP.HYPERLIQUID")
     base_bt = BarType.from_str("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL")
     htf_bt = BarType.from_str("BTC-USD-PERP.HYPERLIQUID-5-MINUTE-LAST-EXTERNAL")
-
     strat = (
         nt.Strategy("bridge_flow_liq")
         .long(
@@ -1512,49 +1473,32 @@ def test_bridge_quote_trade_htf_flow_liquidation_bucketing_and_nonfinite_filter(
         .size(qty=1.0)
     )
     compiled = strat.compile(
-        instruments={"BTC": str(btc_iid), "ETH": str(eth_iid)},
+        instruments={"BTC": str(_BTC_IID), "ETH": str(_ETH_IID)},
         timeframe="1m",
     )
 
     queued_liqs: list[LiquidationTick] = []
-
-    class _FakeLiqStream:
-        def start(self) -> None:
-            return
-
-        def stop(self) -> None:
-            return
-
-        def drain(self) -> list[LiquidationTick]:
-            out = list(queued_liqs)
-            queued_liqs.clear()
-            return out
-
     fake_ox = SimpleNamespace(
-        build_liquidation_stream=lambda _coins, **_kw: _FakeLiqStream(),
+        build_liquidation_stream=lambda _coins, **_kw: _DrainableStream(queued_liqs),
     )
 
     t0 = T0_NS
     db_path = tmp_path / LEDGER_FILENAME
     with nt.LiveLedger(db_path) as live_ledger:
-        _start_session(live_ledger, "flow-liq", 10_000.0, t0, ("BTC", "ETH"), timeframe="1m")
-        _upsert_open(live_ledger, "P-BTC", "BTC", 1.0, 100.0, 0.0, 0.0, t0, t0)
-        _upsert_open(live_ledger, "P-ETH", "ETH", 1.0, 50.0, 0.0, 0.0, t0, t0)
+        start_ledger_session(
+            live_ledger, "flow-liq", 10_000.0, t0, symbols=("BTC", "ETH"), timeframe="1m"
+        )
+        upsert_open_position(live_ledger, "P-BTC", "BTC", 1.0, 100.0, 0.0, 0.0, t0, t0)
+        upsert_open_position(live_ledger, "P-ETH", "ETH", 1.0, 50.0, 0.0, 0.0, t0, t0)
 
-        bridge = _BridgeTestHarness().set_hooks(clock_ts_ns=t0)
-        bridge.configure(
-            compiled_strategy=compiled,
-            symbol_by_inst_id={btc_iid: "BTC", eth_iid: "ETH"},
-            hl_adapter=nt.Hyperliquid(hip3=False),
-            ox_adapter=cast("Any", fake_ox),
-            tradfi_adapters=(),
-            event_logger=_JsonlEventLogger(None),
-            mode="paper",
+        bridge = _BridgeTestHarness().configure_for_test(
             strategy_name="bridge_flow_liq",
+            compiled_strategy=compiled,
+            symbol_by_inst_id={_BTC_IID: "BTC", _ETH_IID: "ETH"},
+            ox_adapter=cast("Any", fake_ox),
             trader_id="NAUGHTY-FLOW",
             timeframe="1m",
-            traded_symbols=("BTC", "ETH"),
-            reference_symbols=(),
+            clock_ts_ns=t0,
             ledger=live_ledger,
         )
         bridge.on_start()
@@ -1566,16 +1510,7 @@ def test_bridge_quote_trade_htf_flow_liquidation_bucketing_and_nonfinite_filter(
         assert "BTC" not in bridge.last_aux
 
         # Quote tick updates spread, bid_sz, ask_sz, l1_depth_usd
-        bridge.on_quote(
-            SimpleNamespace(
-                instrument_id=btc_iid,
-                bid_price=Price.from_str("100.00"),
-                ask_price=Price.from_str("100.50"),
-                bid_size=Quantity.from_str("4.0"),
-                ask_size=Quantity.from_str("6.0"),
-                ts_event=t0 + 10_000_000,
-            )
-        )
+        bridge.on_quote(_quote_ev(_BTC_IID, "100.00", "100.50", "4.0", "6.0", t0 + 10_000_000))
         assert bridge.quotes_received == 1
         assert bridge.last_aux["BTC"]["spread"] == pytest.approx(0.5)
         assert bridge.last_aux["BTC"]["l1_depth_usd"] == pytest.approx(10.0 * 100.25)
@@ -1588,7 +1523,7 @@ def test_bridge_quote_trade_htf_flow_liquidation_bucketing_and_nonfinite_filter(
         ):
             bridge.on_trade(
                 SimpleNamespace(
-                    instrument_id=btc_iid,
+                    instrument_id=_BTC_IID,
                     price=Price.from_str("101.00"),
                     size=Quantity.from_str(sz),
                     aggressor_side=side,
@@ -1608,22 +1543,21 @@ def test_bridge_quote_trade_htf_flow_liquidation_bucketing_and_nonfinite_filter(
                 ),
             ]
         )
-        bridge.on_bar(SimpleNamespace(bar_type=base_bt, ts_event=t0 + MIN_NS, close=101.0))
+        bridge.on_bar(_bar_ev(base_bt, t0 + MIN_NS, 101.0))
         assert bridge.liquidations_received == 2
         assert bridge.last_aux["BTC"]["buy_vol"] == pytest.approx(2.5)
         assert bridge.last_aux["BTC"]["sell_vol"] == pytest.approx(1.0)
         assert bridge.last_aux["BTC"]["liq_buy_usd"] == pytest.approx(400.0)
         assert bridge.last_aux["BTC"]["liq_sell_usd"] == pytest.approx(150.0)
 
-        # Next 1m bar with no new liquidations resets liq_buy_usd/liq_sell_usd to 0.0
-        bridge.on_bar(SimpleNamespace(bar_type=base_bt, ts_event=t0 + 2 * MIN_NS, close=102.0))
+        bridge.on_bar(_bar_ev(base_bt, t0 + 2 * MIN_NS, 102.0))
         assert bridge.last_aux["BTC"]["buy_vol"] == pytest.approx(3.0)
         assert bridge.last_aux["BTC"]["liq_buy_usd"] == pytest.approx(0.0)
         assert bridge.last_aux["BTC"]["liq_sell_usd"] == pytest.approx(0.0)
 
         # 5m HTF bar dispatches cumulative 5m flow & liquidation buckets via _handle_htf_bar
         bridge.published.clear()
-        bridge.on_bar(SimpleNamespace(bar_type=htf_bt, ts_event=t0 + 5 * MIN_NS, close=102.5))
+        bridge.on_bar(_bar_ev(htf_bt, t0 + 5 * MIN_NS, 102.5))
         htf_updates = [
             data.data
             for _, data in bridge.published
@@ -1635,18 +1569,9 @@ def test_bridge_quote_trade_htf_flow_liquidation_bucketing_and_nonfinite_filter(
         assert any(u.values.get("liq_buy_usd") == pytest.approx(400.0) for u in htf_updates)
 
         # Multi-symbol MTM marks flush without starving the second symbol
-        bridge._last_mark_sync_mono = 0.0
-        bridge.on_mark_price(
-            SimpleNamespace(
-                instrument_id=btc_iid, value=Price.from_str("110.00"), ts_event=t0 + 6 * MIN_NS
-            )
-        )
-        bridge._last_mark_sync_mono = 0.0
-        bridge.on_mark_price(
-            SimpleNamespace(
-                instrument_id=eth_iid, value=Price.from_str("60.00"), ts_event=t0 + 6 * MIN_NS
-            )
-        )
+        for iid, price_str in ((_BTC_IID, "110.00"), (_ETH_IID, "60.00")):
+            bridge._last_mark_sync_mono = 0.0
+            bridge.on_mark_price(_px_ev(iid, price_str, t0 + 6 * MIN_NS))
         bridge.on_stop()
 
     with nt.LiveLedgerReader(db_path) as rdr:
@@ -1659,13 +1584,12 @@ def test_bridge_custom_aux_poller_tradfi_routing_coalescing_and_redaction(
     tmp_path: Path,
 ) -> None:
     """Poll loop coalesces custom aux, routes TradFi ref bars, isolates errors, redacts secrets."""
-    # 1. _CoalescingPollBuffer merges AUX updates per symbol and bounds REF_BAR queue
     buf = _CoalescingPollBuffer(max_ref_bars=2)
     buf.put(_PollQueueItem(_PollPayloadKind.AUX, "BTC", 100, aux_values={"a": 1.0, "b": 2.0}))
     buf.put(_PollQueueItem(_PollPayloadKind.AUX, "BTC", 200, aux_values={"b": 3.0, "c": 4.0}))
     for idx in range(4):
         buf.put(_PollQueueItem(_PollPayloadKind.REF_BAR, "^VIX", 100 + idx, close=20.0 + idx))
-    assert len(buf) == 3  # 1 coalesced AUX + 2 bounded REF_BARs
+    assert len(buf) == 3
     drained = buf.drain()
     aux_items = [it for it in drained if it.kind is _PollPayloadKind.AUX]
     ref_items = [it for it in drained if it.kind is _PollPayloadKind.REF_BAR]
@@ -1674,112 +1598,29 @@ def test_bridge_custom_aux_poller_tradfi_routing_coalescing_and_redaction(
     assert aux_items[0].aux_values == {"a": 1.0, "b": 3.0, "c": 4.0}
     assert [it.close for it in ref_items] == [22.0, 23.0]
 
-    # 2. Invalid poller interval is rejected
-    class _BadIntervalPoller:
-        name = "bad_poller"
-
-        def live_poll_streams(self) -> frozenset[str]:
-            return frozenset({"vwap_breadth_pct"})
-
-        def live_poll_interval_secs(self, required_streams: frozenset[str]) -> float:
-            del required_streams
-            return 0.0
-
-        def poll_live_aux(
-            self,
-            symbols: Sequence[str],
-            required_streams: frozenset[str],
-            *,
-            now_ms: int | None = None,
-        ) -> Mapping[str, Mapping[str, float]]:
-            del symbols, required_streams, now_ms
-            return {}
-
-    btc_iid = InstrumentId.from_str("BTC-USD-PERP.HYPERLIQUID")
+    # Invalid poller interval is rejected
     with pytest.raises(ValueError, match="live_poll_interval_secs"):
-        _BridgeTestHarness().configure(
-            compiled_strategy=None,
-            symbol_by_inst_id={btc_iid: "BTC"},
-            hl_adapter=nt.Hyperliquid(hip3=False),
-            tradfi_adapters=(),
-            event_logger=_JsonlEventLogger(None),
-            mode="paper",
+        _BridgeTestHarness().configure_for_test(
             strategy_name="bad_iv",
-            trader_id="T",
-            timeframe="1h",
-            traded_symbols=("BTC",),
-            reference_symbols=(),
-            custom_aux_pollers=(_BadIntervalPoller(),),
+            custom_aux_pollers=(_StubAuxPoller("bad_poller", "vwap_breadth_pct", interval=0.0),),
             required_streams=frozenset({"vwap_breadth_pct"}),
         )
 
-    # 3. Live poller thread runs HL ctx + YahooTradFi ref bar + custom aux + failing secret poller
-    poll_done = threading.Event()
-    err_done = threading.Event()
+    # Live poller thread runs HL ctx + YahooTradFi ref bar + custom aux + failing secret poller
+    poll_done, err_done = threading.Event(), threading.Event()
 
-    class _GoodCustomPoller:
-        name = "good_custom"
+    def _good_poll() -> Mapping[str, Mapping[str, float]]:
+        poll_done.set()
+        return {"BTC": {"vwap_breadth_pct": 64.5}}
 
-        def live_poll_streams(self) -> frozenset[str]:
-            return frozenset({"vwap_breadth_pct"})
-
-        def live_poll_interval_secs(self, required_streams: frozenset[str]) -> float:
-            del required_streams
-            return 60.0
-
-        def poll_live_aux(
-            self,
-            symbols: Sequence[str],
-            required_streams: frozenset[str],
-            *,
-            now_ms: int | None = None,
-        ) -> Mapping[str, Mapping[str, float]]:
-            del symbols, required_streams, now_ms
-            poll_done.set()
-            return {"BTC": {"vwap_breadth_pct": 64.5}}
-
-    class _FailingSecretPoller:
-        name = "failing_custom"
-        api_key = "oxa_topsecret_99999999"
-
-        def live_poll_streams(self) -> frozenset[str]:
-            return frozenset({"pos_long_entry"})
-
-        def live_poll_interval_secs(self, required_streams: frozenset[str]) -> float:
-            del required_streams
-            return 60.0
-
-        def poll_live_aux(
-            self,
-            symbols: Sequence[str],
-            required_streams: frozenset[str],
-            *,
-            now_ms: int | None = None,
-        ) -> Mapping[str, Mapping[str, float]]:
-            del symbols, required_streams, now_ms
-            err_done.set()
-            raise RuntimeError("boom bearer oxa_topsecret_99999999 api_key=my_raw_secret")
+    def _fail_poll() -> Mapping[str, Mapping[str, float]]:
+        err_done.set()
+        raise RuntimeError("boom bearer oxa_topsecret_99999999 api_key=my_raw_secret")
 
     day_ts = int(datetime(2026, 7, 15, 14, 0, tzinfo=UTC).timestamp())
+    quote_row = {"open": [18.0], "high": [19.0], "low": [17.5], "close": [18.5], "volume": [0.0]}
     ok_chart = {
-        "chart": {
-            "result": [
-                {
-                    "timestamp": [day_ts],
-                    "indicators": {
-                        "quote": [
-                            {
-                                "open": [18.0],
-                                "high": [19.0],
-                                "low": [17.5],
-                                "close": [18.5],
-                                "volume": [0.0],
-                            }
-                        ]
-                    },
-                }
-            ]
-        }
+        "chart": {"result": [{"timestamp": [day_ts], "indicators": {"quote": [quote_row]}}]}
     }
     yahoo_ad = nt.YahooTradFi(
         ["^VIX"],
@@ -1787,24 +1628,16 @@ def test_bridge_custom_aux_poller_tradfi_routing_coalescing_and_redaction(
         transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=ok_chart)),
         sleeper=lambda _s: None,
     )
-
+    hl_ctx = {
+        "dayNtlVlm": "1000000",
+        "midPx": "100.0",
+        "markPx": "100.0",
+        "oraclePx": "100.0",
+        "openInterest": "777.0",
+        "impactPxs": ["99.9", "100.1"],
+    }
     hl_transport = httpx.MockTransport(
-        lambda _r: httpx.Response(
-            200,
-            json=[
-                {"universe": [{"name": "BTC"}]},
-                [
-                    {
-                        "dayNtlVlm": "1000000",
-                        "midPx": "100.0",
-                        "markPx": "100.0",
-                        "oraclePx": "100.0",
-                        "openInterest": "777.0",
-                        "impactPxs": ["99.9", "100.1"],
-                    }
-                ],
-            ],
-        )
+        lambda _r: httpx.Response(200, json=[{"universe": [{"name": "BTC"}]}, [hl_ctx]])
     )
     ref_strat = (
         nt.Strategy("poll_bridge")
@@ -1816,42 +1649,41 @@ def test_bridge_custom_aux_poller_tradfi_routing_coalescing_and_redaction(
         .size(qty=1.0)
     )
     compiled = ref_strat.compile(
-        instruments={"BTC": str(btc_iid), "^VIX": "VIX.TRADFI"},
+        instruments={"BTC": str(_BTC_IID), "^VIX": "VIX.TRADFI"},
         timeframe="1h",
         reference_only=("^VIX",),
     )
 
     events_path = tmp_path / "poller_events.jsonl"
     event_log = _JsonlEventLogger(events_path)
-    bridge = _BridgeTestHarness().set_hooks(clock_ts_ns=T0_NS)
-    plan = LiveSubscriptionPlan(
-        funding_rates=False,
-        poll_asset_ctxs=True,
-        poll_tradfi=True,
-        poll_custom_aux=True,
-    )
-    bridge.configure(
+    bridge = _BridgeTestHarness().configure_for_test(
+        strategy_name="poll_bridge",
         compiled_strategy=compiled,
-        symbol_by_inst_id={btc_iid: "BTC"},
         hl_adapter=nt.Hyperliquid(hip3=False, transport=hl_transport, sleeper=lambda _s: None),
         tradfi_adapters=(yahoo_ad,),
         event_logger=event_log,
-        mode="paper",
-        strategy_name="poll_bridge",
         trader_id="NAUGHTY-POLL",
-        timeframe="1h",
-        traded_symbols=("BTC",),
+        clock_ts_ns=T0_NS,
         reference_symbols=("^VIX",),
-        subscription_plan=plan,
-        custom_aux_pollers=(_GoodCustomPoller(), _FailingSecretPoller()),
+        subscription_plan=LiveSubscriptionPlan(
+            funding_rates=False, poll_asset_ctxs=True, poll_tradfi=True, poll_custom_aux=True
+        ),
+        custom_aux_pollers=(
+            _StubAuxPoller("good_custom", "vwap_breadth_pct", poll_fn=_good_poll),
+            _StubAuxPoller(
+                "failing_custom",
+                "pos_long_entry",
+                poll_fn=_fail_poll,
+                api_key="oxa_topsecret_99999999",
+            ),
+        ),
     )
     bridge.on_start()
     try:
         assert poll_done.wait(timeout=2.0)
         assert err_done.wait(timeout=2.0)
         assert wait_until(lambda: len(bridge._poll_queue) >= 2, timeout=2.0)
-        btc_bt = BarType.from_str("BTC-USD-PERP.HYPERLIQUID-1-HOUR-LAST-EXTERNAL")
-        bridge.on_bar(SimpleNamespace(bar_type=btc_bt, ts_event=T0_NS + HOUR_NS, close=101.0))
+        bridge.on_bar(_bar_ev(_BTC_1H_BT, T0_NS + HOUR_NS, 101.0))
     finally:
         bridge.on_stop()
         yahoo_ad.close()
@@ -1871,19 +1703,14 @@ def test_bridge_subminute_synth_drain_cache_error_and_partial_start_cleanup(
     tmp_path: Path,
 ) -> None:
     """Bridge drains 5s synthesized bars, preserves funding watermark on cache error, cleans up."""
-    btc_inst = _hl_btc_perp()
-    btc_iid = btc_inst.id
+    btc_inst = make_hl_instrument("BTC")
     btc_5s_bt = BarType.from_str("BTC-USD-PERP.HYPERLIQUID-5-SECOND-LAST-EXTERNAL")
     t0 = T0_NS
 
     strat = nt.Strategy("synth_5s").long(enter=(close > 100.0) & (nt.buy_vol > 0.0)).size(qty=1.0)
-    compiled = strat.compile(instruments={"BTC": str(btc_iid)}, timeframe="5s")
+    compiled = strat.compile(instruments={"BTC": str(_BTC_IID)}, timeframe="5s")
     received_bars: list[Any] = []
-
-    def _record_bar(bar: Any) -> None:
-        received_bars.append(bar)
-
-    compiled.on_bar = _record_bar  # type: ignore[method-assign]
+    cast("Any", compiled).on_bar = received_bars.append
 
     sbar = SynthesizedBar(
         coin="BTC",
@@ -1898,37 +1725,14 @@ def test_bridge_subminute_synth_drain_cache_error_and_partial_start_cleanup(
         sell_vol=210.0,
         trade_count=3,
     )
-
-    class _FakeSynthStream:
-        def __init__(self) -> None:
-            self.started = self.stopped = 0
-            self._bars = [sbar]
-
-        def start(self) -> None:
-            self.started += 1
-
-        def stop(self) -> None:
-            self.stopped += 1
-
-        def drain(self) -> list[SynthesizedBar]:
-            out = list(self._bars)
-            self._bars.clear()
-            return out
-
-    fake_stream = _FakeSynthStream()
-    bridge = _BridgeTestHarness().set_hooks(instruments={btc_iid: btc_inst}, clock_ts_ns=t0)
-    bridge.configure(
-        compiled_strategy=compiled,
-        symbol_by_inst_id={btc_iid: "BTC"},
-        hl_adapter=nt.Hyperliquid(hip3=False),
-        tradfi_adapters=(),
-        event_logger=_JsonlEventLogger(None),
-        mode="paper",
+    fake_stream = _DrainableStream([sbar])
+    bridge = _BridgeTestHarness().configure_for_test(
         strategy_name="synth_5s",
+        compiled_strategy=compiled,
         trader_id="NAUGHTY-SYNTH",
         timeframe="5s",
-        traded_symbols=("BTC",),
-        reference_symbols=(),
+        instruments={_BTC_IID: btc_inst},
+        clock_ts_ns=t0,
         sub_minute_bar_types={"BTC": btc_5s_bt},
         trade_bar_stream_factory=lambda _coins, **_kw: fake_stream,
     )
@@ -1936,7 +1740,6 @@ def test_bridge_subminute_synth_drain_cache_error_and_partial_start_cleanup(
     assert fake_stream.started == 1
     assert len(bridge.timers) == 1
 
-    # drain_synthesized_bars builds a Nautilus Bar, delivers USD aux, and forwards to compiled
     assert bridge.drain_synthesized_bars() == 1
     assert len(received_bars) == 1
     assert float(received_bars[0].close.as_double()) == pytest.approx(104.0)
@@ -1951,82 +1754,43 @@ def test_bridge_subminute_synth_drain_cache_error_and_partial_start_cleanup(
         raise RuntimeError("cache unavailable")
 
     ledger_fsm = nt.FundingLedgerFSM(initial_watermark_ns=t0 - HOUR_NS)
-    err_bridge = _BridgeTestHarness().set_hooks(open_positions_fn=_boom_positions, clock_ts_ns=t0)
-    err_bridge.configure(
-        compiled_strategy=None,
-        symbol_by_inst_id={btc_iid: "BTC"},
-        hl_adapter=nt.Hyperliquid(hip3=False),
-        tradfi_adapters=(),
-        event_logger=_JsonlEventLogger(None),
-        mode="paper",
+    err_bridge = _BridgeTestHarness().configure_for_test(
         strategy_name="cache_err",
-        trader_id="T",
-        timeframe="1h",
-        traded_symbols=("BTC",),
-        reference_symbols=(),
+        open_positions_fn=_boom_positions,
+        clock_ts_ns=t0,
         funding_ledger=ledger_fsm,
     )
-    btc_1h_bt = BarType.from_str("BTC-USD-PERP.HYPERLIQUID-1-HOUR-LAST-EXTERNAL")
-    err_bridge.on_bar(SimpleNamespace(bar_type=btc_1h_bt, ts_event=t0, close=100.0))
+    err_bridge.on_bar(_bar_ev(_BTC_1H_BT, t0, 100.0))
     assert ledger_fsm.state.watermark_ns == t0 - HOUR_NS
 
     # Partial on_start failure cleans up already-started poller thread via shutdown("start_failure")
-    class _SlowPoller:
-        name = "slow"
-
-        def live_poll_streams(self) -> frozenset[str]:
-            return frozenset({"vwap_breadth_pct"})
-
-        def live_poll_interval_secs(self, required_streams: frozenset[str]) -> float:
-            del required_streams
-            return 30.0
-
-        def poll_live_aux(
-            self,
-            symbols: Sequence[str],
-            required_streams: frozenset[str],
-            *,
-            now_ms: int | None = None,
-        ) -> Mapping[str, Mapping[str, float]]:
-            del symbols, required_streams, now_ms
-            return {}
-
     class _FailingOx:
         def build_liquidation_stream(self, *_a: Any, **_kw: Any) -> Any:
             raise RuntimeError("liq stream init failed")
 
-    fail_bridge = _BridgeTestHarness().set_hooks(clock_ts_ns=t0)
-    fail_bridge.configure(
-        compiled_strategy=None,
-        symbol_by_inst_id={btc_iid: "BTC"},
-        hl_adapter=nt.Hyperliquid(hip3=False),
-        ox_adapter=cast("Any", _FailingOx()),
-        tradfi_adapters=(),
-        event_logger=_JsonlEventLogger(tmp_path / "fail_events.jsonl"),
-        mode="paper",
+    fail_bridge = _BridgeTestHarness().configure_for_test(
         strategy_name="partial_start",
-        trader_id="T",
-        timeframe="1h",
-        traded_symbols=("BTC",),
-        reference_symbols=(),
+        ox_adapter=cast("Any", _FailingOx()),
+        event_logger=_JsonlEventLogger(tmp_path / "fail_events.jsonl"),
+        clock_ts_ns=t0,
         subscription_plan=LiveSubscriptionPlan(
             funding_rates=False, liquidations=True, poll_custom_aux=True
         ),
-        custom_aux_pollers=(_SlowPoller(),),
+        custom_aux_pollers=(_StubAuxPoller("slow", "vwap_breadth_pct", interval=30.0),),
         required_streams=frozenset({"vwap_breadth_pct", "liq_buy_usd"}),
     )
     with pytest.raises(RuntimeError, match="liq stream init failed"):
         fail_bridge.on_start()
     assert fail_bridge._shutdown_done is True
-    assert fail_bridge._poller_thread is not None and not fail_bridge._poller_thread.is_alive()
+    assert fail_bridge._poller_thread is not None
+    assert not fail_bridge._poller_thread.is_alive()
 
 
 def test_live_warmup_request_bars_historical_hydration_and_strategy_on_data(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """NaughtyStrategy requests warmup bars, hydrates history, and unwraps AuxStreamUpdate."""
-    btc_inst = _hl_btc_perp()
-    btc_bt = BarType.from_str("BTC-USD-PERP.HYPERLIQUID-1-HOUR-LAST-EXTERNAL")
+    btc_inst = make_hl_instrument("BTC")
 
     class _HistModel(_CountingPortfolioModel):
         history_window: int = 2
@@ -2055,7 +1819,6 @@ def test_live_warmup_request_bars_historical_hydration_and_strategy_on_data(
 
     def _drive_live_warmup(_actors: list[Any], strategies: list[Any], _f: threading.Event) -> None:
         compiled = strategies[0]
-        # Exercise NaughtyStrategy.on_start -> _request_live_warmup_bars(bt)
         compiled._detect_live_clock = lambda: True
         compiled.request_bars = lambda bt, *, start=None, limit=None, **_kw: requested.append(
             (bt, start, limit)
@@ -2064,7 +1827,6 @@ def test_live_warmup_request_bars_historical_hydration_and_strategy_on_data(
         compiled._reconcile_open_state = lambda: None
         compiled.on_start()
 
-        # Exercise NaughtyStrategy.on_data (both raw AuxStreamUpdate and CustomData-wrapped)
         compiled.on_data(AuxStreamUpdate(symbol="BTC", ts_event=T0_NS, values={"funding": 0.0003}))
         compiled.on_data(
             CustomData(
@@ -2073,7 +1835,6 @@ def test_live_warmup_request_bars_historical_hydration_and_strategy_on_data(
             )
         )
 
-        # Exercise on_historical_bars -> ingest_historical_warmup_bars + _flush_pending_model
         compiled.on_historical_bars([bars[2], bars[0], bars[3], bars[1], bars[1]])
         assert len(compiled._bar_history["BTC"]) == 2
 
@@ -2089,10 +1850,12 @@ def test_live_warmup_request_bars_historical_hydration_and_strategy_on_data(
 
     assert len(requested) == 1
     req_bt, req_start, req_limit = requested[0]
-    assert req_bt == btc_bt
-    assert isinstance(req_start, datetime) and req_start.tzinfo is UTC
-    assert req_limit is not None and req_limit >= 10
-    assert subscribed == [btc_bt]
+    assert req_bt == _BTC_1H_BT
+    assert isinstance(req_start, datetime)
+    assert req_start.tzinfo is UTC
+    assert req_limit is not None
+    assert req_limit >= 10
+    assert subscribed == [_BTC_1H_BT]
     assert model.bars_seen == 4
     assert model.seen_timestamps == sorted(int(b.ts_event) for b in bars)
 
@@ -2106,10 +1869,9 @@ def test_jsonl_event_logger_close_safety_and_warning_forwarding(
         with _JsonlEventLogger(log_path) as ev_log:
             ev_log.log("first_event", count=1)
             ev_log.log("poll_warning", source="test_src", error="transient")
-            ev_log.log("instrument_missing", instrument_id="BTC-USD-PERP.HYPERLIQUID")
+            ev_log.log("instrument_missing", instrument_id=str(_BTC_IID))
         assert ev_log.closed is True
         ev_log.close()  # idempotent
-        # Logging after close() must NOT reopen or append to the file
         ev_log.log("after_close_ignored", count=2)
 
     lines = log_path.read_text(encoding="utf-8").splitlines()
@@ -2127,7 +1889,7 @@ def test_tradfi_reference_bar_hydration_and_idempotency() -> None:
     """Cross-venue TradFi reference bars hydrate cleanly and deduplicate repeated timestamps."""
     vix_ratio, nq_ema_1h = close["^VIX"] / close["^VXN"], close["NQ=F"].ema(5).tf("1h")
     insts = {
-        "xyz:XYZ100": "xyz:XYZ100-USD-PERP.HYPERLIQUID",
+        "xyz:XYZ100": str(_XYZ_IID),
         "^VIX": "VIX.TRADFI",
         "^VXN": "VXN.TRADFI",
         "NQ=F": "NQF.TRADFI",
@@ -2183,7 +1945,8 @@ def test_signal_feed_config_validation_import_token_and_publish_isolation(
         token = feed.import_token()
         assert capsys.readouterr().out.strip() == token
         decoded = _decode_import_token(token)
-        assert decoded["version"] == 1 and "sup3r-secret" not in json.dumps(decoded)
+        assert decoded["version"] == 1
+        assert "sup3r-secret" not in json.dumps(decoded)
         assert decoded["config"] == {
             "url": "ws://host.docker.internal:8765",
             "auth_mode": "bearer",
@@ -2212,8 +1975,10 @@ def test_signal_feed_config_validation_import_token_and_publish_isolation(
         max_notional_usd=5_000.0,
     )
     msg = mapper.publish("BTC", Decimal("-0.0"), reference_price=Decimal("50000.5"), ts_ns=1)
-    assert msg["symbol"] == "BTCUSDT" and msg["reference_price"] == 50_000.5
-    assert msg["target_value"] == 0.0 and math.copysign(1.0, msg["target_value"]) == 1.0
+    assert msg["symbol"] == "BTCUSDT"
+    assert msg["reference_price"] == 50_000.5
+    assert msg["target_value"] == 0.0
+    assert math.copysign(1.0, msg["target_value"]) == 1.0
     snap = mapper.latest()
     snap["BTCUSDT"]["target_value"] = 999.0
     assert mapper.latest()["BTCUSDT"]["target_value"] == 0.0
@@ -2228,7 +1993,8 @@ def test_signal_feed_config_validation_import_token_and_publish_isolation(
     ):
         with pytest.raises(exc_t):
             clean.publish(sym, cast("Any", val), **cast("Any", kw))
-    assert clean.published_count == 0 and clean.latest() == {}
+    assert clean.published_count == 0
+    assert clean.latest() == {}
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -2247,18 +2013,19 @@ async def test_signal_feed_ws_replay_concurrency_auth_backpressure_and_fanout() 
     """WS feed enforces monotonic replay, concurrent safety, bearer auth, and bounded queues."""
     # 1. Monotonic snapshot replay + live updates + reconnect ordering
     with nt.TradeGwSignalFeed(strategy="btc_eth", port=0, account="hl-main", announce=False) as f:
-        f.publish("BTC", 0.5, reference_price=100.0, ts_ns=1_000_000_000)
-        f.publish("ETH", -1.0, reference_price=20.0, ts_ns=2_000_000_000)
-        f.publish("BTC", -0.25, reference_price=105.0, ts_ns=3_000_000_000)
+        f.publish("BTC", 0.5, reference_price=100.0, ts_ns=_NS_PER_SEC)
+        f.publish("ETH", -1.0, reference_price=20.0, ts_ns=2 * _NS_PER_SEC)
+        f.publish("BTC", -0.25, reference_price=105.0, ts_ns=3 * _NS_PER_SEC)
         async with connect(f.url, open_timeout=5) as ws1:
             hello = await _recv_json(ws1)
-            assert hello["type"] == "hello" and hello["symbols"] == ["BTC", "ETH"]
+            assert hello["type"] == "hello"
+            assert hello["symbols"] == ["BTC", "ETH"]
             s1, s2 = await _recv_json(ws1), await _recv_json(ws1)
             assert [(s1["symbol"], s1["source_seq"]), (s2["symbol"], s2["source_seq"])] == [
                 ("ETH", 2),
                 ("BTC", 3),
             ]
-            f.publish("ETH", 0.75, ts_ns=4_000_000_000)
+            f.publish("ETH", 0.75, ts_ns=4 * _NS_PER_SEC)
             upd = await _recv_json(ws1)
             assert (upd["symbol"], upd["source_seq"], upd["target_value"]) == ("ETH", 4, 0.75)
         async with connect(f.url, open_timeout=5) as ws2:
@@ -2314,9 +2081,8 @@ async def test_signal_feed_ws_replay_concurrency_auth_backpressure_and_fanout() 
         ) as ws:
             assert (await _recv_json(ws))["type"] == "hello"
 
-    # 4. Bounded queue deterministically drops oldest when client send stalls (no TCP buffer race)
-    first_send_paused = threading.Event()
-    release_send = threading.Event()
+    # 4. Bounded queue deterministically drops oldest when client send stalls
+    first_send_paused, release_send = threading.Event(), threading.Event()
 
     class _GatedSendFeed(nt.TradeGwSignalFeed):
         async def _send_loop(self, connection: Any, queue: Any) -> None:
@@ -2342,7 +2108,6 @@ async def test_signal_feed_ws_replay_concurrency_auth_backpressure_and_fanout() 
             assert await asyncio.to_thread(first_send_paused.wait, 3.0)
             for idx in range(2, 11):
                 qfeed.publish("BTC", float(idx), ts_ns=idx)
-            # Flush all pending call_soon_threadsafe broadcasts on the feed's event loop
             assert qfeed._loop is not None
             await asyncio.wrap_future(
                 asyncio.run_coroutine_threadsafe(asyncio.sleep(0), qfeed._loop)
@@ -2369,7 +2134,8 @@ async def test_signal_feed_ws_replay_concurrency_auth_backpressure_and_fanout() 
             await ws1.close()
             await async_wait_until(lambda: ffeed.client_count == 1)
             await asyncio.to_thread(ffeed.stop)
-            assert not ffeed.is_running and ffeed.client_count == 0
+            assert not ffeed.is_running
+            assert ffeed.client_count == 0
             with pytest.raises(ConnectionClosed):
                 await _recv_json(ws2)
 
@@ -2380,7 +2146,7 @@ def test_signal_feed_zero_bar_lag_heartbeat_and_paper_ownership(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """nt.paper() wires zero-lag callbacks + bar heartbeats with sanitization and isolation."""
-    inst = _hl_btc_perp()
+    inst = make_hl_instrument("BTC")
     bars = make_bars_from_closes(
         inst, [100.0, 110.0, 120.0, 90.0], start_ns=T0_NS, step_ns=HOUR_NS, volume=10_000.0
     )
@@ -2389,34 +2155,19 @@ def test_signal_feed_zero_bar_lag_heartbeat_and_paper_ownership(
     hb_steps: list[tuple[int, dict[str, float]]] = []
 
     def _run_real(actors: list[Any], strategies: list[Any], _f: threading.Event) -> None:
-        engine = BacktestEngine(BacktestEngineConfig(logging=LoggerConfig(bypass_logging=True)))
-        try:
-            usdc = Currency.from_str("USDC")
-            engine.add_venue(
-                venue=inst.id.venue,
-                oms_type=OmsType.NETTING,
-                account_type=AccountType.MARGIN,
-                starting_balances=[Money(100_000.0, usdc)],
-                base_currency=usdc,
-                fill_model=DefaultFillModel(1.0, 0.0),
-                fee_model=MakerTakerFeeModel(Decimal("0"), Decimal("0")),
-                allow_cash_borrowing=False,
-            )
-            engine.add_instrument(inst)
-            engine.add_data(list(bars))
-            engine.add_strategy(strategies[0])
-            engine.run()
-            # While engine is live (real Nautilus portfolio), drive bridge on_bar for heartbeats
-            btc_bt = BarType.from_str("BTC-USD-PERP.HYPERLIQUID-1-HOUR-LAST-EXTERNAL")
-            actors[0].on_bar(
-                SimpleNamespace(bar_type=btc_bt, ts_event=T0_NS + 5 * HOUR_NS, close=95.0)
-            )
+        def _drive_heartbeats(_engine: Any) -> None:
+            actors[0].on_bar(_bar_ev(_BTC_1H_BT, T0_NS + 5 * HOUR_NS, 95.0))
             actors[0].last_prices["BTC"] = math.nan
-            actors[0].on_bar(
-                SimpleNamespace(bar_type=btc_bt, ts_event=T0_NS + 6 * HOUR_NS, close=math.nan)
-            )
-        finally:
-            engine.dispose()
+            actors[0].on_bar(_bar_ev(_BTC_1H_BT, T0_NS + 6 * HOUR_NS, math.nan))
+
+        run_engine(
+            strategies[0],
+            instruments=[inst],
+            bars=bars,
+            capital=100_000.0,
+            base_currency_code="USDC",
+            after_run=_drive_heartbeats,
+        )
 
     _patch_live_node(monkeypatch, on_run=_run_real)
     res = nt.paper(
@@ -2427,32 +2178,32 @@ def test_signal_feed_zero_bar_lag_heartbeat_and_paper_ownership(
         on_bar_step=lambda ts, closes: hb_steps.append((ts, dict(closes))),
     )
     assert res.signal_feed_url == feed.url
-    assert not feed.is_running and (feed.started, feed.stopped) == (1, 1)
-    # 3 zero-lag position events + 2 bar-close heartbeats
+    assert not feed.is_running
+    assert (feed.started, feed.stopped) == (1, 1)
     assert len(feed.calls) == 5
 
     (t_open, p_open, ts_open), (t_chg, p_chg, ts_chg), (t_close, _, ts_close) = feed.calls[:3]
-    assert ts_open == T0_NS + 2 * HOUR_NS and t_open["BTC"] > 0.0 and p_open == {"BTC": 110.0}
-    assert (
-        ts_chg == T0_NS + 3 * HOUR_NS and t_chg["BTC"] > t_open["BTC"] and p_chg == {"BTC": 120.0}
-    )
-    assert ts_close == T0_NS + 4 * HOUR_NS and t_close["BTC"] == 0.0
+    assert ts_open == T0_NS + 2 * HOUR_NS
+    assert t_open["BTC"] > 0.0
+    assert p_open == {"BTC": 110.0}
+    assert ts_chg == T0_NS + 3 * HOUR_NS
+    assert t_chg["BTC"] > t_open["BTC"]
+    assert p_chg == {"BTC": 120.0}
+    assert ts_close == T0_NS + 4 * HOUR_NS
+    assert t_close["BTC"] == 0.0
     assert math.copysign(1.0, t_close["BTC"]) == 1.0
 
-    # Heartbeat calls: first carries valid price 95.0; second strips NaN price cleanly
     (hb1_t, hb1_p, hb1_ts), (hb2_t, hb2_p, hb2_ts) = feed.calls[3:]
     assert (hb1_ts, hb1_t, hb1_p) == (T0_NS + 5 * HOUR_NS, {"BTC": 0.0}, {"BTC": 95.0})
     assert (hb2_ts, hb2_t, hb2_p) == (T0_NS + 6 * HOUR_NS, {"BTC": 0.0}, {})
     assert len(hb_steps) == 2
 
-    # Heartbeat publish failure (unregistered strategy portfolio / exploding feed) is isolated
+    # Heartbeat publish failure is isolated without crashing bar-step callbacks
     iso_steps: list[int] = []
-
-    def _run_hb_fail(actors: list[Any], _strategies: list[Any], _f: threading.Event) -> None:
-        btc_bt = BarType.from_str("BTC-USD-PERP.HYPERLIQUID-1-HOUR-LAST-EXTERNAL")
-        actors[0].on_bar(SimpleNamespace(bar_type=btc_bt, ts_event=T0_NS + HOUR_NS, close=100.0))
-
-    _patch_live_node(monkeypatch, on_run=_run_hb_fail)
+    _patch_live_node(
+        monkeypatch,
+        on_run=lambda actors, _s, _f: actors[0].on_bar(_bar_ev(_BTC_1H_BT, T0_NS + HOUR_NS, 100.0)),
+    )
     with caplog.at_level("WARNING", logger="naughty.live.node"):
         nt.paper(
             nt.Strategy("hb_fail").weights(close * 0.0),
@@ -2465,7 +2216,7 @@ def test_signal_feed_zero_bar_lag_heartbeat_and_paper_ownership(
     assert any("signal_feed bar heartbeat publish failed" in rec.message for rec in caplog.records)
 
     # Paper ownership: non-qty rejected, caller-started stays running, auto-started stops on error
-    strat, insts = nt.Strategy("sf_own").weights(close * 0.0), {"BTC": "BTC-USD-PERP.HYPERLIQUID"}
+    strat, insts = nt.Strategy("sf_own").weights(close * 0.0), {"BTC": str(_BTC_IID)}
     for bad_mode in ("equity_pct", "notional_usd"):
         bad_feed = nt.TradeGwSignalFeed(port=0, target_mode=cast("Any", bad_mode), announce=False)
         with pytest.raises(ValueError, match="target_mode"):
@@ -2475,7 +2226,8 @@ def test_signal_feed_zero_bar_lag_heartbeat_and_paper_ownership(
     caller_feed = _RecordingFeed()
     caller_feed.start()
     nt.paper(strat, instruments=insts, signal_feed=caller_feed)
-    assert caller_feed.is_running and (caller_feed.started, caller_feed.stopped) == (1, 0)
+    assert caller_feed.is_running
+    assert (caller_feed.started, caller_feed.stopped) == (1, 0)
 
     def _boom(_a: list[Any], _s: list[Any], _f: threading.Event) -> None:
         raise RuntimeError("node boom")
@@ -2484,11 +2236,13 @@ def test_signal_feed_zero_bar_lag_heartbeat_and_paper_ownership(
     auto_feed = _RecordingFeed()
     with pytest.raises(RuntimeError, match="node boom"):
         nt.paper(strat, instruments=insts, signal_feed=auto_feed)
-    assert not auto_feed.is_running and (auto_feed.started, auto_feed.stopped) == (1, 1)
+    assert not auto_feed.is_running
+    assert (auto_feed.started, auto_feed.stopped) == (1, 1)
 
     _patch_live_node(monkeypatch)
     sf_res = nt.signal_feed(strat, port=0, announce=False, instruments=insts, timeframe="1h")
-    assert sf_res.signal_feed_url is not None and sf_res.signal_feed_url.startswith("ws://")
+    assert sf_res.signal_feed_url is not None
+    assert sf_res.signal_feed_url.startswith("ws://")
 
 
 # ---------------------------------------------------------------------------
@@ -2524,7 +2278,8 @@ def test_service_paths_status_escaping_and_stop_safety(
     _mark_started(stale, "stale", os.getpid())
     assert inspect_run_status(stale).status is nt.RunStatus.STALE
     stale_res = stop_run(stale)
-    assert stale_res.stopped_via == "already_stopped" and stale_res.status is nt.RunStatus.STOPPED
+    assert stale_res.stopped_via == "already_stopped"
+    assert stale_res.status is nt.RunStatus.STOPPED
 
     exec_start = build_service_exec_start(
         mode="paper",
@@ -2534,7 +2289,9 @@ def test_service_paths_status_escaping_and_stop_safety(
         params=["tag=$HOME"],
         python_executable="/usr/bin/python3",
     )
-    assert "$$var" in exec_start and "%%1.py" in exec_start and "tag=$$HOME" in exec_start
+    assert "$$var" in exec_start
+    assert "%%1.py" in exec_start
+    assert "tag=$$HOME" in exec_start
     work_dir, env_file = tmp_path / "work$dir", tmp_path / "env$file.env"
     work_dir.mkdir()
     env_file.write_text("FOO=bar\n", encoding="utf-8")
@@ -2546,7 +2303,8 @@ def test_service_paths_status_escaping_and_stop_safety(
         working_dir=work_dir,
         env_file=env_file,
     )
-    assert "\nExecStart=/bin/evil" not in unit and "%%u" in unit
+    assert "\nExecStart=/bin/evil" not in unit
+    assert "%%u" in unit
     assert f'WorkingDirectory="{work_dir.resolve()}"' in unit
     assert f'EnvironmentFile="{env_file.resolve()}"' in unit
     for secret_key in ("HL_PRIVATE_KEY", "HYPERLIQUID_PRIVATE_KEY", "NAUGHTY_SIGNAL_AUTH_TOKEN"):
@@ -2569,7 +2327,8 @@ def test_service_paths_status_escaping_and_stop_safety(
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         insp = inspect_run_status(corrupt_dir)
-        assert insp.lock_held is True and insp.pid is None
+        assert insp.lock_held is True
+        assert insp.pid is None
         with pytest.raises(ServiceError, match="no valid PID"):
             stop_run(corrupt_dir)
     finally:
@@ -2598,6 +2357,14 @@ def test_service_paths_status_escaping_and_stop_safety(
     assert not any(c[2:3] == ["stop"] for c in seen_cmds)
 
 
+_IGNORE_TERM_BODY = (
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "with StateDirLock(sys.argv[1]):\n"
+    "    print('LOCKED', flush=True)\n"
+    "    time.sleep(30)\n"
+)
+
+
 @pytest.mark.parametrize(
     ("name", "body", "stop_kwargs", "expected_via"),
     [
@@ -2609,19 +2376,14 @@ def test_service_paths_status_escaping_and_stop_safety(
             {"timeout": 5.0},
             "sigterm",
         ),
-        (
-            "proc-force",
-            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\nwith StateDirLock(sys.argv[1]):\n"
-            "    print('LOCKED', flush=True)\n    time.sleep(30)\n",
-            {"timeout": 0.3, "force": True},
-            "sigkill",
-        ),
+        ("proc-force", _IGNORE_TERM_BODY, {"timeout": 0.3, "force": True}, "sigkill"),
+        ("proc-timeout", _IGNORE_TERM_BODY, {"timeout": 0.15, "force": False}, None),
     ],
 )
-def test_stop_real_subprocess_sigterm_and_force_sigkill(
-    tmp_path: Path, name: str, body: str, stop_kwargs: dict[str, Any], expected_via: str
+def test_stop_real_subprocess_sigterm_force_sigkill_and_timeout(
+    tmp_path: Path, name: str, body: str, stop_kwargs: dict[str, Any], expected_via: str | None
 ) -> None:
-    """stop_run stops locked subprocess via SIGTERM and escalates to SIGKILL with force=True."""
+    """stop_run stops via SIGTERM, escalates with force=True, or raises ServiceError on timeout."""
     state_dir = tmp_path / name
     state_dir.mkdir()
     code = f"import signal, sys, time; from naughty.live import StateDirLock\n{body}"
@@ -2632,42 +2394,19 @@ def test_stop_real_subprocess_sigterm_and_force_sigkill(
         text=True,
     )
     try:
-        assert proc.stdout is not None and proc.stdout.readline().strip() == "LOCKED"
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "LOCKED"
         _mark_started(state_dir, name, proc.pid)
         assert inspect_run_status(state_dir).status is nt.RunStatus.RUNNING
-        assert stop_run(state_dir, **stop_kwargs).stopped_via == expected_via
-        proc.wait(timeout=5.0)
-        assert wait_until(
-            lambda: inspect_run_status(state_dir).status is nt.RunStatus.STOPPED, timeout=2.0
-        )
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=2.0)
-
-
-def test_stop_run_timeout_without_force_raises_service_error(tmp_path: Path) -> None:
-    """stop_run(force=False) raises ServiceError when a process ignores SIGTERM past timeout."""
-    state_dir = tmp_path / "proc-timeout"
-    state_dir.mkdir()
-    code = (
-        "import signal, sys, time; from naughty.live import StateDirLock\n"
-        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-        "with StateDirLock(sys.argv[1]):\n"
-        "    print('LOCKED', flush=True)\n"
-        "    time.sleep(30)\n"
-    )
-    proc = subprocess.Popen(
-        [sys.executable, "-c", code, str(state_dir)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        assert proc.stdout is not None and proc.stdout.readline().strip() == "LOCKED"
-        _mark_started(state_dir, "proc-timeout", proc.pid)
-        with pytest.raises(ServiceError, match="did not exit within"):
-            stop_run(state_dir, timeout=0.15, force=False)
+        if expected_via is None:
+            with pytest.raises(ServiceError, match="did not exit within"):
+                stop_run(state_dir, **stop_kwargs)
+        else:
+            assert stop_run(state_dir, **stop_kwargs).stopped_via == expected_via
+            proc.wait(timeout=5.0)
+            assert wait_until(
+                lambda: inspect_run_status(state_dir).status is nt.RunStatus.STOPPED, timeout=2.0
+            )
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -2691,14 +2430,17 @@ def test_report_renderer_alignment_unicode_ascii_and_color_env(
         unicode=True,
         color=True,
     )
-    assert "┌" in tbl_u and "│" in tbl_u and strip_ansi(green_val) == "+$1,234.56"
+    assert "┌" in tbl_u
+    assert "│" in tbl_u
+    assert strip_ansi(green_val) == "+$1,234.56"
     assert len({display_width(line) for line in tbl_u.splitlines()}) == 1
 
     tbl_a = render_table(("Symbol", "Net PnL"), [("BTC", "+$10.00")], unicode=False, color=False)
-    assert "┌" not in tbl_a and "+" in tbl_a and "|" in tbl_a
-    assert (
-        supports_unicode(_stream("utf-8")) is True and supports_unicode(_stream("ascii")) is False
-    )
+    assert "┌" not in tbl_a
+    assert "+" in tbl_a
+    assert "|" in tbl_a
+    assert supports_unicode(_stream("utf-8")) is True
+    assert supports_unicode(_stream("ascii")) is False
 
     for var in ("PYTHON_COLORS", "NO_COLOR", "FORCE_COLOR"):
         monkeypatch.delenv(var, raising=False)
@@ -2712,13 +2454,11 @@ def test_report_renderer_alignment_unicode_ascii_and_color_env(
     state_dir = tmp_path / "rep_run"
     state_dir.mkdir()
     with nt.LiveLedger.for_state_dir(state_dir) as ledger:
-        _start_session(ledger, "rep-run", 10_000.0, T0_NS, timeframe="1m")
+        start_ledger_session(ledger, "rep-run", 10_000.0, T0_NS, timeframe="1m")
         ledger.record_session_stop(stopped_at_ns=T0_NS + HOUR_NS)
     _mark_started(state_dir, "rep-run", None)
     mark_manifest_stopped(state_dir)
     ascii_text = format_run_report(build_run_report(state_dir), unicode=False, color=False)
-    assert (
-        "┌" not in ascii_text
-        and "+" in ascii_text
-        and (state_dir / RUN_MANIFEST_FILENAME).is_file()
-    )
+    assert "┌" not in ascii_text
+    assert "+" in ascii_text
+    assert (state_dir / RUN_MANIFEST_FILENAME).is_file()

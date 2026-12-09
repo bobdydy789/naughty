@@ -14,6 +14,7 @@ import logging
 import math
 import threading
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -82,16 +83,31 @@ def _stream_set(names: str) -> frozenset[str]:
 
 def _json_ok(data: Any = (), *, meta: dict[str, Any] | None = None) -> httpx.Response:
     body: dict[str, Any] = {"data": list(data) if isinstance(data, tuple) else data}
-    if meta is not None:
-        body["meta"] = meta
-    return httpx.Response(200, json=body)
+    return httpx.Response(200, json=body if meta is None else {**body, "meta": meta})
+
+
+def _stepped_ts(start_ms: int, end_ms: int, step_ms: int) -> range:
+    return range((start_ms // step_ms) * step_ms, end_ms + 1, step_ms)
+
+
+def _ox_router(
+    routes: Mapping[str, Any], *, on_request: Callable[[httpx.Request], None] | None = None
+) -> _RequestHandler:
+    def _handle(req: httpx.Request) -> httpx.Response:
+        if on_request is not None:
+            on_request(req)
+        for pattern, target in routes.items():
+            if pattern in req.url.path:
+                if callable(target):
+                    return target(req)
+                return target if isinstance(target, httpx.Response) else _json_ok(target)
+        return _json_ok()
+
+    return _handle
 
 
 def _mock_plan(
-    *traded_symbols: str,
-    streams: str = "",
-    min_resolution: str = "bar",
-    **extra: Any,
+    *traded_symbols: str, streams: str = "", min_resolution: str = "bar", **extra: Any
 ) -> SimpleNamespace:
     return SimpleNamespace(
         traded_symbols=traded_symbols,
@@ -104,20 +120,13 @@ def _mock_plan(
 def _bars_df(
     ts_col: str, timestamps: Sequence[Any], closes: Sequence[float], **extra_cols: Any
 ) -> pl.DataFrame:
-    opens = [px - 1.0 for px in closes]
-    highs = [px + 1.0 for px in closes]
-    lows = [px - 2.0 for px in closes]
-    volumes = (
-        list(extra_cols.pop("volume"))
-        if "volume" in extra_cols
-        else [10.0 + idx for idx in range(len(closes))]
-    )
+    volumes = list(extra_cols.pop("volume", [10.0 + idx for idx in range(len(closes))]))
     return pl.DataFrame(
         {
             ts_col: list(timestamps),
-            "open": opens,
-            "high": highs,
-            "low": lows,
+            "open": [px - 1.0 for px in closes],
+            "high": [px + 1.0 for px in closes],
+            "low": [px - 2.0 for px in closes],
             "close": list(closes),
             "volume": volumes,
             **extra_cols,
@@ -159,34 +168,23 @@ def _oi_row(
     impact_ask: float = 100.1,
     **extra: Any,
 ) -> dict[str, Any]:
+    fields = ("open_interest", "mark_price", "impact_bid_price", "impact_ask_price")
     row: dict[str, Any] = {
-        "open_interest": open_interest,
-        "mark_price": mark_price,
-        "impact_bid_price": impact_bid,
-        "impact_ask_price": impact_ask,
+        **dict(zip(fields, (open_interest, mark_price, impact_bid, impact_ask), strict=True)),
         **extra,
     }
-    if ts_ms >= 0:
-        row["timestamp"] = ts_ms
-    return row
+    return row if ts_ms < 0 else {"timestamp": ts_ms, **row}
 
 
-def _position_summary_row(
-    ts_ms: int,
-    long_avg: float,
-    short_avg: float,
-    long_top10: float,
-    short_top10: float,
-    **extra: Any,
-) -> dict[str, Any]:
-    return {
-        "timestamp": ts_ms,
-        "long_avg_entry_price": long_avg,
-        "short_avg_entry_price": short_avg,
-        "long_top10_value_share": long_top10,
-        "short_top10_value_share": short_top10,
-        **extra,
-    }
+def _position_summary_row(ts_ms: int, *values: float, **extra: Any) -> dict[str, Any]:
+    fields = (
+        "timestamp",
+        "long_avg_entry_price",
+        "short_avg_entry_price",
+        "long_top10_value_share",
+        "short_top10_value_share",
+    )
+    return {**dict(zip(fields, (ts_ms, *values), strict=True)), **extra}
 
 
 def _orderbook_row(
@@ -204,19 +202,12 @@ def _trade_row(
     side: str,
     price: float,
     size: float,
-    trade_id: int,
-    order_id: int,
-    crossed: bool,
+    trade_id: int = 1,
+    order_id: int = 10,
+    crossed: bool = True,
 ) -> dict[str, Any]:
-    return {
-        "timestamp": ts_ms,
-        "side": side,
-        "price": price,
-        "size": size,
-        "trade_id": trade_id,
-        "order_id": order_id,
-        "crossed": crossed,
-    }
+    fields = ("timestamp", "side", "price", "size", "trade_id", "order_id", "crossed")
+    return dict(zip(fields, (ts_ms, side, price, size, trade_id, order_id, crossed), strict=True))
 
 
 def _book_snapshot(
@@ -224,13 +215,13 @@ def _book_snapshot(
 ) -> dict[str, Any]:
     if mid_price is None:
         rows = [
-            {"price": price, "long_notional": long_notional, "short_notional": short_notional}
-            for price, long_notional, short_notional in levels
+            {"price": price, "long_notional": long_ntl, "short_notional": short_ntl}
+            for price, long_ntl, short_ntl in levels
         ]
         return {"timestamp": ts_ms, "levels": rows}
     rows = [
-        {"price_bucket": price, "bid_size": bid_size, "ask_size": ask_size}
-        for price, bid_size, ask_size in levels
+        {"price_bucket": price, "bid_size": bid_sz, "ask_size": ask_sz}
+        for price, bid_sz, ask_sz in levels
     ]
     return {"timestamp": ts_ms, "mid_price": mid_price, "levels": rows}
 
@@ -257,10 +248,7 @@ def _hl_asset_ctx(
 
 def _make_ox_client(handler: _RequestHandler, *, api_key: str = "test-key") -> ox.OxArchiveClient:
     return ox.OxArchiveClient(
-        api_key=api_key,
-        transport=httpx.MockTransport(handler),
-        retries=1,
-        sleeper=_noop_sleep,
+        api_key=api_key, transport=httpx.MockTransport(handler), retries=1, sleeper=_noop_sleep
     )
 
 
@@ -281,15 +269,15 @@ def _make_binance_adapter(handler: _RequestHandler, **kwargs: Any) -> bn.Binance
 
 
 class _RoutedFakeWs:
-    """Scripted async WebSocket connection that selects its script from subscribe payloads."""
+    """Scripted async WS selecting per-attempt scripts deterministically by subscription key."""
 
     def __init__(
         self,
         sent: list[dict[str, Any]],
-        script_for_subscription: Callable[[dict[str, Any]], list[str | Exception]],
+        queues: Mapping[str, list[list[str | Exception]]],
+        key_of: Callable[[dict[str, Any]], str | None],
     ) -> None:
-        self._sent = sent
-        self._script_for_sub = script_for_subscription
+        self._sent, self._queues, self._key_of = sent, queues, key_of
         self._incoming: list[str | Exception] = []
         self._has_script = False
 
@@ -303,9 +291,9 @@ class _RoutedFakeWs:
         msg = json.loads(payload)
         self._sent.append(msg)
         if not self._has_script:
-            script = self._script_for_sub(msg)
-            if script:
-                self._incoming.extend(script)
+            key = self._key_of(msg)
+            if key is not None and (queue := self._queues.get(key)):
+                self._incoming.extend(queue.pop(0))
                 self._has_script = True
 
     async def recv(self) -> str:
@@ -328,27 +316,25 @@ def _zip_bytes(filename: str, content: str | bytes) -> bytes:
 def _s3_listing_xml(
     keys: Sequence[str], *, truncated: bool = False, next_token: str | None = None
 ) -> str:
-    xmlns = ' xmlns="http://s3.amazonaws.com/doc/2006-03-01/"'
     body = "".join(f"<Contents><Key>{key}</Key></Contents>" for key in keys)
     token_xml = f"<NextContinuationToken>{next_token}</NextContinuationToken>" if next_token else ""
-    trunc_flag = "true" if truncated else "false"
     return (
-        f'<?xml version="1.0" encoding="UTF-8"?>'
-        f"<ListBucketResult{xmlns}>"
-        f"<IsTruncated>{trunc_flag}</IsTruncated>{token_xml}{body}"
-        f"</ListBucketResult>"
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+        f"<IsTruncated>{'true' if truncated else 'false'}</IsTruncated>{token_xml}{body}"
+        "</ListBucketResult>"
     )
 
 
-def _s3_mock_handler(listings: Mapping[str, str], blobs: Mapping[str, bytes]) -> _RequestHandler:
+def _s3_mock_handler(blobs: Mapping[str, bytes]) -> _RequestHandler:
+    by_prefix: dict[str, list[str]] = {}
+    for key in blobs:
+        by_prefix.setdefault(f"{key.rsplit('/', 1)[0]}/", []).append(key)
+
     def _handle(req: httpx.Request) -> httpx.Response:
         if req.url.params.get("list-type") == "2":
-            prefix = req.url.params["prefix"]
-            return (
-                httpx.Response(200, text=listings[prefix])
-                if prefix in listings
-                else httpx.Response(404)
-            )
+            keys = by_prefix.get(req.url.params["prefix"])
+            return httpx.Response(200, text=_s3_listing_xml(keys)) if keys else httpx.Response(404)
         key = req.url.path.lstrip("/")
         return httpx.Response(200, content=blobs[key]) if key in blobs else httpx.Response(404)
 
@@ -364,6 +350,7 @@ def _kline_csv(
     include_header: bool = True,
     microseconds: bool = False,
     with_bom: bool = False,
+    flat: bool = False,
 ) -> bytes:
     header = (
         "open_time,open,high,low,close,volume,close_time,quote_volume,"
@@ -374,23 +361,20 @@ def _kline_csv(
     for idx in range(count):
         open_ts = (start_ms + idx * step_ms) * scale
         close_ts = (start_ms + (idx + 1) * step_ms - 1) * scale
-        px = start_price + idx
+        px = start_price if flat else start_price + idx
+        close_px, low_px, vol = (px, px - 1.0, 50) if flat else (px + 0.5, px - 0.5, 10)
         rows.append(
-            f"{open_ts},{px:.2f},{px + 1:.2f},{px - 0.5:.2f},{px + 0.5:.2f},"
-            f"10,{close_ts},1000,5,5,500,0"
+            f"{open_ts},{px:.2f},{px + 1:.2f},{low_px:.2f},{close_px:.2f},"
+            f"{vol},{close_ts},1000,5,5,500,0"
         )
-    prefix = "\ufeff" if with_bom else ""
-    return (prefix + "\n".join(rows) + "\n").encode("utf-8")
+    return (("\ufeff" if with_bom else "") + "\n".join(rows) + "\n").encode("utf-8")
 
 
 def _funding_csv(rows: Sequence[tuple[int, float]], *, interval_hours: int | None = 8) -> bytes:
-    if interval_hours is None:
-        header = "calc_time,last_funding_rate"
-        body = [f"{ts},{rate:.8f}" for ts, rate in rows]
-    else:
-        header = "calc_time,funding_interval_hours,last_funding_rate"
-        body = [f"{ts},{interval_hours},{rate:.8f}" for ts, rate in rows]
-    return "\n".join([header, *body, ""]).encode("utf-8")
+    col = "" if interval_hours is None else "funding_interval_hours,"
+    mid = "" if interval_hours is None else f"{interval_hours},"
+    lines = [f"calc_time,{col}last_funding_rate", *(f"{ts},{mid}{rate:.8f}" for ts, rate in rows)]
+    return ("\n".join(lines) + "\n").encode("utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -406,10 +390,11 @@ def test_base_errors_secrets_and_atomic_json(
         assert issubclass(err_cls, RuntimeError)
 
     req_err = base.AdapterRequestError("boom", status_code=503, url="/v1/test")
-    assert req_err.status_code == 503
-    assert req_err.url == "/v1/test"
+    assert (req_err.status_code, req_err.url) == (503, "/v1/test")
     with pytest.raises(TypeError, match="abstract"):
         cast("Any", base.BaseAdapter)()
+    with pytest.raises(TypeError, match="bool"):
+        base.parse_ts_ms(True)
 
     env_file = tmp_path / ".env"
     env_file.write_text('# comment\n\nexport MY_SEC="s3cr3t-value"\nOTHER=123\n', "utf-8")
@@ -445,7 +430,8 @@ def test_base_errors_secrets_and_atomic_json(
 def test_parse_retry_after_matrix(raw: str | None, expected: float | str | None) -> None:
     parsed = http_mod.parse_retry_after(raw, now=1_750_000_000.0)
     if expected == "positive":
-        assert parsed is not None and parsed > 0.0
+        assert parsed is not None
+        assert parsed > 0.0
     elif expected is None:
         assert parsed is None
     else:
@@ -479,6 +465,21 @@ def test_http_retry_and_transport_handling(caplog: pytest.LogCaptureFixture) -> 
     assert http_mod.compute_retry_delay(policy, 0, retry_after="0.01") == pytest.approx(0.1)
     assert http_mod.compute_retry_delay(policy, 1, is_transport=True) == pytest.approx(0.5)
 
+    def _send(
+        handler: _RequestHandler,
+        retry_policy: http_mod.RetryPolicy = policy,
+        sleeper: Callable[[float], None] = _noop_sleep,
+    ) -> httpx.Response:
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            return http_mod.request_with_retry(
+                client,
+                "GET",
+                "https://ex.test/data",
+                policy=retry_policy,
+                sleeper=sleeper,
+                service_label="Svc",
+            )
+
     sleeps: list[float] = []
     attempts = 0
 
@@ -491,31 +492,16 @@ def test_http_retry_and_transport_handling(caplog: pytest.LogCaptureFixture) -> 
             raise httpx.ConnectError("drop", request=req)
         return httpx.Response(200, json={"ok": True})
 
-    with (
-        caplog.at_level(logging.WARNING, logger="naughty.adapters.http"),
-        httpx.Client(transport=httpx.MockTransport(_flaky_handler)) as client,
-    ):
-        resp = http_mod.request_with_retry(
-            client,
-            "GET",
-            "https://ex.test/data",
-            policy=policy,
-            sleeper=sleeps.append,
-            service_label="Svc",
-        )
+    with caplog.at_level(logging.WARNING, logger="naughty.adapters.http"):
+        resp = _send(_flaky_handler, sleeper=sleeps.append)
     assert resp.json() == {"ok": True}
     assert attempts == 3
     assert sleeps == pytest.approx([1.25, 0.5])
     assert any("HTTP 429" in rec.message for rec in caplog.records)
 
     sleeps.clear()
-    with (
-        httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(404))) as client,
-        pytest.raises(base.AdapterRequestError) as err_404,
-    ):
-        http_mod.request_with_retry(
-            client, "GET", "https://ex.test/missing", policy=policy, sleeper=sleeps.append
-        )
+    with pytest.raises(base.AdapterRequestError) as err_404:
+        _send(lambda _r: httpx.Response(404), sleeper=sleeps.append)
     assert err_404.value.status_code == 404
     assert sleeps == []
 
@@ -523,13 +509,8 @@ def test_http_retry_and_transport_handling(caplog: pytest.LogCaptureFixture) -> 
         raise httpx.ReadTimeout("timeout", request=req)
 
     fast_policy = http_mod.RetryPolicy(retries=2, min_delay=0.0, max_delay=0.1)
-    with (
-        httpx.Client(transport=httpx.MockTransport(_timeout_handler)) as client,
-        pytest.raises(base.AdapterRequestError, match="transport failure"),
-    ):
-        http_mod.request_with_retry(
-            client, "GET", "https://ex.test/slow", policy=fast_policy, sleeper=_noop_sleep
-        )
+    with pytest.raises(base.AdapterRequestError, match="transport failure"):
+        _send(_timeout_handler, retry_policy=fast_policy)
 
 
 @pytest.mark.parametrize(
@@ -543,8 +524,6 @@ def test_http_retry_and_transport_handling(caplog: pytest.LogCaptureFixture) -> 
 )
 def test_parse_ts_ms_matrix(raw: Any, expected: int) -> None:
     assert base.parse_ts_ms(raw) == expected
-    with pytest.raises(TypeError, match="bool"):
-        base.parse_ts_ms(True)
 
 
 def test_causal_alignment_l1_trades_and_liquidations() -> None:
@@ -564,16 +543,16 @@ def test_causal_alignment_l1_trades_and_liquidations() -> None:
     orderbook_rows = [
         _orderbook_row(T0_MS + 59_000, 100.0, 5.0, 101.0, 4.0),
         _orderbook_row(T0_MS + 60_001, 200.0, 1.0, 201.0, 1.0),
-        _orderbook_row(T0_MS + 119_000, 105.0, 1.0, 104.0, 1.0),  # crossed book -> rejected
+        _orderbook_row(T0_MS + 119_000, 105.0, 1.0, 104.0, 1.0),  # crossed -> rejected
         _orderbook_row(T0_MS + 119_500, 100.0, -1.0, 101.0, 1.0),  # negative size -> rejected
     ]
-    bid_px, ask_px, bid_sz, ask_sz, coverage = base.align_l1_orderbook_causal(
+    *l1_arrays, coverage = base.align_l1_orderbook_causal(
         orderbook_rows, _i64(T0_MS + MIN_MS, T0_MS + 2 * MIN_MS)
     )
-    assert bid_px.tolist() == pytest.approx([100.0, 200.0])
-    assert ask_px.tolist() == pytest.approx([101.0, 201.0])
-    assert bid_sz.tolist() == pytest.approx([5.0, 1.0])
-    assert ask_sz.tolist() == pytest.approx([4.0, 1.0])
+    for arr, expected in zip(
+        l1_arrays, ([100.0, 200.0], [101.0, 201.0], [5.0, 1.0], [4.0, 1.0]), strict=True
+    ):
+        assert arr.tolist() == pytest.approx(expected)
     assert coverage == pytest.approx(1.0)
 
     raw_trades = [
@@ -587,14 +566,12 @@ def test_causal_alignment_l1_trades_and_liquidations() -> None:
         raw_trades, T0_MS, T0_MS + 2 * MIN_MS, require_crossed=True
     )
     assert trades.height == 2
-    highs, lows, buy_vol, sell_vol, volume = base.aggregate_trades_to_1m(
-        trades, T0_MS, 2, _f64(100.0, 102.0)
-    )
-    assert highs.tolist() == pytest.approx([101.0, 102.0])
-    assert lows.tolist() == pytest.approx([99.0, 102.0])
-    assert buy_vol.tolist() == pytest.approx([2.0, 0.0])
-    assert sell_vol.tolist() == pytest.approx([3.0, 0.0])
-    assert volume.tolist() == pytest.approx([5.0, 0.0])
+    for arr, expected in zip(
+        base.aggregate_trades_to_1m(trades, T0_MS, 2, _f64(100.0, 102.0)),
+        ([101.0, 102.0], [99.0, 102.0], [2.0, 0.0], [3.0, 0.0], [5.0, 0.0]),
+        strict=True,
+    ):
+        assert arr.tolist() == pytest.approx(expected)
 
     liq_rows = [
         {"timestamp": T0_MS + 10_000, "symbol": "BTC", "side": "short", "price": 100, "size": 5},
@@ -614,24 +591,21 @@ def test_causal_alignment_l1_trades_and_liquidations() -> None:
 
 def test_resample_tick_synthesis_dst_clock_and_token_bucket() -> None:
     ts_3m = _ms_to_ns(T0_MS + MIN_MS, T0_MS + 2 * MIN_MS, T0_MS + 3 * MIN_MS)
-    schema = [
-        "ts_event",
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "liq_buy_usd",
-        "force_cancels",
-        "oi",
-        "s3_trigger_skew_2pct",
-    ]
-    rows_1m = [
-        (ts_3m[0], 100.0, 102.0, 99.0, 101.0, 10.0, 100.0, 1.0, 500.0, 0.1),
-        (ts_3m[1], 101.0, 105.0, 100.0, 102.0, 20.0, 200.0, 2.0, 510.0, 0.2),
-        (ts_3m[2], 102.0, 103.0, 98.0, 100.5, 30.0, 50.0, 3.0, 520.0, -0.3),
-    ]
-    df_3m = base.resample_enriched_bars(pl.DataFrame(rows_1m, schema=schema, orient="row"), "3m")
+    bars_1m = pl.DataFrame(
+        {
+            "ts_event": ts_3m,
+            "open": [100.0, 101.0, 102.0],
+            "high": [102.0, 105.0, 103.0],
+            "low": [99.0, 100.0, 98.0],
+            "close": [101.0, 102.0, 100.5],
+            "volume": [10.0, 20.0, 30.0],
+            "liq_buy_usd": [100.0, 200.0, 50.0],
+            "force_cancels": [1.0, 2.0, 3.0],
+            "oi": [500.0, 510.0, 520.0],
+            "s3_trigger_skew_2pct": [0.1, 0.2, -0.3],
+        }
+    )
+    df_3m = base.resample_enriched_bars(bars_1m, "3m")
     row = df_3m.row(0, named=True)
     assert df_3m.height == 1
     assert row["ts_event"] == ts_3m[2]
@@ -644,24 +618,18 @@ def test_resample_tick_synthesis_dst_clock_and_token_bucket() -> None:
         base.resample_enriched_bars(df_3m, "1m", source_timeframe="3m")
 
     inst_id = InstrumentId.from_str("BTC-USD-PERP.HYPERLIQUID")
-    tick_schema = [
-        "ts_event",
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "spread",
-        "bid_sz",
-        "ask_sz",
-    ]
     tick_bars = pl.DataFrame(
-        [
-            (ts_3m[0], 100.0, 106.0, 99.0, 105.0, 40.0, 0.2, 10.0, 12.0),
-            (ts_3m[1], 105.0, 106.0, 101.0, 102.0, 20.0, 0.4, 8.0, 9.0),
-        ],
-        schema=tick_schema,
-        orient="row",
+        {
+            "ts_event": ts_3m[:2],
+            "open": [100.0, 105.0],
+            "high": [106.0, 106.0],
+            "low": [99.0, 101.0],
+            "close": [105.0, 102.0],
+            "volume": [40.0, 20.0],
+            "spread": [0.2, 0.4],
+            "bid_sz": [10.0, 8.0],
+            "ask_sz": [12.0, 9.0],
+        }
     )
     ticks = base.synthesize_ticks_from_bars(tick_bars, inst_id, price_precision=2, size_precision=4)
     quotes = [tick for tick in ticks if isinstance(tick, QuoteTick)]
@@ -669,26 +637,31 @@ def test_resample_tick_synthesis_dst_clock_and_token_bucket() -> None:
     assert len(ticks) == 16
     assert all(float(q.ask_price) > float(q.bid_price) for q in quotes)
     assert all(tick.ts_event <= ts_3m[1] for tick in ticks)
-    assert [float(t.price) for t in trades[:4]] == pytest.approx([100.0, 99.0, 106.0, 105.0])
-    assert [float(t.price) for t in trades[4:]] == pytest.approx([105.0, 106.0, 101.0, 102.0])
-    assert trades[1].aggressor_side == AggressorSide.SELL
-    assert trades[5].aggressor_side == AggressorSide.BUY
+    assert [float(t.price) for t in trades] == pytest.approx(
+        [100.0, 99.0, 106.0, 105.0, 105.0, 106.0, 101.0, 102.0]
+    )
+    assert (trades[1].aggressor_side, trades[5].aggressor_side) == (
+        AggressorSide.SELL,
+        AggressorSide.BUY,
+    )
     for bad_precision in (True, -1):
         with pytest.raises(ValueError, match="price_precision"):
             base.synthesize_ticks_from_bars(tick_bars, inst_id, price_precision=bad_precision)
 
-    est_close_ms = int(base.weeknight_session_close_ms(date(2026, 1, 15), 2)[0])
-    edt_close_ms = int(base.weeknight_session_close_ms(date(2026, 7, 15), 2)[0])
-    assert est_close_ms == _utc_ms(2026, 1, 14, 21, 1)
-    assert edt_close_ms == _utc_ms(2026, 7, 14, 20, 1)
+    for day, expected_hour in ((date(2026, 1, 15), 21), (date(2026, 7, 15), 20)):
+        assert int(base.weeknight_session_close_ms(day, 2)[0]) == _utc_ms(
+            2026, day.month, 14, expected_hour, 1
+        )
 
     bucket = base.TokenBucket(rate_per_sec=1000.0, capacity=2.0)
     assert bucket.rate == pytest.approx(base.MAX_ALLOWED_RPS)
     assert bucket.acquire(1.0) == 0.0
-    with pytest.raises(ValueError, match="rate_per_sec"):
-        base.TokenBucket(rate_per_sec=0.0)
-    with pytest.raises(ValueError, match="capacity"):
-        base.TokenBucket(rate_per_sec=1.0, capacity=-1.0)
+    for bad_kwargs, match in (
+        ({"rate_per_sec": 0.0}, "rate_per_sec"),
+        ({"rate_per_sec": 1.0, "capacity": -1.0}, "capacity"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            base.TokenBucket(**bad_kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -727,8 +700,7 @@ def test_hl_presets_asset_ctx_and_configs(tmp_path: Path, monkeypatch: pytest.Mo
         0, 100.5, 1250.5, 100.2, 100.8, oracle=100.0, markPx="101.0", funding="0.0001"
     )
     parsed_rest = hl.parse_asset_ctx_entry(raw_rest)
-    assert parsed_rest["oi"] == pytest.approx(1250.5)
-    assert parsed_rest["premium"] == pytest.approx(0.01)
+    assert (parsed_rest["oi"], parsed_rest["premium"]) == pytest.approx((1250.5, 0.01))
     assert (parsed_rest["impact_bid"], parsed_rest["impact_ask"]) == pytest.approx((100.2, 100.8))
     assert parsed_rest["impact_spread_bps"] == pytest.approx((0.6 / 100.5) * 1e4)
 
@@ -763,8 +735,9 @@ def test_hl_presets_asset_ctx_and_configs(tmp_path: Path, monkeypatch: pytest.Mo
     assert adapter.nautilus_environment == HyperliquidEnvironment.TESTNET
     assert adapter.can_provide_symbol("BTC")
     assert not adapter.can_provide_symbol("^VIX")
-    assert adapter.build_data_client_config(http_timeout_secs=15).environment == (
-        HyperliquidEnvironment.TESTNET
+    assert (
+        adapter.build_data_client_config(http_timeout_secs=15).environment
+        == HyperliquidEnvironment.TESTNET
     )
     assert isinstance(
         adapter.build_sandbox_exec_config(capital=50_000.0).fee_model, MakerTakerFeeModel
@@ -781,7 +754,8 @@ def test_hl_presets_asset_ctx_and_configs(tmp_path: Path, monkeypatch: pytest.Mo
     empty_bundle = adapter.load_backtest(
         SimpleNamespace(traded_symbols=(), tradable_symbols=None), timeframe="1h"
     )
-    assert empty_bundle is not None and empty_bundle.instruments == {}
+    assert empty_bundle is not None
+    assert empty_bundle.instruments == {}
 
 
 def test_hl_universe_listing_cache_bulk_aux_and_loop(
@@ -791,33 +765,32 @@ def test_hl_universe_listing_cache_bulk_aux_and_loop(
     delisted = {"name": "DEAD", "isDelisted": True}
     core_meta = [*({"name": f"COIN{idx:03d}"} for idx in range(210)), delisted]
     core_ctxs = [
-        _hl_asset_ctx(
-            1_000_000 + idx * 100,
-            10.0 + idx * 0.1,
-            500 + idx,
-            9.99 + idx * 0.1,
-            10.01 + idx * 0.1,
-        )
-        for idx in range(210)
+        *(
+            _hl_asset_ctx(
+                1_000_000 + i * 100, 10.0 + i * 0.1, 500 + i, 9.99 + i * 0.1, 10.01 + i * 0.1
+            )
+            for i in range(210)
+        ),
+        {"dayNtlVlm": "999999999"},
     ]
-    core_ctxs.append({"dayNtlVlm": "999999999"})
     hip3_ctx = _hl_asset_ctx(50_000_000, 20000.0, 1200.0, 19995.0, 20005.0, oracle=19990.0)
     injected_503 = False
 
     def _handler(req: httpx.Request) -> httpx.Response:
         nonlocal injected_503
-        body = json.loads(req.content.decode("utf-8"))
+        body = json.loads(req.content)
         posts.append(body)
         req_type = body.get("type")
         if req_type == "metaAndAssetCtxs":
             if not injected_503:
                 injected_503 = True
                 return httpx.Response(503, text="busy")
-            if body.get("dex") == "xyz":
-                return httpx.Response(
-                    200, json=[{"universe": [{"name": "xyz:XYZ100"}]}, [hip3_ctx]]
-                )
-            return httpx.Response(200, json=[{"universe": core_meta}, core_ctxs])
+            payload = (
+                [{"universe": [{"name": "xyz:XYZ100"}]}, [hip3_ctx]]
+                if body.get("dex") == "xyz"
+                else [{"universe": core_meta}, core_ctxs]
+            )
+            return httpx.Response(200, json=payload)
         if req_type == "meta":
             return httpx.Response(200, json={"universe": [*core_meta[:3], delisted]})
         if req_type == "candleSnapshot":
@@ -826,20 +799,13 @@ def test_hl_universe_listing_cache_bulk_aux_and_loop(
         return httpx.Response(404)
 
     transport = httpx.MockTransport(_handler)
-    top3 = hl.discover_hl_universe(
-        top_n=3,
-        min_day_ntl_vlm=1e6,
-        include_hip3=True,
-        exclude=("COIN209",),
-        transport=transport,
-        sleeper=_noop_sleep,
-    )
-    assert top3 == ["xyz:XYZ100", "COIN208", "COIN207"]
-
-    # Exercise Hyperliquid adapter wrapper methods: poll_live_aux, fetch_asset_ctxs,
-    # discover_universe, fetch_listing_timestamps_ms, and fetch_perp_universe
-    posts.clear()
     with hl.Hyperliquid(hip3=False, transport=transport, sleeper=_noop_sleep) as adapter:
+        top3 = adapter.discover_universe(
+            top_n=3, min_day_ntl_vlm=1e6, include_hip3=True, exclude=("COIN209",)
+        )
+        assert top3 == ["xyz:XYZ100", "COIN208", "COIN207"]
+
+        posts.clear()
         polled = adapter.poll_live_aux(
             [f"COIN{idx:03d}" for idx in range(210)],
             _stream_set("mid_px impact_bid impact_ask impact_spread_bps"),
@@ -849,13 +815,9 @@ def test_hl_universe_listing_cache_bulk_aux_and_loop(
         assert polled["COIN000"]["impact_spread_bps"] == pytest.approx((0.02 / 10.0) * 1e4)
 
         asset_ctxs = adapter.fetch_asset_ctxs(["COIN000", "COIN001"])
-        assert asset_ctxs["COIN000"]["oi"] == pytest.approx(500.0)
-        assert asset_ctxs["COIN001"]["oi"] == pytest.approx(501.0)
-
-        assert adapter.discover_universe(top_n=2, min_day_ntl_vlm=1e6, include_hip3=True) == [
-            "xyz:XYZ100",
-            "COIN209",
-        ]
+        assert [asset_ctxs[c]["oi"] for c in ("COIN000", "COIN001")] == pytest.approx(
+            [500.0, 501.0]
+        )
         assert adapter.fetch_perp_universe(exclude=("COIN001",)) == ["COIN000", "COIN002"]
 
         cache_file = tmp_path / "listings.json"
@@ -877,10 +839,9 @@ def test_hl_universe_listing_cache_bulk_aux_and_loop(
             "BTC": 1_700_000_000_000
         }
 
-    # fetch_perp_universe also works cleanly inside an active asyncio event loop
     class _FakeNautilusHttp:
-        def __init__(self, *, environment: Any, timeout_secs: int) -> None:
-            del environment, timeout_secs
+        def __init__(self, *_args: Any, **_kw: Any) -> None:
+            return
 
         async def load_instrument_definitions(self, **_kw: Any) -> list[Any]:
             await asyncio.sleep(0)
@@ -902,21 +863,12 @@ def test_hl_trade_bar_aggregator_buckets_late_dup_and_flush() -> None:
     assert hl.HYPERLIQUID_MAINNET_WS_URL.startswith("wss://")
 
     aggregator = hl.HyperliquidTradeBarAggregator("5s")
-    base_ms = 1_750_000_000_000
 
     def _ws_msg(
         px: str, sz: str, side: str, offset_ms: int, tid: int | None = None
     ) -> dict[str, Any]:
-        row: dict[str, Any] = {
-            "coin": "BTC",
-            "px": px,
-            "sz": sz,
-            "side": side,
-            "time": base_ms + offset_ms,
-        }
-        if tid is not None:
-            row["tid"] = tid
-        return row
+        row = {"coin": "BTC", "px": px, "sz": sz, "side": side, "time": T0_MS + offset_ms}
+        return row if tid is None else {**row, "tid": tid}
 
     rows = [
         _ws_msg("100.0", "2.0", "B", 100, 1),
@@ -928,31 +880,30 @@ def test_hl_trade_bar_aggregator_buckets_late_dup_and_flush() -> None:
     ]
     assert aggregator.ingest_ws_message({"channel": "trades", "data": rows}) == []
     assert aggregator.duplicate_trades_dropped == 1
-    assert aggregator.next_flush_deadline_ns() == (base_ms + 5_000) * NS_PER_MS
+    assert aggregator.next_flush_deadline_ns() == (T0_MS + 5_000) * NS_PER_MS
 
-    close_t1_ns = (base_ms + 5_000) * NS_PER_MS
+    close_t1_ns = (T0_MS + 5_000) * NS_PER_MS
     closed = aggregator.ingest_trade(
         coin="BTC", price=101.0, size=1.0, side="B", ts_ns=close_t1_ns, tid=4
     )
-    expected_bar = hl.SynthesizedBar(
-        "BTC", close_t1_ns, 100.0, 105.0, 98.0, 98.0, 6.0, 599.0, 494.0, 105.0, 3
-    )
-    assert closed == [expected_bar]
+    assert closed == [
+        hl.SynthesizedBar("BTC", close_t1_ns, 100.0, 105.0, 98.0, 98.0, 6.0, 599.0, 494.0, 105.0, 3)
+    ]
     assert closed[0].aux_dict() == pytest.approx(
         {"quote_vol": 599.0, "buy_vol": 494.0, "sell_vol": 105.0}
     )
 
-    late_ns = (base_ms + 2_000) * NS_PER_MS
+    late_ns = (T0_MS + 2_000) * NS_PER_MS
     assert (
         aggregator.ingest_trade(coin="BTC", price=50.0, size=10.0, side="A", ts_ns=late_ns, tid=99)
         == []
     )
     assert aggregator.late_trades_dropped == 1
 
-    flushed = aggregator.flush_closed((base_ms + 10_000) * NS_PER_MS)
+    flushed = aggregator.flush_closed((T0_MS + 10_000) * NS_PER_MS)
     assert len(flushed) == 1
-    assert flushed[0].ts_event == (base_ms + 10_000) * NS_PER_MS
-    assert aggregator.flush_closed((base_ms + 15_000) * NS_PER_MS) == []
+    assert flushed[0].ts_event == (T0_MS + 10_000) * NS_PER_MS
+    assert aggregator.flush_closed((T0_MS + 15_000) * NS_PER_MS) == []
     assert aggregator.bars_emitted == 2
 
     aggregator.reset()
@@ -972,17 +923,16 @@ _TRADE_EVENT_STRATEGY = st.tuples(
 @given(trades=st.lists(_TRADE_EVENT_STRATEGY, min_size=1, max_size=40))
 def test_hl_trade_bar_ohlcv_property(trades: list[tuple[str, int, float, float, str]]) -> None:
     aggregator = hl.HyperliquidTradeBarAggregator("5s")
-    base_ms = 1_750_000_000_000
     ordered = sorted(trades, key=lambda row: row[1])
     emitted: list[hl.SynthesizedBar] = []
     for idx, (coin, offset_ms, px, sz, side) in enumerate(ordered):
-        ts_ns = (base_ms + offset_ms) * NS_PER_MS
+        ts_ns = (T0_MS + offset_ms) * NS_PER_MS
         emitted.extend(
             aggregator.ingest_trade(
                 coin=coin, price=px, size=sz, side=side, ts_ns=ts_ns, tid=idx + 1
             )
         )
-    emitted.extend(aggregator.flush_closed((base_ms + 30_000) * NS_PER_MS))
+    emitted.extend(aggregator.flush_closed((T0_MS + 30_000) * NS_PER_MS))
 
     last_ts_by_coin: dict[str, int] = {}
     for bar in emitted:
@@ -1002,34 +952,24 @@ def test_hl_trade_bar_ohlcv_property(trades: list[tuple[str, int, float, float, 
 def test_hl_live_trade_bar_stream_chunking_flush_and_reconnect() -> None:
     sent: list[dict[str, Any]] = []
     statuses: list[tuple[str, dict[str, Any]]] = []
-    base_ms = 1_750_000_000_000
-    clock_ns = (base_ms + 2_000) * NS_PER_MS
-    btc_chunk_attempts = 0
+    clock_ns = (T0_MS + 2_000) * NS_PER_MS
 
     def _ws_trade_frame(coin: str, px: str, sz: str, side: str, dt_ms: int, tid: int) -> str:
-        row = {"coin": coin, "px": px, "sz": sz, "side": side, "time": base_ms + dt_ms, "tid": tid}
+        row = {"coin": coin, "px": px, "sz": sz, "side": side, "time": T0_MS + dt_ms, "tid": tid}
         return json.dumps({"channel": "trades", "data": [row]})
 
-    def _script_for_sub(msg: dict[str, Any]) -> list[str | Exception]:
-        nonlocal btc_chunk_attempts
-        coin = msg.get("subscription", {}).get("coin")
-        if coin == "BTC":
-            btc_chunk_attempts += 1
-            if btc_chunk_attempts == 1:
-                return [
-                    _ws_trade_frame("BTC", "50000", "0.5", "B", 1000, 1),
-                    ConnectionResetError("drop"),
-                ]
-            return [_ws_trade_frame("ETH", "3000", "2.0", "A", 1200, 2)]
-        if coin == "SOL":
-            return [_ws_trade_frame("SOL", "150", "4.0", "B", 1500, 3)]
-        return []
+    queues: dict[str, list[list[str | Exception]]] = {
+        "BTC": [
+            [_ws_trade_frame("BTC", "50000", "0.5", "B", 1000, 1), ConnectionResetError("drop")],
+            [_ws_trade_frame("ETH", "3000", "2.0", "A", 1200, 2)],
+        ],
+        "SOL": [[_ws_trade_frame("SOL", "150", "4.0", "B", 1500, 3)]],
+    }
 
     def _ws_connect(_url: str, **_kw: Any) -> _RoutedFakeWs:
-        return _RoutedFakeWs(sent, _script_for_sub)
+        return _RoutedFakeWs(sent, queues, lambda msg: msg.get("subscription", {}).get("coin"))
 
-    adapter = hl.Hyperliquid(hip3=False)
-    stream = adapter.build_trade_bar_stream(
+    stream = hl.Hyperliquid(hip3=False).build_trade_bar_stream(
         ["BTC-USD-PERP.HYPERLIQUID", "ETH", "SOL"],
         timeframe="5s",
         max_symbols_per_ws=2,
@@ -1044,12 +984,12 @@ def test_hl_live_trade_bar_stream_chunking_flush_and_reconnect() -> None:
     assert stream.chunks == (("BTC", "ETH"), ("SOL",))
     with stream:
         assert wait_until(lambda: stream.trades_processed >= 3 and stream.reconnect_count >= 1)
-        clock_ns = (base_ms + 6_000) * NS_PER_MS
+        clock_ns = (T0_MS + 6_000) * NS_PER_MS
         assert wait_until(lambda: stream.bars_emitted >= 3)
         bars = stream.drain()
 
     assert [bar.coin for bar in bars] == ["BTC", "ETH", "SOL"]
-    assert all(bar.ts_event == (base_ms + 5_000) * NS_PER_MS for bar in bars)
+    assert all(bar.ts_event == (T0_MS + 5_000) * NS_PER_MS for bar in bars)
     subscribed = {msg["subscription"]["coin"] for msg in sent if msg.get("method") == "subscribe"}
     assert {"BTC", "ETH", "SOL"}.issubset(subscribed)
     assert any(ev.get("type") == "disconnected" for _, ev in statuses)
@@ -1106,8 +1046,9 @@ def test_binance_s3_kline_funding_parsers_and_resampling() -> None:
     ]
     funding_df = bn.parse_binance_funding_csv(_funding_csv(funding_rows, interval_hours=None))
     aligned_1m = bn.align_binance_funding(df_1m, funding_df, timeframe="1m")
-    assert aligned_1m["funding"][0] == pytest.approx(0.0005)
-    assert aligned_1m["funding_settlement"][0] == pytest.approx(0.0)
+    assert (aligned_1m["funding"][0], aligned_1m["funding_settlement"][0]) == pytest.approx(
+        (0.0005, 0.0)
+    )
     assert aligned_1m["funding_settlement"].sum() == pytest.approx(0.0006)
 
     resampled_1d = bn.resample_binance_bars(
@@ -1115,10 +1056,10 @@ def test_binance_s3_kline_funding_parsers_and_resampling() -> None:
     )
     aligned_1d = bn.align_binance_funding(df_1d, funding_df, timeframe="1d")
     assert resampled_1d["ts_event"].to_list() == aligned_1d["ts_event"].to_list()
-    assert resampled_1d["funding_settlement"][0] == pytest.approx(
-        aligned_1d["funding_settlement"][0]
-    )
-    assert resampled_1d["funding"][0] == pytest.approx(aligned_1d["funding"][0])
+    assert (
+        resampled_1d["funding_settlement"][0],
+        resampled_1d["funding"][0],
+    ) == pytest.approx((aligned_1d["funding_settlement"][0], aligned_1d["funding"][0]))
 
     t4_ms = _utc_ms(2026, 1, 1, 4, 0)
     bars_5m = _bars_df(
@@ -1152,28 +1093,25 @@ _USDM_CONFIG_KWARGS: dict[str, Any] = {
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "product_type", "environment", "us", "spot_mode"),
+    ("kwargs", "product_type", "environment", "spot_mode"),
     [
-        (_USDM_CONFIG_KWARGS, BinanceProductType.USD_M, BinanceEnvironment.TESTNET, False, None),
+        (_USDM_CONFIG_KWARGS, BinanceProductType.USD_M, BinanceEnvironment.TESTNET, None),
         (
             {"market": bn.BinanceMarket.SPOT, "environment": "live"},
             BinanceProductType.SPOT,
             BinanceEnvironment.LIVE,
-            False,
             None,
         ),
         (
             {"market": bn.BinanceMarket.SPOT, "us": True},
             BinanceProductType.SPOT,
             BinanceEnvironment.LIVE,
-            True,
             BinanceSpotMarketDataMode.Json,
         ),
         (
             {"market": bn.BinanceMarket.COINM, "environment": "demo"},
             BinanceProductType.COIN_M,
             BinanceEnvironment.DEMO,
-            False,
             None,
         ),
     ],
@@ -1182,14 +1120,14 @@ def test_binance_config_matrix(
     kwargs: dict[str, Any],
     product_type: BinanceProductType,
     environment: BinanceEnvironment,
-    us: bool,
     spot_mode: BinanceSpotMarketDataMode | None,
 ) -> None:
     configs = bn.build_nautilus_binance_configs(**kwargs)
+    expected_us = bool(kwargs.get("us", False))
     assert configs.data.product_type == product_type
     assert configs.data.environment == environment
-    assert configs.data.us is us
-    assert configs.execution.us is us
+    assert configs.data.us is expected_us
+    assert configs.execution.us is expected_us
     if spot_mode is not None:
         assert configs.data.spot_market_data_mode == spot_mode
     if "max_retries" in kwargs:
@@ -1210,8 +1148,22 @@ def test_binance_symbols_presets_and_us_spot_regression() -> None:
     us_spot = bn.Binance(market="spot").build_nautilus_configs(us=True)
     assert us_spot.data.us is True
     assert us_spot.data.spot_market_data_mode == BinanceSpotMarketDataMode.Json
+    for raw_mode, expected_mode in (
+        ("json", BinanceSpotMarketDataMode.Json),
+        ("sbe", BinanceSpotMarketDataMode.Sbe),
+        (BinanceSpotMarketDataMode.Json, BinanceSpotMarketDataMode.Json),
+        (BinanceSpotMarketDataMode.Sbe, BinanceSpotMarketDataMode.Sbe),
+    ):
+        cfg = bn.build_nautilus_binance_configs(
+            market="spot", spot_market_data_mode=cast("Any", raw_mode)
+        )
+        assert cfg.data.spot_market_data_mode == expected_mode
     with pytest.raises(ValueError, match="Spot"):
         bn.build_nautilus_binance_configs(market=bn.BinanceMarket.USDM, us=True)
+    with pytest.raises(ValueError, match="spot_market_data_mode"):
+        bn.build_nautilus_binance_configs(
+            market="spot", spot_market_data_mode=cast("Any", "invalid")
+        )
 
 
 @pytest.mark.parametrize(
@@ -1233,8 +1185,7 @@ def test_binance_init_validation_matrix(
 def test_binance_cache_markets_and_instruments(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    jan_ms = _utc_ms(2026, 1, 1)
-    feb_ms = _utc_ms(2026, 2, 1)
+    jan_ms, feb_ms = _utc_ms(2026, 1, 1), _utc_ms(2026, 2, 1)
     um_root = "data/futures/um"
     kline_jan = f"{um_root}/monthly/klines/BTCUSDT/1m/BTCUSDT-1m-2026-01.zip"
     kline_feb = f"{um_root}/monthly/klines/BTCUSDT/1m/BTCUSDT-1m-2026-02.zip"
@@ -1255,11 +1206,10 @@ def test_binance_cache_markets_and_instruments(
         request_urls.append(str(req.url))
         if req.url.params.get("list-type") == "2":
             prefix = req.url.params["prefix"]
-            token = req.url.params.get("continuation-token")
             if prefix == f"{um_root}/monthly/klines/BTCUSDT/1m/":
                 xml = (
                     _s3_listing_xml([kline_jan], truncated=True, next_token="p2")
-                    if token is None
+                    if req.url.params.get("continuation-token") is None
                     else _s3_listing_xml([kline_feb])
                 )
                 return httpx.Response(200, text=xml)
@@ -1311,21 +1261,9 @@ def test_binance_cache_markets_and_instruments(
         assert _bar_height() == 30
         assert request_urls
 
-        # Concurrent readers on cached parquet
-        worker_errors: list[Exception] = []
-
-        def _worker() -> None:
-            try:
-                assert _bar_height("2026-01-01", "2026-02-28") == 30
-            except Exception as exc:
-                worker_errors.append(exc)
-
-        threads = [threading.Thread(target=_worker) for _ in range(4)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-        assert worker_errors == []
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(_bar_height, "2026-01-01", "2026-02-28") for _ in range(4)]
+            assert [fut.result() for fut in futures] == [30] * 4
 
         bad_calls: Sequence[tuple[tuple[Any, ...], dict[str, Any], str]] = (
             (([],), {}, "at least one symbol"),
@@ -1340,20 +1278,17 @@ def test_binance_cache_markets_and_instruments(
     entries = [
         {"start": None, "end": "2026-01-31", "daily": False, "unbounded_as_of": "2026-02-15"}
     ]
-    assert range_covered(
-        entries, req_start=None, req_end=None, require_daily=False, today=date(2026, 2, 15)
-    )
-    assert not range_covered(
-        entries, req_start=None, req_end=None, require_daily=False, today=date(2026, 2, 16)
-    )
+    for check_day, expected in ((date(2026, 2, 15), True), (date(2026, 2, 16), False)):
+        assert (
+            range_covered(
+                entries, req_start=None, req_end=None, require_daily=False, today=check_day
+            )
+            is expected
+        )
 
     spot_key = "data/spot/monthly/klines/BTCUSDT/1d/BTCUSDT-1d-2026-01.zip"
-    spot_handler = _s3_mock_handler(
-        {"data/spot/monthly/klines/BTCUSDT/1d/": _s3_listing_xml([spot_key])},
-        {spot_key: b"corrupt-zip"},
-    )
     with _make_binance_adapter(
-        spot_handler, market="spot", cache_dir=tmp_path / "spot_cache"
+        _s3_mock_handler({spot_key: b"corrupt-zip"}), market="spot", cache_dir=tmp_path / "spot"
     ) as spot:
         assert not spot.include_funding
         with pytest.raises(base.AdapterError, match="Corrupt Binance Vision zip"):
@@ -1361,12 +1296,8 @@ def test_binance_cache_markets_and_instruments(
 
     coinm_key = "data/futures/cm/monthly/klines/BTCUSD_PERP/1d/BTCUSD_PERP-1d-2026-01.zip"
     coinm_zip = _zip_bytes("cm.csv", _kline_csv(jan_ms, 2, step_ms=24 * HOUR_MS))
-    coinm_handler = _s3_mock_handler(
-        {"data/futures/cm/monthly/klines/BTCUSD_PERP/1d/": _s3_listing_xml([coinm_key])},
-        {coinm_key: coinm_zip},
-    )
     with _make_binance_adapter(
-        coinm_handler, market="coinm", cache_dir=tmp_path / "coinm_cache"
+        _s3_mock_handler({coinm_key: coinm_zip}), market="coinm", cache_dir=tmp_path / "coinm"
     ) as coinm:
         assert coinm.include_funding
         coinm_bundle = coinm.load_bars(
@@ -1383,40 +1314,28 @@ def test_binance_cache_markets_and_instruments(
 
     monkeypatch.setattr(binance_adapter_mod, "load_binance_instruments", _fake_load_instruments)
     loaded = asyncio.run(
-        bn.Binance(market="usdm").load_nautilus_instruments(load_ids="BTCUSDT-PERP.BINANCE")
+        bn.Binance(market="spot").load_nautilus_instruments(
+            load_ids="BTCUSDT.BINANCE", spot_market_data_mode="sbe"
+        )
     )
     assert loaded == ["INST"]
-    assert captured["cfg"].instrument_provider.load_ids == ["BTCUSDT-PERP.BINANCE"]
+    assert captured["cfg"].instrument_provider.load_ids == ["BTCUSDT.BINANCE"]
+    assert captured["cfg"].spot_market_data_mode == BinanceSpotMarketDataMode.Sbe
 
 
 def test_binance_capabilities_and_load_backtest_e2e_perp_funding(tmp_path: Path) -> None:
     """Binance capabilities & load_backtest wire into Strategy().use() and settle exact funding."""
     jan_ms = _utc_ms(2026, 1, 1)
-    um_root = "data/futures/um"
-    kline_key = f"{um_root}/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2026-01.zip"
-    fund_key = f"{um_root}/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2026-01.zip"
-
-    # Flat 100.0 prices over 24 hourly bars, 8h funding settlements at 08:00 (0.001) & 16:00 (0.002)
-    flat_rows = [
-        "open_time,open,high,low,close,volume,close_time,quote_volume,"
-        "count,taker_buy_volume,taker_buy_quote_volume,ignore",
-        *[
-            f"{jan_ms + i * HOUR_MS},100.00,101.00,99.00,100.00,50,"
-            f"{jan_ms + (i + 1) * HOUR_MS - 1},5000,10,25,2500,0"
-            for i in range(24)
-        ],
-    ]
-    kline_zip = _zip_bytes("btc_1h.csv", "\n".join(flat_rows) + "\n")
-    fund_zip = _zip_bytes(
-        "btc_fund.csv",
-        _funding_csv([(jan_ms + 8 * HOUR_MS, 0.001), (jan_ms + 16 * HOUR_MS, 0.002)]),
-    )
+    kline_key = "data/futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2026-01.zip"
+    fund_key = "data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2026-01.zip"
     handler = _s3_mock_handler(
         {
-            f"{um_root}/monthly/klines/BTCUSDT/1h/": _s3_listing_xml([kline_key]),
-            f"{um_root}/monthly/fundingRate/BTCUSDT/": _s3_listing_xml([fund_key]),
-        },
-        {kline_key: kline_zip, fund_key: fund_zip},
+            kline_key: _zip_bytes("btc_1h.csv", _kline_csv(jan_ms, 24, step_ms=HOUR_MS, flat=True)),
+            fund_key: _zip_bytes(
+                "btc_fund.csv",
+                _funding_csv([(jan_ms + 8 * HOUR_MS, 0.001), (jan_ms + 16 * HOUR_MS, 0.002)]),
+            ),
+        }
     )
 
     with _make_binance_adapter(
@@ -1424,8 +1343,7 @@ def test_binance_capabilities_and_load_backtest_e2e_perp_funding(tmp_path: Path)
     ) as adapter:
         caps = adapter.capabilities()
         assert caps.tradeable is True
-        assert "funding" in caps.provides_streams
-        assert "funding_settlement" in caps.provides_streams
+        assert _stream_set("funding funding_settlement").issubset(caps.provides_streams)
 
         strat = (
             nt.Strategy("binance_funding_e2e")
@@ -1433,8 +1351,9 @@ def test_binance_capabilities_and_load_backtest_e2e_perp_funding(tmp_path: Path)
             .long(enter=close > 0.0, exit=False)
             .size(qty=10.0)
         )
-        plan = strat.inspect(timeframe="1h", instruments=["BTCUSDT-PERP.BINANCE"])
-        assert plan.adapter_names == ("binance_usdm",)
+        assert strat.inspect(
+            timeframe="1h", instruments=["BTCUSDT-PERP.BINANCE"]
+        ).adapter_names == ("binance_usdm",)
 
         res = nt.run(
             strat,
@@ -1473,75 +1392,68 @@ def test_ox_malformed_json_errors(response: httpx.Response, match: str) -> None:
 def test_ox_client_pagination_fast_vs_raw_and_liquidations() -> None:
     calls: list[tuple[str, bytes, dict[str, str]]] = []
     dirty_candle = {
+        **_candle_row(T0_MS, (100.0, 102.0, 99.0, 101.0, 0.0), short_keys=True),
         "timestamp": True,
-        "t": T0_MS,
         "open": {"a": 1},
-        "o": 100.0,
         "high": [1],
-        "h": 102.0,
         "low": False,
-        "l": 99.0,
         "close": True,
-        "c": 101.0,
         "volume": True,
         "x": {"a": 1},
     }
+    dirty_candle.pop("v")
     clean_candle = {
         **_candle_row(T0_MS + MIN_MS, (101.0, 104.0, 100.5, 103.0, 25.0)),
         "t": T0_MS + MIN_MS,
         "x": [1],
     }
-    candle_rows = [dirty_candle, clean_candle, {"t": T0_MS + 2 * MIN_MS, "close": True, "x": "m"}]
-    oi_rows = [
-        _oi_row(T0_MS + 30_000, 0.0, 0.0, 0.0, 0.0, oracle_price=0.0, spread=True, x={"k": 1}),
-        _oi_row(T0_MS + 90_000, 750.0, 100.0, 102.5, 103.0, x=[3]),
-    ]
-    funding_rows = [
-        {"timestamp": T0_MS + 30_000, "premium": 0.0, "funding_rate": 0.0},
-        {"timestamp": T0_MS + 90_000, "premium": -0.0001, "funding_rate": 0.0002},
-    ]
-    vol_rows = [
-        {"t": T0_MS, "short_usd": True, "long_usd": {"b": 1}},
-        {"t": T0_MS + MIN_MS, "short_usd": 400.0, "long_usd": False},
-    ]
-    flow_rows = [
-        {"t": T0_MS, "orders_force_canceled": True},
-        {"t": T0_MS + MIN_MS, "orders_force_canceled": 12.0},
-    ]
-    liq_rows = [
-        {"timestamp": T0_MS + 15_000, "side": "short", "price": 100.0, "size": 2.0},
-        {"timestamp": T0_MS + 25_000, "side": "long", "usd": 150.0},
-    ]
-    routes = {
-        "/candles/": _json_ok(candle_rows, meta={"has_more": False}),
-        "/openinterest/": _json_ok(oi_rows),
-        "/funding/": _json_ok(funding_rows),
-        "/volume": _json_ok(vol_rows),
-        "/flow": _json_ok(flow_rows),
-        "/orderbook/": _json_ok([_orderbook_row(T0_MS + 59_000, 100.0, 4.0, 101.0, 6.0)]),
-        "/trades/": _json_ok([_trade_row(T0_MS + 10_000, "B", 100.8, 3.0, 1, 10, True)]),
-        "/liquidations/": _json_ok(liq_rows),
-    }
 
-    def _handler(req: httpx.Request) -> httpx.Response:
-        path, raw_path, params = req.url.path, req.url.raw_path, dict(req.url.params)
-        calls.append((path, raw_path, params))
+    def _record_and_verify(req: httpx.Request) -> None:
+        calls.append((req.url.path, req.url.raw_path, dict(req.url.params)))
         assert req.headers["X-API-Key"] == "secret-oxa-key"
         assert req.headers["0xArchive-Version"] == ox.OXARCHIVE_VERSION
-        if path == "/v1/test/pages":
-            row = (
-                {"timestamp": T0_MS, "v": 1}
-                if params.get("cursor") is None
-                else {"timestamp": T0_MS + 1000, "v": 2}
-            )
-            return _json_ok([row], meta={"next_cursor": "c2", "has_more": True})
-        for key, resp in routes.items():
-            matched = path.endswith(key) if key in ("/volume", "/flow") else key in path
-            if matched:
-                return resp
-        return _json_ok()
 
-    with _make_ox_client(_handler, api_key="secret-oxa-key") as client:
+    handler = _ox_router(
+        {
+            "/v1/test/pages": lambda req: _json_ok(
+                [{"timestamp": T0_MS, "v": 1}]
+                if req.url.params.get("cursor") is None
+                else [{"timestamp": T0_MS + 1000, "v": 2}],
+                meta={"next_cursor": "c2", "has_more": True},
+            ),
+            "/candles/": _json_ok(
+                [dirty_candle, clean_candle, {"t": T0_MS + 2 * MIN_MS, "close": True, "x": "m"}],
+                meta={"has_more": False},
+            ),
+            "/openinterest/": [
+                _oi_row(
+                    T0_MS + 30_000, 0.0, 0.0, 0.0, 0.0, oracle_price=0.0, spread=True, x={"k": 1}
+                ),
+                _oi_row(T0_MS + 90_000, 750.0, 100.0, 102.5, 103.0, x=[3]),
+            ],
+            "/funding/": [
+                {"timestamp": T0_MS + 30_000, "premium": 0.0, "funding_rate": 0.0},
+                {"timestamp": T0_MS + 90_000, "premium": -0.0001, "funding_rate": 0.0002},
+            ],
+            "/volume": [
+                {"t": T0_MS, "short_usd": True, "long_usd": {"b": 1}},
+                {"t": T0_MS + MIN_MS, "short_usd": 400.0, "long_usd": False},
+            ],
+            "/flow": [
+                {"t": T0_MS, "orders_force_canceled": True},
+                {"t": T0_MS + MIN_MS, "orders_force_canceled": 12.0},
+            ],
+            "/orderbook/": [_orderbook_row(T0_MS + 59_000, 100.0, 4.0, 101.0, 6.0)],
+            "/trades/": [_trade_row(T0_MS + 10_000, "B", 100.8, 3.0)],
+            "/liquidations/": [
+                {"timestamp": T0_MS + 15_000, "side": "short", "price": 100.0, "size": 2.0},
+                {"timestamp": T0_MS + 25_000, "side": "long", "usd": 150.0},
+            ],
+        },
+        on_request=_record_and_verify,
+    )
+
+    with _make_ox_client(handler, api_key="secret-oxa-key") as client:
         assert "secret-oxa-key" not in repr(client)
         paged = client.fetch_paginated("/v1/test/pages", T0_MS, T0_MS + 10_000, limit=1)
         assert [row["v"] for row in paged] == [1, 2]
@@ -1579,9 +1491,11 @@ def test_ox_client_pagination_fast_vs_raw_and_liquidations() -> None:
         assert df_empty.schema == df_fast.schema
 
         calls.clear()
-        raw_streams = _stream_set("bid_sz ask_sz buy_vol liq_buy_usd")
         df_raw = client.fetch_enriched_window(
-            "BTC", T0_MS, T0_MS + MIN_MS, required_streams=raw_streams
+            "BTC",
+            T0_MS,
+            T0_MS + MIN_MS,
+            required_streams=_stream_set("bid_sz ask_sz buy_vol liq_buy_usd"),
         )
         assert df_raw.height == 1
         _assert_columns_approx(df_raw, bid_sz=[4.0], buy_vol=[3.0], liq_buy_usd=[200.0])
@@ -1593,45 +1507,37 @@ def test_ox_client_pagination_fast_vs_raw_and_liquidations() -> None:
         ]
 
     single_candle = _candle_row(T0_MS, (100.0, 101.0, 99.0, 100.5, 1.0), short_keys=True)
-    with _make_ox_client(
-        lambda req: _json_ok([single_candle]) if "/candles/" in req.url.path else _json_ok()
-    ) as client:
-        df_missing_aux = client.fetch_enriched_window(
+    with _make_ox_client(_ox_router({"/candles/": [single_candle]})) as client:
+        df_missing = client.fetch_enriched_window(
             "BTC", T0_MS, T0_MS + MIN_MS, required_streams=_stream_set("oi mark_px funding")
         )
-        assert df_missing_aux.height == 1
-        for col in ("oi", "mark_px", "funding"):
-            assert col in df_missing_aux.columns
-            assert math.isnan(df_missing_aux[col][0])
+        assert df_missing.height == 1
+        assert all(math.isnan(df_missing[col][0]) for col in ("oi", "mark_px", "funding"))
 
 
 def test_ox_barbell_books_causality_and_live_poller() -> None:
     liq_levels = [
-        (98.4, 999_999, 100),
-        (98.5, 10_000, 500),
-        (99.5, 25_000, 300),
-        (100.0, 77_777, 88_888),
-        (100.8, 400, 40_000),
-        (101.49, 200, 15_000),
-        (101.6, 100, 888_888),
+        (98.4, 999_999.0, 100.0),
+        (98.5, 10_000.0, 500.0),
+        (99.5, 25_000.0, 300.0),
+        (100.0, 77_777.0, 88_888.0),
+        (100.8, 400.0, 40_000.0),
+        (101.49, 200.0, 15_000.0),
+        (101.6, 100.0, 888_888.0),
     ]
     trig_levels = [
-        (97.9, 0, 100),
-        (98.2, 1, 6),
-        (99.0, 2, 12),
-        (99.8, 10, 5),
-        (100.1, 50, 0),
-        (101.0, 20, 5),
-        (102.0, 10, 2),
-        (102.5, 100, 0),
+        (97.9, 0.0, 100.0),
+        (98.2, 1.0, 6.0),
+        (99.0, 2.0, 12.0),
+        (99.8, 10.0, 5.0),
+        (100.1, 50.0, 0.0),
+        (101.0, 20.0, 5.0),
+        (102.0, 10.0, 2.0),
+        (102.5, 100.0, 0.0),
     ]
-    liq_book = ox.LiqBookSnapshot(
-        T0_MS, tuple(ox.LiqBookLevel(p, float(a), float(b)) for p, a, b in liq_levels)
-    )
+    liq_book = ox.LiqBookSnapshot(T0_MS, tuple(ox.LiqBookLevel(*lvl) for lvl in liq_levels))
     trig_book = ox.TriggerBookSnapshot(
-        T0_MS,
-        100.2,
-        tuple(ox.TriggerBookLevel(p, float(a), float(b)) for p, a, b in trig_levels),
+        T0_MS, 100.2, tuple(ox.TriggerBookLevel(*lvl) for lvl in trig_levels)
     )
 
     assert ox.compute_downstream_fuel(liq_book, trig_book, 1, 100.0, 0.015) == pytest.approx(
@@ -1647,15 +1553,19 @@ def test_ox_barbell_books_causality_and_live_poller() -> None:
     assert ox.compute_trigger_skew(None) == 0.0
 
     stale_ms = ox.BOOK_MAX_STALE_MS
-    raw_liq_snap = _book_snapshot(T0_MS, [(100.0, 10.0, 0.0)])
     assert (
-        ox.parse_liq_book_snapshot(raw_liq_snap, now_ms=T0_MS + stale_ms + 1, max_stale_ms=stale_ms)
+        ox.parse_liq_book_snapshot(
+            _book_snapshot(T0_MS, [(100.0, 10.0, 0.0)]),
+            now_ms=T0_MS + stale_ms + 1,
+            max_stale_ms=stale_ms,
+        )
         is None
     )
     parsed_trig = ox.parse_trigger_book_snapshot(
         _book_snapshot(T0_MS, [(101.0, 20.0, 5.0)], mid_price=100.2)
     )
-    assert parsed_trig is not None and len(parsed_trig.levels) == 1
+    assert parsed_trig is not None
+    assert len(parsed_trig.levels) == 1
 
     bar_ts = np.array([T0_MS - 1, T0_MS, T0_MS + stale_ms + 1], dtype=np.int64)
     fuel_up, fuel_dn, skew = ox.align_books_causal(
@@ -1663,9 +1573,8 @@ def test_ox_barbell_books_causality_and_live_poller() -> None:
     )
     assert fuel_up.tolist() == pytest.approx([0.0, 56_515.0, 0.0])
     assert fuel_dn.tolist() == pytest.approx([0.0, 35_990.0, 0.0])
-    assert skew[0] == 0.0
+    assert (skew[0], skew[2]) == (0.0, 0.0)
     assert skew[1] != 0.0
-    assert skew[2] == 0.0
 
     req_live = _stream_set("pos_long_entry vwap_breadth_pct s2_fuel_up_usd s3_trigger_skew_2pct")
     assert req_live.issubset(ox.OXARCHIVE_ALL_STREAMS & ox.OXARCHIVE_LIVE_POLL_STREAMS)
@@ -1674,23 +1583,19 @@ def test_ox_barbell_books_causality_and_live_poller() -> None:
 
     now_ms = T0_MS + 3 * HOUR_MS
     poller_hits: list[str] = []
+    poller_handler = _ox_router(
+        {
+            "/breadth/above-vwap/current": {"timestamp": now_ms - MIN_MS, "value_pct": 62.5},
+            "/positions/BAD/summary": httpx.Response(500, text="leaked super-secret-key"),
+            "/positions/BTC/summary": _position_summary_row(
+                now_ms - MIN_MS, 90_000.0, 91_000.0, 0.45, 0.35, quality="ok"
+            ),
+            "/current": _oi_row(-1, 200.0, mid_price=100.0),
+        },
+        on_request=lambda req: poller_hits.append(req.url.path),
+    )
 
-    def _poller_handler(req: httpx.Request) -> httpx.Response:
-        path = req.url.path
-        poller_hits.append(path)
-        if "/breadth/above-vwap/current" in path:
-            return _json_ok({"timestamp": now_ms - 60_000, "value_pct": 62.5})
-        if "/positions/BAD/summary" in path:
-            return httpx.Response(500, text="leaked super-secret-key")
-        if "/positions/BTC/summary" in path:
-            return _json_ok(
-                _position_summary_row(now_ms - 60_000, 90_000.0, 91_000.0, 0.45, 0.35, quality="ok")
-            )
-        if path.endswith("/current"):
-            return _json_ok(_oi_row(-1, 200.0, mid_price=100.0))
-        return _json_ok()
-
-    adapter = _make_ox_adapter(_poller_handler, api_key="super-secret-key")
+    adapter = _make_ox_adapter(poller_handler, api_key="super-secret-key")
     assert "super-secret-key" not in repr(adapter)
     poll_streams = _stream_set(
         "vwap_breadth_pct pos_long_entry oi_one_side_usd impact_spread_bps venue_is_hip3"
@@ -1708,52 +1613,48 @@ def test_ox_barbell_books_causality_and_live_poller() -> None:
     assert sum(1 for p in poller_hits if "/breadth/" in p) == 1
     assert not any("/levels" in p or "/trigger-levels" in p for p in poller_hits)
 
-    # Full barbell enriched window causality check
-    bb_candles = [
-        _candle_row(T0_MS + idx * MIN_MS, (100.0, 101.0, 99.0, 100.0, 5.0), short_keys=True)
-        for idx in range(15)
-    ]
-    bb_positions = [
-        _position_summary_row(T0_MS + MIN_MS, 99.0, 101.0, 0.4, 0.3),
-        _position_summary_row(T0_MS + MIN_MS + 1, 888.0, 888.0, 0.9, 0.9),
-    ]
-    bb_liq = [_book_snapshot(T0_MS + MIN_MS, [(100.8, 0.0, 5000.0)])]
-    bb_trig = [_book_snapshot(T0_MS + MIN_MS, [(101.0, 10.0, 0.0)], mid_price=100.0)]
     vol_15m = {"t": T0_MS, "long_usd": 777.0, "short_usd": 333.0}
     vol_24h = {"t": T0_MS - HOUR_MS, "long_usd": 1200.0, "short_usd": 800.0}
-
-    def _barbell_handler(req: httpx.Request) -> httpx.Response:
-        path = req.url.path
-        if "/candles/" in path:
-            return _json_ok(bb_candles)
-        if "/positions/" in path:
-            return _json_ok(bb_positions)
-        if path.endswith("/volume"):
-            return _json_ok([vol_15m if req.url.params.get("interval") == "15m" else vol_24h])
-        if path.endswith("/flow"):
-            return _json_ok([{"t": T0_MS, "limit_orders_placed": 11.0}])
-        if "/levels/history" in path:
-            return _json_ok(bb_liq)
-        if "/trigger-levels/history" in path:
-            return _json_ok(bb_trig)
-        return _json_ok()
+    barbell_handler = _ox_router(
+        {
+            "/candles/": [
+                _candle_row(T0_MS + idx * MIN_MS, (100.0, 101.0, 99.0, 100.0, 5.0), short_keys=True)
+                for idx in range(15)
+            ],
+            "/positions/": [
+                _position_summary_row(T0_MS + MIN_MS, 99.0, 101.0, 0.4, 0.3),
+                _position_summary_row(T0_MS + MIN_MS + 1, 888.0, 888.0, 0.9, 0.9),
+            ],
+            "/volume": lambda req: _json_ok(
+                [vol_15m if req.url.params.get("interval") == "15m" else vol_24h]
+            ),
+            "/flow": [{"t": T0_MS, "limit_orders_placed": 11.0}],
+            "/levels/history": [_book_snapshot(T0_MS + MIN_MS, [(100.8, 0.0, 5000.0)])],
+            "/trigger-levels/history": [
+                _book_snapshot(T0_MS + MIN_MS, [(101.0, 10.0, 0.0)], mid_price=100.0)
+            ],
+        }
+    )
 
     barbell_streams = _stream_set(
         "pos_long_entry liq_long_24h_usd maj_liq_long_15m_usd of_limit_placed "
         "s2_fuel_up_usd s3_trigger_skew_2pct"
     )
-    with _make_ox_client(_barbell_handler) as client:
+    with _make_ox_client(barbell_handler) as client:
         df_bb = client.fetch_enriched_window(
             "BTC", T0_MS, T0_MS + 15 * MIN_MS, required_streams=barbell_streams
         )
     assert df_bb.height == 15
     assert df_bb["pos_long_entry"][:2].to_list() == pytest.approx([99.0, 888.0])
-    assert df_bb["liq_long_24h_usd"][0] == pytest.approx(1200.0)
     assert all(val == 0.0 for val in df_bb["maj_liq_long_15m_usd"][:14].to_list())
     assert df_bb["maj_liq_long_15m_usd"][14] == pytest.approx(777.0)
-    assert df_bb["of_limit_placed"][0] == pytest.approx(11.0)
-    assert df_bb["s2_fuel_up_usd"][0] == pytest.approx(6010.0)
-    assert df_bb["s3_trigger_skew_2pct"][0] == pytest.approx(1.0)
+    _assert_columns_approx(
+        df_bb.head(1),
+        liq_long_24h_usd=[1200.0],
+        of_limit_placed=[11.0],
+        s2_fuel_up_usd=[6010.0],
+        s3_trigger_skew_2pct=[1.0],
+    )
 
 
 @pytest.mark.parametrize(
@@ -1775,27 +1676,27 @@ def test_ox_1h_fast_path_gating_matrix(
 
 def test_ox_1h_causality_persistent_and_consolidated_cache(tmp_path: Path) -> None:
     t1_ms = T0_MS + HOUR_MS
-    candles_1h = [
-        _candle_row(T0_MS, (100.0, 102.0, 99.0, 101.0, 10.0)),
-        _candle_row(t1_ms, (101.0, 104.0, 100.0, 103.0, 12.0)),
-    ]
-    oi_1h = [_oi_row(T0_MS, 100.0, 100.0, 99.9, 100.1), _oi_row(t1_ms, 999.0, 100.0, 99.8, 100.2)]
+    causal_handler = _ox_router(
+        {
+            "/candles/": [
+                _candle_row(T0_MS, (100.0, 102.0, 99.0, 101.0, 10.0)),
+                _candle_row(t1_ms, (101.0, 104.0, 100.0, 103.0, 12.0)),
+            ],
+            "/openinterest/": [
+                _oi_row(T0_MS, 100.0, 100.0, 99.9, 100.1),
+                _oi_row(t1_ms, 999.0, 100.0, 99.8, 100.2),
+            ],
+        }
+    )
 
-    def _causal_1h_handler(req: httpx.Request) -> httpx.Response:
-        if "/candles/" in req.url.path:
-            return _json_ok(candles_1h)
-        if "/openinterest/" in req.url.path:
-            return _json_ok(oi_1h)
-        return _json_ok()
-
-    with _make_ox_client(_causal_1h_handler) as client:
+    with _make_ox_client(causal_handler) as client:
         df_1h = client.fetch_enriched_window_1h(
             "BTC",
             T0_MS,
             T0_MS + 2 * HOUR_MS,
             required_streams=_stream_set("oi oi_one_side_usd impact_spread_bps"),
         )
-        assert df_1h["ts_event"].to_list() == _ms_to_ns(T0_MS + HOUR_MS, T0_MS + 2 * HOUR_MS)
+        assert df_1h["ts_event"].to_list() == _ms_to_ns(t1_ms, T0_MS + 2 * HOUR_MS)
         _assert_columns_approx(
             df_1h,
             oi=[100.0, 999.0],
@@ -1804,40 +1705,31 @@ def test_ox_1h_causality_persistent_and_consolidated_cache(tmp_path: Path) -> No
         )
         with pytest.raises(ValueError, match="sub-hourly"):
             client.fetch_enriched_window_1h(
-                "BTC", T0_MS, T0_MS + HOUR_MS, required_streams=_stream_set("bid_sz")
+                "BTC", T0_MS, t1_ms, required_streams=_stream_set("bid_sz")
             )
 
     seen_requests: list[tuple[str, int, int]] = []
     day2_ms = T0_MS + 24 * HOUR_MS
 
-    def _generate_rows(start_ms: int, end_ms: int, kind: str) -> list[dict[str, Any]]:
-        timestamps = range((start_ms // HOUR_MS) * HOUR_MS, end_ms + 1, HOUR_MS)
-        if kind == "candle":
-            return [_candle_row(ts) for ts in timestamps]
-        if kind == "funding":
-            return [{"timestamp": ts, "funding_rate": 0.0001} for ts in timestamps]
-        return [_oi_row(ts, 555.0) for ts in timestamps]
-
     def _cache_handler(req: httpx.Request) -> httpx.Response:
         path = req.url.path
-        start_ms = int(req.url.params["start"])
-        end_ms = int(req.url.params["end"])
+        start_ms, end_ms = int(req.url.params["start"]), int(req.url.params["end"])
         seen_requests.append((path, start_ms, end_ms))
         if "/OLD" in path and "/candles/" in path:
-            cap = min(end_ms, day2_ms - 1)
-            return _json_ok([] if start_ms > cap else _generate_rows(start_ms, cap, "candle"))
-        for marker, kind in (
-            ("/candles/", "candle"),
-            ("/funding/", "funding"),
-            ("/openinterest/", "oi"),
-        ):
-            if marker in path:
-                return _json_ok(_generate_rows(start_ms, end_ms, kind))
+            end_ms = min(end_ms, day2_ms - 1)
+        timestamps = [] if start_ms > end_ms else list(_stepped_ts(start_ms, end_ms, HOUR_MS))
+        if "/candles/" in path:
+            return _json_ok([_candle_row(ts) for ts in timestamps])
+        if "/funding/" in path:
+            return _json_ok([{"timestamp": ts, "funding_rate": 0.0001} for ts in timestamps])
+        if "/openinterest/" in path:
+            return _json_ok([_oi_row(ts, 555.0) for ts in timestamps])
         return _json_ok()
 
     adapter = _make_ox_adapter(_cache_handler, cache_dir=tmp_path / "persistent_cache")
 
     def _load_1h(symbol: str, start: str, end: str, streams: str = "") -> pl.DataFrame:
+        seen_requests.clear()
         bundle = adapter.load_backtest(
             _mock_plan(symbol, streams=streams), timeframe="1h", start=start, end=end
         )
@@ -1849,28 +1741,23 @@ def test_ox_1h_causality_persistent_and_consolidated_cache(tmp_path: Path) -> No
 
     _load_1h("BTC", "2026-08-01", "2026-08-01")
     _load_1h("BTC", "2026-08-03", "2026-08-03")
-    seen_requests.clear()
     assert _load_1h("BTC", "2026-08-02", "2026-08-02").height == 24
     assert len(seen_requests) == 1
 
-    seen_requests.clear()
     assert _load_1h("BTC", "2026-08-01", "2026-08-03").height == 72
     assert seen_requests == []
 
     # Per-stream incremental column merge
     _load_1h("ETH", "2026-08-01", "2026-08-01", "funding oi")
     _load_1h("ETH", "2026-08-01", "2026-08-02", "funding")
-    seen_requests.clear()
     eth_oi = _load_1h("ETH", "2026-08-02", "2026-08-02", "oi")
     assert all(val == pytest.approx(555.0) for val in eth_oi["oi"].to_list())
     assert any("/openinterest/" in p for p, _, _ in seen_requests)
 
-    seen_requests.clear()
     assert _load_1h("ETH", "2026-08-01", "2026-08-02", "funding oi").height == 48
     assert seen_requests == []
 
     # HIP-3 uses NY timezone bounds while core crypto uses UTC
-    seen_requests.clear()
     _load_1h("xyz:XYZ100", "2026-08-01", "2026-08-01")
     ny_midnight_ms = int(
         datetime(2026, 8, 1, 0, 0, tzinfo=base.NY_TZ).astimezone(UTC).timestamp() * 1000
@@ -1900,19 +1787,16 @@ def test_ox_1h_causality_persistent_and_consolidated_cache(tmp_path: Path) -> No
 
     assert ox.has_consolidated_1h_cache(cons_dir)
     assert ox.discover_consolidated_1h_symbols(cons_dir) == ["BTC", "ETH"]
-    loaded = ox.load_consolidated_1h_cache(
+    btc_df = ox.load_consolidated_1h_cache(
         cons_dir,
         symbols=["BTC"],
         required_streams=_stream_set("funding oi impact_spread_bps premium"),
-    )
-    btc_df = loaded["BTC"]
+    )["BTC"]
     assert btc_df["ts_event"].to_list() == _ms_to_ns(t1_ms, T0_MS + 2 * HOUR_MS)
     assert btc_df["funding"].to_list() == pytest.approx([0.0003, 0.0])
     assert (btc_df["oi"][0], btc_df["premium"][0]) == pytest.approx((1000.0, 0.02))
-
-    cons_adapter = ox.OxArchive(cache_dir=cons_dir)
     assert (
-        cons_adapter.load_backtest(
+        ox.OxArchive(cache_dir=cons_dir).load_backtest(
             _mock_plan("BTC"), timeframe="1h", start="2020-01-01", end="2020-01-02"
         )
         is None
@@ -1924,26 +1808,24 @@ def test_ox_4h_fast_path_tick_fallback_hydrate_warmup_and_force_cancels_e2e(tmp_
     seen_intervals: list[tuple[str, str | None]] = []
 
     def _routing_handler(req: httpx.Request) -> httpx.Response:
-        path = req.url.path
-        interval = req.url.params.get("interval")
+        path, interval = req.url.path, req.url.params.get("interval")
         seen_intervals.append((path, interval))
-        start_ms = int(req.url.params["start"])
-        end_ms = int(req.url.params["end"])
+        start_ms, end_ms = int(req.url.params["start"]), int(req.url.params["end"])
         if "/candles/" in path:
             step = HOUR_MS if interval == "1h" else MIN_MS
-            timestamps = range((start_ms // step) * step, end_ms + 1, step)
-            rows = [_candle_row(ts, (100.0, 101.0, 99.0, 100.0, 10.0)) for ts in timestamps]
+            ohlcv = (100.0, 101.0, 99.0, 100.0, 10.0)
+            rows = [_candle_row(ts, ohlcv) for ts in _stepped_ts(start_ms, end_ms, step)]
             return _json_ok(rows)
         if "/funding/" in path:
-            timestamps = range((start_ms // HOUR_MS) * HOUR_MS, end_ms + 1, HOUR_MS)
-            return _json_ok([{"timestamp": ts, "funding_rate": 0.001} for ts in timestamps])
+            ts_1h = _stepped_ts(start_ms, end_ms, HOUR_MS)
+            return _json_ok([{"timestamp": ts, "funding_rate": 0.001} for ts in ts_1h])
         if path.endswith("/flow"):
-            timestamps = range((start_ms // MIN_MS) * MIN_MS, end_ms + 1, MIN_MS)
-            return _json_ok([{"t": ts, "orders_force_canceled": 5.0} for ts in timestamps])
+            ts_1m = _stepped_ts(start_ms, end_ms, MIN_MS)
+            return _json_ok([{"t": ts, "orders_force_canceled": 5.0} for ts in ts_1m])
         if "/orderbook/" in path:
             return _json_ok([_orderbook_row(start_ms + 30_000, 99.5, 5.0, 100.5, 5.0)])
         if "/trades/" in path:
-            return _json_ok([_trade_row(start_ms + 15_000, "B", 100.0, 2.0, 1, 10, True)])
+            return _json_ok([_trade_row(start_ms + 15_000, "B", 100.0, 2.0)])
         return _json_ok()
 
     # 1. 4h bar load uses 1h fast-path and resamples to 6 bars/day; tick falls back to 1m
@@ -1953,12 +1835,10 @@ def test_ox_4h_fast_path_tick_fallback_hydrate_warmup_and_force_cancels_e2e(tmp_
     )
     assert bundle_4h is not None
     assert bundle_4h.bars["BTC"]["4h"].height == 6
-    assert any(iv == "1h" for p, iv in seen_intervals if "/candles/" in p)
-    assert not any(iv == "1m" for p, iv in seen_intervals if "/candles/" in p)
+    assert {iv for p, iv in seen_intervals if "/candles/" in p} == {"1h"}
 
     seen_intervals.clear()
-    adapter_tick = _make_ox_adapter(_routing_handler, cache_dir=tmp_path / "ox_tick")
-    bundle_tick = adapter_tick.load_backtest(
+    bundle_tick = _make_ox_adapter(_routing_handler, cache_dir=tmp_path / "ox_tick").load_backtest(
         _mock_plan("BTC", streams="funding", min_resolution="tick"),
         timeframe="1h",
         start="2026-08-01T00:00:00Z",
@@ -1968,17 +1848,15 @@ def test_ox_4h_fast_path_tick_fallback_hydrate_warmup_and_force_cancels_e2e(tmp_
     assert len(bundle_tick.ticks["BTC"]) > 0
     assert any("/orderbook/" in p for p, _ in seen_intervals)
     assert any("/trades/" in p for p, _ in seen_intervals)
-    assert not any(iv == "1h" for p, iv in seen_intervals if "/candles/" in p)
+    assert "1h" not in {iv for p, iv in seen_intervals if "/candles/" in p}
 
     # 2. Single-symbol hydrate_warmup() exercises 1h fast-path + local cache fallback on REST error
-    seen_intervals.clear()
     warmed_1h = adapter_4h.hydrate_warmup(
         "BTC", timeframe="1h", lookback_minutes=240, required_streams=_stream_set("funding")
     )
     assert warmed_1h.height >= 4
     assert "funding" in warmed_1h.columns
 
-    # REST failure falls back to local bars_1m cache cleanly
     fallback_cache = tmp_path / "warmup_fallback"
     _write_bars_parquet(
         fallback_cache / "bars_1m" / "BTC_20260801.parquet",
@@ -1990,15 +1868,13 @@ def test_ox_4h_fast_path_tick_fallback_hydrate_warmup_and_force_cancels_e2e(tmp_
         api_key="secret-key-123",
         cache_dir=fallback_cache,
     )
-    fallback_df = failing_ox.hydrate_warmup("BTC", timeframe="1m", lookback_minutes=5)
-    assert fallback_df.height == 5
+    assert failing_ox.hydrate_warmup("BTC", timeframe="1m", lookback_minutes=5).height == 5
 
     # 3. E2E nt.run() on 1m OxArchive fast-path with force_cancels and 1x/h perpetual funding
     seen_intervals.clear()
-    e2e_adapter = _make_ox_adapter(_routing_handler, cache_dir=tmp_path / "ox_e2e_1m")
     strat = (
         nt.Strategy("ox_fast_1m_e2e")
-        .use(e2e_adapter)
+        .use(_make_ox_adapter(_routing_handler, cache_dir=tmp_path / "ox_e2e_1m"))
         .long(enter=(nt.stream("force_cancels") >= 5.0) & (nt.funding >= 0.0), exit=False)
         .size(qty=10.0)
         .watch(fc=nt.stream("force_cancels"), fr=nt.funding)
@@ -2071,7 +1947,6 @@ def test_ox_local_flat_collision_safety_and_bulk_warmup(tmp_path: Path) -> None:
     _assert_columns_approx(bundle_sol.bars["SOL"]["1m"], close=[151.0, 152.0])
 
     flat_cache = tmp_path / "flat_cache"
-    ts_overlap = [T0_MS + 2 * MIN_MS, T0_MS + 3 * MIN_MS]
     _write_bars_parquet(
         flat_cache / "BTC_20260801.parquet",
         ts_two,
@@ -2081,7 +1956,7 @@ def test_ox_local_flat_collision_safety_and_bulk_warmup(tmp_path: Path) -> None:
     )
     _write_bars_parquet(
         flat_cache / "BTC_20260802.parquet",
-        ts_overlap,
+        [T0_MS + 2 * MIN_MS, T0_MS + 3 * MIN_MS],
         [103.5, 104.0],
         open_interest=[520.0, 530.0],
         orders_force_canceled=[5.0, 6.0],
@@ -2111,24 +1986,21 @@ def test_ox_local_flat_collision_safety_and_bulk_warmup(tmp_path: Path) -> None:
 
     breadth_calls = 0
 
-    def _bulk_warmup_handler(req: httpx.Request) -> httpx.Response:
+    def _bulk_handler(req: httpx.Request) -> httpx.Response:
         nonlocal breadth_calls
         path = req.url.path
         if "/breadth/above-vwap" in path:
             breadth_calls += 1
-            return _json_ok(
-                [{"timestamp": int(req.url.params["start"]) + 60_000, "value_pct": 55.0}]
-            )
+            ts_ms = int(req.url.params["start"]) + MIN_MS
+            return _json_ok([{"timestamp": ts_ms, "value_pct": 55.0}])
         if "/ETH" in path:
             return httpx.Response(500, text="eth down")
         if "/candles/" in path:
-            return _json_ok(
-                [_candle_row(int(req.url.params["start"]), (100.0, 101.0, 99.0, 100.5, 5.0))]
-            )
+            start_ms = int(req.url.params["start"])
+            return _json_ok([_candle_row(start_ms, (100.0, 101.0, 99.0, 100.5, 5.0))])
         return _json_ok()
 
-    ox_warmup = _make_ox_adapter(_bulk_warmup_handler, cache_dir=local_cache)
-    warmed = ox_warmup.hydrate_warmup_bulk(
+    warmed = _make_ox_adapter(_bulk_handler, cache_dir=local_cache).hydrate_warmup_bulk(
         ["BTC", "ETH"],
         timeframe="1h",
         lookback_bars=2,
@@ -2142,7 +2014,6 @@ def test_ox_live_liq_ws_chunking_redaction_and_stop() -> None:
     sent: list[dict[str, Any]] = []
     statuses: list[tuple[str, dict[str, Any]]] = []
     headers_seen: list[dict[str, Any]] = []
-    btc_chunk_attempts = 0
     liq_event = json.dumps(
         {
             "type": "data",
@@ -2151,21 +2022,15 @@ def test_ox_live_liq_ws_chunking_redaction_and_stop() -> None:
             "data": {"timestamp": T0_MS, "side": "short", "price": 100.0, "size": 5.0},
         }
     )
-
-    def _script_for_sub(msg: dict[str, Any]) -> list[str | Exception]:
-        nonlocal btc_chunk_attempts
-        if msg.get("symbol") == "BTC":
-            btc_chunk_attempts += 1
-            if btc_chunk_attempts == 1:
-                return [liq_event, RuntimeError("ws boom oxa-secret-token")]
-            return [json.dumps({"type": "subscribed", "channel": "liquidations"})]
-        if msg.get("symbol") == "SOL":
-            return [json.dumps({"type": "subscribed", "channel": "liquidations"})]
-        return []
+    sub_ok = json.dumps({"type": "subscribed", "channel": "liquidations"})
+    queues: dict[str, list[list[str | Exception]]] = {
+        "BTC": [[liq_event, RuntimeError("ws boom oxa-secret-token")], [sub_ok]],
+        "SOL": [[sub_ok]],
+    }
 
     def _ws_connect(_url: str, **kw: Any) -> _RoutedFakeWs:
         headers_seen.append(dict(kw.get("additional_headers") or {}))
-        return _RoutedFakeWs(sent, _script_for_sub)
+        return _RoutedFakeWs(sent, queues, lambda msg: msg.get("symbol"))
 
     adapter = ox.OxArchive(api_key="oxa-secret-token", max_symbols_per_ws=2, ws_connect=_ws_connect)
     stream = adapter.build_liquidation_stream(
@@ -2217,16 +2082,15 @@ def test_tradfi_reference_symbol_classification(symbol: str, expected: bool) -> 
 
 
 def test_parquet_tradfi_dst_aliases_and_errors(tmp_path: Path) -> None:
-    vix_df = _bars_df("date", ["2026-01-15", "2026-07-15"], [18.5, 14.5], volume=[0.0, 0.0])
-    vix_df.write_parquet(tmp_path / "vix_1d.parquet")
-
+    _bars_df("date", ["2026-01-15", "2026-07-15"], [18.5, 14.5], volume=[0.0, 0.0]).write_parquet(
+        tmp_path / "vix_1d.parquet"
+    )
     nq_open_ny = datetime(2026, 7, 15, 9, 30, tzinfo=base.NY_TZ)
-    nq_df = pl.DataFrame(
+    pl.DataFrame(
         [(nq_open_ny, 20_000.0, 20_100.0, 19_950.0, 20_050.0)],
         schema=["ts_ny", "open", "high", "low", "close"],
         orient="row",
-    )
-    nq_df.write_parquet(tmp_path / "nqf_1h.parquet")
+    ).write_parquet(tmp_path / "nqf_1h.parquet")
 
     adapter = tf.TradFi(tmp_path)
     assert isinstance(adapter, tf.ParquetTradFi)
@@ -2235,8 +2099,9 @@ def test_parquet_tradfi_dst_aliases_and_errors(tmp_path: Path) -> None:
     assert adapter.can_provide_symbol("NQ=F")
     assert not adapter.can_provide_symbol("UNKNOWN")
 
-    ref_plan = _mock_plan(reference_symbols=("^VIX", "NQ=F"), timeframes=("1h",))
-    bundle = adapter.load_backtest(ref_plan, timeframe="1h")
+    bundle = adapter.load_backtest(
+        _mock_plan(reference_symbols=("^VIX", "NQ=F"), timeframes=("1h",)), timeframe="1h"
+    )
     assert bundle is not None
     assert bundle.tradeable_symbols == frozenset()
     assert bundle.reference_symbols == _stream_set("^VIX NQ=F")
@@ -2249,10 +2114,10 @@ def test_parquet_tradfi_dst_aliases_and_errors(tmp_path: Path) -> None:
 
     with pytest.raises(TypeError, match="directory path or symbol mapping"):
         tf.ParquetTradFi(cast("Any", 123))
-
-    bad_adapter = tf.ParquetTradFi({"^VIX": pl.DataFrame({"close": [10.0]})})
     with pytest.raises(ValueError, match="missing timestamp column"):
-        bad_adapter.load_backtest(None, timeframe="1d", symbols=["^VIX"])
+        tf.ParquetTradFi({"^VIX": pl.DataFrame({"close": [10.0]})}).load_backtest(
+            None, timeframe="1d", symbols=["^VIX"]
+        )
 
 
 def test_yahoo_tradfi_retry_cache_isolation_and_factory(tmp_path: Path) -> None:
@@ -2298,7 +2163,6 @@ def test_yahoo_tradfi_retry_cache_isolation_and_factory(tmp_path: Path) -> None:
         assert yahoo.fetch_symbol("^EMPTY", "2026-07-10", "2026-07-20").is_empty()
 
         latest = yahoo.fetch_latest()
-        assert "^VIX" in latest
         assert latest["^VIX"]["close"] == pytest.approx(15.5)
         assert "^BAD" not in latest
 

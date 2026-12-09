@@ -254,6 +254,39 @@ class _ModeAExecutor:
             bool(self._stray_flatten_cids) and idx in self._stray_flatten_cids.values()
         )
 
+    def _check_lifecycle(
+        self, lfsm: LifecycleFSM, prev_state: LifecycleState | None = None
+    ) -> None:
+        if prev_state is not None:
+            check_mode_a_transition(prev_state, lfsm.ctx.state, symbol=lfsm.symbol)
+        check_mode_a_lifecycle_invariant(lfsm.ctx, symbol=lfsm.symbol)
+
+    def _build_checked_reduce_only_market(
+        self,
+        idx: int,
+        iid: InstrumentId,
+        net_pos: float | Decimal,
+        qty_override: float | Decimal,
+        *,
+        detail: str,
+    ) -> Any | None:
+        meta = self._valuation.get_inst_meta(idx, self._host.cache)
+        if meta is None:
+            return None
+        order = _build_reduce_only_market(
+            self._host.order_factory, meta, iid, net_pos, qty_override=qty_override
+        )
+        if order is None:
+            return None
+        check_order_invariants(
+            order,
+            expected_side=OrderSide.SELL if float(net_pos) > 0.0 else OrderSide.BUY,
+            expected_reduce_only=True,
+            context=self._tradable_symbols[idx],
+            detail=detail,
+        )
+        return order
+
     def _submit_stray_flatten(
         self,
         idx: int,
@@ -263,22 +296,11 @@ class _ModeAExecutor:
         *,
         detail: str,
     ) -> bool:
-        meta = self._valuation.get_inst_meta(idx, self._host.cache)
-        if meta is None:
-            return False
-        stray_ord = _build_reduce_only_market(
-            self._host.order_factory, meta, iid, net_pos, qty_override=stray_abs
+        stray_ord = self._build_checked_reduce_only_market(
+            idx, iid, net_pos, stray_abs, detail=detail
         )
         if stray_ord is None:
             return False
-        net_qty = float(net_pos)
-        check_order_invariants(
-            stray_ord,
-            expected_side=OrderSide.SELL if net_qty > 0.0 else OrderSide.BUY,
-            expected_reduce_only=True,
-            context=self._tradable_symbols[idx],
-            detail=detail,
-        )
         stray_cid = stray_ord.client_order_id
         self._stray_flatten_cids[stray_cid] = idx
         self._order_to_tradable_idx[stray_cid] = idx
@@ -304,21 +326,11 @@ class _ModeAExecutor:
             and ctx.side is not actual_side
         ):
             # Position flipped opposite to the active exit order: replace exit order cleanly
-            meta = self._valuation.get_inst_meta(idx, self._host.cache)
-            if meta is None:
-                return
-            replacement = _build_reduce_only_market(
-                self._host.order_factory, meta, iid, net_pos, qty_override=net_abs
+            replacement = self._build_checked_reduce_only_market(
+                idx, iid, net_pos, net_abs, detail=detail
             )
             if replacement is None:
                 return
-            check_order_invariants(
-                replacement,
-                expected_side=OrderSide.SELL if net_qty > 0.0 else OrderSide.BUY,
-                expected_reduce_only=True,
-                context=self._tradable_symbols[idx],
-                detail=detail,
-            )
             old_exit_cid = ctx.exit_order_id
             new_exit_cid = replacement.client_order_id
             ctx.side = actual_side
@@ -531,8 +543,7 @@ class _ModeAExecutor:
         lfsm = self._lifecycles[idx]
         prev_state = lfsm.ctx.state
         rev = lfsm.on_position_flat()
-        check_mode_a_transition(prev_state, lfsm.ctx.state, symbol=lfsm.symbol)
-        check_mode_a_lifecycle_invariant(lfsm.ctx, symbol=lfsm.symbol)
+        self._check_lifecycle(lfsm, prev_state)
         if rev is not None:
             self.submit_entry(
                 idx=idx, side=rev, ts_event=ts_event, precomp=precomp, is_live=is_live
@@ -637,8 +648,7 @@ class _ModeAExecutor:
                 short_exit=self._read_bool(precomp, plan.short_exit_slot, idx),
             )
             if lfsm.ctx.state is not state:
-                check_mode_a_transition(state, lfsm.ctx.state, symbol=lfsm.symbol)
-                check_mode_a_lifecycle_invariant(lfsm.ctx, symbol=lfsm.symbol)
+                self._check_lifecycle(lfsm, state)
             if state is LifecycleState.FLAT_LOCKOUT:
                 eligible_flat_indices.append(idx)
                 continue
@@ -694,7 +704,6 @@ class _ModeAExecutor:
         max_slots = size_spec.max_slots
         occupied = sum(1 for lf in lifecycles if lf.occupies_slot) if max_slots is not None else 0
         pre_occupied = occupied
-        submitted_any = False
         for _, _, idx, side in candidates:
             if max_slots is not None and occupied >= max_slots:
                 break
@@ -705,11 +714,9 @@ class _ModeAExecutor:
                 self.submit_entry(
                     idx=idx, side=side, ts_event=ts_event, precomp=precomp, is_live=is_live
                 )
-            if not was_occupied and lifecycles[idx].occupies_slot:
-                submitted_any = True
-                if max_slots is not None:
-                    occupied += 1
-        if max_slots is not None and submitted_any:
+            if max_slots is not None and not was_occupied and lifecycles[idx].occupies_slot:
+                occupied += 1
+        if max_slots is not None and occupied > pre_occupied:
             check_mode_a_slot_cap(
                 occupied_count=sum(1 for lf in lifecycles if lf.occupies_slot),
                 max_slots=max_slots,
@@ -948,7 +955,6 @@ class _ModeAExecutor:
         self._order_to_tradable_idx[close_cid] = idx
         prev_state = lfsm.ctx.state
         lfsm.begin_exit(exit_order_id=close_cid, reverse_to=reverse_to)
-        check_mode_a_transition(prev_state, lfsm.ctx.state, symbol=lfsm.symbol)
         check_order_invariants(
             close_order,
             expected_side=OrderSide.SELL if net_qty > 0.0 else OrderSide.BUY,
@@ -956,7 +962,7 @@ class _ModeAExecutor:
             context=lfsm.symbol,
             detail="close",
         )
-        check_mode_a_lifecycle_invariant(lfsm.ctx, symbol=lfsm.symbol)
+        self._check_lifecycle(lfsm, prev_state)
         self._host.submit_order(close_order)
 
     def _capture_frozen_risk(
@@ -1229,7 +1235,6 @@ class _ModeAExecutor:
             deadline_ns=leg.deadline_ns,
             frozen_risk=leg.frozen,
         )
-        check_mode_a_transition(prev_state, lfsm.ctx.state, symbol=lfsm.symbol)
         check_order_invariants(
             entry_order,
             expected_side=leg.side,
@@ -1237,7 +1242,7 @@ class _ModeAExecutor:
             context=lfsm.symbol,
             detail="entry",
         )
-        check_mode_a_lifecycle_invariant(lfsm.ctx, symbol=lfsm.symbol)
+        self._check_lifecycle(lfsm, prev_state)
         self._host.submit_order(entry_order)
 
     def submit_oco_entry(
@@ -1331,9 +1336,8 @@ class _ModeAExecutor:
             oco_deadline_ns=sell_leg.deadline_ns,
             oco_frozen_risk=sell_leg.frozen,
         )
-        check_mode_a_transition(prev_state, lfsm.ctx.state, symbol=lfsm.symbol)
         check_oco_entry_pair(orders, symbol=lfsm.symbol)
-        check_mode_a_lifecycle_invariant(lfsm.ctx, symbol=lfsm.symbol)
+        self._check_lifecycle(lfsm, prev_state)
         self._host.submit_order_list(orders)
 
     def submit_entry(
@@ -1476,35 +1480,26 @@ class _ModeAExecutor:
                         order_list_id=ol_id,
                         linked_order_ids=[tp_cid, sl_cid],
                     ),
-                    self._make_contingent_order(
-                        is_limit=True,
-                        iid=iid,
-                        cid=tp_cid,
-                        side=exit_side,
-                        quantity=leg.qty_obj,
-                        price=tp_px_obj,
-                        tif=TimeInForce.GTC,
-                        reduce_only=True,
-                        now_ns=now_ns,
-                        contingency_type=ContingencyType.OUO,
-                        order_list_id=ol_id,
-                        linked_order_ids=[sl_cid],
-                        parent_order_id=entry_cid,
-                    ),
-                    self._make_contingent_order(
-                        is_limit=False,
-                        iid=iid,
-                        cid=sl_cid,
-                        side=exit_side,
-                        quantity=leg.qty_obj,
-                        price=sl_px_obj,
-                        tif=TimeInForce.GTC,
-                        reduce_only=True,
-                        now_ns=now_ns,
-                        contingency_type=ContingencyType.OUO,
-                        order_list_id=ol_id,
-                        linked_order_ids=[tp_cid],
-                        parent_order_id=entry_cid,
+                    *(
+                        self._make_contingent_order(
+                            is_limit=is_lim,
+                            iid=iid,
+                            cid=child_cid,
+                            side=exit_side,
+                            quantity=leg.qty_obj,
+                            price=child_px,
+                            tif=TimeInForce.GTC,
+                            reduce_only=True,
+                            now_ns=now_ns,
+                            contingency_type=ContingencyType.OUO,
+                            order_list_id=ol_id,
+                            linked_order_ids=[sibling_cid],
+                            parent_order_id=entry_cid,
+                        )
+                        for is_lim, child_cid, child_px, sibling_cid in (
+                            (True, tp_cid, tp_px_obj, sl_cid),
+                            (False, sl_cid, sl_px_obj, tp_cid),
+                        )
                     ),
                 ]
         else:
@@ -1561,7 +1556,6 @@ class _ModeAExecutor:
             sl_order_id=sl_cid,
             tp_order_id=tp_cid,
         )
-        check_mode_a_transition(prev_state, lfsm.ctx.state, symbol=lfsm.symbol)
         exit_side_chk = OrderSide.SELL if leg.side is OrderSide.BUY else OrderSide.BUY
         check_order_invariants(
             contingent_orders[0],
@@ -1578,7 +1572,7 @@ class _ModeAExecutor:
                 context=lfsm.symbol,
                 detail="bracket_child",
             )
-        check_mode_a_lifecycle_invariant(lfsm.ctx, symbol=lfsm.symbol)
+        self._check_lifecycle(lfsm, prev_state)
         self._host.submit_order_list(contingent_orders)
 
     def _effective_be_price(self, ctx: LifecycleContext) -> float:
@@ -1846,8 +1840,7 @@ class _ModeAExecutor:
                 leaves_qty=leaves,
                 ts_event=int(event.ts_event),
             )
-            check_mode_a_transition(prev_state, ctx.state, symbol=lfsm.symbol)
-            check_mode_a_lifecycle_invariant(ctx, symbol=lfsm.symbol)
+            self._check_lifecycle(lfsm, prev_state)
             if leaves <= _QTY_EPS:
                 self._order_to_tradable_idx.pop(cid, None)
             if self._is_open(sibling_cid):
@@ -1978,8 +1971,7 @@ class _ModeAExecutor:
         if outcome is UnfilledTerminationOutcome.RECOVER_OPEN_POSITION and not is_flat:
             lfsm.ctx.side = OrderSide.BUY if net_qty > 0.0 else OrderSide.SELL
             lfsm.ctx.filled_qty = abs(net_qty)
-        check_mode_a_transition(prev_state, lfsm.ctx.state, symbol=lfsm.symbol)
-        check_mode_a_lifecycle_invariant(lfsm.ctx, symbol=lfsm.symbol)
+        self._check_lifecycle(lfsm, prev_state)
         match outcome:
             case UnfilledTerminationOutcome.NONE:
                 pass

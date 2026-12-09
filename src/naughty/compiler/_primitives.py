@@ -612,14 +612,7 @@ def _make_nautilus_scalar_indicator(expr: Any) -> Any:
 
 @dataclass(slots=True)
 class _FlatGuardedBollingerBands:
-    """Wrap ``BollingerBands`` so constant windows emit exact zero-spread bands.
-
-    Eliminates ~1 ULP running-sum drift in Rust ``BollingerBands``:
-    - For ``ma="sma"`` (``_pure_const_only=False``): any flat run of length ``>= period`` emits
-      ``upper == middle == lower == x``, ``width == 0.0`` (``NaN`` if ``x == 0.0``), ``%B == NaN``.
-    - For ``ma="ema"`` (``_pure_const_only=True``): only pure constant series from bar 0 emit exact
-      zero-spread bands, preserving asymptotic exponential decay on post-trend plateaus.
-    """
+    """Wrap ``BollingerBands`` so flat windows emit exact zero-spread bands without ULP drift."""
 
     _inner: BollingerBands
     _period: int
@@ -634,26 +627,12 @@ class _FlatGuardedBollingerBands:
     def __post_init__(self) -> None:
         self._inner_update = self._inner.update_raw
 
-    @property
-    def upper(self) -> float:
-        return self._prev_x if self._flat_active else float(self._inner.upper)
-
-    @property
-    def middle(self) -> float:
-        return self._prev_x if self._flat_active else float(self._inner.middle)
-
-    @property
-    def lower(self) -> float:
-        return self._prev_x if self._flat_active else float(self._inner.lower)
-
     def extract_with_width(self) -> tuple[float, float, float, float]:
         if self._flat_active:
             x = self._prev_x
             return (x, x, x, _NAN if (x == 0.0 or not _isfinite(x)) else 0.0)
         inner = self._inner
-        u = float(inner.upper)
-        m = float(inner.middle)
-        lo = float(inner.lower)
+        u, m, lo = float(inner.upper), float(inner.middle), float(inner.lower)
         return (u, m, lo, compute_bbands_width(u, m, lo))
 
     def update_raw(self, value: float) -> None:
@@ -728,10 +707,7 @@ def _make_multi_output_spec(
 def _extract_multi_output_values(kind: _MultiKind, ind: Any) -> tuple[float, ...]:
     match kind:
         case _MultiKind.BBANDS:
-            if isinstance(ind, _FlatGuardedBollingerBands):
-                return ind.extract_with_width()
-            u, m, lo = float(ind.upper), float(ind.middle), float(ind.lower)
-            return (u, m, lo, compute_bbands_width(u, m, lo))
+            return ind.extract_with_width()
         case _MultiKind.MACD:
             return (float(ind.value), float(ind.signal), float(ind.histogram))
         case _MultiKind.STOCH:
