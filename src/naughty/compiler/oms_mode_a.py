@@ -60,6 +60,7 @@ lazy from naughty.compiler.invariants import (
     check_oco_entry_pair,
     check_order_invariants,
 )
+from naughty.compiler.oms_ladder import _LadderMixin
 lazy from naughty.compiler.precompute import PrecomputedTapeState
 lazy from naughty.compiler.tape import CompiledTape
 lazy from naughty.compiler.valuation import _PortfolioValuation
@@ -164,7 +165,7 @@ def _build_side_risk(spec: Strategy, plan: StrategyPlan, *, is_long: bool) -> _S
     )
 
 
-class _ModeAExecutor:
+class _ModeAExecutor(_LadderMixin):
     """Executes Mode A entries, exits, dynamic targets, scale-out, and fill protection."""
 
     __slots__ = (
@@ -174,6 +175,9 @@ class _ModeAExecutor:
         "_has_dynamic_tp_or_scaleout",
         "_host",
         "_inst_id_to_tradable_idx",
+        "_ladder_entries",
+        "_ladder_exit",
+        "_ladder_target",
         "_lifecycles",
         "_long_risk",
         "_order_to_tradable_idx",
@@ -214,6 +218,9 @@ class _ModeAExecutor:
         self._tape = tape
         self._valuation = valuation
         self._lifecycles = lifecycles
+        self._ladder_entries: list[ClientOrderId | None] = [None] * len(plan.long_limit_slots)
+        self._ladder_exit: ClientOrderId | None = None
+        self._ladder_target = _NAN
         self._tradable_symbols = tradable_symbols
         self._tradable_inst_ids = tradable_inst_ids
         self._tradable_inst_id_strs = tradable_inst_id_strs
@@ -243,6 +250,9 @@ class _ModeAExecutor:
         self._stray_flatten_cids.clear()
         self._stray_flatten_retry_idxs.clear()
         self._pending_modify_req.clear()
+        self._ladder_entries[:] = [None] * len(self._ladder_entries)
+        self._ladder_exit = None
+        self._ladder_target = _NAN
 
     def track_canceling_oco_sibling(self, cid: ClientOrderId, idx: int) -> None:
         """Register an in-flight OCO sibling cancel (e.g. during post-restart reconciliation)."""
@@ -566,7 +576,21 @@ class _ModeAExecutor:
             self._diagnostics["conflict_skips"] += 1
         match decision.action:
             case LifecycleActionKind.NONE:
-                if (
+                if lfsm.ctx.state is LifecycleState.ENTRY_WORKING:
+                    ctx = lfsm.ctx
+                    self._refresh_entry_limit(
+                        idx, ctx.side, ctx.entry_order_id, ctx.frozen_risk, precomp, is_live=is_live
+                    )
+                    if ctx.oco_entry_order_id is not None:
+                        self._refresh_entry_limit(
+                            idx,
+                            ctx.oco_side,
+                            ctx.oco_entry_order_id,
+                            ctx.oco_frozen_risk,
+                            precomp,
+                            is_live=is_live,
+                        )
+                elif (
                     self._has_dynamic_tp_or_scaleout
                     and lfsm.ctx.state is LifecycleState.OPEN_PROTECTED
                 ):
@@ -586,6 +610,60 @@ class _ModeAExecutor:
                 self.close_position(
                     idx, reverse_to=decision.target_side, precomp=precomp, is_live=is_live
                 )
+
+    def _refresh_entry_limit(
+        self,
+        idx: int,
+        side: OrderSide | None,
+        cid: ClientOrderId | None,
+        frozen: FrozenRiskSpec | None,
+        precomp: PrecomputedTapeState,
+        *,
+        is_live: bool,
+    ) -> None:
+        if side is None or frozen is None:
+            return
+        is_long = side is OrderSide.BUY
+        rule = self._spec.long_rule if is_long else self._spec.short_rule
+        if rule is None or not rule.order.dynamic or not self._is_open(cid):
+            return
+        enter_slot = self._plan.long_enter_slot if is_long else self._plan.short_enter_slot
+        if not self._read_bool(precomp, enter_slot, idx):
+            return
+        if getattr(self._cache_order(cid), "is_pending_cancel", False):
+            return
+        price_slot = (
+            self._plan.long_order_price_slot if is_long else self._plan.short_order_price_slot
+        )
+        price = self._read_float(precomp, price_slot, idx)
+        if not _isfinite(price) or price <= 0.0:
+            return
+        meta = self._valuation.get_inst_meta(idx, self._host.cache)
+        if meta is None:
+            return
+        risk = self._long_risk if is_long else self._short_risk
+        if self._tp_dynamic and risk.tp_rule is not None:
+            target = self._read_float(precomp, risk.tp_slot, idx)
+            if _isfinite(target):
+                frozen.tp_val = target
+        price_obj = meta.inst.make_price(price)
+        reference = float(price_obj.as_double())
+        stop = (
+            _compute_sl_price(frozen.sl_kind, frozen.sl_val, side, reference)
+            if frozen.sl_kind is not None
+            else _NAN
+        )
+        qty, _ = self._compute_qty(
+            idx=idx,
+            meta=meta,
+            entry_ref_px=reference,
+            sl_px=stop,
+            precomp=precomp,
+            is_live=is_live,
+            record_dust_skip=False,
+        )
+        if qty is not None:
+            self.safe_modify_order(cid, quantity=qty, price=price_obj)
 
     def _resolve_flat_entry_side(
         self, ctx: LifecycleContext, long_en: bool, short_en: bool
@@ -608,6 +686,9 @@ class _ModeAExecutor:
         return True, OrderSide.BUY if long_en else OrderSide.SELL
 
     def evaluate(self, ts_event: int, *, precomp: PrecomputedTapeState, is_live: bool) -> None:
+        if self._plan.long_limit_slots:
+            self._evaluate_long_limit_ladder(precomp)
+            return
         plan = self._plan
         use_precomp = precomp.active and precomp.row >= 0
         prow = precomp.row
@@ -1819,6 +1900,12 @@ class _ModeAExecutor:
         is_live: bool = False,
     ) -> None:
         cid = event.client_order_id
+        if self._plan.long_limit_slots:
+            if self.is_order_fully_filled(cid):
+                self._forget_ladder_order(cid)
+            if event.order_side is OrderSide.BUY:
+                self._sync_ladder_exit()
+            return
         idx = self.resolve_tradable_idx(cid, event.instrument_id)
         if idx is None:
             return
@@ -1941,6 +2028,9 @@ class _ModeAExecutor:
         precomp: PrecomputedTapeState,
         is_live: bool,
     ) -> None:
+        if self._plan.long_limit_slots:
+            self._forget_ladder_order(cid)
+            return
         idx = self.resolve_tradable_idx(cid, inst_id)
         self._canceling_oco_siblings.pop(cid, None)
         self._canceling_partial_entries.pop(cid, None)

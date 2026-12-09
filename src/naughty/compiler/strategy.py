@@ -1295,7 +1295,12 @@ class NaughtyStrategy(NautilusStrategy):
         )
         if (obs := self._observer) is not None:
             obs.on_position_closed(event, strategy=self)
-        if self._plan.mode is not StrategyMode.MODE_A or idx is None or not is_flat:
+        if (
+            self._plan.mode is not StrategyMode.MODE_A
+            or self._plan.long_limit_slots
+            or idx is None
+            or not is_flat
+        ):
             return
         self._mode_a.cancel_lifecycle_orders(
             self._lifecycles[idx].ctx, track_canceling_entry_idx=idx
@@ -1347,6 +1352,8 @@ def compile_strategy(
         )
     )
     oms_type = OmsType.NETTING
+    if plan.long_limit_slots and (is_live or len(plan.tradable_symbols or ()) != 1):
+        raise CompilationError("A long limit ladder currently requires a single-symbol backtest.")
     resolved_sid: StrategyId | None = None
     if strategy_id is not None:
         if not isinstance(strategy_id, str) or not strategy_id.strip():

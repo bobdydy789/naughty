@@ -28,6 +28,9 @@ lazy from decimal import Decimal
 lazy from http import HTTPStatus
 lazy from urllib.parse import urlsplit
 
+from rich import box
+from rich.console import Console
+from rich.table import Table
 lazy from websockets.asyncio.server import ServerConnection, serve
 lazy from websockets.exceptions import ConnectionClosed
 lazy from websockets.http11 import Request, Response
@@ -351,7 +354,28 @@ class TradeGwSignalFeed:
             if self._announce:
                 announce_token = self.import_token()
         if announce_token is not None:
-            print(announce_token, flush=True)
+            self._print_announcement(announce_token)
+
+    def _print_announcement(self, token: str) -> None:
+        """Print the feed endpoint and a copy-pasteable trade-gw import token."""
+        account = self._account or "routed by trade-gw"
+        console = Console(highlight=False)
+        table = Table(
+            box=box.ROUNDED,
+            show_header=False,
+            title="trade-gw signal feed",
+            title_justify="left",
+            title_style="bold",
+        )
+        table.add_column("field", style="dim")
+        table.add_column("value")
+        table.add_row("url", self.url)
+        table.add_row("strategy", self._strategy)
+        table.add_row("account", account)
+        console.print(table)
+        console.print("import token for trade-gw (Signals & Replicator > Import):", style="bold")
+        # soft_wrap keeps the token on one line so it stays copy-pasteable.
+        console.print(token, soft_wrap=True, markup=False, highlight=False)
 
     def stop(self) -> None:
         """Stop the WebSocket server and join its background thread."""
@@ -440,6 +464,13 @@ class TradeGwSignalFeed:
         self._clients.add(queue)
         with self._lock:
             self._client_count += 1
+            client_count = self._client_count
+        logger.info(
+            "trade-gw connected to the signal feed (strategy=%s, account=%s, clients=%d)",
+            self._strategy,
+            self._account or "routed by trade-gw",
+            client_count,
+        )
         try:
             async with asyncio.TaskGroup() as tg:
 
@@ -460,6 +491,8 @@ class TradeGwSignalFeed:
             self._clients.discard(queue)
             with self._lock:
                 self._client_count = max(0, self._client_count - 1)
+                client_count = self._client_count
+            logger.info("trade-gw disconnected from the signal feed (clients=%d)", client_count)
 
     async def _send_loop(
         self,

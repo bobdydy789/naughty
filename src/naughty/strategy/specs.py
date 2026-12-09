@@ -361,10 +361,18 @@ class OrderSpec:
     price: PriceRule | None = None
     post_only: bool = False
     expire: DurationSpec | None = None
+    dynamic: bool = False
 
     def __post_init__(self) -> None:
         _require_type(self.kind, OrderKind)
         require_bool_flag(self.post_only, "post_only")
+        require_bool_flag(self.dynamic, "dynamic")
+        if self.dynamic and (
+            self.kind is not OrderKind.LIMIT
+            or not isinstance(self.price, PriceRule)
+            or self.price.kind is not PriceRuleKind.AT
+        ):
+            raise InvalidExprError("Dynamic entry prices require Order.limit(at=...).")
         if self.expire is not None:
             _require_type(self.expire, DurationSpec, "expire")
         if self.kind is OrderKind.MARKET:
@@ -403,14 +411,16 @@ class Order:
         at: Expr[float] | float | int | None = None,
         post_only: bool = False,
         expire: str | DurationSpec | None = None,
+        dynamic: bool = False,
     ) -> OrderSpec:
-        """Create a limit entry order requiring exactly one of ``pct``, ``offset``, or ``at``."""
+        """Create a limit entry; dynamic absolute prices reprice and resize unfilled orders."""
         rule = PriceRule.from_kwargs(pct=pct, offset=offset, at=at, context="Order.limit")
         return OrderSpec(
             kind=OrderKind.LIMIT,
             price=rule,
             post_only=post_only,
             expire=_parse_opt_duration(expire),
+            dynamic=dynamic,
         )
 
     @staticmethod

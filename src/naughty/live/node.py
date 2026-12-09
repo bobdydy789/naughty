@@ -24,7 +24,7 @@ lazy from nautilus_trader.adapters.hyperliquid import (
     HyperliquidExecutionClientFactory,
 )
 lazy from nautilus_trader.adapters.sandbox import SandboxExecutionClientFactory
-lazy from nautilus_trader.common import DataActorConfig, Environment
+lazy from nautilus_trader.common import DataActorConfig, Environment, LoggerConfig, LogLevel
 lazy from nautilus_trader.execution import FeeModel
 lazy from nautilus_trader.infrastructure import PostgresCacheConfig, RedisCacheConfig
 lazy from nautilus_trader.live import (
@@ -101,6 +101,7 @@ class _PaperKwargs(TypedDict, total=False, closed=True):
     timeout_connection_secs: int
     stop_event: threading.Event | None
     on_bar_step: Callable[[int, Mapping[str, float]], None] | None
+    log_level: str | None
     stale_stream_recovery: bool | None
     cache_database_config: CacheDatabaseConfig | None
     data_engine_config: LiveDataEngineConfig | None
@@ -516,6 +517,7 @@ def _run_node(
     cache_database_config: CacheDatabaseConfig | None = None,
     data_engine_config: LiveDataEngineConfig | None = None,
     exec_engine_config: LiveExecutionEngineConfig | None = None,
+    log_level: str | None = None,
     _manifest_target: str | None = None,
     signal_feed: SignalFeedProtocol | None = None,
 ) -> LiveResult:
@@ -796,6 +798,10 @@ def _run_node(
         builder.with_timeout_connection_secs(int(timeout_connection_secs))
         builder.with_timeout_disconnection_secs(2)
         builder.with_delay_post_stop_secs(1)
+        if log_level is not None:
+            builder.with_logging(
+                LoggerConfig(stdout_level=LogLevel(log_level.upper()), print_config=False)
+            )
         node = builder.build()
 
         handle = node.handle()
@@ -954,6 +960,7 @@ def paper(
     cache_database_config: CacheDatabaseConfig | None = None,
     data_engine_config: LiveDataEngineConfig | None = None,
     exec_engine_config: LiveExecutionEngineConfig | None = None,
+    log_level: str | None = None,
     _manifest_target: str | None = None,
     signal_feed: SignalFeedProtocol | None = None,
 ) -> LiveResult:
@@ -999,6 +1006,7 @@ def paper(
         data_engine_config=data_engine_config,
         exec_engine_config=exec_engine_config,
         _manifest_target=_manifest_target,
+        log_level=log_level,
         signal_feed=signal_feed,
     )
 

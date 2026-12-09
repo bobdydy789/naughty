@@ -103,6 +103,7 @@ class Strategy:
     adapters: tuple[AdapterProtocol, ...] = ()
     resolution_mode: ResolutionModeLiteral = "auto"
     watched: tuple[tuple[str, Expr[Any]], ...] = ()
+    long_limit_levels: tuple[Expr[float], ...] = ()
 
     def __post_init__(self) -> None:
         _validate_strategy_name(self.name)
@@ -159,6 +160,18 @@ class Strategy:
     def named(self, name: str) -> Strategy:
         """Return a new ``Strategy`` with updated ``name``."""
         return replace(self, name=name)
+
+    def long_limit_ladder(self, *levels: Expr[float] | float) -> Strategy:
+        """Use independent, per-level working buys with one shared limit exit in backtests.
+
+        The long condition arms the ladder. Configure sizing per level and an absolute,
+        dynamic take-profit for the entire filled position.
+        """
+        if not 2 <= len(levels) <= 5:
+            raise InvalidExprError("A long limit ladder requires two to five price levels.")
+        return replace(
+            self, long_limit_levels=tuple(_coerce_float_expr(x, "ladder price") for x in levels)
+        )
 
     def use(self, *adapters: AdapterProtocol | Any) -> Strategy:
         """Attach data/execution adapters (e.g. ``Hyperliquid``, ``OxArchive``, ``TradFi``)."""
@@ -658,6 +671,7 @@ class Strategy:
         # cross-sectional weights/signals so compiled tapes evaluate the universe mask first.
         universe_where_slot = builder.intern_opt(self.universe_spec.where)
         long_enter_slot, long_exit_slot, long_order_price_slot = _intern_side(self.long_rule)
+        long_limit_slots = tuple(builder.intern_root(level) for level in self.long_limit_levels)
         short_enter_slot, short_exit_slot, short_order_price_slot = _intern_side(self.short_rule)
         size_slot = builder.intern_opt(self.size_spec.expr) if self.size_spec else None
         rank_by_slot = builder.intern_opt(self.size_spec.rank_by) if self.size_spec else None
@@ -782,6 +796,7 @@ class Strategy:
             long_enter_slot=long_enter_slot,
             long_exit_slot=long_exit_slot,
             long_order_price_slot=long_order_price_slot,
+            long_limit_slots=long_limit_slots,
             short_enter_slot=short_enter_slot,
             short_exit_slot=short_exit_slot,
             short_order_price_slot=short_order_price_slot,
@@ -821,6 +836,8 @@ class Strategy:
             )
 
         has_mode_a = self.long_rule is not None or self.short_rule is not None
+        if self.long_limit_levels and not has_mode_a:
+            raise InvalidExprError("A long limit ladder requires .long(...).")
         weights_spec = self.weights_spec
         has_mode_b = weights_spec is not None
         if has_mode_a and has_mode_b:
@@ -971,6 +988,29 @@ class Strategy:
                 f"Mode A strategy {self.name!r} requires an explicit .size(...) policy."
             )
         all_sl_specs = (self.stop_loss_spec, self.long_stop_loss_spec, self.short_stop_loss_spec)
+        if self.long_limit_levels and (
+            self.long_rule is None
+            or self.short_rule is not None
+            or self.long_rule.order.kind is not OrderKind.MARKET
+            or self.take_profit_rule is None
+            or self.take_profit_rule.kind is not PriceRuleKind.AT
+            or not self.take_profit_dynamic
+            or self.size_spec.kind is not SizeKind.PCT_EQUITY
+            or any(all_sl_specs)
+            or self.trailing_stop_rule is not None
+            or self.scale_out_spec is not None
+            or any((self.max_hold_spec, self.long_max_hold_spec, self.short_max_hold_spec))
+            or self.session_flatten_spec is not None
+            or self.entry_conflict_policy is not EntryConflictPolicy.SKIP
+            or self.size_spec.rank_by is not None
+            or self.size_spec.max_slots is not None
+            or self.universe_spec.where is not None
+            or not self.long_rule.exit.structural_eq(_coerce_bool_expr(False, "exit"))
+        ):
+            raise InvalidExprError(
+                "A long limit ladder needs a long signal, per-level equity sizing, "
+                "and a shared dynamic absolute take-profit without other order rules."
+            )
         if self.entry_conflict_policy is EntryConflictPolicy.OCO:
             if self.long_rule is None or self.short_rule is None:
                 raise InvalidExprError(
@@ -995,6 +1035,16 @@ class Strategy:
             self.stop_loss_spec, self.long_stop_loss_spec, self.short_stop_loss_spec
         )
         sides = (("long", self.long_rule, long_sl), ("short", self.short_rule, short_sl))
+        for side_label, side_rule, side_sl in sides:
+            if (
+                side_rule is not None
+                and side_rule.order.dynamic
+                and side_sl is not None
+                and side_sl.sl_anchor is StopAnchor.LIMIT_PRICE
+            ):
+                raise InvalidExprError(
+                    f"Dynamic {side_label} limit entries require a fill-price stop anchor."
+                )
         if self.size_spec.kind is SizeKind.RISK_PCT:
             if not any(all_sl_specs):
                 raise InvalidExprError(

@@ -1943,7 +1943,9 @@ def test_signal_feed_config_validation_import_token_and_publish_isolation(
         exec_style="chase_limit",
     ) as feed:
         token = feed.import_token()
-        assert capsys.readouterr().out.strip() == token
+        printed = capsys.readouterr().out.strip().splitlines()
+        assert [line for line in printed if line.startswith("naughty-import:")] == [token]
+        assert any("routed by trade-gw" in line for line in printed)
         decoded = _decode_import_token(token)
         assert decoded["version"] == 1
         assert "sup3r-secret" not in json.dumps(decoded)

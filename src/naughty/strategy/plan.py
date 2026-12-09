@@ -165,6 +165,7 @@ class StrategyPlan:
     long_enter_slot: int | None = None
     long_exit_slot: int | None = None
     long_order_price_slot: int | None = None
+    long_limit_slots: tuple[int, ...] = ()
     short_enter_slot: int | None = None
     short_exit_slot: int | None = None
     short_order_price_slot: int | None = None
@@ -208,6 +209,9 @@ class StrategyPlan:
             sid: int | None = getattr(self, f"{key}_slot")
             if sid is not None and key != "weights":
                 (bool_slots if key in _MODE_A_BOOL_KEYS else float_slots).append((key, sid))
+        float_slots.extend(
+            (f"long.limit_level_{i + 1}", sid) for i, sid in enumerate(self.long_limit_slots)
+        )
         return bool_slots, float_slots
 
     def __str__(self) -> str:
