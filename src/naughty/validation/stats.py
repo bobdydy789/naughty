@@ -2,10 +2,10 @@
 
 import itertools
 import math
-from dataclasses import dataclass, field
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field, fields
 from statistics import NormalDist
 from typing import Any, Final, Literal
-lazy from collections.abc import Mapping, Sequence
 
 import numpy as np
 
@@ -21,11 +21,6 @@ _STD_NORMAL: Final[NormalDist] = NormalDist(0.0, 1.0)
 _BOOT_CHUNK_SIZE: Final[int] = 256
 _CSCV_CHUNK_SIZE: Final[int] = 2048
 _MINIMIZED_METRICS: Final[frozenset[str]] = frozenset({"max_drawdown", "max_drawdown_pct"})
-
-
-def _norm_cdf(x: float) -> float:
-    """Standard normal CDF accurate to float64 precision without SciPy."""
-    return 0.5 * math.erfc(-x / _SQRT2)
 
 
 def _norm_ppf(p: float) -> float:
@@ -49,37 +44,26 @@ def _validate_finite_float(
     lt: float | None = None,
     le: float | None = None,
 ) -> float:
-    if isinstance(val, bool) or not isinstance(val, int | float):
+    if isinstance(val, bool) or not isinstance(val, int | float) or not math.isfinite(float(val)):
         raise InvalidExprError(f"{name} must be a finite float, got {val!r}.")
     fval = float(val)
-    if not math.isfinite(fval):
-        raise InvalidExprError(f"{name} must be a finite float, got {val!r}.")
-    if gt is not None and not (fval > gt):
-        raise InvalidExprError(f"{name} must be a finite float > {gt}, got {val!r}.")
-    if ge is not None and not (fval >= ge):
-        raise InvalidExprError(f"{name} must be a finite float >= {ge}, got {val!r}.")
-    if lt is not None and not (fval < lt):
-        raise InvalidExprError(f"{name} must be a finite float < {lt}, got {val!r}.")
-    if le is not None and not (fval <= le):
-        raise InvalidExprError(f"{name} must be a finite float <= {le}, got {val!r}.")
+    for sym, bound, ok in (
+        (">", gt, gt is None or fval > gt),
+        (">=", ge, ge is None or fval >= ge),
+        ("<", lt, lt is None or fval < lt),
+        ("<=", le, le is None or fval <= le),
+    ):
+        if not ok:
+            raise InvalidExprError(f"{name} must be a finite float {sym} {bound}, got {val!r}.")
     return fval
 
 
 def _validate_open_unit_float(val: object, name: str) -> float:
-    if isinstance(val, bool) or not isinstance(val, int | float):
-        raise InvalidExprError(f"{name} must be a float in (0, 1), got {val!r}.")
-    fval = float(val)
-    if not math.isfinite(fval) or not (0.0 < fval < 1.0):
-        raise InvalidExprError(f"{name} must be in (0, 1), got {val!r}.")
-    return fval
+    return _validate_finite_float(val, name, gt=0.0, lt=1.0)
 
 
 def _validate_max_workers(max_workers: object) -> int | None:
-    if max_workers is None:
-        return None
-    if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
-        raise InvalidExprError(f"max_workers must be an integer >= 1 or None, got {max_workers!r}.")
-    return max_workers
+    return None if max_workers is None else _validate_int(max_workers, "max_workers", minimum=1)
 
 
 def _resolve_rng(seed: SeedInput) -> np.random.Generator:
@@ -103,13 +87,82 @@ def _rank_score(val: float, *, should_maximize: bool) -> float:
 def _best_score_index(scores: Sequence[float], *, should_maximize: bool) -> int:
     if not scores:
         raise InvalidExprError("Cannot select best index from an empty score sequence.")
-
-    def _key(idx: int) -> float:
-        return _rank_score(scores[idx], should_maximize=should_maximize)
-
-    return (
-        max(range(len(scores)), key=_key) if should_maximize else min(range(len(scores)), key=_key)
+    picker = max if should_maximize else min
+    return picker(
+        range(len(scores)),
+        key=lambda i: _rank_score(scores[i], should_maximize=should_maximize),
     )
+
+
+def _to_json_value(val: object) -> Any:
+    if val is None or isinstance(val, bool | int | str):
+        return val
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    to_dict = getattr(val, "to_dict", None)
+    if callable(to_dict):
+        return to_dict()
+    if isinstance(val, Mapping):
+        return {k: _to_json_value(v) for k, v in val.items()}
+    if isinstance(val, tuple | list):
+        return [_to_json_value(v) for v in val]
+    return val
+
+
+def _dataclass_to_dict(
+    obj: Any,
+    *,
+    exclude: Collection[str] = (),
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    out = {
+        f.name: _to_json_value(getattr(obj, f.name))
+        for f in fields(obj)
+        if not f.name.startswith("_") and f.name not in exclude
+    }
+    if extra:
+        out.update({k: _to_json_value(v) for k, v in extra.items()})
+    return out
+
+
+def _deep_equal(left: object, right: object) -> bool:
+    if left is right:
+        return True
+    if isinstance(left, np.ndarray) or isinstance(right, np.ndarray):
+        if not (isinstance(left, np.ndarray) and isinstance(right, np.ndarray)):
+            return False
+        eq_nan = np.issubdtype(left.dtype, np.floating) and np.issubdtype(right.dtype, np.floating)
+        return bool(np.array_equal(left, right, equal_nan=eq_nan))
+    if isinstance(left, float) and isinstance(right, float):
+        return (math.isnan(left) and math.isnan(right)) or left == right
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        return len(left) == len(right) and all(
+            k in right and _deep_equal(v, right[k]) for k, v in left.items()
+        )
+    if (
+        isinstance(left, list | tuple)
+        and isinstance(right, list | tuple)
+        and type(left) is type(right)
+    ):
+        return len(left) == len(right) and all(
+            _deep_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return bool(left == right)
+
+
+def _array_safe_eq(left: Any, right: Any, *, exclude: Collection[str] = ()) -> bool:
+    return all(
+        _deep_equal(getattr(left, f.name), getattr(right, f.name))
+        for f in fields(left)
+        if f.compare and f.name not in exclude
+    )
+
+
+class _JsonResult:
+    __slots__ = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return _dataclass_to_dict(self)
 
 
 def _clean_returns_1d(returns: Sequence[float] | np.ndarray) -> np.ndarray:
@@ -170,7 +223,7 @@ def _format_kv_table(title: str | None, rows: Sequence[tuple[str, str]]) -> str:
 
 
 @dataclass(frozen=True, slots=True)
-class PSRResult:
+class PSRResult(_JsonResult):
     """Probabilistic Sharpe Ratio (Bailey & Lopez de Prado) and Minimum Track Record Length."""
 
     psr: float
@@ -203,26 +256,9 @@ class PSRResult:
             ),
         )
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "psr": self.psr,
-            "z_score": self.z_score,
-            "sharpe": self.sharpe,
-            "benchmark_sharpe": self.benchmark_sharpe,
-            "sr_std": self.sr_std,
-            "n_obs": self.n_obs,
-            "periods_per_year": self.periods_per_year,
-            "skewness": self.skewness,
-            "kurtosis": self.kurtosis,
-            "excess_kurtosis": self.excess_kurtosis,
-            "min_trl_bars": self.min_trl_bars if math.isfinite(self.min_trl_bars) else None,
-            "min_trl_years": self.min_trl_years if math.isfinite(self.min_trl_years) else None,
-            "confidence": self.confidence,
-        }
-
 
 @dataclass(frozen=True, slots=True)
-class DSRResult:
+class DSRResult(_JsonResult):
     """Deflated Sharpe Ratio adjusted for multiple testing (Bailey & Lopez de Prado, 2014)."""
 
     dsr: float
@@ -255,28 +291,9 @@ class DSRResult:
             ),
         )
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "dsr": self.dsr,
-            "z_score": self.z_score,
-            "sharpe": self.sharpe,
-            "expected_max_sharpe": self.expected_max_sharpe,
-            "n_trials": self.n_trials,
-            "n_effective_trials": self.n_effective_trials,
-            "sr_variance": self.sr_variance,
-            "n_obs": self.n_obs,
-            "periods_per_year": self.periods_per_year,
-            "skewness": self.skewness,
-            "kurtosis": self.kurtosis,
-            "excess_kurtosis": self.excess_kurtosis,
-            "min_trl_bars": self.min_trl_bars if math.isfinite(self.min_trl_bars) else None,
-            "min_trl_years": self.min_trl_years if math.isfinite(self.min_trl_years) else None,
-            "confidence": self.confidence,
-        }
-
 
 @dataclass(frozen=True, slots=True)
-class BootstrapResult:
+class BootstrapResult(_JsonResult):
     """Stationary or circular block bootstrap confidence intervals & Carver left-tail checks."""
 
     method: BootstrapMethod
@@ -332,39 +349,9 @@ class BootstrapResult:
             ),
         )
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "method": self.method,
-            "n_boot": self.n_boot,
-            "n_obs": self.n_obs,
-            "block_len": self.block_len,
-            "confidence": self.confidence,
-            "observed_sharpe": self.observed_sharpe,
-            "sharpe_median": self.sharpe_median,
-            "sharpe_ci": list(self.sharpe_ci),
-            "sharpe_p_positive": self.sharpe_p_positive,
-            "observed_cagr": self.observed_cagr,
-            "cagr_median": self.cagr_median,
-            "cagr_ci": list(self.cagr_ci),
-            "total_return_ci": list(self.total_return_ci),
-            "observed_max_drawdown": self.observed_max_drawdown,
-            "max_drawdown_median": self.max_drawdown_median,
-            "max_drawdown_ci": list(self.max_drawdown_ci),
-            "max_drawdown_q90": self.max_drawdown_q90,
-            "max_drawdown_q95": self.max_drawdown_q95,
-            "kelly_frac": self.kelly_frac,
-            "geometric_mean_bps": self.geometric_mean_bps,
-            "boot_gm_q10_bps": self.boot_gm_q10_bps,
-            "boot_gm_q25_bps": self.boot_gm_q25_bps,
-            "return_skew": self.return_skew,
-            "lower_tail_ratio": self.lower_tail_ratio,
-            "tail_ratio": self.tail_ratio,
-            "left_tail_ok": self.left_tail_ok,
-        }
-
 
 @dataclass(frozen=True, slots=True)
-class TradeMonteCarloResult:
+class TradeMonteCarloResult(_JsonResult):
     """Trade-order shuffle Monte Carlo drawdown distribution and risk-of-ruin estimate."""
 
     n_trades: int
@@ -396,23 +383,9 @@ class TradeMonteCarloResult:
             ),
         )
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "n_trades": self.n_trades,
-            "n_sims": self.n_sims,
-            "initial_capital": self.initial_capital,
-            "ruin_drawdown": self.ruin_drawdown,
-            "observed_max_drawdown": self.observed_max_drawdown,
-            "max_drawdown_median": self.max_drawdown_median,
-            "max_drawdown_q90": self.max_drawdown_q90,
-            "max_drawdown_q95": self.max_drawdown_q95,
-            "max_drawdown_q99": self.max_drawdown_q99,
-            "risk_of_ruin": self.risk_of_ruin,
-        }
-
 
 @dataclass(frozen=True, slots=True)
-class StabilityResult:
+class StabilityResult(_JsonResult):
     """Sub-period LOBO stability, outlier-trade dependence, and long/short asymmetry."""
 
     n_blocks: int
@@ -463,31 +436,6 @@ class StabilityResult:
             ),
         )
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "n_blocks": self.n_blocks,
-            "positive_blocks": self.positive_blocks,
-            "block_returns": list(self.block_returns),
-            "block_sharpes": list(self.block_sharpes),
-            "worst_block_return": self.worst_block_return,
-            "best_block_return": self.best_block_return,
-            "lobo_mean_return": self.lobo_mean_return,
-            "lobo_mean_sharpe": self.lobo_mean_sharpe,
-            "total_trades": self.total_trades,
-            "total_trade_pnl": self.total_trade_pnl,
-            "pnl_without_top_1": self.pnl_without_top_1,
-            "pnl_without_top_pct": self.pnl_without_top_pct,
-            "top_pct": self.top_pct,
-            "top_pct_pnl_share": self.top_pct_pnl_share,
-            "outlier_dependent": self.outlier_dependent,
-            "long_trades": self.long_trades,
-            "long_mean_pnl": self.long_mean_pnl,
-            "long_win_rate": self.long_win_rate,
-            "short_trades": self.short_trades,
-            "short_mean_pnl": self.short_mean_pnl,
-            "short_win_rate": self.short_win_rate,
-        }
-
 
 @dataclass(frozen=True, slots=True)
 class PBOResult:
@@ -509,18 +457,7 @@ class PBOResult:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, PBOResult):
             return NotImplemented
-        return (
-            self.pbo == other.pbo
-            and self.prob_oos_loss == other.prob_oos_loss
-            and self.n_variants == other.n_variants
-            and self.n_partitions == other.n_partitions
-            and self.n_combinations == other.n_combinations
-            and self.metric == other.metric
-            and self.mean_is_score == other.mean_is_score
-            and self.mean_oos_score == other.mean_oos_score
-            and self.degradation_slope == other.degradation_slope
-            and bool(np.array_equal(self.logits, other.logits, equal_nan=True))
-        )
+        return _array_safe_eq(self, other)
 
     def summary(self) -> str:
         hdr = f"CSCV / PBO ({self.n_variants} vars, S={self.n_partitions}, C={self.n_combinations})"
@@ -542,25 +479,20 @@ class PBOResult:
             logits_mean = float(np.mean(finite))
         else:
             q10 = q50 = q90 = logits_mean = 0.0
-        return {
-            "pbo": self.pbo,
-            "prob_oos_loss": self.prob_oos_loss,
-            "n_variants": self.n_variants,
-            "n_partitions": self.n_partitions,
-            "n_combinations": self.n_combinations,
-            "metric": self.metric,
-            "mean_is_score": self.mean_is_score,
-            "mean_oos_score": self.mean_oos_score,
-            "degradation_slope": self.degradation_slope,
-            "logits_mean": logits_mean,
-            "logits_median": q50,
-            "logits_q10": q10,
-            "logits_q90": q90,
-        }
+        return _dataclass_to_dict(
+            self,
+            exclude=("logits",),
+            extra={
+                "logits_mean": logits_mean,
+                "logits_median": q50,
+                "logits_q10": q10,
+                "logits_q90": q90,
+            },
+        )
 
 
 @dataclass(frozen=True, slots=True)
-class PlateauResult:
+class PlateauResult(_JsonResult):
     """Parameter-grid plateau vs. spike check around the winning sweep configuration."""
 
     metric: str
@@ -588,23 +520,9 @@ class PlateauResult:
             ),
         )
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "metric": self.metric,
-            "best_params": dict(self.best_params),
-            "best_value": self.best_value,
-            "neighbor_count": self.neighbor_count,
-            "neighbor_mean": self.neighbor_mean,
-            "neighbor_median": self.neighbor_median,
-            "neighbor_min": self.neighbor_min,
-            "retention_ratio": self.retention_ratio,
-            "positive_neighbor_ratio": self.positive_neighbor_ratio,
-            "is_spike": self.is_spike,
-        }
-
 
 @dataclass(frozen=True, slots=True)
-class ValidationReport:
+class ValidationReport(_JsonResult):
     """Bundled single-backtest Layer-1 statistical validation summary."""
 
     psr: PSRResult
@@ -614,24 +532,7 @@ class ValidationReport:
     stability: StabilityResult
 
     def summary(self) -> str:
-        return "\n\n".join(
-            (
-                self.psr.summary(),
-                self.dsr.summary(),
-                self.bootstrap.summary(),
-                self.trade_mc.summary(),
-                self.stability.summary(),
-            )
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "psr": self.psr.to_dict(),
-            "dsr": self.dsr.to_dict(),
-            "bootstrap": self.bootstrap.to_dict(),
-            "trade_mc": self.trade_mc.to_dict(),
-            "stability": self.stability.to_dict(),
-        }
+        return "\n\n".join(getattr(self, f.name).summary() for f in fields(self))
 
 
 def probabilistic_sharpe_ratio(
@@ -652,44 +553,28 @@ def probabilistic_sharpe_ratio(
 
     r = _clean_returns_1d(returns)
     n = int(r.size)
-    if n < 2:
-        return PSRResult(
-            psr=0.5,
-            z_score=0.0,
-            sharpe=0.0,
-            benchmark_sharpe=bench_ann,
-            sr_std=0.0,
-            n_obs=n,
-            periods_per_year=ppy,
-            skewness=0.0,
-            kurtosis=3.0,
-            excess_kurtosis=0.0,
-            min_trl_bars=float("inf"),
-            min_trl_years=float("inf"),
-            confidence=conf,
-        )
+    psr_val, z_score, sr_ann, sr_std_ann = 0.5, 0.0, 0.0, 0.0
+    skew, kurt, min_trl_bars, min_trl_years = 0.0, 3.0, float("inf"), float("inf")
+    if n >= 2:
+        mean_r, std_r, skew, kurt, _, _ = _return_moments(r)
+        sqrt_ppy = math.sqrt(ppy)
+        sr_bar = (mean_r / std_r) if std_r > 1e-15 else 0.0
+        sr_ann = sr_bar * sqrt_ppy
+        bench_bar = bench_ann / sqrt_ppy
 
-    mean_r, std_r, skew, kurt, _, _ = _return_moments(r)
-    sqrt_ppy = math.sqrt(ppy)
-    sr_bar = (mean_r / std_r) if std_r > 1e-15 else 0.0
-    sr_ann = sr_bar * sqrt_ppy
-    bench_bar = bench_ann / sqrt_ppy
-
-    var_factor = max(1.0 - skew * sr_bar + 0.25 * (kurt - 1.0) * sr_bar * sr_bar, 1e-12)
-    sr_std_bar = math.sqrt(var_factor / float(n - 1))
-    sr_std_ann = sr_std_bar * sqrt_ppy
-    z_score = (sr_bar - bench_bar) / sr_std_bar
-    psr_val = _norm_cdf(z_score)
-
-    if sr_bar > bench_bar:
-        z_alpha = _norm_ppf(conf)
-        min_trl_bars = (
-            1.0 if z_alpha <= 0.0 else 1.0 + var_factor * ((z_alpha / (sr_bar - bench_bar)) ** 2)
-        )
-        min_trl_years = min_trl_bars / ppy
-    else:
-        min_trl_bars = float("inf")
-        min_trl_years = float("inf")
+        var_factor = max(1.0 - skew * sr_bar + 0.25 * (kurt - 1.0) * sr_bar * sr_bar, 1e-12)
+        sr_std_bar = math.sqrt(var_factor / float(n - 1))
+        sr_std_ann = sr_std_bar * sqrt_ppy
+        z_score = (sr_bar - bench_bar) / sr_std_bar
+        psr_val = 0.5 * math.erfc(-z_score / _SQRT2)
+        if sr_bar > bench_bar:
+            z_alpha = _norm_ppf(conf)
+            min_trl_bars = (
+                1.0
+                if z_alpha <= 0.0
+                else 1.0 + var_factor * ((z_alpha / (sr_bar - bench_bar)) ** 2)
+            )
+            min_trl_years = min_trl_bars / ppy
 
     return PSRResult(
         psr=psr_val,
@@ -728,8 +613,7 @@ def estimate_effective_trials(return_matrix: np.ndarray) -> float:
         normed = centered
     else:
         normed = centered[:, valid] / stds[valid]
-    corr = (normed.T @ normed) / float(t_len - 1)
-    corr = np.clip(np.nan_to_num(corr, nan=0.0), -1.0, 1.0)
+    corr = np.clip(np.nan_to_num((normed.T @ normed) / float(t_len - 1), nan=0.0), -1.0, 1.0)
     np.fill_diagonal(corr, 1.0)
     pos_corr = np.maximum(corr, 0.0)
     frob_sq = float(np.sum(pos_corr * pos_corr))
@@ -852,31 +736,6 @@ def _compute_path_stats_precomp(
     return sharpes, total_rets, cagrs, max_dds, gm_bps
 
 
-def _sample_bootstrap_indices(
-    rng: np.random.Generator,
-    *,
-    batch: int,
-    n: int,
-    eff_block: int,
-    method: BootstrapMethod,
-    arange_n: np.ndarray,
-    offsets: np.ndarray,
-    n_blocks: int,
-    jump_prob: float,
-    idx_dtype: type[np.int32] | type[np.int64],
-) -> np.ndarray:
-    if method == "circular":
-        starts = rng.integers(0, n, size=(batch, n_blocks), dtype=idx_dtype)
-        idx = (starts[:, :, None] + offsets[None, None, :]) % n
-        return idx.reshape(batch, n_blocks * eff_block)[:, :n]
-    jumps = rng.random((batch, n)) < jump_prob
-    jumps[:, 0] = True
-    starts = rng.integers(0, n, size=(batch, n), dtype=idx_dtype)
-    run_start = np.maximum.accumulate(np.where(jumps, arange_n[None, :], 0), axis=1)
-    row_ids = np.arange(batch, dtype=idx_dtype)[:, None]
-    return (starts[row_ids, run_start] + (arange_n[None, :] - run_start)) % n
-
-
 def block_bootstrap(
     returns: Sequence[float] | np.ndarray,
     *,
@@ -902,116 +761,101 @@ def block_bootstrap(
 
     r = _clean_returns_1d(returns)
     n = int(r.size)
-    if block_len is not None:
-        eff_block = min(_validate_int(block_len, "block_len", minimum=1), max(1, n))
-    else:
-        eff_block = min(max(1, n), max(4, round(n ** (1.0 / 3.0)))) if n > 0 else 1
-
+    eff_block = (
+        min(_validate_int(block_len, "block_len", minimum=1), max(1, n))
+        if block_len is not None
+        else (min(max(1, n), max(4, round(n ** (1.0 / 3.0)))) if n > 0 else 1)
+    )
     _, _, skew, _, lower_tail_ratio, tail_ratio = _return_moments(r)
-    sqrt_ppy = math.sqrt(ppy)
-    years = float(n) / ppy if n > 0 else 0.0
 
     if n < 2:
-        obs_gm = (
+        nb = 0
+        obs_sr = sr_med = sr_ppos = obs_cagr = cagr_med = obs_dd = dd_med = dd_q90 = dd_q95 = 0.0
+        sr_ci = cagr_ci = ret_ci = dd_ci = (0.0, 0.0)
+        obs_gm = q10_gm = q25_gm = (
             float((math.expm1(math.log1p(max(-0.95, min(5.0, float(r[0]) * kf)))) / kf) * 1e4)
             if n == 1
             else 0.0
         )
-        return BootstrapResult(
-            method=method,
-            n_boot=0,
-            n_obs=n,
-            block_len=eff_block,
-            confidence=conf,
-            observed_sharpe=0.0,
-            sharpe_median=0.0,
-            sharpe_ci=(0.0, 0.0),
-            sharpe_p_positive=0.0,
-            observed_cagr=0.0,
-            cagr_median=0.0,
-            cagr_ci=(0.0, 0.0),
-            total_return_ci=(0.0, 0.0),
-            observed_max_drawdown=0.0,
-            max_drawdown_median=0.0,
-            max_drawdown_ci=(0.0, 0.0),
-            max_drawdown_q90=0.0,
-            max_drawdown_q95=0.0,
-            kelly_frac=kf,
-            geometric_mean_bps=obs_gm,
-            boot_gm_q10_bps=obs_gm,
-            boot_gm_q25_bps=obs_gm,
-            return_skew=skew,
-            lower_tail_ratio=lower_tail_ratio,
-            tail_ratio=tail_ratio,
-            left_tail_ok=obs_gm >= 0.0,
-        )
+        left_tail_ok = obs_gm >= 0.0
+    else:
+        sqrt_ppy = math.sqrt(ppy)
+        years = float(n) / ppy
+        log1p_r = np.log1p(np.clip(r, -0.999999, None))
+        log1p_kf = np.log1p(np.clip(r * kf, -0.95, 5.0))
 
-    log1p_r = np.log1p(np.clip(r, -0.999999, None))
-    log1p_kf = np.log1p(np.clip(r * kf, -0.95, 5.0))
-
-    obs_sr_arr, _, obs_cagr_arr, obs_dd_arr, obs_gm_arr = _compute_path_stats_precomp(
-        r[None, :],
-        log1p_r[None, :],
-        log1p_kf[None, :],
-        sqrt_ppy=sqrt_ppy,
-        years=years,
-        kelly_frac=kf,
-    )
-    obs_sr = float(obs_sr_arr[0])
-    obs_cagr = float(obs_cagr_arr[0])
-    obs_dd = float(obs_dd_arr[0])
-    obs_gm = float(obs_gm_arr[0])
-
-    rng = _resolve_rng(seed)
-    boot_sr = np.empty(nb, dtype=np.float64)
-    boot_ret = np.empty(nb, dtype=np.float64)
-    boot_cagr = np.empty(nb, dtype=np.float64)
-    boot_dd = np.empty(nb, dtype=np.float64)
-    boot_gm = np.empty(nb, dtype=np.float64)
-
-    idx_dtype: type[np.int32] | type[np.int64] = np.int32 if n < (1 << 31) else np.int64
-    arange_n = np.arange(n, dtype=idx_dtype)
-    n_blocks = (n + eff_block - 1) // eff_block
-    offsets = np.arange(eff_block, dtype=idx_dtype)
-    jump_prob = 1.0 / float(eff_block)
-    chunk_size = max(1, min(_BOOT_CHUNK_SIZE, nb, 1_000_000 // max(n, 1)))
-
-    for start_b in range(0, nb, chunk_size):
-        batch = min(chunk_size, nb - start_b)
-        boot_idx = _sample_bootstrap_indices(
-            rng,
-            batch=batch,
-            n=n,
-            eff_block=eff_block,
-            method=method,
-            arange_n=arange_n,
-            offsets=offsets,
-            n_blocks=n_blocks,
-            jump_prob=jump_prob,
-            idx_dtype=idx_dtype,
-        )
-        s_sr, s_ret, s_cagr, s_dd, s_gm = _compute_path_stats_precomp(
-            r[boot_idx],
-            log1p_r[boot_idx],
-            log1p_kf[boot_idx],
+        obs_sr_arr, _, obs_cagr_arr, obs_dd_arr, obs_gm_arr = _compute_path_stats_precomp(
+            r[None, :],
+            log1p_r[None, :],
+            log1p_kf[None, :],
             sqrt_ppy=sqrt_ppy,
             years=years,
             kelly_frac=kf,
         )
-        end_b = start_b + batch
-        boot_sr[start_b:end_b] = s_sr
-        boot_ret[start_b:end_b] = s_ret
-        boot_cagr[start_b:end_b] = s_cagr
-        boot_dd[start_b:end_b] = s_dd
-        boot_gm[start_b:end_b] = s_gm
+        obs_sr, obs_cagr, obs_dd, obs_gm = (
+            float(obs_sr_arr[0]),
+            float(obs_cagr_arr[0]),
+            float(obs_dd_arr[0]),
+            float(obs_gm_arr[0]),
+        )
 
-    alpha = 0.5 * (1.0 - conf)
-    lo_q = alpha
-    hi_q = 1.0 - alpha
+        rng = _resolve_rng(seed)
+        boot_sr, boot_ret, boot_cagr, boot_dd, boot_gm = (
+            np.empty(nb, dtype=np.float64) for _ in range(5)
+        )
+        idx_dtype: type[np.int32] | type[np.int64] = np.int32 if n < (1 << 31) else np.int64
+        arange_n = np.arange(n, dtype=idx_dtype)
+        n_blocks = (n + eff_block - 1) // eff_block
+        offsets = np.arange(eff_block, dtype=idx_dtype)
+        jump_prob = 1.0 / float(eff_block)
+        chunk_size = max(1, min(_BOOT_CHUNK_SIZE, nb, 1_000_000 // max(n, 1)))
 
-    q10_gm = float(np.quantile(boot_gm, 0.10))
-    q25_gm = float(np.quantile(boot_gm, 0.25))
-    left_tail_ok = not (skew < -1.5 and lower_tail_ratio > 1.5 and q10_gm < 0.0)
+        for start_b in range(0, nb, chunk_size):
+            batch = min(chunk_size, nb - start_b)
+            if method == "circular":
+                starts = rng.integers(0, n, size=(batch, n_blocks), dtype=idx_dtype)
+                boot_idx = ((starts[:, :, None] + offsets[None, None, :]) % n).reshape(
+                    batch, n_blocks * eff_block
+                )[:, :n]
+            else:
+                jumps = rng.random((batch, n)) < jump_prob
+                jumps[:, 0] = True
+                starts = rng.integers(0, n, size=(batch, n), dtype=idx_dtype)
+                run_start = np.maximum.accumulate(np.where(jumps, arange_n[None, :], 0), axis=1)
+                row_ids = np.arange(batch, dtype=idx_dtype)[:, None]
+                boot_idx = (starts[row_ids, run_start] + (arange_n[None, :] - run_start)) % n
+            s_sr, s_ret, s_cagr, s_dd, s_gm = _compute_path_stats_precomp(
+                r[boot_idx],
+                log1p_r[boot_idx],
+                log1p_kf[boot_idx],
+                sqrt_ppy=sqrt_ppy,
+                years=years,
+                kelly_frac=kf,
+            )
+            end_b = start_b + batch
+            boot_sr[start_b:end_b] = s_sr
+            boot_ret[start_b:end_b] = s_ret
+            boot_cagr[start_b:end_b] = s_cagr
+            boot_dd[start_b:end_b] = s_dd
+            boot_gm[start_b:end_b] = s_gm
+
+        lo_q = 0.5 * (1.0 - conf)
+        hi_q = 1.0 - lo_q
+        sr_lo, sr_med, sr_hi = (float(v) for v in np.quantile(boot_sr, (lo_q, 0.50, hi_q)))
+        cagr_lo, cagr_med, cagr_hi = (float(v) for v in np.quantile(boot_cagr, (lo_q, 0.50, hi_q)))
+        ret_lo, ret_hi = (float(v) for v in np.quantile(boot_ret, (lo_q, hi_q)))
+        dd_lo, dd_med, dd_hi, dd_q90, dd_q95 = (
+            float(v) for v in np.quantile(boot_dd, (lo_q, 0.50, hi_q, 0.90, 0.95))
+        )
+        q10_gm, q25_gm = (float(v) for v in np.quantile(boot_gm, (0.10, 0.25)))
+        sr_ci, cagr_ci, ret_ci, dd_ci = (
+            (sr_lo, sr_hi),
+            (cagr_lo, cagr_hi),
+            (ret_lo, ret_hi),
+            (dd_lo, dd_hi),
+        )
+        sr_ppos = float(np.mean(boot_sr > 0.0))
+        left_tail_ok = not (skew < -1.5 and lower_tail_ratio > 1.5 and q10_gm < 0.0)
 
     return BootstrapResult(
         method=method,
@@ -1020,18 +864,18 @@ def block_bootstrap(
         block_len=eff_block,
         confidence=conf,
         observed_sharpe=obs_sr,
-        sharpe_median=float(np.quantile(boot_sr, 0.50)),
-        sharpe_ci=(float(np.quantile(boot_sr, lo_q)), float(np.quantile(boot_sr, hi_q))),
-        sharpe_p_positive=float(np.mean(boot_sr > 0.0)),
+        sharpe_median=sr_med,
+        sharpe_ci=sr_ci,
+        sharpe_p_positive=sr_ppos,
         observed_cagr=obs_cagr,
-        cagr_median=float(np.quantile(boot_cagr, 0.50)),
-        cagr_ci=(float(np.quantile(boot_cagr, lo_q)), float(np.quantile(boot_cagr, hi_q))),
-        total_return_ci=(float(np.quantile(boot_ret, lo_q)), float(np.quantile(boot_ret, hi_q))),
+        cagr_median=cagr_med,
+        cagr_ci=cagr_ci,
+        total_return_ci=ret_ci,
         observed_max_drawdown=obs_dd,
-        max_drawdown_median=float(np.quantile(boot_dd, 0.50)),
-        max_drawdown_ci=(float(np.quantile(boot_dd, lo_q)), float(np.quantile(boot_dd, hi_q))),
-        max_drawdown_q90=float(np.quantile(boot_dd, 0.90)),
-        max_drawdown_q95=float(np.quantile(boot_dd, 0.95)),
+        max_drawdown_median=dd_med,
+        max_drawdown_ci=dd_ci,
+        max_drawdown_q90=dd_q90,
+        max_drawdown_q95=dd_q95,
         kelly_frac=kf,
         geometric_mean_bps=obs_gm,
         boot_gm_q10_bps=q10_gm,
@@ -1041,12 +885,6 @@ def block_bootstrap(
         tail_ratio=tail_ratio,
         left_tail_ok=left_tail_ok,
     )
-
-
-def _equity_max_dd_1d(pnls: np.ndarray, initial_capital: float) -> float:
-    eq = initial_capital + np.cumsum(pnls)
-    peaks = np.maximum.accumulate(np.maximum(eq, initial_capital))
-    return float(max(0.0, 1.0 - float(np.min(eq / peaks))))
 
 
 def trade_monte_carlo(
@@ -1065,39 +903,36 @@ def trade_monte_carlo(
     pnls = _clean_returns_1d(trade_pnls)
     n_trades = int(pnls.size)
     if n_trades == 0:
-        return TradeMonteCarloResult(
-            n_trades=0,
-            n_sims=0,
-            initial_capital=cap,
-            ruin_drawdown=ruin,
-            observed_max_drawdown=0.0,
-            max_drawdown_median=0.0,
-            max_drawdown_q90=0.0,
-            max_drawdown_q95=0.0,
-            max_drawdown_q99=0.0,
-            risk_of_ruin=0.0,
+        ns = 0
+        obs_dd = dd_med = dd_q90 = dd_q95 = dd_q99 = ror = 0.0
+    else:
+        eq = cap + np.cumsum(pnls)
+        obs_dd = float(
+            max(0.0, 1.0 - float(np.min(eq / np.maximum.accumulate(np.maximum(eq, cap)))))
         )
+        rng = _resolve_rng(seed)
+        sim_dds = np.empty(ns, dtype=np.float64)
 
-    obs_dd = _equity_max_dd_1d(pnls, cap)
-    rng = _resolve_rng(seed)
-    sim_dds = np.empty(ns, dtype=np.float64)
+        chunk = max(1, min(_BOOT_CHUNK_SIZE, ns, 1_000_000 // max(n_trades, 1)))
+        buf = np.empty((chunk, n_trades), dtype=np.float64)
+        peaks = np.empty((chunk, n_trades), dtype=np.float64)
 
-    chunk = max(1, min(_BOOT_CHUNK_SIZE, ns, 1_000_000 // max(n_trades, 1)))
-    buf = np.empty((chunk, n_trades), dtype=np.float64)
-    peaks = np.empty((chunk, n_trades), dtype=np.float64)
+        for start_s in range(0, ns, chunk):
+            batch = min(chunk, ns - start_s)
+            b, p = buf[:batch], peaks[:batch]
+            b[:] = pnls
+            rng.permuted(b, axis=1, out=b)
+            np.cumsum(b, axis=1, out=b)
+            b += cap
+            np.maximum(b, cap, out=p)
+            np.maximum.accumulate(p, axis=1, out=p)
+            b /= p
+            sim_dds[start_s : start_s + batch] = np.maximum(1.0 - np.min(b, axis=1), 0.0)
 
-    for start_s in range(0, ns, chunk):
-        batch = min(chunk, ns - start_s)
-        b = buf[:batch]
-        p = peaks[:batch]
-        b[:] = pnls
-        rng.permuted(b, axis=1, out=b)
-        np.cumsum(b, axis=1, out=b)
-        b += cap
-        np.maximum(b, cap, out=p)
-        np.maximum.accumulate(p, axis=1, out=p)
-        b /= p
-        sim_dds[start_s : start_s + batch] = np.maximum(1.0 - np.min(b, axis=1), 0.0)
+        dd_med, dd_q90, dd_q95, dd_q99 = (
+            float(v) for v in np.quantile(sim_dds, (0.50, 0.90, 0.95, 0.99))
+        )
+        ror = float(np.mean(sim_dds >= ruin))
 
     return TradeMonteCarloResult(
         n_trades=n_trades,
@@ -1105,93 +940,12 @@ def trade_monte_carlo(
         initial_capital=cap,
         ruin_drawdown=ruin,
         observed_max_drawdown=obs_dd,
-        max_drawdown_median=float(np.quantile(sim_dds, 0.50)),
-        max_drawdown_q90=float(np.quantile(sim_dds, 0.90)),
-        max_drawdown_q95=float(np.quantile(sim_dds, 0.95)),
-        max_drawdown_q99=float(np.quantile(sim_dds, 0.99)),
-        risk_of_ruin=float(np.mean(sim_dds >= ruin)),
+        max_drawdown_median=dd_med,
+        max_drawdown_q90=dd_q90,
+        max_drawdown_q95=dd_q95,
+        max_drawdown_q99=dd_q99,
+        risk_of_ruin=ror,
     )
-
-
-def _compute_subperiod_stability(
-    r: np.ndarray,
-    *,
-    n_blocks: int,
-    sqrt_ppy: float,
-) -> tuple[list[float], list[float], int, float, float, float, float]:
-    eff_blocks = min(n_blocks, int(r.size)) if r.size > 0 else 0
-    blk_rets: list[float] = []
-    blk_srs: list[float] = []
-    if eff_blocks > 0:
-        for chunk in np.array_split(r, eff_blocks):
-            if chunk.size == 0:
-                continue
-            clipped = np.clip(chunk, -0.999999, None)
-            blk_rets.append(float(np.expm1(np.sum(np.log1p(clipped)))))
-            if chunk.size >= 2 and (sd := float(np.std(chunk, ddof=1))) > 1e-15:
-                blk_srs.append((float(np.mean(chunk)) / sd) * sqrt_ppy)
-            else:
-                blk_srs.append(0.0)
-
-    pos_blocks = sum(1 for x in blk_rets if x > 0.0)
-    worst_blk = min(blk_rets) if blk_rets else 0.0
-    best_blk = max(blk_rets) if blk_rets else 0.0
-
-    if len(blk_rets) > 1:
-        lobo_r = list(blk_rets)
-        lobo_r.remove(best_blk)
-        lobo_mean_ret = float(np.mean(lobo_r))
-        lobo_s = list(blk_srs)
-        lobo_s.remove(max(lobo_s))
-        lobo_mean_sr = float(np.mean(lobo_s))
-    else:
-        lobo_mean_ret = blk_rets[0] if blk_rets else 0.0
-        lobo_mean_sr = blk_srs[0] if blk_srs else 0.0
-    return blk_rets, blk_srs, pos_blocks, worst_blk, best_blk, lobo_mean_ret, lobo_mean_sr
-
-
-def _compute_trade_outlier_stats(
-    pnls: np.ndarray,
-    *,
-    top_pct: float,
-) -> tuple[int, float, float, float, float, bool]:
-    total_trades = int(pnls.size)
-    if total_trades == 0:
-        return 0, 0.0, 0.0, 0.0, 0.0, False
-    total_pnl = float(np.sum(pnls))
-    sorted_desc = np.sort(pnls)[::-1]
-    k_top = max(1, math.ceil(top_pct * float(total_trades)))
-    top_1_sum = float(sorted_desc[0])
-    top_k_sum = float(np.sum(sorted_desc[:k_top]))
-    pnl_ex_1 = total_pnl - top_1_sum
-    pnl_ex_k = total_pnl - top_k_sum
-    top_share = (top_k_sum / total_pnl) if total_pnl > 1e-12 else 0.0
-    outlier_dep = total_pnl > 0.0 and pnl_ex_k <= 0.0
-    return total_trades, total_pnl, pnl_ex_1, pnl_ex_k, top_share, outlier_dep
-
-
-def _compute_side_stats(
-    trade_pnls: Sequence[float] | np.ndarray | None,
-    trade_sides: Sequence[str] | None,
-) -> tuple[int, float, float, int, float, float]:
-    long_pnls: list[float] = []
-    short_pnls: list[float] = []
-    if trade_pnls is not None and trade_sides is not None:
-        raw_pnls = np.asarray(trade_pnls, dtype=np.float64).ravel()
-        for p_val, side in zip(raw_pnls, trade_sides, strict=False):
-            if not math.isfinite(float(p_val)):
-                continue
-            s_norm = str(side).upper()
-            if s_norm in ("BUY", "LONG", "1"):
-                long_pnls.append(float(p_val))
-            elif s_norm in ("SELL", "SHORT", "-1"):
-                short_pnls.append(float(p_val))
-
-    long_mean = float(np.mean(long_pnls)) if long_pnls else 0.0
-    long_wr = sum(1 for x in long_pnls if x > 0.0) / float(len(long_pnls)) if long_pnls else 0.0
-    short_mean = float(np.mean(short_pnls)) if short_pnls else 0.0
-    short_wr = sum(1 for x in short_pnls if x > 0.0) / float(len(short_pnls)) if short_pnls else 0.0
-    return len(long_pnls), long_mean, long_wr, len(short_pnls), short_mean, short_wr
 
 
 def stability_report(
@@ -1209,35 +963,70 @@ def stability_report(
     tp = _validate_open_unit_float(top_pct, "top_pct")
 
     r = _clean_returns_1d(returns)
-    (
-        blk_rets,
-        blk_srs,
-        pos_blocks,
-        worst_blk,
-        best_blk,
-        lobo_mean_ret,
-        lobo_mean_sr,
-    ) = _compute_subperiod_stability(r, n_blocks=nb, sqrt_ppy=math.sqrt(ppy))
+    sqrt_ppy = math.sqrt(ppy)
+    blk_rets: list[float] = []
+    blk_srs: list[float] = []
+    for chunk in np.array_split(r, min(nb, int(r.size))) if r.size > 0 else ():
+        if chunk.size == 0:
+            continue
+        blk_rets.append(float(np.expm1(np.sum(np.log1p(np.clip(chunk, -0.999999, None))))))
+        sd = float(np.std(chunk, ddof=1)) if chunk.size >= 2 else 0.0
+        blk_srs.append((float(np.mean(chunk)) / sd) * sqrt_ppy if sd > 1e-15 else 0.0)
+
+    def _lobo_mean(xs: list[float]) -> float:
+        if len(xs) > 1:
+            best_i = max(range(len(xs)), key=xs.__getitem__)
+            return sum(x for i, x in enumerate(xs) if i != best_i) / float(len(xs) - 1)
+        return xs[0] if xs else 0.0
 
     pnls = (
         _clean_returns_1d(trade_pnls) if trade_pnls is not None else np.empty(0, dtype=np.float64)
     )
-    total_trades, total_pnl, pnl_ex_1, pnl_ex_k, top_share, outlier_dep = (
-        _compute_trade_outlier_stats(pnls, top_pct=tp)
-    )
-    long_n, long_mean, long_wr, short_n, short_mean, short_wr = _compute_side_stats(
-        trade_pnls, trade_sides
+    total_trades = int(pnls.size)
+    if total_trades > 0:
+        total_pnl = float(np.sum(pnls))
+        sorted_desc = np.sort(pnls)[::-1]
+        k_top = max(1, math.ceil(tp * float(total_trades)))
+        top_k_sum = float(np.sum(sorted_desc[:k_top]))
+        pnl_ex_1 = total_pnl - float(sorted_desc[0])
+        pnl_ex_k = total_pnl - top_k_sum
+        top_share = (top_k_sum / total_pnl) if total_pnl > 1e-12 else 0.0
+        outlier_dep = total_pnl > 0.0 and pnl_ex_k <= 0.0
+    else:
+        total_pnl = pnl_ex_1 = pnl_ex_k = top_share = 0.0
+        outlier_dep = False
+
+    long_pnls: list[float] = []
+    short_pnls: list[float] = []
+    if trade_pnls is not None and trade_sides is not None:
+        raw_pnls = np.asarray(trade_pnls, dtype=np.float64).ravel()
+        for p_val, side in zip(raw_pnls, trade_sides, strict=False):
+            fp = float(p_val)
+            if not math.isfinite(fp):
+                continue
+            s_norm = str(side).upper()
+            if s_norm in ("BUY", "LONG", "1"):
+                long_pnls.append(fp)
+            elif s_norm in ("SELL", "SHORT", "-1"):
+                short_pnls.append(fp)
+    (long_n, long_mean, long_wr), (short_n, short_mean, short_wr) = (
+        (
+            (len(xs), float(np.mean(xs)), sum(1 for x in xs if x > 0.0) / float(len(xs)))
+            if xs
+            else (0, 0.0, 0.0)
+        )
+        for xs in (long_pnls, short_pnls)
     )
 
     return StabilityResult(
         n_blocks=len(blk_rets),
-        positive_blocks=pos_blocks,
+        positive_blocks=sum(1 for x in blk_rets if x > 0.0),
         block_returns=tuple(blk_rets),
         block_sharpes=tuple(blk_srs),
-        worst_block_return=worst_blk,
-        best_block_return=best_blk,
-        lobo_mean_return=lobo_mean_ret,
-        lobo_mean_sharpe=lobo_mean_sr,
+        worst_block_return=min(blk_rets) if blk_rets else 0.0,
+        best_block_return=max(blk_rets) if blk_rets else 0.0,
+        lobo_mean_return=_lobo_mean(blk_rets),
+        lobo_mean_sharpe=_lobo_mean(blk_srs),
         total_trades=total_trades,
         total_trade_pnl=total_pnl,
         pnl_without_top_1=pnl_ex_1,
@@ -1360,14 +1149,6 @@ def cscv_pbo(
     tot_count = float(t_len)
     sqrt_ppy = math.sqrt(ppy)
 
-    col_mean = np.empty(0, dtype=np.float64)
-    blk_sum_d = np.empty((0, 0), dtype=np.float64)
-    blk_sum_d2 = np.empty((0, 0), dtype=np.float64)
-    blk_sum_log1p = np.empty((0, 0), dtype=np.float64)
-    tot_sum_d = np.empty(0, dtype=np.float64)
-    tot_sum_d2 = np.empty(0, dtype=np.float64)
-    tot_sum_log1p = np.empty(0, dtype=np.float64)
-
     if metric == "sharpe":
         col_mean = np.mean(clean, axis=0)
         blk_sum_d = np.empty((s_eff, n_vars), dtype=np.float64)
@@ -1376,70 +1157,63 @@ def cscv_pbo(
             centered = blk - col_mean
             blk_sum_d[b_idx] = np.sum(centered, axis=0)
             blk_sum_d2[b_idx] = np.sum(centered * centered, axis=0)
-        tot_sum_d = np.sum(blk_sum_d, axis=0)
-        tot_sum_d2 = np.sum(blk_sum_d2, axis=0)
+        tot_sum_d = np.sum(blk_sum_d, axis=0)[None, :]
+        tot_sum_d2 = np.sum(blk_sum_d2, axis=0)[None, :]
+        col_mean_2d = col_mean[None, :]
+
+        def _score_pair(ind_b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            is_d = ind_b @ blk_sum_d
+            is_d2 = ind_b @ blk_sum_d2
+            is_cnt = (ind_b @ blk_counts_f)[:, None]
+            return (
+                _score_cscv_sharpe(is_d, is_d2, is_cnt, col_mean=col_mean_2d, sqrt_ppy=sqrt_ppy),
+                _score_cscv_sharpe(
+                    tot_sum_d - is_d,
+                    tot_sum_d2 - is_d2,
+                    tot_count - is_cnt,
+                    col_mean=col_mean_2d,
+                    sqrt_ppy=sqrt_ppy,
+                ),
+            )
     else:
-        blk_sum_log1p = np.empty((s_eff, n_vars), dtype=np.float64)
-        for b_idx, blk in enumerate(split_blocks):
-            blk_sum_log1p[b_idx] = np.sum(np.log1p(np.clip(blk, -0.999999, None)), axis=0)
-        tot_sum_log1p = np.sum(blk_sum_log1p, axis=0)
+        blk_sum_log1p = np.asarray(
+            [np.sum(np.log1p(np.clip(blk, -0.999999, None)), axis=0) for blk in split_blocks],
+            dtype=np.float64,
+        )
+        tot_sum_log1p = np.sum(blk_sum_log1p, axis=0)[None, :]
+
+        def _score_pair(ind_b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            is_log = ind_b @ blk_sum_log1p
+            return (
+                np.expm1(np.clip(is_log, -700.0, 700.0)),
+                np.expm1(np.clip(tot_sum_log1p - is_log, -700.0, 700.0)),
+            )
 
     combos_arr, use_symmetry, n_combos = _build_cscv_combinations(s_eff, max_c=max_c, seed=seed)
     n_iter = int(combos_arr.shape[0])
-
-    logits = np.empty(n_combos, dtype=np.float64)
-    is_best_scores = np.empty(n_combos, dtype=np.float64)
-    oos_best_scores = np.empty(n_combos, dtype=np.float64)
-
+    logits, is_best_scores, oos_best_scores = (
+        np.empty(n_combos, dtype=np.float64) for _ in range(3)
+    )
     chunk_size = min(_CSCV_CHUNK_SIZE, max(1, n_iter))
     ind_buf = np.zeros((chunk_size, s_eff), dtype=np.float64)
-    col_mean_2d = col_mean[None, :] if metric == "sharpe" else np.empty((1, 0), dtype=np.float64)
 
     for start_c in range(0, n_iter, chunk_size):
         end_c = min(n_iter, start_c + chunk_size)
         batch = end_c - start_c
-        idx_b = combos_arr[start_c:end_c]
         rows = np.arange(batch, dtype=np.intp)
-
         ind_b = ind_buf[:batch]
         ind_b.fill(0.0)
-        ind_b[rows[:, None], idx_b] = 1.0
+        ind_b[rows[:, None], combos_arr[start_c:end_c]] = 1.0
 
-        if metric == "sharpe":
-            is_sum_d = ind_b @ blk_sum_d
-            is_sum_d2 = ind_b @ blk_sum_d2
-            is_cnt = (ind_b @ blk_counts_f)[:, None]
-            is_scores = _score_cscv_sharpe(
-                is_sum_d, is_sum_d2, is_cnt, col_mean=col_mean_2d, sqrt_ppy=sqrt_ppy
-            )
-            oos_scores = _score_cscv_sharpe(
-                tot_sum_d[None, :] - is_sum_d,
-                tot_sum_d2[None, :] - is_sum_d2,
-                tot_count - is_cnt,
-                col_mean=col_mean_2d,
-                sqrt_ppy=sqrt_ppy,
-            )
-        else:
-            is_sum_log = ind_b @ blk_sum_log1p
-            is_scores = np.expm1(np.clip(is_sum_log, -700.0, 700.0))
-            oos_scores = np.expm1(np.clip(tot_sum_log1p[None, :] - is_sum_log, -700.0, 700.0))
-
-        b_is, b_oos, b_logits = _score_cscv_direction(
-            is_scores, oos_scores, rows=rows, n_vars=n_vars
+        is_scores, oos_scores = _score_pair(ind_b)
+        is_best_scores[start_c:end_c], oos_best_scores[start_c:end_c], logits[start_c:end_c] = (
+            _score_cscv_direction(is_scores, oos_scores, rows=rows, n_vars=n_vars)
         )
-        is_best_scores[start_c:end_c] = b_is
-        oos_best_scores[start_c:end_c] = b_oos
-        logits[start_c:end_c] = b_logits
-
         if use_symmetry:
-            m_start = n_iter + start_c
-            m_end = n_iter + end_c
-            m_is, m_oos, m_logits = _score_cscv_direction(
-                oos_scores, is_scores, rows=rows, n_vars=n_vars
+            m_start, m_end = n_iter + start_c, n_iter + end_c
+            is_best_scores[m_start:m_end], oos_best_scores[m_start:m_end], logits[m_start:m_end] = (
+                _score_cscv_direction(oos_scores, is_scores, rows=rows, n_vars=n_vars)
             )
-            is_best_scores[m_start:m_end] = m_is
-            oos_best_scores[m_start:m_end] = m_oos
-            logits[m_start:m_end] = m_logits
 
     pbo_val = 0.5 * (float(np.mean(logits < 0.0)) + float(np.mean(logits <= 0.0)))
     prob_loss = float(np.mean(oos_best_scores < 0.0))
@@ -1514,40 +1288,34 @@ def parameter_plateau(
             axis_maps[k] = {ak: idx for idx, ak in enumerate(uniq)}
 
     best_coords = {k: m[_axis_key(best_params.get(k))] for k, m in axis_maps.items()}
-    neighbor_scores: list[float] = []
-    for i, row in enumerate(param_rows):
-        if i == best_idx:
-            continue
-        dist = sum(abs(m[_axis_key(row.get(k))] - best_coords[k]) for k, m in axis_maps.items())
-        if dist == 1 and math.isfinite(score_vals[i]):
-            neighbor_scores.append(score_vals[i])
+    neighbor_scores = [
+        score_vals[i]
+        for i, row in enumerate(param_rows)
+        if i != best_idx
+        and math.isfinite(score_vals[i])
+        and sum(abs(m[_axis_key(row.get(k))] - best_coords[k]) for k, m in axis_maps.items()) == 1
+    ]
 
     if neighbor_scores:
         n_arr = np.asarray(neighbor_scores, dtype=np.float64)
-        n_mean = float(np.mean(n_arr))
-        n_med = float(np.median(n_arr))
-        n_min = float(np.min(n_arr))
+        n_mean, n_med, n_min = float(np.mean(n_arr)), float(np.median(n_arr)), float(np.min(n_arr))
         pos_ratio = float(np.mean(n_arr > 0.0))
         if not math.isfinite(best_val):
-            retention = 0.0
-            is_spike = False
+            retention, is_spike = 0.0, False
         elif should_max:
             retention = (n_mean / best_val) if best_val > 1e-12 else 0.0
             is_spike = best_val > 0.0 and retention < 0.5
-        elif best_val < -1e-12:
-            # Minimizing negative scores is symmetric to maximizing (-score).
-            retention = n_mean / best_val
-            is_spike = retention < 0.5
         else:
-            retention = (best_val / n_mean) if n_mean > 1e-12 else 1.0
+            # Minimizing negative scores is symmetric to maximizing (-score).
+            retention = (
+                (n_mean / best_val)
+                if best_val < -1e-12
+                else ((best_val / n_mean) if n_mean > 1e-12 else 1.0)
+            )
             is_spike = retention < 0.5
     else:
-        n_mean = best_val
-        n_med = best_val
-        n_min = best_val
-        pos_ratio = 1.0 if best_val > 0.0 else 0.0
-        retention = 1.0
-        is_spike = False
+        n_mean = n_med = n_min = best_val
+        pos_ratio, retention, is_spike = (1.0 if best_val > 0.0 else 0.0), 1.0, False
 
     return PlateauResult(
         metric=metric,

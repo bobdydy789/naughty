@@ -15,19 +15,6 @@ lazy from naughty.expr import InvalidExprError, parse_timeframe_ns
 lazy from naughty.runner.data import _DAY_NS, _require_pandas
 lazy from naughty.runner.venues import AssetClass
 lazy from naughty.validation import stats as _vstats
-lazy from naughty.validation.stats import (
-    BootstrapMethod,
-    BootstrapResult,
-    CSCVMetric,
-    DSRResult,
-    PBOResult,
-    PlateauResult,
-    PSRResult,
-    SeedInput,
-    StabilityResult,
-    TradeMonteCarloResult,
-    ValidationReport,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -94,33 +81,6 @@ _SWEEP_METRIC_COLS: Final[tuple[str, ...]] = (
     "stop_hit_rate",
     "final_equity",
 )
-
-
-def _nested_equal(left: object, right: object) -> bool:
-    """Compare nested dicts/lists/scalars treating NaN == NaN."""
-    if isinstance(left, float) and isinstance(right, float):
-        return left == right or (math.isnan(left) and math.isnan(right))
-    if isinstance(left, Mapping) and isinstance(right, Mapping):
-        if left.keys() != right.keys():
-            return False
-        return all(_nested_equal(left[k], right[k]) for k in left)
-    if isinstance(left, list) and isinstance(right, list):
-        return len(left) == len(right) and all(
-            _nested_equal(a, b) for a, b in zip(left, right, strict=True)
-        )
-    return bool(left == right)
-
-
-def _trades_raw_equal(
-    left: dict[str, list[Any]] | None,
-    right: dict[str, list[Any]] | None,
-) -> bool:
-    """Compare raw trade columns excluding non-deterministic Nautilus UUID ``position_id``."""
-    if left is None and right is None:
-        return True
-    if left is None or right is None or left.keys() != right.keys():
-        return False
-    return all(_nested_equal(left[k], right[k]) for k in left if k != "position_id")
 
 
 def _has_finite_stat_values(stats: Mapping[str, Any]) -> bool:
@@ -197,40 +157,21 @@ class BacktestResult:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, BacktestResult):
             return NotImplemented
-        if not (
-            self.strategy_name == other.strategy_name
-            and self.params == other.params
-            and self.timeframe == other.timeframe
-            and self.initial_capital == other.initial_capital
-            and _nested_equal(self.final_equity, other.final_equity)
-            and _nested_equal(self.metrics, other.metrics)
-            and self.compiler_diagnostics == other.compiler_diagnostics
-            and self._asset_class == other._asset_class
-            and _nested_equal(self._nautilus_stats_pnls, other._nautilus_stats_pnls)
-            and _nested_equal(self._nautilus_stats_returns, other._nautilus_stats_returns)
-            and _nested_equal(self._nautilus_stats_general, other._nautilus_stats_general)
-            and _trades_raw_equal(self._trades_raw, other._trades_raw)
-            and _nested_equal(self._watched_raw, other._watched_raw)
-            and bool(np.array_equal(self._nautilus_returns_ts, other._nautilus_returns_ts))
-            and bool(
-                np.array_equal(
-                    self._nautilus_returns_vals, other._nautilus_returns_vals, equal_nan=True
-                )
-            )
+        if not _vstats._array_safe_eq(self, other, exclude=("_trades_raw", "_equity_raw")):
+            return False
+        lt, rt = self._trades_raw, other._trades_raw
+        if lt is not rt and (
+            lt is None
+            or rt is None
+            or lt.keys() != rt.keys()
+            or not all(_vstats._deep_equal(lt[k], rt[k]) for k in lt if k != "position_id")
         ):
             return False
         if self._equity_raw is None and other._equity_raw is None:
             return True
         if self._equity_raw is None or other._equity_raw is None:
-            ts_a, val_a = self._equity_arrays()
-            ts_b, val_b = other._equity_arrays()
-            return bool(np.array_equal(ts_a, ts_b)) and bool(
-                np.array_equal(val_a, val_b, equal_nan=True)
-            )
-        return all(
-            bool(np.array_equal(a, b, equal_nan=True))
-            for a, b in zip(self._equity_raw, other._equity_raw, strict=True)
-        )
+            return _vstats._deep_equal(self._equity_arrays(), other._equity_arrays())
+        return _vstats._deep_equal(self._equity_raw, other._equity_raw)
 
     def _equity_arrays(self) -> tuple[np.ndarray, np.ndarray]:
         if self._equity_raw is not None:
@@ -519,7 +460,7 @@ class BacktestResult:
         benchmark_sharpe: float = 0.0,
         *,
         confidence: float = 0.95,
-    ) -> PSRResult:
+    ) -> _vstats.PSRResult:
         """Compute Probabilistic Sharpe Ratio (PSR) and Minimum Track Record Length."""
         return _vstats.probabilistic_sharpe_ratio(
             self._step_return_array(),
@@ -536,7 +477,7 @@ class BacktestResult:
         sr_variance: float | None = None,
         trial_sharpes: Sequence[float] | np.ndarray | None = None,
         confidence: float = 0.95,
-    ) -> DSRResult:
+    ) -> _vstats.DSRResult:
         """Compute Deflated Sharpe Ratio (DSR) adjusted for ``n_trials`` selection bias.
 
         ``sr_variance`` and ``trial_sharpes`` are in annualized Sharpe ratio units.
@@ -556,11 +497,11 @@ class BacktestResult:
         *,
         n_boot: int = 1000,
         block_len: int | None = None,
-        method: BootstrapMethod = "stationary",
+        method: _vstats.BootstrapMethod = "stationary",
         confidence: float = 0.95,
         kelly_frac: float = 0.5,
-        seed: SeedInput = 42,
-    ) -> BootstrapResult:
+        seed: _vstats.SeedInput = 42,
+    ) -> _vstats.BootstrapResult:
         """Run stationary or circular block bootstrap CIs and Carver left-tail checks."""
         return _vstats.block_bootstrap(
             self._step_return_array(),
@@ -578,8 +519,8 @@ class BacktestResult:
         *,
         n_sims: int = 1000,
         ruin_drawdown: float = 0.25,
-        seed: SeedInput = 42,
-    ) -> TradeMonteCarloResult:
+        seed: _vstats.SeedInput = 42,
+    ) -> _vstats.TradeMonteCarloResult:
         """Shuffle closed-trade PnLs to estimate drawdown quantiles and risk of ruin."""
         pnls, _ = self._closed_trade_arrays()
         return _vstats.trade_monte_carlo(
@@ -595,7 +536,7 @@ class BacktestResult:
         *,
         n_blocks: int = 6,
         top_pct: float = 0.05,
-    ) -> StabilityResult:
+    ) -> _vstats.StabilityResult:
         """Evaluate sub-period LOBO stability, outlier-trade dependence, and L/S asymmetry."""
         pnls, sides = self._closed_trade_arrays()
         return _vstats.stability_report(
@@ -616,8 +557,8 @@ class BacktestResult:
         n_blocks: int = 6,
         confidence: float = 0.95,
         benchmark_sharpe: float = 0.0,
-        seed: SeedInput = 42,
-    ) -> ValidationReport:
+        seed: _vstats.SeedInput = 42,
+    ) -> _vstats.ValidationReport:
         """Run the full Layer-1 validation bundle (PSR, DSR, Bootstrap, Trade MC, Stability)."""
         step_rets = self._step_return_array()
         ppy = self._periods_per_year()
@@ -724,13 +665,10 @@ class SweepResult:
         for raw_ts, raw_rets in pairs:
             if raw_ts.size >= 2 and bool(np.any(raw_ts[1:] < raw_ts[:-1])):
                 order = np.argsort(raw_ts, kind="mergesort")
-                sorted_ts = raw_ts[order]
-                sorted_rets = raw_rets[order]
+                s_ts, s_rets = raw_ts[order], raw_rets[order]
             else:
-                sorted_ts = raw_ts
-                sorted_rets = raw_rets
-            idx = np.searchsorted(sorted_ts, common_ts, side="left")
-            aligned_cols.append(sorted_rets[idx])
+                s_ts, s_rets = raw_ts, raw_rets
+            aligned_cols.append(s_rets[np.searchsorted(s_ts, common_ts, side="left")])
         return np.column_stack(aligned_cols), ppy
 
     def dsr(
@@ -740,7 +678,7 @@ class SweepResult:
         maximize: bool | None = None,
         effective_trials: bool = True,
         confidence: float = 0.95,
-    ) -> DSRResult:
+    ) -> _vstats.DSRResult:
         """Compute Deflated Sharpe Ratio of the winning variant across the sweep."""
         winner = self.best(metric, maximize=maximize)
         trial_sharpes = [float(r.metrics.get("sharpe", 0.0)) for r in self.results]
@@ -762,10 +700,10 @@ class SweepResult:
         self,
         *,
         n_partitions: int = 16,
-        metric: CSCVMetric = "sharpe",
+        metric: _vstats.CSCVMetric = "sharpe",
         max_combinations: int = 13_000,
-        seed: SeedInput = 42,
-    ) -> PBOResult:
+        seed: _vstats.SeedInput = 42,
+    ) -> _vstats.PBOResult:
         """Compute CSCV Probability of Backtest Overfitting across all sweep variants."""
         ret_mat, ppy = self._aligned_return_matrix()
         return _vstats.cscv_pbo(
@@ -782,7 +720,7 @@ class SweepResult:
         metric: str = "sharpe",
         *,
         maximize: bool | None = None,
-    ) -> PlateauResult:
+    ) -> _vstats.PlateauResult:
         """Check whether the best grid cell sits on a parameter plateau or an isolated spike."""
         if not self.results:
             raise InvalidExprError(f"Sweep {self.template_name!r} produced zero results.")

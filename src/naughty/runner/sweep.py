@@ -179,6 +179,25 @@ class _SweepSharedConfig:
     settle_funding: bool
     ref_tuple: tuple[str, ...]
 
+    def compile_item(
+        self,
+        item: _SweepIndexedItem,
+        *,
+        dataset: _PreparedDataset | None = None,
+    ) -> Any:
+        ds = self.dataset if dataset is None else dataset
+        return item.strategy.compile(
+            instruments=ds.instrument_id_strs,
+            timeframe=ds.timeframe,
+            missing_bar=self.missing_bar,
+            ffill_limit=self.ffill_limit,
+            stale_position=self.stale_position,
+            sync_grace_ms=self.sync_grace_ms,
+            rebalance_timeout_ms=self.rebalance_timeout_ms,
+            reference_only=self.ref_tuple,
+            _plan=item.bound_plan,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class _SweepIndexedItem:
@@ -241,26 +260,17 @@ def _run_items_on_session(
     cfg: _SweepSharedConfig,
     indexed_items: Sequence[_SweepIndexedItem],
 ) -> list[tuple[int, BacktestResult]]:
-    out: list[tuple[int, BacktestResult]] = []
-    for item in indexed_items:
-        compiled = item.strategy.compile(
-            instruments=cfg.dataset.instrument_id_strs,
-            timeframe=cfg.dataset.timeframe,
-            missing_bar=cfg.missing_bar,
-            ffill_limit=cfg.ffill_limit,
-            stale_position=cfg.stale_position,
-            sync_grace_ms=cfg.sync_grace_ms,
-            rebalance_timeout_ms=cfg.rebalance_timeout_ms,
-            reference_only=cfg.ref_tuple,
-            _plan=item.bound_plan,
+    return [
+        (
+            item.orig_idx,
+            session.run_strategy(
+                cfg.compile_item(item),
+                strategy_name=item.strategy.name,
+                params=item.params,
+            ),
         )
-        res = session.run_strategy(
-            compiled,
-            strategy_name=item.strategy.name,
-            params=item.params,
-        )
-        out.append((item.orig_idx, res))
-    return out
+        for item in indexed_items
+    ]
 
 
 def _run_sweep_worker_chunk(
@@ -310,6 +320,24 @@ def _validate_window_and_tf(
     _validate_bar_timestamps(bar_timestamps)
     parse_timeframe_ns(timeframe)
     _resolve_window_bounds_ns(start, end, duration)
+
+
+def _validate_exec_args(
+    capital: float,
+    timeframe: str,
+    bar_timestamps: BarTimestampAlignment,
+    start: TimeBound | None,
+    end: TimeBound | None,
+    duration: WallDurationInput | None,
+    max_workers: int | None = None,
+    fee_model: FeeModel | None = None,
+) -> tuple[float, int | None]:
+    workers = _validate_max_workers(max_workers)
+    validated_capital = _validate_capital(capital)
+    if fee_model is not None and not isinstance(fee_model, FeeModel):
+        raise InvalidExprError(f"fee_model must be a Nautilus FeeModel, got {type(fee_model)!r}.")
+    _validate_window_and_tf(timeframe, bar_timestamps, start, end, duration)
+    return validated_capital, workers
 
 
 def _prepare_grid_and_dataset[**P](
@@ -463,36 +491,14 @@ def _dispatch_pool_chunks[T, R](
 
 
 def _run_prepared_items(
-    dataset: _PreparedDataset,
+    cfg: _SweepSharedConfig,
     items: list[_SweepIndexedItem],
     *,
-    capital: float,
-    missing_bar: MissingBarPolicy,
-    ffill_limit: int | None,
-    stale_position: StalePositionPolicy,
-    sync_grace_ms: int,
-    rebalance_timeout_ms: int,
-    fill_model: Any | None,
-    fee_model: FeeModel | None,
-    settle_funding: bool,
-    ref_tuple: tuple[str, ...],
     max_workers: int | None,
     context: str = "Sweep",
     _session_box: list[_ReusableBacktestSession | None] | None = None,
 ) -> list[BacktestResult]:
-    shared_cfg = _SweepSharedConfig(
-        dataset=dataset,
-        capital=capital,
-        missing_bar=missing_bar,
-        ffill_limit=ffill_limit,
-        stale_position=stale_position,
-        sync_grace_ms=sync_grace_ms,
-        rebalance_timeout_ms=rebalance_timeout_ms,
-        fill_model=fill_model,
-        fee_model=fee_model,
-        settle_funding=settle_funding,
-        ref_tuple=ref_tuple,
-    )
+    dataset = cfg.dataset
     n_tasks = len(items)
     total_bars = sum(
         len(bar_s) for tf_map in dataset.bars_by_symbol_tf.values() for bar_s in tf_map.values()
@@ -501,8 +507,8 @@ def _run_prepared_items(
         n_tasks=n_tasks,
         work_units=total_bars * n_tasks,
         max_workers=max_workers,
-        fill_model=fill_model,
-        fee_model=fee_model,
+        fill_model=cfg.fill_model,
+        fee_model=cfg.fee_model,
         context=context,
     )
 
@@ -513,10 +519,10 @@ def _run_prepared_items(
             if session is None:
                 session = _ReusableBacktestSession(
                     dataset=dataset,
-                    capital=capital,
-                    fill_model=fill_model,
-                    fee_model=fee_model,
-                    settle_funding=settle_funding,
+                    capital=cfg.capital,
+                    fill_model=cfg.fill_model,
+                    fee_model=cfg.fee_model,
+                    settle_funding=cfg.settle_funding,
                     cse_cache=cse_cache,
                     run_analysis=False,
                 )
@@ -524,14 +530,14 @@ def _run_prepared_items(
             else:
                 session.reload_dataset(dataset, cse_cache=cse_cache)
             try:
-                paired = _run_items_on_session(session, shared_cfg, items)
+                paired = _run_items_on_session(session, cfg, items)
             finally:
                 cse_cache.clear()
         else:
-            paired = _run_sweep_worker_chunk((shared_cfg, items))
+            paired = _run_sweep_worker_chunk((cfg, items))
         return [res for _, res in paired]
 
-    chunks = [(shared_cfg, items[w::eff_workers]) for w in range(eff_workers)]
+    chunks = [(cfg, items[w::eff_workers]) for w in range(eff_workers)]
     chunk_outputs = _dispatch_pool_chunks(
         _run_sweep_worker_chunk, chunks, eff_workers=eff_workers, context=context
     )
@@ -655,11 +661,9 @@ def sweep[**P](
         raise InvalidExprError(
             f"sweep() requires a @strategy StrategyTemplate, got {type(template).__name__!r}."
         )
-    workers = _validate_max_workers(max_workers)
-    validated_capital = _validate_capital(capital)
-    if fee_model is not None and not isinstance(fee_model, FeeModel):
-        raise InvalidExprError(f"fee_model must be a Nautilus FeeModel, got {type(fee_model)!r}.")
-    _validate_window_and_tf(timeframe, bar_timestamps, start, end, duration)
+    validated_capital, workers = _validate_exec_args(
+        capital, timeframe, bar_timestamps, start, end, duration, max_workers, fee_model
+    )
 
     prepared = _prepare_grid_and_dataset(
         template,
@@ -680,9 +684,8 @@ def sweep[**P](
     if prepared is None:
         return SweepResult(template_name=template.name, results=())
 
-    results = _run_prepared_items(
-        prepared.dataset,
-        prepared.items,
+    cfg = _SweepSharedConfig(
+        dataset=prepared.dataset,
         capital=validated_capital,
         missing_bar=missing_bar,
         ffill_limit=resolve_ffill_limit(ffill_limit, prepared.dataset.timeframe),
@@ -693,9 +696,8 @@ def sweep[**P](
         fee_model=fee_model,
         settle_funding=settle_funding,
         ref_tuple=prepared.ref_tuple,
-        max_workers=workers,
-        context="Sweep",
     )
+    results = _run_prepared_items(cfg, prepared.items, max_workers=workers, context="Sweep")
     return SweepResult(template_name=template.name, results=tuple(results))
 
 

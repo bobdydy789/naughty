@@ -158,7 +158,6 @@ class _ReusableBacktestSession:
         "_base_ccy",
         "_base_ts_union",
         "_cse_cache",
-        "_custom_fee_model",
         "_dataset",
         "_engine",
         "_fee_model_arg",
@@ -198,17 +197,14 @@ class _ReusableBacktestSession:
         self._cse_cache = cse_cache
         self._fill_model_arg = fill_model
         self._fee_model_arg = fee_model
-        self._custom_fee_model = fee_model is not None
         self._settle_funding = bool(settle_funding)
         self._run_analysis = bool(run_analysis)
-        self._active_strategy: NautilusStrategy | None = None
-        self._has_run = False
         self._init_engine_for_dataset(dataset)
 
     def _init_engine_for_dataset(self, dataset: _PreparedDataset) -> None:
         self._dataset = dataset
         self._ref_set = dataset.reference_symbols
-        self._active_strategy = None
+        self._active_strategy: NautilusStrategy | None = None
         self._has_run = False
 
         venue_spec = dataset.venue_spec
@@ -397,22 +393,6 @@ class _ReusableBacktestSession:
                 for f_mod in self._funding_modules:
                     f_mod.set_bar_timestamps(None)
 
-    def _can_reload_in_place(
-        self,
-        dataset: _PreparedDataset,
-        new_funding_by_venue: Mapping[Venue, Mapping[InstrumentId, InstrumentFundingSeries]],
-    ) -> bool:
-        prev = self._dataset
-        return (
-            dataset.venue_spec == prev.venue_spec
-            and dataset.timeframe == prev.timeframe
-            and dataset.instrument_id_strs == prev.instrument_id_strs
-            and dataset.price_precisions == prev.price_precisions
-            and dataset.reference_symbols == prev.reference_symbols
-            and dataset.instrument_specs == prev.instrument_specs
-            and set(new_funding_by_venue).issubset(self._funding_modules_by_venue)
-        )
-
     def reload_dataset(
         self,
         dataset: _PreparedDataset,
@@ -426,12 +406,22 @@ class _ReusableBacktestSession:
         active funding venues changed.
         """
         new_funding = _build_funding_series_by_venue(dataset, settle_funding=self._settle_funding)
-        if not self._can_reload_in_place(dataset, new_funding):
+        if cse_cache is not None:
+            self._cse_cache = cse_cache
+        elif isinstance(self._cse_cache, dict):
+            self._cse_cache.clear()
+
+        prev = self._dataset
+        if not (
+            dataset.venue_spec == prev.venue_spec
+            and dataset.timeframe == prev.timeframe
+            and dataset.instrument_id_strs == prev.instrument_id_strs
+            and dataset.price_precisions == prev.price_precisions
+            and dataset.reference_symbols == prev.reference_symbols
+            and dataset.instrument_specs == prev.instrument_specs
+            and set(new_funding).issubset(self._funding_modules_by_venue)
+        ):
             self._engine.dispose()
-            if cse_cache is not None:
-                self._cse_cache = cse_cache
-            elif isinstance(self._cse_cache, dict):
-                self._cse_cache.clear()
             self._init_engine_for_dataset(dataset)
             return
 
@@ -444,12 +434,9 @@ class _ReusableBacktestSession:
         self._has_run = False
         self._dataset = dataset
 
-        if cse_cache is not None:
-            self._cse_cache = cse_cache
-        elif isinstance(self._cse_cache, dict):
-            self._cse_cache.clear()
-
-        if not self._custom_fee_model and isinstance(self._resolved_fee_model, _SpreadSlipFeeModel):
+        if self._fee_model_arg is None and isinstance(
+            self._resolved_fee_model, _SpreadSlipFeeModel
+        ):
             spread_series, quote_tick_insts = _collect_spread_context(dataset)
             self._resolved_fee_model._spread_series = spread_series
             self._resolved_fee_model._quote_tick_insts = quote_tick_insts

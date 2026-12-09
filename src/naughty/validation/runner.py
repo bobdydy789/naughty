@@ -34,18 +34,15 @@ lazy from naughty.runner.results import (
     _compute_return_metrics,
     _step_returns,
 )
-lazy from naughty.runner.session import (
-    _ReusableBacktestSession,
-    _validate_capital,
-    execute_nautilus_backtest,
-)
+lazy from naughty.runner.session import _ReusableBacktestSession, execute_nautilus_backtest
 lazy from naughty.runner.sweep import (
     _dispatch_pool_chunks,
     _prepare_grid_and_dataset,
     _resolve_worker_count,
     _run_prepared_items,
     _SweepIndexedItem,
-    _validate_window_and_tf,
+    _SweepSharedConfig,
+    _validate_exec_args,
 )
 lazy from naughty.runner.venues import AssetClass, Fees, VenueSpec
 lazy from naughty.strategy import (
@@ -58,13 +55,14 @@ lazy from naughty.strategy import (
 lazy from naughty.validation.permute import _DatasetPermuter
 lazy from naughty.validation.stats import (
     _MINIMIZED_METRICS,
+    _array_safe_eq,
     _best_score_index,
+    _dataclass_to_dict,
     _format_kv_table,
     _rank_score,
     _should_maximize,
     _validate_finite_float,
     _validate_int,
-    _validate_max_workers,
     _validate_open_unit_float,
 )
 
@@ -75,28 +73,14 @@ type MCPTSeedInput = int | np.random.SeedSequence | None
 type _NdArray = np.ndarray
 type _BacktestResult = BacktestResult
 type _Fees = Fees
-type _PreparedDatasetRef = _PreparedDataset
 type _SweepItems = list[_SweepIndexedItem]
-type _MissingBar = MissingBarPolicy
-type _StalePosition = StalePositionPolicy
-type _OptFeeModel = FeeModel | None
+type _SweepCfg = _SweepSharedConfig
 
-_OOS_SUPPORTED_METRICS: Final[frozenset[str]] = frozenset(
-    {
-        "sharpe",
-        "sortino",
-        "total_return",
-        "cagr",
-        "max_drawdown",
-        "max_drawdown_pct",
-        "calmar",
-        "trade_count",
-        "win_rate",
-        "expectancy",
-        "t_stat",
-        "profit_factor",
-        "net_pnl",
-    }
+_OOS_RETURN_METRICS: Final[frozenset[str]] = frozenset(
+    {"sharpe", "sortino", "total_return", "cagr", "max_drawdown", "max_drawdown_pct", "calmar"}
+)
+_OOS_SUPPORTED_METRICS: Final[frozenset[str]] = _OOS_RETURN_METRICS | frozenset(
+    {"trade_count", "win_rate", "expectancy", "t_stat", "profit_factor", "net_pnl"}
 )
 
 
@@ -121,27 +105,17 @@ def _compute_wfe(is_score: float, oos_score: float, *, should_maximize: bool) ->
     return 1.0 if abs(is_score) <= 1e-12 else 0.0
 
 
-def _stress_breakeven_threshold(metric: str) -> float | None:
-    if metric in _MINIMIZED_METRICS:
-        return None
-    if metric == "profit_factor":
-        return 1.0
-    return 0.0
-
-
 def _base_timestamps(dataset: _PreparedDataset) -> np.ndarray:
     base_tf = dataset.timeframe
     ts_parts = [
         tf_map[base_tf].ts_event
         for sym, tf_map in dataset.bars_by_symbol_tf.items()
         if sym not in dataset.reference_symbols and base_tf in tf_map
+    ] or [
+        tf_map[base_tf].ts_event
+        for tf_map in dataset.bars_by_symbol_tf.values()
+        if base_tf in tf_map
     ]
-    if not ts_parts:
-        ts_parts = [
-            tf_map[base_tf].ts_event
-            for tf_map in dataset.bars_by_symbol_tf.values()
-            if base_tf in tf_map
-        ]
     return np.unique(np.concatenate(ts_parts)) if ts_parts else np.empty(0, dtype=np.int64)
 
 
@@ -177,23 +151,7 @@ class MCPTResult:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, MCPTResult):
             return NotImplemented
-        real_eq = self.real_score == other.real_score or (
-            math.isnan(self.real_score) and math.isnan(other.real_score)
-        )
-        return (
-            self.mode == other.mode
-            and self.metric == other.metric
-            and self.maximize == other.maximize
-            and self.n_perms == other.n_perms
-            and real_eq
-            and bool(np.array_equal(self.perm_scores, other.perm_scores, equal_nan=True))
-            and self.p_value == other.p_value
-            and self.z_score == other.z_score
-            and self.percentile == other.percentile
-            and self.real_result == other.real_result
-            and self.selected_params == other.selected_params
-            and self.oos_start_ts == other.oos_start_ts
-        )
+        return _array_safe_eq(self, other)
 
     def summary(self) -> str:
         perm_mean, perm_std = _finite_perm_mean_std(self.perm_scores)
@@ -210,20 +168,11 @@ class MCPTResult:
 
     def to_dict(self) -> dict[str, Any]:
         perm_mean, perm_std = _finite_perm_mean_std(self.perm_scores)
-        return {
-            "mode": self.mode,
-            "metric": self.metric,
-            "maximize": self.maximize,
-            "n_perms": self.n_perms,
-            "real_score": self.real_score if math.isfinite(self.real_score) else None,
-            "perm_mean": perm_mean,
-            "perm_std": perm_std,
-            "p_value": self.p_value,
-            "z_score": self.z_score,
-            "percentile": self.percentile,
-            "selected_params": dict(self.selected_params),
-            "oos_start_ts": self.oos_start_ts,
-        }
+        return _dataclass_to_dict(
+            self,
+            exclude=("perm_scores", "real_result"),
+            extra={"perm_mean": perm_mean, "perm_std": perm_std},
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,17 +192,7 @@ class WalkForwardFold:
     test_result: _BacktestResult = field(repr=False)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "fold": self.fold,
-            "train_start_ts": self.train_start_ts,
-            "train_end_ts": self.train_end_ts,
-            "test_start_ts": self.test_start_ts,
-            "test_end_ts": self.test_end_ts,
-            "selected_params": dict(self.selected_params),
-            "train_score": self.train_score if math.isfinite(self.train_score) else None,
-            "test_score": self.test_score if math.isfinite(self.test_score) else None,
-            "efficiency": self.efficiency,
-        }
+        return _dataclass_to_dict(self, exclude=("train_result", "test_result"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,26 +227,7 @@ class WalkForwardResult:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, WalkForwardResult):
             return NotImplemented
-        return (
-            self.name == other.name
-            and self.timeframe == other.timeframe
-            and self.metric == other.metric
-            and self.anchored == other.anchored
-            and self.n_splits == other.n_splits
-            and self.embargo_bars == other.embargo_bars
-            and self.initial_capital == other.initial_capital
-            and self.final_equity == other.final_equity
-            and self.oos_metrics == other.oos_metrics
-            and self.mean_is_score == other.mean_is_score
-            and self.mean_oos_score == other.mean_oos_score
-            and self.wfe == other.wfe
-            and self.positive_folds == other.positive_folds
-            and self.folds == other.folds
-            and self.warmup_bars == other.warmup_bars
-            and bool(np.array_equal(self._oos_eq_ts, other._oos_eq_ts))
-            and bool(np.array_equal(self._oos_eq_vals, other._oos_eq_vals, equal_nan=True))
-            and bool(np.array_equal(self._oos_drawdowns, other._oos_drawdowns, equal_nan=True))
-        )
+        return _array_safe_eq(self, other)
 
     def oos_equity_curve(self) -> pl.DataFrame:
         """Return stitched out-of-sample ``(ts_event, timestamp, equity, drawdown)`` DataFrame."""
@@ -369,23 +289,7 @@ class WalkForwardResult:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "timeframe": self.timeframe,
-            "metric": self.metric,
-            "anchored": self.anchored,
-            "n_splits": self.n_splits,
-            "embargo_bars": self.embargo_bars,
-            "warmup_bars": self.warmup_bars,
-            "initial_capital": self.initial_capital,
-            "final_equity": self.final_equity,
-            "oos_metrics": dict(self.oos_metrics),
-            "mean_is_score": self.mean_is_score,
-            "mean_oos_score": self.mean_oos_score,
-            "wfe": self.wfe,
-            "positive_folds": self.positive_folds,
-            "folds": [f.to_dict() for f in self.folds],
-        }
+        return _dataclass_to_dict(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -402,16 +306,11 @@ class StressPoint:
     result: _BacktestResult = field(repr=False)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "multiplier": self.multiplier,
-            "maker_bps": self.fees.maker * 1e4,
-            "taker_bps": self.fees.taker * 1e4,
-            "score": self.score if math.isfinite(self.score) else None,
-            "total_return": self.total_return,
-            "sharpe": self.sharpe,
-            "max_drawdown": self.max_drawdown,
-            "trade_count": self.trade_count,
-        }
+        return _dataclass_to_dict(
+            self,
+            exclude=("fees", "result"),
+            extra={"maker_bps": self.fees.maker * 1e4, "taker_bps": self.fees.taker * 1e4},
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -425,34 +324,30 @@ class StressResult:
     survives_2x: bool | None
 
     def to_polars(self) -> pl.DataFrame:
-        if not self.points:
-            return pl.DataFrame(
-                schema={
-                    "multiplier": pl.Float64,
-                    "maker_bps": pl.Float64,
-                    "taker_bps": pl.Float64,
-                    "score": pl.Float64,
-                    "total_return": pl.Float64,
-                    "sharpe": pl.Float64,
-                    "max_drawdown": pl.Float64,
-                    "trade_count": pl.Int64,
-                }
-            )
-        return pl.DataFrame(
-            [
-                {
-                    "multiplier": p.multiplier,
-                    "maker_bps": p.fees.maker * 1e4,
-                    "taker_bps": p.fees.taker * 1e4,
-                    "score": p.score,
-                    "total_return": p.total_return,
-                    "sharpe": p.sharpe,
-                    "max_drawdown": p.max_drawdown,
-                    "trade_count": p.trade_count,
-                }
-                for p in self.points
-            ]
-        )
+        schema: dict[str, Any] = {
+            "multiplier": pl.Float64,
+            "maker_bps": pl.Float64,
+            "taker_bps": pl.Float64,
+            "score": pl.Float64,
+            "total_return": pl.Float64,
+            "sharpe": pl.Float64,
+            "max_drawdown": pl.Float64,
+            "trade_count": pl.Int64,
+        }
+        rows = [
+            {
+                "multiplier": p.multiplier,
+                "maker_bps": p.fees.maker * 1e4,
+                "taker_bps": p.fees.taker * 1e4,
+                "score": p.score,
+                "total_return": p.total_return,
+                "sharpe": p.sharpe,
+                "max_drawdown": p.max_drawdown,
+                "trade_count": p.trade_count,
+            }
+            for p in self.points
+        ]
+        return pl.DataFrame(rows, schema=schema)
 
     def summary(self) -> str:
         be_str = (
@@ -473,37 +368,36 @@ class StressResult:
         return _format_kv_table(f"Cost Stress Test ({self.strategy_name})", rows)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "strategy_name": self.strategy_name,
-            "metric": self.metric,
-            "breakeven_multiplier": self.breakeven_multiplier,
-            "survives_2x": self.survives_2x,
-            "points": [p.to_dict() for p in self.points],
-        }
+        return _dataclass_to_dict(self)
 
 
 @dataclass(frozen=True, slots=True)
 class _MCPTSharedConfig:
     """Pickle-safe shared config dispatched to MCPT worker chunks."""
 
-    dataset: _PreparedDatasetRef
+    run_cfg: _SweepCfg
     items: _SweepItems
-    capital: float
-    missing_bar: _MissingBar
-    ffill_limit: int | None
-    stale_position: _StalePosition
-    sync_grace_ms: int
-    rebalance_timeout_ms: int
-    fill_model: Any | None
-    fee_model: _OptFeeModel
-    settle_funding: bool
-    ref_tuple: tuple[str, ...]
     metric: str
     should_maximize: bool
     start_index: int
     oos_start_ts_ns: int | None
     permute_volume: bool
     permute_aux: bool
+
+
+def _oos_equity_slice(
+    res: BacktestResult,
+    oos_start_ts_ns: int | None,
+) -> tuple[np.ndarray, np.ndarray, float, float]:
+    eq_ts, eq_vals = res._equity_arrays()
+    if oos_start_ts_ns is not None and eq_ts.size > 0:
+        idx = int(np.searchsorted(eq_ts, oos_start_ts_ns, side="left"))
+        init_cap = float(eq_vals[idx - 1]) if idx > 0 else res.initial_capital
+        eq_ts, eq_vals = eq_ts[idx:], eq_vals[idx:]
+    else:
+        init_cap = res.initial_capital
+    final_eq = float(eq_vals[-1]) if eq_vals.size > 0 else init_cap
+    return eq_ts, eq_vals, init_cap, final_eq
 
 
 def _extract_oos_metrics(
@@ -521,13 +415,7 @@ def _extract_oos_metrics(
             int(res.metrics["trade_count"]),
         )
 
-    eq_ts, eq_vals = res._equity_arrays()
-    idx_start = int(np.searchsorted(eq_ts, oos_start_ts_ns, side="left"))
-    oos_ts = eq_ts[idx_start:]
-    oos_vals = eq_vals[idx_start:]
-    init_cap = float(eq_vals[idx_start - 1]) if idx_start > 0 else res.initial_capital
-    final_eq = float(oos_vals[-1]) if oos_vals.size > 0 else init_cap
-
+    oos_ts, oos_vals, init_cap, final_eq = _oos_equity_slice(res, oos_start_ts_ns)
     _, max_dd, tot_ret, _, sharpe, _, _ = _compute_return_metrics(
         oos_ts,
         oos_vals,
@@ -554,54 +442,41 @@ def _extract_score(
 ) -> float:
     if oos_start_ts_ns is None:
         return res._resolve_metric(metric)
-
     if metric not in _OOS_SUPPORTED_METRICS:
         raise InvalidExprError(
             f"Metric {metric!r} is not supported for out-of-sample evaluation; "
             f"supported OOS metrics: {sorted(_OOS_SUPPORTED_METRICS)}."
         )
 
-    eq_ts, eq_vals = res._equity_arrays()
-    idx_start = int(np.searchsorted(eq_ts, oos_start_ts_ns, side="left"))
-    oos_ts = eq_ts[idx_start:]
-    oos_vals = eq_vals[idx_start:]
-    init_cap = float(eq_vals[idx_start - 1]) if idx_start > 0 else res.initial_capital
-    final_eq = float(oos_vals[-1]) if oos_vals.size > 0 else init_cap
-
-    if metric in (
-        "sharpe",
-        "sortino",
-        "total_return",
-        "cagr",
-        "max_drawdown",
-        "max_drawdown_pct",
-        "calmar",
-    ):
-        tf_ns = parse_timeframe_ns(res.timeframe)
+    oos_ts, oos_vals, init_cap, final_eq = _oos_equity_slice(res, oos_start_ts_ns)
+    if metric in _OOS_RETURN_METRICS:
         _, max_dd, tot_ret, cagr, sharpe, sortino, calmar = _compute_return_metrics(
             oos_ts,
             oos_vals,
             initial_capital=init_cap,
             final_equity=final_eq,
-            tf_ns=tf_ns,
+            tf_ns=parse_timeframe_ns(res.timeframe),
             asset_class=asset_class,
         )
-        oos_map = {
-            "sharpe": sharpe,
-            "sortino": sortino,
-            "total_return": tot_ret,
-            "cagr": cagr,
-            "max_drawdown": max_dd,
-            "max_drawdown_pct": max_dd,
-            "calmar": calmar,
-        }
-        return float(oos_map[metric])
+        return float(
+            {
+                "sharpe": sharpe,
+                "sortino": sortino,
+                "total_return": tot_ret,
+                "cagr": cagr,
+                "max_drawdown": max_dd,
+                "max_drawdown_pct": max_dd,
+                "calmar": calmar,
+            }[metric]
+        )
 
     trades = res._ensure_trades_df()
     if metric == "trade_count":
-        if trades.height == 0:
-            return 0.0
-        return float(trades.filter(pl.col("ts_opened") >= oos_start_ts_ns).height)
+        return (
+            float(trades.filter(pl.col("ts_opened") >= oos_start_ts_ns).height)
+            if trades.height > 0
+            else 0.0
+        )
 
     if trades.height > 0:
         oos_trades = trades.filter(pl.col("is_closed") & (pl.col("ts_opened") >= oos_start_ts_ns))
@@ -620,9 +495,7 @@ def _extract_score(
     if metric == "profit_factor":
         wins = float(np.sum(pnls[pnls > 0.0]))
         losses = abs(float(np.sum(pnls[pnls < 0.0])))
-        if losses > 1e-12:
-            return wins / losses
-        return float("inf") if wins > 0.0 else 0.0
+        return (wins / losses) if losses > 1e-12 else (float("inf") if wins > 0.0 else 0.0)
     return final_eq - init_cap
 
 
@@ -665,18 +538,16 @@ def _slice_prepared_dataset(
         for tf in sorted((k for k in tf_map if k != base_tf), key=parse_timeframe_ns):
             if parse_timeframe_ns(tf) >= base_tf_ns and len(sliced_base) > 0:
                 sym_tfs[tf] = resample_closed_bars(
-                    sliced_base,
-                    base_timeframe=base_tf,
-                    target_timeframe=tf,
+                    sliced_base, base_timeframe=base_tf, target_timeframe=tf
                 )
             else:
                 sym_tfs[tf] = _slice_bar_series(tf_map[tf], start_ts_ns, end_ts_ns)
         new_bars[sym] = sym_tfs
 
-    new_ticks: dict[str, list[Any]] = {}
-    for sym, ticks in dataset.ticks_by_symbol.items():
-        new_ticks[sym] = [t for t in ticks if start_ts_ns <= int(t.ts_event) <= end_ts_ns]
-
+    new_ticks = {
+        sym: [t for t in ticks if start_ts_ns <= int(t.ts_event) <= end_ts_ns]
+        for sym, ticks in dataset.ticks_by_symbol.items()
+    }
     return replace(dataset, bars_by_symbol_tf=new_bars, ticks_by_symbol=new_ticks)
 
 
@@ -686,10 +557,11 @@ def _run_mcpt_worker_chunk(
     cfg, tasks = args
     if not tasks:
         return []
+    rc = cfg.run_cfg
     out: list[tuple[int, float]] = []
-    asset_class = cfg.dataset.venue_spec.asset_class
+    asset_class = rc.dataset.venue_spec.asset_class
     permuter = _DatasetPermuter(
-        cfg.dataset,
+        rc.dataset,
         start_index=cfg.start_index,
         start_ts_ns=cfg.oos_start_ts_ns,
         permute_volume=cfg.permute_volume,
@@ -702,25 +574,20 @@ def _run_mcpt_worker_chunk(
 
     try:
         for perm_idx, seed_seq in tasks:
-            rng = np.random.default_rng(seed_seq)
-            perm_ds = permuter.permute(rng)
+            perm_ds = permuter.permute(np.random.default_rng(seed_seq))
             cse_cache.clear()
             if session is None:
                 session = _ReusableBacktestSession(
                     dataset=perm_ds,
-                    capital=cfg.capital,
-                    fill_model=cfg.fill_model,
-                    fee_model=cfg.fee_model,
-                    settle_funding=cfg.settle_funding,
+                    capital=rc.capital,
+                    fill_model=rc.fill_model,
+                    fee_model=rc.fee_model,
+                    settle_funding=rc.settle_funding,
                     cse_cache=cse_cache,
                     run_analysis=False,
                 )
             else:
-                session.reload_dataset(
-                    perm_ds,
-                    keep_strategies=single_item,
-                    cse_cache=cse_cache,
-                )
+                session.reload_dataset(perm_ds, keep_strategies=single_item, cse_cache=cse_cache)
                 if single_item and session._active_strategy is None:
                     cached_single_compiled = None
 
@@ -730,24 +597,12 @@ def _run_mcpt_worker_chunk(
                 if single_item and cached_single_compiled is not None:
                     compiled = cached_single_compiled
                 else:
-                    compiled = item.strategy.compile(
-                        instruments=perm_ds.instrument_id_strs,
-                        timeframe=perm_ds.timeframe,
-                        missing_bar=cfg.missing_bar,
-                        ffill_limit=cfg.ffill_limit,
-                        stale_position=cfg.stale_position,
-                        sync_grace_ms=cfg.sync_grace_ms,
-                        rebalance_timeout_ms=cfg.rebalance_timeout_ms,
-                        reference_only=cfg.ref_tuple,
-                        _plan=item.bound_plan,
-                    )
+                    compiled = rc.compile_item(item, dataset=perm_ds)
                     if single_item:
                         cached_single_compiled = compiled
 
                 res = session.run_strategy(
-                    compiled,
-                    strategy_name=item.strategy.name,
-                    params=item.params,
+                    compiled, strategy_name=item.strategy.name, params=item.params
                 )
                 score = _extract_score(
                     res,
@@ -759,8 +614,7 @@ def _run_mcpt_worker_chunk(
                 if best_ranked is None or (
                     ranked > best_ranked if cfg.should_maximize else ranked < best_ranked
                 ):
-                    best_ranked = ranked
-                    best_val = score
+                    best_ranked, best_val = ranked, score
             out.append((perm_idx, 0.0 if best_val is None else best_val))
         return out
     finally:
@@ -778,8 +632,7 @@ def _validate_mcpt_oos_split(
 ) -> None:
     base_ts = _base_timestamps(dataset)
     n_oos_bars = int(np.sum(base_ts >= oos_ts_ns))
-    n_is_bars = int(np.sum(base_ts < oos_ts_ns))
-    if is_template and n_is_bars < 1:
+    if is_template and int(np.sum(base_ts < oos_ts_ns)) < 1:
         raise InvalidExprError(
             f"oos_start={oos_start!r} leaves 0 in-sample bars; "
             "StrategyTemplate OOS mcpt() requires >= 1 in-sample bar."
@@ -881,11 +734,9 @@ def mcpt[**P](
             f"Metric {metric!r} is not supported for out-of-sample mcpt(); "
             f"supported OOS metrics: {sorted(_OOS_SUPPORTED_METRICS)}."
         )
-    workers = _validate_max_workers(max_workers)
-    validated_capital = _validate_capital(capital)
-    if fee_model is not None and not isinstance(fee_model, FeeModel):
-        raise InvalidExprError(f"fee_model must be a Nautilus FeeModel, got {type(fee_model)!r}.")
-    _validate_window_and_tf(timeframe, bar_timestamps, start, end, duration)
+    validated_capital, workers = _validate_exec_args(
+        capital, timeframe, bar_timestamps, start, end, duration, max_workers, fee_model
+    )
     seed_seq = _resolve_seed_sequence(seed)
 
     prepared = _prepare_grid_and_dataset(
@@ -905,14 +756,28 @@ def mcpt[**P](
     )
     assert prepared is not None
     dataset, indexed_items, ref_tuple = prepared.dataset, prepared.items, prepared.ref_tuple
-    resolved_ffill = resolve_ffill_limit(ffill_limit, dataset.timeframe)
     should_max = _should_maximize(metric, maximize)
     oos_ts_ns = _parse_time_bound_ns(oos_start, bound="start") if oos_start is not None else None
     if oos_ts_ns is not None and bar_timestamps == "open":
         oos_ts_ns += parse_timeframe_ns(dataset.timeframe)
     asset_class = dataset.venue_spec.asset_class
 
+    base_cfg = _SweepSharedConfig(
+        dataset=dataset,
+        capital=validated_capital,
+        missing_bar=missing_bar,
+        ffill_limit=resolve_ffill_limit(ffill_limit, dataset.timeframe),
+        stale_position=stale_position,
+        sync_grace_ms=sync_grace_ms,
+        rebalance_timeout_ms=rebalance_timeout_ms,
+        fill_model=fill_model,
+        fee_model=fee_model,
+        settle_funding=settle_funding,
+        ref_tuple=ref_tuple,
+    )
+
     is_template = isinstance(strategy_or_template, StrategyTemplate)
+    eval_items = indexed_items
     if oos_ts_ns is not None:
         assert oos_start is not None
         _validate_mcpt_oos_split(
@@ -921,76 +786,29 @@ def mcpt[**P](
         mode: MCPTMode = "oos"
         if is_template:
             # Select winning parameter set strictly on unpermuted IS (< oos_ts_ns).
-            is_ds = _slice_prepared_dataset(
-                dataset,
-                start_ts_ns=-1 << 62,
-                end_ts_ns=oos_ts_ns - 1,
-            )
+            is_ds = _slice_prepared_dataset(dataset, start_ts_ns=-1 << 62, end_ts_ns=oos_ts_ns - 1)
             is_results = _run_prepared_items(
-                is_ds,
+                replace(base_cfg, dataset=is_ds),
                 indexed_items,
-                capital=validated_capital,
-                missing_bar=missing_bar,
-                ffill_limit=resolved_ffill,
-                stale_position=stale_position,
-                sync_grace_ms=sync_grace_ms,
-                rebalance_timeout_ms=rebalance_timeout_ms,
-                fill_model=fill_model,
-                fee_model=fee_model,
-                settle_funding=settle_funding,
-                ref_tuple=ref_tuple,
                 max_workers=workers,
                 context="MCPT",
             )
             is_scores = [_extract_score(r, metric) for r in is_results]
             eval_items = [indexed_items[_best_score_index(is_scores, should_maximize=should_max)]]
-        else:
-            eval_items = indexed_items
-    elif is_template:
-        mode = "in_sample"
-        eval_items = indexed_items
     else:
-        mode = "fixed"
-        eval_items = indexed_items
+        mode = "in_sample" if is_template else "fixed"
 
-    real_results = _run_prepared_items(
-        dataset,
-        eval_items,
-        capital=validated_capital,
-        missing_bar=missing_bar,
-        ffill_limit=resolved_ffill,
-        stale_position=stale_position,
-        sync_grace_ms=sync_grace_ms,
-        rebalance_timeout_ms=rebalance_timeout_ms,
-        fill_model=fill_model,
-        fee_model=fee_model,
-        settle_funding=settle_funding,
-        ref_tuple=ref_tuple,
-        max_workers=workers,
-        context="MCPT",
-    )
+    real_results = _run_prepared_items(base_cfg, eval_items, max_workers=workers, context="MCPT")
     real_scores = [
         _extract_score(r, metric, oos_start_ts_ns=oos_ts_ns, asset_class=asset_class)
         for r in real_results
     ]
     best_real_i = _best_score_index(real_scores, should_maximize=should_max)
-    real_result = real_results[best_real_i]
-    real_score = real_scores[best_real_i]
-    selected_params = dict(eval_items[best_real_i].params)
+    real_result, real_score = real_results[best_real_i], real_scores[best_real_i]
 
     shared_cfg = _MCPTSharedConfig(
-        dataset=dataset,
+        run_cfg=base_cfg,
         items=eval_items,
-        capital=validated_capital,
-        missing_bar=missing_bar,
-        ffill_limit=resolved_ffill,
-        stale_position=stale_position,
-        sync_grace_ms=sync_grace_ms,
-        rebalance_timeout_ms=rebalance_timeout_ms,
-        fill_model=fill_model,
-        fee_model=fee_model,
-        settle_funding=settle_funding,
-        ref_tuple=ref_tuple,
         metric=metric,
         should_maximize=should_max,
         start_index=start_idx,
@@ -999,8 +817,7 @@ def mcpt[**P](
         permute_aux=permute_aux,
     )
 
-    child_seeds = seed_seq.spawn(n_p)
-    tasks = list(enumerate(child_seeds))
+    tasks = list(enumerate(seed_seq.spawn(n_p)))
     total_bars = sum(
         len(bar_s) for tf_map in dataset.bars_by_symbol_tf.values() for bar_s in tf_map.values()
     )
@@ -1014,8 +831,7 @@ def mcpt[**P](
     )
 
     if eff_workers <= 1:
-        paired = _run_mcpt_worker_chunk((shared_cfg, tasks))
-        by_idx = dict(paired)
+        by_idx = dict(_run_mcpt_worker_chunk((shared_cfg, tasks)))
     else:
         chunks = [(shared_cfg, tasks[w::eff_workers]) for w in range(eff_workers)]
         chunk_outputs = _dispatch_pool_chunks(
@@ -1039,7 +855,7 @@ def mcpt[**P](
         z_score=z_score,
         percentile=percentile,
         real_result=real_result,
-        selected_params=selected_params,
+        selected_params=dict(eval_items[best_real_i].params),
         oos_start_ts=oos_ts_ns,
     )
 
@@ -1091,25 +907,14 @@ def _stitch_fold_equity(
     running_equity: float,
 ) -> tuple[np.ndarray, np.ndarray, float, bool]:
     """Slice a fold's OOS equity, compound onto ``running_equity``, and report positive return."""
-    f_ts, f_eq = test_res._equity_arrays()
-    if oos_cutoff is not None and f_ts.size > 0:
-        idx_s = int(np.searchsorted(f_ts, oos_cutoff, side="left"))
-        fold_init_cap = float(f_eq[idx_s - 1]) if idx_s > 0 else test_res.initial_capital
-        f_ts = f_ts[idx_s:]
-        f_eq = f_eq[idx_s:]
-    else:
-        fold_init_cap = test_res.initial_capital
-
+    f_ts, f_eq, fold_init_cap, fold_final_eq = _oos_equity_slice(test_res, oos_cutoff)
     if f_eq.size == 0:
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64), running_equity, False
 
-    fold_final_eq = float(f_eq[-1])
     fold_positive = fold_init_cap > 0.0 and ((fold_final_eq / fold_init_cap) - 1.0) > 0.0
-    step_r = _step_returns(f_eq, fold_init_cap)
-    growth = np.maximum(1.0 + step_r, 0.0)
+    growth = np.maximum(1.0 + _step_returns(f_eq, fold_init_cap), 0.0)
     compounded = max(running_equity, 0.0) * np.cumprod(growth)
-    next_equity = max(float(compounded[-1]), 0.0)
-    return f_ts, compounded, next_equity, fold_positive
+    return f_ts, compounded, max(float(compounded[-1]), 0.0), fold_positive
 
 
 def walk_forward[**P](
@@ -1155,11 +960,9 @@ def walk_forward[**P](
             f"Metric {metric!r} is not supported with walk_forward(warmup_bars > 0); "
             f"supported OOS metrics: {sorted(_OOS_SUPPORTED_METRICS)}."
         )
-    workers = _validate_max_workers(max_workers)
-    validated_capital = _validate_capital(capital)
-    if fee_model is not None and not isinstance(fee_model, FeeModel):
-        raise InvalidExprError(f"fee_model must be a Nautilus FeeModel, got {type(fee_model)!r}.")
-    _validate_window_and_tf(timeframe, bar_timestamps, start, end, duration)
+    validated_capital, workers = _validate_exec_args(
+        capital, timeframe, bar_timestamps, start, end, duration, max_workers, fee_model
+    )
 
     prepared = _prepare_grid_and_dataset(
         strategy_or_template,
@@ -1178,13 +981,25 @@ def walk_forward[**P](
     )
     assert prepared is not None
     dataset, indexed_items, ref_tuple = prepared.dataset, prepared.items, prepared.ref_tuple
-    resolved_ffill = resolve_ffill_limit(ffill_limit, dataset.timeframe)
     should_max = _should_maximize(metric, maximize)
     asset_class = dataset.venue_spec.asset_class
 
-    base_ts = _base_timestamps(dataset)
+    base_cfg = _SweepSharedConfig(
+        dataset=dataset,
+        capital=validated_capital,
+        missing_bar=missing_bar,
+        ffill_limit=resolve_ffill_limit(ffill_limit, dataset.timeframe),
+        stale_position=stale_position,
+        sync_grace_ms=sync_grace_ms,
+        rebalance_timeout_ms=rebalance_timeout_ms,
+        fill_model=fill_model,
+        fee_model=fee_model,
+        settle_funding=settle_funding,
+        ref_tuple=ref_tuple,
+    )
+
     splits = _compute_walk_forward_splits(
-        base_ts,
+        _base_timestamps(dataset),
         n_splits=k_splits,
         train_ratio=tr_ratio,
         anchored=anchored,
@@ -1207,44 +1022,26 @@ def walk_forward[**P](
                 dataset, start_ts_ns=tr_start_ts, end_ts_ns=tr_end_ts
             )
             train_results = _run_prepared_items(
-                train_ds,
+                replace(base_cfg, dataset=train_ds),
                 indexed_items,
-                capital=validated_capital,
-                missing_bar=missing_bar,
-                ffill_limit=resolved_ffill,
-                stale_position=stale_position,
-                sync_grace_ms=sync_grace_ms,
-                rebalance_timeout_ms=rebalance_timeout_ms,
-                fill_model=fill_model,
-                fee_model=fee_model,
-                settle_funding=settle_funding,
-                ref_tuple=ref_tuple,
                 max_workers=workers,
                 context="WalkForward",
                 _session_box=session_box,
             )
             train_scores = [_extract_score(r, metric) for r in train_results]
             best_i = _best_score_index(train_scores, should_maximize=should_max)
-            best_item = indexed_items[best_i]
-            best_train_res = train_results[best_i]
-            best_train_score = train_scores[best_i]
+            best_item, best_train_res, best_train_score = (
+                indexed_items[best_i],
+                train_results[best_i],
+                train_scores[best_i],
+            )
 
             test_ds = _slice_prepared_dataset(
                 dataset, start_ts_ns=warm_start_ts, end_ts_ns=te_end_ts
             )
             test_res = _run_prepared_items(
-                test_ds,
+                replace(base_cfg, dataset=test_ds),
                 [best_item],
-                capital=validated_capital,
-                missing_bar=missing_bar,
-                ffill_limit=resolved_ffill,
-                stale_position=stale_position,
-                sync_grace_ms=sync_grace_ms,
-                rebalance_timeout_ms=rebalance_timeout_ms,
-                fill_model=fill_model,
-                fee_model=fee_model,
-                settle_funding=settle_funding,
-                ref_tuple=ref_tuple,
                 max_workers=1,
                 context="WalkForward",
                 _session_box=session_box,
@@ -1253,8 +1050,6 @@ def walk_forward[**P](
             test_score = _extract_score(
                 test_res, metric, oos_start_ts_ns=oos_cutoff, asset_class=asset_class
             )
-            eff = _compute_wfe(best_train_score, test_score, should_maximize=should_max)
-
             folds.append(
                 WalkForwardFold(
                     fold=fold_idx,
@@ -1265,17 +1060,17 @@ def walk_forward[**P](
                     selected_params=dict(best_item.params),
                     train_score=best_train_score,
                     test_score=test_score,
-                    efficiency=eff,
+                    efficiency=_compute_wfe(
+                        best_train_score, test_score, should_maximize=should_max
+                    ),
                     train_result=best_train_res,
                     test_result=test_res,
                 )
             )
-
             f_ts, compounded, running_equity, fold_pos = _stitch_fold_equity(
                 test_res, oos_cutoff=oos_cutoff, running_equity=running_equity
             )
-            if fold_pos:
-                pos_folds += 1
+            pos_folds += int(fold_pos)
             if f_ts.size > 0:
                 stitched_ts_parts.append(f_ts)
                 stitched_eq_parts.append(compounded)
@@ -1288,13 +1083,12 @@ def walk_forward[**P](
     oos_eq = (
         np.concatenate(stitched_eq_parts) if stitched_eq_parts else np.empty(0, dtype=np.float64)
     )
-    tf_ns = parse_timeframe_ns(dataset.timeframe)
     oos_dd, max_dd, tot_ret, cagr, sharpe, sortino, calmar = _compute_return_metrics(
         oos_ts,
         oos_eq,
         initial_capital=validated_capital,
         final_equity=running_equity,
-        tf_ns=tf_ns,
+        tf_ns=parse_timeframe_ns(dataset.timeframe),
         asset_class=asset_class,
     )
 
@@ -1302,7 +1096,6 @@ def walk_forward[**P](
     finite_oos = [f.test_score for f in folds if math.isfinite(f.test_score)]
     mean_is = float(np.mean(finite_is)) if finite_is else 0.0
     mean_oos = float(np.mean(finite_oos)) if finite_oos else 0.0
-    wfe = _compute_wfe(mean_is, mean_oos, should_maximize=should_max)
 
     return WalkForwardResult(
         name=strategy_or_template.name,
@@ -1323,7 +1116,7 @@ def walk_forward[**P](
         },
         mean_is_score=mean_is,
         mean_oos_score=mean_oos,
-        wfe=wfe,
+        wfe=_compute_wfe(mean_is, mean_oos, should_maximize=should_max),
         positive_folds=pos_folds,
         folds=tuple(folds),
         warmup_bars=warmup,
@@ -1355,9 +1148,9 @@ def _compute_stress_breakeven(
     points: Sequence[StressPoint],
     metric: str,
 ) -> tuple[float | None, bool | None]:
-    threshold = _stress_breakeven_threshold(metric)
-    if threshold is None:
+    if metric in _MINIMIZED_METRICS:
         return None, None
+    threshold = 1.0 if metric == "profit_factor" else 0.0
 
     breakeven: float | None = None
     for prev_p, cur_p in itertools.pairwise(points):
@@ -1370,22 +1163,21 @@ def _compute_stress_breakeven(
                 breakeven = prev_p.multiplier + frac * (cur_p.multiplier - prev_p.multiplier)
             break
 
-    survives_2x: bool | None = None
     exact_2x = next((p for p in points if abs(p.multiplier - 2.0) <= 1e-9), None)
     if exact_2x is not None:
-        survives_2x = bool(exact_2x.score > threshold)
-    else:
-        for prev_p, cur_p in itertools.pairwise(points):
-            if prev_p.multiplier < 2.0 < cur_p.multiplier:
-                if math.isfinite(prev_p.score) and math.isfinite(cur_p.score):
-                    t = (2.0 - prev_p.multiplier) / (cur_p.multiplier - prev_p.multiplier)
-                    est_2x = prev_p.score + t * (cur_p.score - prev_p.score)
-                    survives_2x = bool(est_2x > threshold)
-                elif prev_p.score > threshold and cur_p.score > threshold:
-                    survives_2x = True
-                elif prev_p.score <= threshold and cur_p.score <= threshold:
-                    survives_2x = False
-                break
+        return breakeven, bool(exact_2x.score > threshold)
+
+    survives_2x: bool | None = None
+    for prev_p, cur_p in itertools.pairwise(points):
+        if prev_p.multiplier < 2.0 < cur_p.multiplier:
+            if math.isfinite(prev_p.score) and math.isfinite(cur_p.score):
+                t = (2.0 - prev_p.multiplier) / (cur_p.multiplier - prev_p.multiplier)
+                survives_2x = bool(prev_p.score + t * (cur_p.score - prev_p.score) > threshold)
+            elif prev_p.score > threshold and cur_p.score > threshold:
+                survives_2x = True
+            elif prev_p.score <= threshold and cur_p.score <= threshold:
+                survives_2x = False
+            break
     return breakeven, survives_2x
 
 
@@ -1429,9 +1221,9 @@ def stress_test(
     mult_vals = sorted(
         {_validate_finite_float(raw_m, "multiplier", ge=0.0) for raw_m in multipliers}
     )
-
-    validated_capital = _validate_capital(capital)
-    _validate_window_and_tf(timeframe, bar_timestamps, start, end, duration)
+    validated_capital, _ = _validate_exec_args(
+        capital, timeframe, bar_timestamps, start, end, duration
+    )
     prepared = _prepare_grid_and_dataset(
         strategy,
         data=data,
@@ -1449,7 +1241,19 @@ def stress_test(
     )
     assert prepared is not None
     base_dataset, item, ref_tuple = prepared.dataset, prepared.items[0], prepared.ref_tuple
-    resolved_ffill = resolve_ffill_limit(ffill_limit, base_dataset.timeframe)
+    base_cfg = _SweepSharedConfig(
+        dataset=base_dataset,
+        capital=validated_capital,
+        missing_bar=missing_bar,
+        ffill_limit=resolve_ffill_limit(ffill_limit, base_dataset.timeframe),
+        stale_position=stale_position,
+        sync_grace_ms=sync_grace_ms,
+        rebalance_timeout_ms=rebalance_timeout_ms,
+        fill_model=fill_model,
+        fee_model=None,
+        settle_funding=settle_funding,
+        ref_tuple=ref_tuple,
+    )
     base_fees = base_dataset.venue_spec.fees
 
     points: list[StressPoint] = []
@@ -1457,21 +1261,11 @@ def stress_test(
     try:
         for m in mult_vals:
             scaled_fees = _scale_fees(base_fees, m)
-            scaled_venue = replace(base_dataset.venue_spec, fees=scaled_fees)
-            scaled_ds = replace(base_dataset, venue_spec=scaled_venue)
-            compiled = item.strategy.compile(
-                instruments=scaled_ds.instrument_id_strs,
-                timeframe=scaled_ds.timeframe,
-                missing_bar=missing_bar,
-                ffill_limit=resolved_ffill,
-                stale_position=stale_position,
-                sync_grace_ms=sync_grace_ms,
-                rebalance_timeout_ms=rebalance_timeout_ms,
-                reference_only=ref_tuple,
-                _plan=item.bound_plan,
+            scaled_ds = replace(
+                base_dataset, venue_spec=replace(base_dataset.venue_spec, fees=scaled_fees)
             )
             res = execute_nautilus_backtest(
-                compiled,
+                base_cfg.compile_item(item, dataset=scaled_ds),
                 dataset=scaled_ds,
                 capital=validated_capital,
                 strategy_name=strategy.name,
@@ -1481,12 +1275,11 @@ def stress_test(
                 settle_funding=settle_funding,
                 cse_cache=cse_cache,
             )
-            score = _extract_score(res, metric)
             points.append(
                 StressPoint(
                     multiplier=m,
                     fees=scaled_fees,
-                    score=score,
+                    score=_extract_score(res, metric),
                     total_return=float(res.metrics["total_return"]),
                     sharpe=float(res.metrics["sharpe"]),
                     max_drawdown=float(res.metrics["max_drawdown"]),
