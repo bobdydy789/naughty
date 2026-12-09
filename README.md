@@ -4,7 +4,8 @@
 
 `naughty` (`import naughty as nt`) unifies OHLCV, microstructure/derivative streams (`oi`, `premium`, `funding`, `buy_vol`, `sell_vol`, `spread`, `l1_depth_usd`, `force_cancels`), cross-venue reference feeds (`TradFi -> Hyperliquid`), DST-aware session clocks & intraday `session_range`, O(1) `value_when` / `cooldown` latches, masked rolling stats, Mode-A directional risk & OCO straddle entries, bar/tick resolutions, Nautilus Rust tearsheets, and live paper/sandbox execution through **one declarative `nt.Strategy` AST**.
 
-- **One Unified AST, Research to Live:** The exact same `nt.Strategy` runs fast backtests (`nt.run`), parallel sweeps (`nt.sweep`), interactive Plotly tearsheets (`res.tearsheet`), paper trading on live exchange feeds (`nt.paper`), and live execution (`nt.live`).
+- **One Unified AST, Research to Live:** The exact same `nt.Strategy` runs fast backtests (`nt.run`), parallel sweeps (`nt.sweep`), statistical validation (`nt.mcpt`, `nt.walk_forward`, `nt.stress_test`, `res.validate`, `grid.pbo`), interactive Plotly tearsheets (`res.tearsheet`), paper trading on live exchange feeds (`nt.paper`), and live execution (`nt.live`).
+- **Built-In Statistical Validation & Overfitting Suite (`naughty.validation`):** Zero-extra-dependency quant validation directly on `BacktestResult` and `SweepResult`—Probabilistic & Deflated Sharpe Ratios (`res.psr`, `res.dsr`, `grid.dsr` with effective-trial estimation), Politis–Romano stationary & circular block bootstrap + Carver left-tail checks (`res.bootstrap`), trade-order Monte Carlo (`res.trade_mc`), LOBO sub-period & outlier stability (`res.stability`), exact BLAS-accelerated CSCV/PBO (`grid.pbo`), parameter-plateau spike checks (`grid.plateau`), Timothy Masters' single/multi-asset OHLCV log-return permutation (`nt.permute_bars`, `nt.mcpt` in fixed / in-sample / OOS modes), rolling & anchored walk-forward optimization (`nt.walk_forward` with `warmup_bars` & `embargo_bars`), and cost-multiplier stress tests (`nt.stress_test`).
 - **Pluggable, Capability-Driven Adapters (`.use(...)`):**
   - `nt.Hyperliquid(hip3=True, ...)` wraps Nautilus v2's native Rust `HyperliquidDataClient`, `HyperliquidExecutionClient`, and `SandboxExecutionClient` (including negative maker rebates, HIP-3 `xyz:XYZ100`, `discover_universe()`, and `fetch_listing_timestamps_ms()`).
   - `nt.Binance(market="usdm"|"coinm"|"spot", ...)` (aliased `nt.BinanceVision`) fetches free `data.binance.vision` historical klines (auto-shifted to bar-close UTC ns) and snapped 4h/8h `fundingRate` streams (`funding` + `funding_settlement`) with offline Parquet caching, fee presets (`BINANCE_FEE_PRESETS`), and zero-key Nautilus config builders (`build_nautilus_binance_configs`).
@@ -31,7 +32,7 @@ To add `naughty` to a Python `>= 3.15` project managed by `uv`:
 ```toml
 [project]
 requires-python = ">=3.15"
-dependencies = ["naughty>=0.4.0"]
+dependencies = ["naughty>=0.8.0"]
 
 [tool.uv]
 prerelease = "allow"
@@ -159,6 +160,39 @@ grid = nt.sweep(
     tradfi_lead_hl, timeframe="3m", symbol="xyz:XYZ100", start="2026-06-01", end="2026-06-15"
 )
 print(grid.to_polars())
+```
+
+### 2b. Statistical Validation, MCPT, Walk-Forward & Cost Stress (`naughty.validation`)
+
+```python
+import naughty as nt
+
+# Layer 1: instant post-hoc validation on existing BacktestResult & SweepResult (zero re-runs)
+report = res.validate(n_trials=20, n_boot=1000, n_sims=1000, seed=42)
+print(report.summary())
+
+print(grid.dsr().summary())  # Deflated Sharpe with effective independent trials
+print(grid.pbo().summary())  # Exact CSCV Probability of Backtest Overfitting (S=16)
+print(grid.plateau("sharpe").summary())  # 1-step grid-neighbor plateau vs. spike check
+
+# Layer 2: engine-level permutation, walk-forward, and friction stress (reuses worker pool & engine)
+mcpt_res = nt.mcpt(strat, data=tapes, timeframe="15m", n_perms=200, seed=42)
+print(mcpt_res.summary())  # Fixed, in-sample template, or oos_start=... MCPT
+
+wf_res = nt.walk_forward(
+    tradfi_lead_hl,
+    data=tapes,
+    timeframe="15m",
+    n_splits=5,
+    train_ratio=0.7,
+    anchored=False,
+    embargo_bars=4,
+    warmup_bars=60,
+)
+print(wf_res.summary())  # Stitched OOS equity, per-fold table, and WFE
+
+stress_res = nt.stress_test(strat, data=tapes, timeframe="15m", multipliers=(1.0, 1.5, 2.0, 3.0))
+print(stress_res.summary())  # Break-even cost multiplier and >=2x survival
 ```
 
 ### 3. Cooldown, Expanding `@indicator(..., min_periods=...)`, Multi-Sleeve Portfolio & 3-Way Parity
