@@ -28,9 +28,9 @@ lazy from decimal import Decimal
 lazy from http import HTTPStatus
 lazy from urllib.parse import urlsplit
 
-from rich import box
-from rich.console import Console
-from rich.table import Table
+lazy from rich import box
+lazy from rich.console import Console
+lazy from rich.table import Table
 lazy from websockets.asyncio.server import ServerConnection, serve
 lazy from websockets.exceptions import ConnectionClosed
 lazy from websockets.http11 import Request, Response
