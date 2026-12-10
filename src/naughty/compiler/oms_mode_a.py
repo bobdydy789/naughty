@@ -37,7 +37,6 @@ from naughty.compiler._primitives import (
     _meets_min_limits,
     _OmsHostBase,
     _quantize_qty_down,
-    _resolve_target_price_unrestricted,
     _safe_cancel_order,
     _to_qty_decimal,
     _unit_notional,
@@ -112,6 +111,7 @@ class _PreparedEntryLeg:
 class _SideRiskBindings:
     sl_spec: StopLossSpec | None
     sl_slot: int | None
+    sl_dynamic: bool
     tp_rule: PriceRule | None
     tp_slot: int | None
     so_t1_rule: PriceRule | None
@@ -133,10 +133,12 @@ def _build_side_risk(spec: Strategy, plan: StrategyPlan, *, is_long: bool) -> _S
     def pick[T](shared: T | None, long_v: T | None, short_v: T | None) -> T | None:
         return _pick_directional(shared, long_v, short_v, is_long)
 
+    sl_spec = pick(spec.stop_loss_spec, spec.long_stop_loss_spec, spec.short_stop_loss_spec)
     so = spec.scale_out_spec
     return _SideRiskBindings(
-        sl_spec=pick(spec.stop_loss_spec, spec.long_stop_loss_spec, spec.short_stop_loss_spec),
+        sl_spec=sl_spec,
         sl_slot=pick(plan.stop_loss_slot, plan.stop_loss_long_slot, plan.stop_loss_short_slot),
+        sl_dynamic=sl_spec is not None and sl_spec.dynamic,
         tp_rule=pick(
             spec.take_profit_rule, spec.long_take_profit_rule, spec.short_take_profit_rule
         ),
@@ -172,7 +174,7 @@ class _ModeAExecutor(_LadderMixin):
         "_canceling_oco_siblings",
         "_canceling_partial_entries",
         "_diagnostics",
-        "_has_dynamic_tp_or_scaleout",
+        "_has_dynamic_risk",
         "_host",
         "_inst_id_to_tradable_idx",
         "_ladder_entries",
@@ -239,8 +241,11 @@ class _ModeAExecutor(_LadderMixin):
         self._tp_dynamic: bool = spec.take_profit_dynamic
         self._scale_out_spec: ScaleOutSpec | None = spec.scale_out_spec
         has_any_tp = self._long_risk.tp_rule is not None or self._short_risk.tp_rule is not None
-        self._has_dynamic_tp_or_scaleout = bool(
-            (self._tp_dynamic and has_any_tp) or self._scale_out_spec is not None
+        self._has_dynamic_risk = bool(
+            (self._tp_dynamic and has_any_tp)
+            or self._long_risk.sl_dynamic
+            or self._short_risk.sl_dynamic
+            or self._scale_out_spec is not None
         )
 
     def reset(self) -> None:
@@ -463,6 +468,38 @@ class _ModeAExecutor(_LadderMixin):
             qty_f,
         )
 
+    def _submit_take_profit_order(
+        self,
+        idx: int,
+        ctx: LifecycleContext,
+        iid: InstrumentId,
+        exit_side: OrderSide,
+        qty_obj: Quantity,
+        qty_f: float,
+        price: Price,
+    ) -> None:
+        self._submit_protection_order(
+            idx,
+            ctx,
+            "tp_order_id",
+            self._host.order_factory.limit(
+                instrument_id=iid,
+                order_side=exit_side,
+                quantity=qty_obj,
+                price=price,
+                post_only=False,
+                reduce_only=True,
+            ),
+            qty_f,
+        )
+
+    @staticmethod
+    def _make_positive_price(inst: Any, px_f: float) -> Price | None:
+        if not _isfinite(px_f) or px_f <= 0.0:
+            return None
+        px_obj = inst.make_price(px_f)
+        return px_obj if float(px_obj.as_double()) > 0.0 else None
+
     def _cache_order(self, cid: ClientOrderId) -> Any | None:
         order_fn = getattr(self._host.cache, "order", None)
         return order_fn(cid) if callable(order_fn) else None
@@ -504,6 +541,8 @@ class _ModeAExecutor(_LadderMixin):
             return False
         req = (quantity, price, trigger_price)
         if (ord_obj := self._cache_order(cid)) is not None:
+            if self._host.cache.is_order_pending_cancel_local(cid):
+                return False
             if all(getattr(ord_obj, k, None) == v for k, v in kwargs.items()):
                 return False
             if bool(getattr(ord_obj, "is_pending_update", False)):
@@ -590,16 +629,18 @@ class _ModeAExecutor(_LadderMixin):
                             precomp,
                             is_live=is_live,
                         )
-                elif (
-                    self._has_dynamic_tp_or_scaleout
-                    and lfsm.ctx.state is LifecycleState.OPEN_PROTECTED
-                ):
+                elif self._has_dynamic_risk and lfsm.ctx.state is LifecycleState.OPEN_PROTECTED:
                     self.check_dynamic_targets_and_scale_out(
                         idx, ts_event, precomp=precomp, is_live=is_live
                     )
             case LifecycleActionKind.CANCEL_EXPIRED_ENTRY:
-                self.safe_cancel_order(lfsm.ctx.entry_order_id)
-                self.safe_cancel_order(lfsm.ctx.oco_entry_order_id)
+                if self._has_dynamic_risk and lfsm.ctx.state is LifecycleState.OPEN_PROTECTED:
+                    self.check_dynamic_targets_and_scale_out(
+                        idx, ts_event, precomp=precomp, is_live=is_live
+                    )
+                if lfsm.ctx.state in (LifecycleState.ENTRY_WORKING, LifecycleState.OPEN_PROTECTED):
+                    self.safe_cancel_order(lfsm.ctx.entry_order_id)
+                    self.safe_cancel_order(lfsm.ctx.oco_entry_order_id)
             case (
                 LifecycleActionKind.CLOSE_SIGNAL
                 | LifecycleActionKind.REVERSE_POSITION
@@ -819,7 +860,7 @@ class _ModeAExecutor(_LadderMixin):
         if rule is None:
             return False, _NAN, _NAN
         raw = self._read_float(precomp, slot, idx)
-        px = _resolve_target_price_unrestricted(rule.kind, raw, side, avg_entry_px)
+        px = _compute_tp_price(rule.kind, raw, side, avg_entry_px, strict_side=False)
         if not _isfinite(px) or px <= 0.0:
             return False, _NAN, _NAN
         hit = (close_px >= px) if side is OrderSide.BUY else (close_px <= px)
@@ -859,7 +900,7 @@ class _ModeAExecutor(_LadderMixin):
         precomp: PrecomputedTapeState,
         is_live: bool,
     ) -> None:
-        """Evaluate dynamic ``take_profit(..., dynamic=True)`` and optional 2-leg ``scale_out``."""
+        """Evaluate dynamic ``stop_loss``/``take_profit(..., dynamic=True)`` and ``scale_out``."""
         ctx = self._lifecycles[idx].ctx
         if ctx.side is None or not _isfinite(ctx.avg_entry_px):
             return
@@ -876,21 +917,49 @@ class _ModeAExecutor(_LadderMixin):
         is_long = ctx.side is OrderSide.BUY
         risk = self._long_risk if is_long else self._short_risk
 
-        # 1. Dynamic take_profit(..., dynamic=True)
+        # 1. Evaluate dynamic stop-loss & take-profit close triggers first (adverse side first;
+        #    never submit/modify resting orders on a bar that immediately closes the position).
+        sl_px: Price | None = None
+        sl_raw = _NAN
+        if risk.sl_dynamic:
+            hit_sl, sl_px, sl_raw = self._eval_dynamic_stop(risk, idx, ctx, close_px, inst, precomp)
+            if hit_sl:
+                self._diagnostics["stop_hits"] += 1
+                self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
+                return
+
+        tp_px_f = _NAN
+        tp_raw = _NAN
         if self._tp_dynamic and risk.tp_rule is not None:
-            hit_tp, tp_px, tp_raw = self._eval_target_hit(
+            hit_tp, tp_px_f, tp_raw = self._eval_target_hit(
                 risk.tp_rule, risk.tp_slot, idx, ctx.side, ctx.avg_entry_px, close_px, precomp
             )
             if hit_tp:
                 self._diagnostics["tp_hits"] += 1
                 self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
                 return
-            if _isfinite(tp_px):
-                ctx.frozen_risk.tp_val = tp_raw
-                if self._is_open(ctx.tp_order_id):
-                    self.safe_modify_order(ctx.tp_order_id, price=inst.make_price(tp_px))
 
-        # 2. Optional 2-leg scale_out
+        # 2. Apply resting order updates for dynamic stop-loss and take-profit
+        if sl_px is not None:
+            ctx.frozen_risk.sl_val = sl_raw
+            if self._is_open(ctx.sl_order_id):
+                self.safe_modify_order(ctx.sl_order_id, trigger_price=sl_px)
+            elif ctx.sl_order_id is None:
+                net_abs_dec = _to_qty_decimal(abs(self._host.portfolio.net_position(iid)))
+                if net_abs_dec is not None and float(net_abs_dec) > _QTY_EPS:
+                    qty_f, qty_obj = _quantize_qty_down(meta, net_abs_dec)
+                    if qty_obj is not None:
+                        exit_side = OrderSide.SELL if is_long else OrderSide.BUY
+                        self._submit_stop_loss_order(
+                            idx, ctx, iid, exit_side, qty_obj, qty_f, sl_px
+                        )
+
+        if (tp_px_obj := self._make_positive_price(inst, tp_px_f)) is not None:
+            ctx.frozen_risk.tp_val = tp_raw
+            if self._is_open(ctx.tp_order_id):
+                self.safe_modify_order(ctx.tp_order_id, price=tp_px_obj)
+
+        # 3. Optional 2-leg scale_out
         so: ScaleOutSpec | None = self._scale_out_spec
         if so is None:
             return
@@ -1003,6 +1072,34 @@ class _ModeAExecutor(_LadderMixin):
             if hit_runner:
                 self._diagnostics["tp_hits"] += 1
                 self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
+
+    def _eval_dynamic_stop(
+        self,
+        risk: _SideRiskBindings,
+        idx: int,
+        ctx: LifecycleContext,
+        close_px: float,
+        inst: Any,
+        precomp: PrecomputedTapeState,
+    ) -> tuple[bool, Price | None, float]:
+        """Resolve and quantize this bar's dynamic stop -> ``(breached, sl_px, raw)``."""
+        assert ctx.side is not None and risk.sl_spec is not None
+        kind = risk.sl_spec.rule.kind
+        raw = self._read_float(precomp, risk.sl_slot, idx)
+        sl_f = _compute_sl_price(kind, raw, ctx.side, ctx.avg_entry_px, strict_side=False)
+        if not _isfinite(sl_f):
+            # When the resting stop is already open, a non-finite bar keeps it with zero work.
+            # Fall back to the last armed level only if the stop order is missing (e.g. rejected).
+            if ctx.sl_order_id is not None or not _isfinite(ctx.frozen_risk.sl_val):
+                return False, None, _NAN
+            raw = ctx.frozen_risk.sl_val
+            sl_f = _compute_sl_price(kind, raw, ctx.side, ctx.avg_entry_px, strict_side=False)
+        sl_px = self._make_positive_price(inst, sl_f)
+        if sl_px is None:
+            return False, None, _NAN
+        sl_px_f = float(sl_px.as_double())
+        breached = (close_px <= sl_px_f) if ctx.side is OrderSide.BUY else (close_px >= sl_px_f)
+        return breached, sl_px, raw
 
     # --- Entry / Exit / Protection Submission ---
 
@@ -1213,7 +1310,10 @@ class _ModeAExecutor(_LadderMixin):
             else _NAN
         )
         if frozen.sl_kind is not None and not _isfinite(sl_f):
-            return None, False
+            # A dynamic stop with no level yet enters unprotected; any other bad level skips.
+            sl_dynamic = (self._long_risk if side is OrderSide.BUY else self._short_risk).sl_dynamic
+            if not (sl_dynamic and not _isfinite(frozen.sl_val)):
+                return None, False
         tp_f = (
             _compute_tp_price(frozen.tp_kind, frozen.tp_val, side, entry_ref_px)
             if frozen.tp_kind is not None
@@ -1751,24 +1851,35 @@ class _ModeAExecutor(_LadderMixin):
                 )
                 else anchor_px
             )
+            sl_dynamic = (
+                self._long_risk if ctx.side is OrderSide.BUY else self._short_risk
+            ).sl_dynamic
             sl_px: Price | None = be_px_obj
             tp_px: Price | None = None
             if not ctx.be_moved and frozen.sl_kind is not None:
-                sl_f = _compute_sl_price(frozen.sl_kind, frozen.sl_val, ctx.side, prot_anchor_px)
-                if _isfinite(sl_f):
-                    sl_px = inst.make_price(sl_f)
-            if frozen.tp_kind is not None:
-                tp_f = (
-                    _resolve_target_price_unrestricted(
-                        frozen.tp_kind, frozen.tp_val, ctx.side, prot_anchor_px
-                    )
-                    if self._tp_dynamic
-                    else _compute_tp_price(frozen.tp_kind, frozen.tp_val, ctx.side, prot_anchor_px)
+                sl_f = _compute_sl_price(
+                    frozen.sl_kind,
+                    frozen.sl_val,
+                    ctx.side,
+                    prot_anchor_px,
+                    strict_side=not sl_dynamic,
                 )
-                if _isfinite(tp_f):
-                    tp_px = inst.make_price(tp_f)
+                sl_px = self._make_positive_price(inst, sl_f)
+            if frozen.tp_kind is not None:
+                tp_f = _compute_tp_price(
+                    frozen.tp_kind,
+                    frozen.tp_val,
+                    ctx.side,
+                    prot_anchor_px,
+                    strict_side=not self._tp_dynamic,
+                )
+                tp_px = self._make_positive_price(inst, tp_f)
 
-            sl_chk = float(sl_px.as_double()) if (sl_px is not None and not ctx.be_moved) else _NAN
+            sl_chk = (
+                float(sl_px.as_double())
+                if (sl_px is not None and not ctx.be_moved and not sl_dynamic)
+                else _NAN
+            )
             tp_chk = (
                 float(tp_px.as_double()) if (tp_px is not None and not self._tp_dynamic) else _NAN
             )
@@ -1783,6 +1894,10 @@ class _ModeAExecutor(_LadderMixin):
 
             if ctx.sl_order_id is not None or ctx.tp_order_id is not None:
                 self._resize_open_sl_tp(ctx, qty_f, qty_obj, sl_px=sl_px, tp_px=tp_px)
+                if ctx.sl_order_id is None and sl_px is not None:
+                    self._submit_stop_loss_order(idx, ctx, iid, exit_side, qty_obj, qty_f, sl_px)
+                if ctx.tp_order_id is None and tp_px is not None:
+                    self._submit_take_profit_order(idx, ctx, iid, exit_side, qty_obj, qty_f, tp_px)
             elif sl_px is not None and tp_px is not None:
                 factory = self._host.order_factory
                 sl_cid, tp_cid = (
@@ -1829,20 +1944,7 @@ class _ModeAExecutor(_LadderMixin):
             elif sl_px is not None:
                 self._submit_stop_loss_order(idx, ctx, iid, exit_side, qty_obj, qty_f, sl_px)
             elif tp_px is not None:
-                self._submit_protection_order(
-                    idx,
-                    ctx,
-                    "tp_order_id",
-                    self._host.order_factory.limit(
-                        instrument_id=iid,
-                        order_side=exit_side,
-                        quantity=qty_obj,
-                        price=tp_px,
-                        post_only=False,
-                        reduce_only=True,
-                    ),
-                    qty_f,
-                )
+                self._submit_take_profit_order(idx, ctx, iid, exit_side, qty_obj, qty_f, tp_px)
 
         # 2. Trailing stop protection
         if frozen.trail_kind is not None and _isfinite(frozen.trail_val) and frozen.trail_val > 0.0:

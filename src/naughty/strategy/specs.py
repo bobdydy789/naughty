@@ -465,6 +465,7 @@ class StopLossSpec:
     sl_anchor: StopAnchor = StopAnchor.FILL_PRICE
     ref: StopRef = StopRef.REBALANCE_PX
     cooldown: StopCooldown = StopCooldown.NEXT_REBALANCE
+    dynamic: bool = False
 
     def __post_init__(self) -> None:
         _require_type(self.rule, PriceRule)
@@ -472,6 +473,7 @@ class StopLossSpec:
         _require_type(self.sl_anchor, StopAnchor)
         _require_type(self.ref, StopRef)
         _require_type(self.cooldown, StopCooldown)
+        require_bool_flag(self.dynamic, "stop_loss(dynamic=...)")
 
 
 class SizeKind(StrEnum):

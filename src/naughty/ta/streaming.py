@@ -13,7 +13,6 @@ lazy from nautilus_trader.indicators import (
     DirectionalMovement,
     SimpleMovingAverage,
     WilderMovingAverage,
-    ZScore,
 )
 
 from naughty.expr import Expr, InvalidExprError
@@ -38,6 +37,8 @@ _UDF_PREALLOC_VIEWS_MAX_W: Final[int] = 2048
 _MIN_RESYNC_INTERVAL: Final[int] = 256
 _WELFORD_SCALE_GUARD: Final[float] = 1e-22
 _WELFORD_PEAK_DROP_RATIO: Final[float] = 1e-10
+_WELFORD_VAR_PEAK_DROP_RATIO: Final[float] = 1e-4
+_WELFORD_VAR_MEAN_GUARD: Final[float] = 1e-10
 
 _isfinite = math.isfinite
 _sqrt = math.sqrt
@@ -182,6 +183,125 @@ def _normalize_streaming_op(
 
 
 @dataclass(slots=True)
+class _StreamingVariance:
+    """Guarded O(1) sliding Welford variance/z-score kernel with shifted ring resync."""
+
+    window: int
+    denom: int
+    _ring: list[float] = field(init=False, repr=False, compare=False)
+    _scratch: np.ndarray = field(init=False, repr=False, compare=False)
+    _resync_interval: int = field(init=False, repr=False, compare=False)
+    _head: int = field(init=False, repr=False, compare=False, default=0)
+    _count: int = field(init=False, repr=False, compare=False, default=0)
+    _mean: float = field(init=False, repr=False, compare=False, default=0.0)
+    _m2: float = field(init=False, repr=False, compare=False, default=0.0)
+    _peak_m2: float = field(init=False, repr=False, compare=False, default=0.0)
+    _prev_x: float = field(init=False, repr=False, compare=False, default=math.nan)
+    _flat_run: int = field(init=False, repr=False, compare=False, default=0)
+    _resync_counter: int = field(init=False, repr=False, compare=False, default=0)
+
+    def __post_init__(self) -> None:
+        self._ring = [_nan] * self.window
+        self._scratch = np.empty(self.window, dtype=np.float64)
+        self._resync_interval = max(_MIN_RESYNC_INTERVAL, 4 * self.window)
+
+    def reset(self) -> None:
+        self._ring = [_nan] * self.window
+        self._head = 0
+        self._count = 0
+        self._mean = 0.0
+        self._m2 = 0.0
+        self._peak_m2 = 0.0
+        self._prev_x = _nan
+        self._flat_run = 0
+        self._resync_counter = 0
+
+    def push(self, x: float) -> tuple[bool, float, float]:
+        """Push a finite sample and return ``(ready, std, x - mean)``."""
+        win = self.window
+        self._flat_run = self._flat_run + 1 if x == self._prev_x else 1
+        self._prev_x = x
+
+        ring = self._ring
+        head = self._head
+        cnt = self._count
+        if cnt < win:
+            ring[head] = x
+            nxt = head + 1
+            self._head = 0 if nxt == win else nxt
+            cnt += 1
+            self._count = cnt
+            dx = x - self._mean
+            new_mean = self._mean + dx / cnt
+            m2 = self._m2 + dx * (x - new_mean)
+            self._mean = new_mean
+            self._m2 = m2
+            if m2 > self._peak_m2:
+                self._peak_m2 = m2
+            if cnt < win:
+                return False, _nan, _nan
+        else:
+            old = ring[head]
+            ring[head] = x
+            nxt = head + 1
+            self._head = 0 if nxt == win else nxt
+            mx = self._mean
+            u_n = x - mx
+            u_o = old - mx
+            du = u_n - u_o
+            new_mean = mx + du / win
+            m2 = self._m2 + (u_n * u_n - u_o * u_o) - (du * du) / win
+            self._mean = new_mean
+            self._m2 = m2
+
+        if self._flat_run >= win:
+            self._mean = x
+            self._m2 = 0.0
+            self._peak_m2 = 0.0
+            self._resync_counter = 0
+            return True, 0.0, 0.0
+
+        peak = self._peak_m2
+        if m2 > peak:
+            peak = m2
+            self._peak_m2 = m2
+        rc = self._resync_counter + 1
+        self._resync_counter = rc
+
+        mm = new_mean * new_mean
+        xx = x * x
+        scale_guard = _WELFORD_VAR_MEAN_GUARD * (mm if mm > xx else xx) * win
+        floor_guard = _WELFORD_SCALE_GUARD * win
+        if scale_guard < floor_guard:
+            scale_guard = floor_guard
+
+        if rc >= self._resync_interval or not (
+            m2 > scale_guard and m2 > _WELFORD_VAR_PEAK_DROP_RATIO * peak
+        ):
+            arr = _copy_list_ring(ring, self._head, win, self._scratch)
+            a0 = float(arr[0])
+            shifted = arr - a0
+            if bool(np.all(shifted == 0.0)):
+                self._mean = a0
+                self._m2 = 0.0
+                self._peak_m2 = 0.0
+                self._resync_counter = 0
+                return True, 0.0, 0.0
+            mean_sh = float(shifted.mean())
+            diff = shifted - mean_sh
+            m2 = float(np.dot(diff, diff))
+            self._mean = a0 + mean_sh
+            self._m2 = m2
+            self._peak_m2 = m2
+            self._resync_counter = 0
+            sd = _sqrt(m2 / self.denom) if (m2 > 0.0 and self.denom > 0) else 0.0
+            return True, sd, (x - a0) - mean_sh
+
+        sd = _sqrt(m2 / self.denom) if (m2 > 0.0 and self.denom > 0) else 0.0
+        return True, sd, x - new_mean
+
+
+@dataclass(slots=True)
 class StreamingRollingStats:
     """NaN-gated streaming evaluator for ret, ret_vol, std, zscore, min, max, median, sum."""
 
@@ -194,7 +314,7 @@ class StreamingRollingStats:
     _ring: RingBuffer | None = field(init=False, repr=False, compare=False, default=None)
     _scratch: np.ndarray | None = field(init=False, repr=False, compare=False, default=None)
     _dq_idx: deque[int] | None = field(init=False, repr=False, compare=False, default=None)
-    _zscore: ZScore | None = field(init=False, repr=False, compare=False, default=None)
+    _var: _StreamingVariance | None = field(init=False, repr=False, compare=False, default=None)
     _value: float = field(init=False, repr=False, compare=False, default=math.nan)
     _initialized: bool = field(init=False, repr=False, compare=False, default=False)
 
@@ -226,7 +346,7 @@ class StreamingRollingStats:
         self._ring = None
         self._scratch = None
         self._dq_idx = None
-        self._zscore = None
+        self._var = None
         self._value = _nan
         self._initialized = False
         self.update, self._reset_op = self._build_op_handlers(norm_op)
@@ -264,9 +384,8 @@ class StreamingRollingStats:
                 return _update_ret, ring.reset
 
             case StreamingStatOp.RET_VOL:
-                zs = ZScore(win)
-                self._zscore = zs
-                scale = _sqrt(win / (win - 1)) if (ddof == 1 and win >= 2) else 1.0
+                sv = _StreamingVariance(win, win - ddof)
+                self._var = sv
                 prev_px = _nan
 
                 def _update_ret_vol(x: float) -> float:
@@ -278,15 +397,15 @@ class StreamingRollingStats:
                     if p == p:
                         r = _bar_return(x, p, is_log)
                         if _isfinite(r):
-                            zs.update_raw(r)
-                            if zs.initialized:
-                                return self._emit(zs.std * scale)
+                            ready, sd, _ = sv.push(r)
+                            if ready:
+                                return self._emit(sd)
                     return self._emit_nan()
 
                 def _reset_ret_vol() -> None:
                     nonlocal prev_px
                     prev_px = _nan
-                    zs.reset()
+                    sv.reset()
 
                 return _update_ret_vol, _reset_ret_vol
 
@@ -302,32 +421,30 @@ class StreamingRollingStats:
                 return _update_sum, sma.reset
 
             case StreamingStatOp.STD:
-                zs = ZScore(win)
-                self._zscore = zs
-                scale = _sqrt(win / (win - 1)) if (ddof == 1 and win >= 2) else 1.0
+                sv = _StreamingVariance(win, win - ddof)
+                self._var = sv
 
                 def _update_std(x: float) -> float:
                     if not _isfinite(x):
                         return self._emit_nan()
-                    zs.update_raw(x)
-                    return self._emit(zs.std * scale) if zs.initialized else self._emit_nan()
+                    ready, sd, _ = sv.push(x)
+                    return self._emit(sd) if ready else self._emit_nan()
 
-                return _update_std, zs.reset
+                return _update_std, sv.reset
 
             case StreamingStatOp.ZSCORE:
-                zs = ZScore(win)
-                self._zscore = zs
-                z_scale = _sqrt((win - 1) / win) if (ddof == 1 and win >= 2) else 1.0
+                sv = _StreamingVariance(win, win - ddof)
+                self._var = sv
 
                 def _update_zscore(x: float) -> float:
                     if not _isfinite(x):
                         return self._emit_nan()
-                    zs.update_raw(x)
-                    if zs.initialized:
-                        return self._emit(_nan if zs.std == 0.0 else zs.value * z_scale)
+                    ready, sd, z_num = sv.push(x)
+                    if ready:
+                        return self._emit(_nan if sd == 0.0 else z_num / sd)
                     return self._emit_nan()
 
-                return _update_zscore, zs.reset
+                return _update_zscore, sv.reset
 
             case StreamingStatOp.MIN | StreamingStatOp.MAX:
                 is_max = op is StreamingStatOp.MAX

@@ -232,6 +232,24 @@ def test_mode_a_static_validation_errors_and_diagnostics() -> None:
         (long_base.stop_loss(pct=0.02, sl_anchor="limit_price"), "sl_anchor='limit_price'", None),
         (long_base.stop_loss(pct=0.02, cooldown="on_sign_flip"), "Mode B", None),
         (
+            Strategy("dyn_sl_lim_anchor")
+            .long(enter=close > 100.0, order=Order.limit(pct=0.01))
+            .size(qty=1.0)
+            .stop_loss(pct=0.02, sl_anchor="limit_price", dynamic=True),
+            "dynamic=True",
+            None,
+        ),
+        (
+            long_base.stop_loss(pct=0.02, dynamic=True).scale_out(pct=0.01),
+            "scale_out",
+            None,
+        ),
+        (
+            Strategy("dyn_sl_b").weights(close * 0.0).stop_loss(pct=0.02, dynamic=True),
+            "Mode A",
+            None,
+        ),
+        (
             Strategy("oco_one_side")
             .long(enter=close > 100.0, order=Order.stop(pct=0.01))
             .entry_conflict("oco")

@@ -2,17 +2,18 @@
 
 **Declarative, strictly causal, statically typed Python 3.15 DSL that compiles directly into native [NautilusTrader](https://github.com/nautechsystems/nautilus_trader) (`v2.0.0rc10` Rust/PyO3) `Strategy` instances—with pluggable Hyperliquid (HIP-3 + Perps), Binance (Vision + Nautilus), 0xArchive, and TradFi adapters.**
 
-`naughty` (`import naughty as nt`) unifies OHLCV, microstructure/derivative streams (`oi`, `premium`, `funding`, `buy_vol`, `sell_vol`, `spread`, `l1_depth_usd`, `force_cancels`), cross-venue reference feeds (`TradFi -> Hyperliquid`), DST-aware session clocks & intraday `session_range`, O(1) `value_when` / `cooldown` latches, masked rolling stats, Mode-A directional risk & OCO straddle entries, bar/tick resolutions, Nautilus Rust tearsheets, and live paper/sandbox execution through **one declarative `nt.Strategy` AST**.
+`naughty` (`import naughty as nt`) unifies OHLCV, microstructure/derivative streams (`oi`, `premium`, `funding`, `buy_vol`, `sell_vol`, `spread`, `l1_depth_usd`, `force_cancels`, plus extended positioning, order-flow, impact-price, and liquidation/trigger book streams), cross-venue reference feeds (`TradFi -> Hyperliquid`), DST-aware session clocks & intraday `session_range`, O(1) `value_when` / `cooldown` latches, bar-freshness leaves (`stale_bars`, `active_age`), masked rolling stats, factor-neutralized cross-sectional ops (`.cs.*`), Mode-A directional risk & OCO straddle entries, dynamic/tiered fee models, bar/tick/sub-minute resolutions, Nautilus Rust tearsheets, and live paper/signal-feed/live execution through **one declarative `nt.Strategy` AST**.
 
-- **One Unified AST, Research to Live:** The exact same `nt.Strategy` runs fast backtests (`nt.run`), parallel sweeps (`nt.sweep`), interactive Plotly tearsheets (`res.tearsheet`), paper trading on live exchange feeds (`nt.paper`), and live execution (`nt.live`).
+- **One Unified AST, Research to Live:** The exact same `nt.Strategy` runs fast backtests (`nt.run` with `ParquetDataCatalog` Arrow IPC pushdown and asset-class-aware Sharpe/Sortino annualization), parallel sweeps (`nt.sweep`), statistical validation (`nt.mcpt`, `nt.walk_forward`, `nt.stress_test`, `res.validate`, `grid.pbo`), interactive Plotly tearsheets (`res.tearsheet`), paper trading on live exchange feeds (`nt.paper`), desired-position WebSocket feeds (`nt.signal_feed`), and live execution (`nt.live`).
+- **Built-In Statistical Validation & Overfitting Suite (`naughty.validation`):** Zero-extra-dependency quant validation directly on `BacktestResult` and `SweepResult`—Probabilistic & Deflated Sharpe Ratios (`res.psr`, `res.dsr`, `grid.dsr` with effective-trial estimation), Politis–Romano stationary & circular block bootstrap + Carver left-tail checks (`res.bootstrap`), trade-order Monte Carlo (`res.trade_mc`), LOBO sub-period & outlier stability (`res.stability`), exact BLAS-accelerated CSCV/PBO (`grid.pbo`), parameter-plateau spike checks (`grid.plateau`), Timothy Masters' single/multi-asset OHLCV log-return permutation (`nt.permute_bars`, `nt.mcpt` in fixed / in-sample / OOS modes), rolling & anchored walk-forward optimization (`nt.walk_forward` with `warmup_bars` & `embargo_bars`), and cost-multiplier stress tests (`nt.stress_test`).
 - **Pluggable, Capability-Driven Adapters (`.use(...)`):**
-  - `nt.Hyperliquid(hip3=True, ...)` wraps Nautilus v2's native Rust `HyperliquidDataClient`, `HyperliquidExecutionClient`, and `SandboxExecutionClient` (including negative maker rebates, HIP-3 `xyz:XYZ100`, `discover_universe()`, and `fetch_listing_timestamps_ms()`).
+  - `nt.Hyperliquid(hip3=True, ...)` wraps Nautilus v2's native Rust `HyperliquidDataClient`, `HyperliquidExecutionClient`, `SandboxExecutionClient`, and native WS `HyperliquidAllDexsAssetCtxs` / `HyperliquidOpenInterest` (including negative maker rebates, HIP-3 `xyz:XYZ100`, bulk `fetch_all_asset_ctxs` with `impactPxs` / `impact_spread_bps`, `discover_universe()`, `fetch_listing_timestamps_ms()`, and automatic sub-minute `< 1m` trade-bar synthesis via `HyperliquidLiveTradeBarStream`).
   - `nt.Binance(market="usdm"|"coinm"|"spot", ...)` (aliased `nt.BinanceVision`) fetches free `data.binance.vision` historical klines (auto-shifted to bar-close UTC ns) and snapped 4h/8h `fundingRate` streams (`funding` + `funding_settlement`) with offline Parquet caching, fee presets (`BINANCE_FEE_PRESETS`), and zero-key Nautilus config builders (`build_nautilus_binance_configs`).
-  - `nt.OxArchive(...)` inspects `strat.inspect()` to load/fetch ONLY the auxiliary streams (`oi`, `premium`, `buy_vol`, `l1_depth_usd`, `liq_*`, `force_cancels`) and resolution (`bar` vs `tick`) your strategy actually requires—with a fast 1m server path, strict `snap_ts_ms <= bar_close_ms` causality, `crossed=True` `(trade_id, order_id)` dedup, and live WebSocket liquidation streaming (`OxArchiveLiveLiquidationStream`) wired directly into `nt.paper()` / `nt.live()`.
+  - `nt.OxArchive(...)` inspects `strat.inspect()` to load/fetch ONLY the auxiliary streams (`oi`, `premium`, `buy_vol`, `l1_depth_usd`, `liq_*`, `force_cancels`, plus extended barbell positioning/order-flow/book streams) and resolution (`bar` vs `tick`) your strategy actually requires—with native `>=1h` and `1m` fast paths, consolidated `hl_1h_all.parquet` caching, pooled `hydrate_warmup_bulk`, strict `snap_ts_ms <= bar_close_ms` causality, `crossed=True` `(trade_id, order_id)` dedup, live WebSocket liquidation streaming (`OxArchiveLiveLiquidationStream`), and live REST aux polling (`LiveAuxPollerProtocol`) wired directly into `nt.paper()` / `nt.live()`.
   - `nt.ParquetTradFi(...)` / `nt.YahooTradFi(...)` / `nt.TradFi(...)` stream data-only (`tradeable=False`) reference series (`^VIX`, `^VXN`, `NQ=F`, `QQQ`) causally into `CompiledTape` so TradFi signals can trade Hyperliquid without ever routing orders to TradFi symbols.
-- **Multi-Sleeve Composition, Stateful DSL Ops & Parity Verification:** First-class O(1) greedy `Expr.cooldown(bars)`, `Expr.value_when(cond, reset=...)`, `nt.session_range(...)`, `masked_*` + `weekday_mask()`, `.entry_conflict("oco")`, directional Mode-A `.stop_loss`/`.take_profit`/`.max_hold`, expanding-window `@nt.indicator(window=..., min_periods=...)`, mixed-timeframe Mode B `nt.CompositePortfolioModel` + `nt.SleeveSpec` + `nt.CausalBarRollup`, and 3-way batch/hydrated/checkpoint `nt.verify_parity(...)`.
-- **Native Nautilus Rust Indicators & Tearsheets:** Wraps Nautilus v2's compiled Rust `nautilus_trader.indicators` (`sma`, `ema`, `rma`, `wma`, `dema`, `hma`, `kama`, `bbands`, `atr`, `keltner`, `donchian`) and `nautilus_trader.analysis` (`PortfolioAnalyzer` + interactive Plotly `create_tearsheet`).
-- **Zero Implicit State Machines:** Immutable frozen AST nodes, explicit algebraic FSMs, atomic JSON state persistence (`nt.StateDirLock`, `nt.load_live_state`), and 100% clean `ruff` + `ty` static checking.
+- **Multi-Sleeve Composition, Vol Targeting, Stateful DSL Ops & Parity Verification:** First-class O(1) greedy `Expr.cooldown(bars)`, `Expr.value_when(cond, reset=...)`, `nt.session_range(...)`, `nt.stale_bars()` / `nt.active_age()`, duration `ffill_limit` & Mode-B `stale_position="flatten"|"hold"`, `masked_*` + `weekday_mask()`, per-operator `.cs.*(..., where=...)` + `.cs.neutralize(factor, ...)`, `.entry_conflict("oco")`, directional Mode-A `.stop_loss`/`.take_profit`/`.max_hold`, resting ratchet stops via `.stop_loss(at=..., dynamic=True)`, expanding-window `@nt.indicator(window=..., min_periods=...)`, mixed-timeframe Mode B `nt.CompositePortfolioModel` + `nt.SleeveSpec` + gap-flushing `nt.CausalBarRollup` + reactive `nt.EwmaVolTargetAllocator`, causal `nt.TieredFeeModel` (`"flat"`, `"tiered"`, `"empirical_spread"`), and 3-way batch/hydrated/checkpoint `nt.verify_parity(...)`.
+- **Native Nautilus Rust Indicators & Tearsheets:** Wraps Nautilus v2's compiled Rust `nautilus_trader.indicators` (`sma`, `ema`, `rma`, `wma`, `dema`, `hma`, `kama`, `bbands`, `sum_`, `atr`, `keltner`, `donchian`, `adx`) alongside guarded O(1) Welford + shifted-resync rolling stats (`std`, `zscore`, `ret_vol`, `rolling_beta`) and `nautilus_trader.analysis` (`PortfolioAnalyzer` + interactive Plotly `create_tearsheet`).
+- **Python 3.15 Hygiene & Hardened OMS:** PEP 810 lazy imports (`import naughty` stays fast without eagerly importing `nautilus_trader` or `polars`), immutable frozen AST nodes & `frozendict`, exact `Decimal` quantity quantization preventing closing dust, runtime Mode A/B OMS invariants, atomic JSON + SQLite WAL ledger persistence (`nt.StateDirLock`, `nt.LiveLedger`, `nt.load_live_state`), and 100% clean `ruff` + `ty` static checking.
 
 ---
 
@@ -31,7 +32,7 @@ To add `naughty` to a Python `>= 3.15` project managed by `uv`:
 ```toml
 [project]
 requires-python = ">=3.15"
-dependencies = ["naughty>=0.4.0"]
+dependencies = ["naughty>=0.8.0"]
 
 [tool.uv]
 prerelease = "allow"
@@ -52,15 +53,21 @@ uv sync
 # Refresh only .agents/skills/naughty/ inside an existing project after upgrading naughty
 uv run naughty init --skill-only
 
-# Run a backtest (supports --data, --param KEY=VALUE, --tearsheet, --diagnose, --json)
+# Run a backtest (supports --data, --duration 7d, --param KEY=VALUE, --tearsheet, --diagnose, --json;
+# auto-discovers module-level FEE_MODEL or build_fee_model(strategy, **params) when defined)
 uv run naughty backtest strategies/ema_cross.py
-uv run naughty backtest strategies/ema_cross.py --param fast=9 --param slow=21 --diagnose
+uv run naughty backtest strategies/ema_cross.py --param fast=9 --param slow=21 --duration 7d --diagnose
 
 # Validate statically & compile without touching the network (add --verify-parity for 3-way parity)
 uv run naughty run dry strategies/ema_cross.py --symbol BTC
 
-# Paper trade on live Hyperliquid mainnet feeds + Nautilus Sandbox
+# Paper trade on live Hyperliquid mainnet feeds + Nautilus Sandbox (add --service for a systemd --user unit)
 uv run naughty run paper strategies/ema_cross.py --symbol BTC --timeframe 1m --max-seconds 60
+uv run naughty run paper strategies/ema_cross.py --symbol BTC --timeframe 1m --service
+
+# Inspect live/stopped SQLite WAL ledger (summary, open positions, closed trades, CSV export) and stop runs
+uv run naughty report ema-cross-paper --duration 24h
+uv run naughty stop ema-cross-paper --clean
 
 # Live execution (requires HL_PRIVATE_KEY in environment + explicit --confirm-live)
 uv run naughty run live strategies/ema_cross.py --symbol BTC --timeframe 1m --confirm-live
@@ -161,6 +168,39 @@ grid = nt.sweep(
 print(grid.to_polars())
 ```
 
+### 2b. Statistical Validation, MCPT, Walk-Forward & Cost Stress (`naughty.validation`)
+
+```python
+import naughty as nt
+
+# Layer 1: instant post-hoc validation on existing BacktestResult & SweepResult (zero re-runs)
+report = res.validate(n_trials=20, n_boot=1000, n_sims=1000, seed=42)
+print(report.summary())
+
+print(grid.dsr().summary())  # Deflated Sharpe with effective independent trials
+print(grid.pbo().summary())  # Exact CSCV Probability of Backtest Overfitting (S=16)
+print(grid.plateau("sharpe").summary())  # 1-step grid-neighbor plateau vs. spike check
+
+# Layer 2: engine-level permutation, walk-forward, and friction stress (reuses worker pool & engine)
+mcpt_res = nt.mcpt(strat, data=tapes, timeframe="15m", n_perms=200, seed=42)
+print(mcpt_res.summary())  # Fixed, in-sample template, or oos_start=... MCPT
+
+wf_res = nt.walk_forward(
+    tradfi_lead_hl,
+    data=tapes,
+    timeframe="15m",
+    n_splits=5,
+    train_ratio=0.7,
+    anchored=False,
+    embargo_bars=4,
+    warmup_bars=60,
+)
+print(wf_res.summary())  # Stitched OOS equity, per-fold table, and WFE
+
+stress_res = nt.stress_test(strat, data=tapes, timeframe="15m", multipliers=(1.0, 1.5, 2.0, 3.0))
+print(stress_res.summary())  # Break-even cost multiplier and >=2x survival
+```
+
 ### 3. Cooldown, Expanding `@indicator(..., min_periods=...)`, Multi-Sleeve Portfolio & 3-Way Parity
 
 ```python
@@ -180,8 +220,9 @@ def rolling_liq_z(liq_arr: np.ndarray) -> float:
 raw_trigger = rolling_liq_z(liq_sell_usd) > 3.0
 entry = raw_trigger.cooldown(24)  # fires on bar t, suppresses t+1..t+23, re-arms at t+24
 
-# 2. Mixed-timeframe Mode B portfolio composition + causal rollup
+# 2. Mixed-timeframe Mode B portfolio composition + gap-flushing rollup + reactive EWMA vol targeting
 # rollup = nt.CausalBarRollup("1h", base_timeframe="1m")
+# alloc = nt.EwmaVolTargetAllocator(target_vol=0.15, sleeve_mix={"liq_1m": 0.6, "squeeze_1h": 0.4})
 # comp = nt.CompositePortfolioModel(
 #     [
 #         nt.SleeveSpec("liq_1m", liq_model, timeframe="1m"),
@@ -191,7 +232,9 @@ entry = raw_trigger.cooldown(24)  # fires on bar t, suppresses t+1..t+23, re-arm
 #     max_short_weight_per_symbol=0.25,
 #     cap_mode="sleeve_gross",
 #     max_gross_leverage=1.5,
+#     allocator=alloc,
 # )
+# fees = nt.TieredFeeModel(nt.TieredFeeConfig(mode=nt.FeeTierMode.TIERED))
 
 # 3. Hyperliquid universe discovery & earliest-listing timestamps
 hl = nt.Hyperliquid(hip3=False)
@@ -222,7 +265,7 @@ print(live_res.summary())
 saved = nt.load_live_state("/tmp/hl_paper_state")
 ```
 
-`nt.paper(...)` connects NautilusTrader v2's native Rust `HyperliquidDataClient` to live Hyperliquid mainnet quotes, trades, mark/index prices, funding, and bars, routes orders into Nautilus's `SandboxExecutionClient`, refreshes HIP-3 `oi`/`premium` via `metaAndAssetCtxs`, streams live `liq_buy_usd`/`liq_sell_usd` over `OxArchiveLiveLiquidationStream` whenever an `OxArchive` adapter is attached and required by the strategy, supports external `stop_event` and `on_bar_step` lifecycle hooks, and persists atomic `state.json` + `strategy_state.json` + structured `events.jsonl` guarded by `nt.StateDirLock` in `state_dir`.
+`nt.paper(...)` connects NautilusTrader v2's native Rust `HyperliquidDataClient` to live Hyperliquid mainnet quotes, trades, mark/index prices, funding, native WS `HyperliquidAllDexsAssetCtxs`, and bars (automatically synthesizing sub-minute `< 1m` bars such as `5s` via `HyperliquidLiveTradeBarStream`), routes orders into Nautilus's `SandboxExecutionClient`, polls bulk `impactPxs` / extended 0xArchive barbell streams via `LiveAuxPollerProtocol`, streams live `liq_buy_usd`/`liq_sell_usd` over `OxArchiveLiveLiquidationStream` whenever an `OxArchive` adapter is attached and required by the strategy, supports external `stop_event` and `on_bar_step` lifecycle hooks, and persists atomic `state.json` + `strategy_state.json` + structured `events.jsonl` + concurrent SQLite WAL `ledger.db` (queryable via `naughty report` / `nt.LiveLedgerReader`) guarded by `nt.StateDirLock` in `state_dir`.
 
 ### 5. Desired-Position WebSocket Feed into `trade-gw` (`nt.signal_feed`)
 

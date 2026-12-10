@@ -255,6 +255,10 @@ def reconcile_open_state(
             lctx.filled_qty = abs(net_qty)
             lctx.avg_entry_px = avg_px
 
+            had_sl = lctx.sl_order_id is not None
+            had_tp = lctx.tp_order_id is not None
+            had_trail = lctx.trail_order_id is not None
+
             for attr in (
                 "entry_order_id",
                 "sl_order_id",
@@ -279,7 +283,14 @@ def reconcile_open_state(
                 elif o.order_type is OrderType.TRAILING_STOP_MARKET:
                     lctx.trail_order_id = cid
 
-            if (was_entry_working or recovered_from_exit) and protect_position_cb is not None:
+            lost_protection = (
+                (had_sl and lctx.sl_order_id is None)
+                or (had_tp and lctx.tp_order_id is None)
+                or (had_trail and lctx.trail_order_id is None)
+            )
+            if (
+                was_entry_working or recovered_from_exit or lost_protection
+            ) and protect_position_cb is not None:
                 protect_position_cb(idx)
         elif lctx.state is LifecycleState.ENTRY_WORKING:
             primary_open = lctx.entry_order_id is not None and lctx.entry_order_id in open_by_cid
