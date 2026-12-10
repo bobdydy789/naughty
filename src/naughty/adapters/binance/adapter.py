@@ -1,5 +1,7 @@
 """Binance Vision historical data adapter and NautilusTrader Binance config helpers."""
 
+import logging
+import time
 from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
@@ -24,10 +26,12 @@ lazy from nautilus_trader.model import AccountId
 from naughty.adapters._http import (
     PooledHttpClientMixin,
     RetryPolicy,
+    atomic_write_json,
     request_with_retry,
 )
 from naughty.adapters.base import (
     _MONDAY_EPOCH_OFFSET_NS,
+    AdapterError,
     AdapterRequestError,
     BaseAdapter,
     is_tradfi_reference_symbol,
@@ -38,7 +42,9 @@ from naughty.expr import bps
 from naughty.runner.venues import PRESET_VENUES, Fees, VenueSpec
 from naughty.streams import AdapterCapabilities, AdapterDataBundle
 lazy from naughty.adapters.binance.cache import (
+    discover_cached_kline_symbols,
     filter_archive_keys,
+    get_cache_lock,
     is_cache_hit,
     read_meta,
     sync_archive_cache,
@@ -50,6 +56,7 @@ lazy from naughty.adapters.binance.parsers import (
     _FUNDING_SCHEMA,
     _KLINE_SCHEMA,
     _ONE_MIN_NS,
+    _parse_s3_common_prefixes_page,
     align_binance_funding,
     archive_date_span,
     parse_binance_funding_csv,
@@ -60,6 +67,8 @@ lazy from naughty.adapters.binance.parsers import (
 )
 lazy from naughty.strategy import StrategyPlan
 
+logger = logging.getLogger("naughty.adapters.binance")
+
 BINANCE_VISION_BASE_URL: Final[str] = "https://data.binance.vision"
 BINANCE_VISION_LISTING_URL: Final[str] = (
     "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
@@ -67,7 +76,10 @@ BINANCE_VISION_LISTING_URL: Final[str] = (
 BINANCE_VISION_TIMEFRAMES: Final[frozenset[str]] = frozenset(
     {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d"}
 )
+BINANCE_KLINE_STREAMS: Final[frozenset[str]] = frozenset({"quote_vol"})
 BINANCE_PERP_STREAMS: Final[frozenset[str]] = frozenset({"funding", "funding_settlement"})
+CATALOG_SYMBOLS_FILE: Final[str] = "catalog_symbols.json"
+CATALOG_SYMBOLS_TTL_SECS: Final[float] = 86_400.0
 
 
 class BinanceMarket(StrEnum):
@@ -272,6 +284,42 @@ def _compute_kline_scan_bounds(
     return scan_start, scan_end
 
 
+_DYNAMIC_UNIVERSE_SPEC_ATTRS: Final[tuple[str, ...]] = (
+    "where",
+    "by",
+    "top",
+    "bottom",
+    "min_age",
+)
+
+
+def _plan_uses_dynamic_universe(plan: StrategyPlan | object | None) -> bool:
+    """Return ``True`` when ``plan`` evaluates a multi-asset or cross-sectional universe."""
+    if plan is None:
+        return False
+    if getattr(plan, "universe_where_slot", None) is not None or bool(
+        getattr(plan, "uses_portfolio_model", False)
+    ):
+        return True
+    uni_spec = getattr(plan, "universe_spec", None)
+    if uni_spec is not None and any(
+        getattr(uni_spec, attr, None) is not None for attr in _DYNAMIC_UNIVERSE_SPEC_ATTRS
+    ):
+        return True
+    return any(bool(getattr(s, "is_cs", False)) for s in (getattr(plan, "slots", None) or ()))
+
+
+def _plan_excluded_binance_symbols(plan: StrategyPlan | object | None) -> frozenset[str]:
+    uni_spec = getattr(plan, "universe_spec", None)
+    raw_excl = getattr(uni_spec, "exclude", None) or ()
+    return frozenset(
+        tok
+        for item in raw_excl
+        if isinstance(item, str) and (stripped := item.strip())
+        for tok in (stripped, canonical_binance_symbol(stripped))
+    )
+
+
 class Binance(PooledHttpClientMixin, BaseAdapter):
     """Pluggable Binance data & venue adapter backed by free ``data.binance.vision`` archives.
 
@@ -377,7 +425,11 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         return AdapterCapabilities(
             name=self._name,
             provides_ohlcv=True,
-            provides_streams=BINANCE_PERP_STREAMS if self.include_funding else frozenset(),
+            provides_streams=(
+                BINANCE_KLINE_STREAMS | BINANCE_PERP_STREAMS
+                if self.include_funding
+                else BINANCE_KLINE_STREAMS
+            ),
             resolutions=frozenset({"bar"}),
             supports_execution=False,
             supports_live=False,
@@ -476,7 +528,8 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         return await load_binance_instruments(cfg)
 
     def _vision_prefix(self, cadence: str, dataset: str, *parts: str) -> str:
-        return f"{_MARKET_PREFIX_ROOTS[self.market]}/{cadence}/{dataset}/{'/'.join(parts)}/"
+        tail = f"{'/'.join(parts)}/" if parts else ""
+        return f"{_MARKET_PREFIX_ROOTS[self.market]}/{cadence}/{dataset}/{tail}"
 
     def _cache_paths(self, kind: str, stem: str) -> tuple[Path, Path]:
         base = self._cache_dir / kind
@@ -493,27 +546,135 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
             params=params,
         )
 
-    def _list_s3_zips(self, prefix: str, *, allow_not_found: bool = False) -> list[str]:
-        keys: list[str] = []
-        seen_tokens: set[str] = set()
-        token: str | None = None
+    def _paginate_s3_listing(
+        self,
+        base_params: Mapping[str, str],
+        *,
+        cursor_param: str,
+        parse_page: Callable[[str], tuple[list[str], str | None]],
+        allow_not_found: bool = False,
+    ) -> list[str]:
+        items: set[str] = set()
+        seen_cursors: set[str] = set()
+        cursor: str | None = None
         while True:
-            params = {"list-type": "2", "prefix": prefix}
-            if token is not None:
-                params["continuation-token"] = token
+            params = dict(base_params)
+            if cursor is not None:
+                params[cursor_param] = cursor
             try:
                 resp = self._http_get(self.listing_url, params=params)
             except AdapterRequestError as exc:
                 if allow_not_found and exc.status_code == 404:
                     return []
                 raise
-            page_keys, next_token = parse_s3_listing_xml(resp.text)
-            keys.extend(page_keys)
-            if next_token is None or next_token in seen_tokens:
+            page_items, next_cursor = parse_page(resp.text)
+            items.update(page_items)
+            if next_cursor is None or next_cursor in seen_cursors:
                 break
-            seen_tokens.add(next_token)
-            token = next_token
-        return sorted(set(keys))
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        return sorted(items)
+
+    def _list_s3_zips(self, prefix: str, *, allow_not_found: bool = False) -> list[str]:
+        return self._paginate_s3_listing(
+            {"list-type": "2", "prefix": prefix},
+            cursor_param="continuation-token",
+            parse_page=parse_s3_listing_xml,
+            allow_not_found=allow_not_found,
+        )
+
+    def _list_s3_common_prefixes(self, prefix: str, *, allow_not_found: bool = False) -> list[str]:
+        return self._paginate_s3_listing(
+            {"prefix": prefix, "delimiter": "/"},
+            cursor_param="marker",
+            parse_page=lambda xml: _parse_s3_common_prefixes_page(xml, prefix),
+            allow_not_found=allow_not_found,
+        )
+
+    def _read_catalog_symbols_cache(
+        self, catalog_path: Path, *, allow_expired: bool
+    ) -> tuple[str, ...] | None:
+        meta = read_meta(catalog_path)
+        if not meta:
+            return None
+        if (cached_mkt := meta.get("market")) is not None and cached_mkt != self.market.value:
+            return None
+        if not allow_expired:
+            if self.include_daily and not bool(meta.get("include_daily", False)):
+                return None
+            raw_ts = meta.get("updated_at")
+            if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool):
+                updated_at = float(raw_ts)
+            else:
+                try:
+                    updated_at = catalog_path.stat().st_mtime
+                except OSError:
+                    return None
+            if (time.time() - updated_at) >= CATALOG_SYMBOLS_TTL_SECS:
+                return None
+        raw_syms = meta.get("symbols")
+        if not isinstance(raw_syms, list):
+            return None
+        cleaned: set[str] = set()
+        for item in raw_syms:
+            if not isinstance(item, str) or not item.strip():
+                continue
+            try:
+                sym = validate_binance_symbol_token(canonical_binance_symbol(item))
+            except ValueError:
+                continue
+            if self.can_provide_symbol(sym):
+                cleaned.add(sym)
+        return tuple(sorted(cleaned)) if cleaned else None
+
+    def discover_symbols(self, *, refresh: bool = False) -> tuple[str, ...]:
+        """Discover all historical Binance Vision symbols (including delisted pairs)."""
+        if self._symbols is not None:
+            return tuple(sorted(self._symbols))
+
+        catalog_path = self._cache_dir / CATALOG_SYMBOLS_FILE
+        with get_cache_lock(catalog_path):
+            if (
+                not refresh
+                and (cached := self._read_catalog_symbols_cache(catalog_path, allow_expired=False))
+                is not None
+            ):
+                return cached
+
+            try:
+                discovered = set(
+                    self._list_s3_common_prefixes(self._vision_prefix("monthly", "klines"))
+                )
+                if self.include_daily:
+                    discovered.update(
+                        self._list_s3_common_prefixes(
+                            self._vision_prefix("daily", "klines"), allow_not_found=True
+                        )
+                    )
+                sorted_syms = sorted(s for s in discovered if self.can_provide_symbol(s))
+                if sorted_syms:
+                    atomic_write_json(
+                        catalog_path,
+                        {
+                            "version": 1,
+                            "market": self.market.value,
+                            "include_daily": self.include_daily,
+                            "updated_at": time.time(),
+                            "symbols": sorted_syms,
+                        },
+                    )
+                return tuple(sorted_syms)
+            except AdapterError as exc:
+                logger.warning(
+                    "Binance.discover_symbols S3 listing failed (%s); falling back to local cache",
+                    exc,
+                )
+                offline = set(discover_cached_kline_symbols(self._cache_dir))
+                if (
+                    stale := self._read_catalog_symbols_cache(catalog_path, allow_expired=True)
+                ) is not None:
+                    offline.update(stale)
+                return tuple(sorted(s for s in offline if self.can_provide_symbol(s)))
 
     def _download_zip_bytes(self, key: str) -> bytes:
         return self._http_get(f"{self.base_url}/{key.lstrip('/')}").content
@@ -641,7 +802,7 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
                 preloaded_meta=preloaded_1m_meta if source_tf == "1m" else None,
             )
 
-            if eff_funding:
+            if eff_funding and not df.is_empty():
                 f_pq, f_meta = self._cache_paths("funding", f"{sym_upper}_funding")
                 funding_df = sync_archive_cache(
                     pq_path=f_pq,
@@ -707,6 +868,15 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
             candidate_syms = [s for s in traded if self.can_provide_symbol(s)] or sorted(
                 self._symbols or ()
             )
+            if not candidate_syms and _plan_uses_dynamic_universe(plan):
+                excluded = _plan_excluded_binance_symbols(plan)
+                candidate_syms = [
+                    s
+                    for s in self.discover_symbols()
+                    if self.can_provide_symbol(s)
+                    and s not in excluded
+                    and canonical_binance_symbol(s) not in excluded
+                ]
         if not candidate_syms:
             return None
         bundle = self.load_bars(candidate_syms, timeframe=timeframe, start=start, end=end)
@@ -717,10 +887,13 @@ BinanceVision = Binance
 
 __all__ = [
     "BINANCE_FEE_PRESETS",
+    "BINANCE_KLINE_STREAMS",
     "BINANCE_PERP_STREAMS",
     "BINANCE_VISION_BASE_URL",
     "BINANCE_VISION_LISTING_URL",
     "BINANCE_VISION_TIMEFRAMES",
+    "CATALOG_SYMBOLS_FILE",
+    "CATALOG_SYMBOLS_TTL_SECS",
     "Binance",
     "BinanceClientConfigs",
     "BinanceEnvironmentLiteral",

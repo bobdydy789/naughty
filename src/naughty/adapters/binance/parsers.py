@@ -34,6 +34,7 @@ _EPOCH_US_CUTOFF: Final[int] = 100_000_000_000_000_000
 
 _ARCHIVE_DATE_RE: Final[re.Pattern[str]] = re.compile(r"(\d{4})-(\d{2})(?:-(\d{2}))?\.zip$")
 _DATE_ONLY_RE: Final[re.Pattern[str]] = re.compile(r"\d{4}-\d{2}-\d{2}|\d{8}")
+_SYMBOL_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"[A-Z0-9_]+")
 
 _KLINE_SCHEMA: Final[frozendict[str, pl.DataType]] = frozendict(
     {
@@ -43,6 +44,7 @@ _KLINE_SCHEMA: Final[frozendict[str, pl.DataType]] = frozendict(
         "low": pl.Float64(),
         "close": pl.Float64(),
         "volume": pl.Float64(),
+        "quote_vol": pl.Float64(),
     }
 )
 _FUNDING_SCHEMA: Final[frozendict[str, pl.DataType]] = frozendict(
@@ -61,6 +63,7 @@ _KLINE_COL_SPECS: Final[tuple[_CsvColSpec, ...]] = (
     (("low",), 3, pl.Float64()),
     (("close",), 4, pl.Float64()),
     (("volume",), 5, pl.Float64()),
+    (("quote_asset_volume", "quote_volume", "quote_vol"), 7, pl.Float64()),
 )
 _FUNDING_COL_SPECS: Final[tuple[_CsvColSpec, ...]] = (
     (("calc_time",), 0, pl.Int64()),
@@ -73,23 +76,29 @@ def snap_funding_ts_ms(calc_time_ms: int) -> int:
     return ((int(calc_time_ms) + 30_000) // 60_000) * 60_000
 
 
-def parse_s3_listing_xml(xml_text: str) -> tuple[list[str], str | None]:
-    """Parse a Binance Vision S3 ListObjectsV2 XML document into ``(zip_keys, next_token)``."""
+def _parse_s3_xml_root(xml_text: str) -> ET.Element:
     try:
-        root = ET.fromstring(xml_text)
+        return ET.fromstring(xml_text)
     except ET.ParseError as exc:
         raise AdapterError(f"Malformed Binance Vision S3 XML listing: {exc}") from exc
 
+
+def _xml_local_tag(elem: ET.Element) -> str:
+    return elem.tag.rsplit("}", 1)[-1]
+
+
+def parse_s3_listing_xml(xml_text: str) -> tuple[list[str], str | None]:
+    """Parse a Binance Vision S3 ListObjectsV2 XML document into ``(zip_keys, next_token)``."""
     keys: list[str] = []
     is_truncated = False
     next_token: str | None = None
-    for child in root:
-        tag = child.tag.rsplit("}", 1)[-1]
+    for child in _parse_s3_xml_root(xml_text):
+        tag = _xml_local_tag(child)
         if tag == "Contents":
             keys.extend(
                 key
                 for sub in child
-                if sub.tag.rsplit("}", 1)[-1] == "Key"
+                if _xml_local_tag(sub) == "Key"
                 and sub.text
                 and (key := sub.text.strip()).endswith(".zip")
             )
@@ -100,6 +109,53 @@ def parse_s3_listing_xml(xml_text: str) -> tuple[list[str], str | None]:
 
     keys.sort()
     return keys, (next_token if is_truncated else None)
+
+
+def _parse_s3_common_prefixes_page(
+    xml_text: str,
+    prefix: str,
+) -> tuple[list[str], str | None]:
+    """Parse one S3 ``CommonPrefixes`` XML page into ``(symbols, next_marker)``."""
+    stripped = prefix.strip("/")
+    norm_prefix = f"{stripped}/" if stripped else ""
+    symbols: set[str] = set()
+    is_truncated = False
+    next_marker: str | None = None
+    last_raw_prefix: str | None = None
+
+    for child in _parse_s3_xml_root(xml_text):
+        tag = _xml_local_tag(child)
+        if tag == "CommonPrefixes":
+            for sub in child:
+                if (
+                    _xml_local_tag(sub) != "Prefix"
+                    or not sub.text
+                    or not (raw_p := sub.text.strip())
+                ):
+                    continue
+                last_raw_prefix = raw_p
+                clean_p = raw_p.lstrip("/")
+                if not clean_p.startswith(norm_prefix):
+                    continue
+                rel = clean_p[len(norm_prefix) :].strip("/")
+                if rel and "/" not in rel and _SYMBOL_TOKEN_RE.fullmatch(sym := rel.upper()):
+                    symbols.add(sym)
+        elif tag == "IsTruncated" and child.text:
+            is_truncated = child.text.strip().lower() == "true"
+        elif (
+            tag in ("NextMarker", "NextContinuationToken")
+            and child.text
+            and (tok := child.text.strip())
+        ):
+            next_marker = tok
+
+    return sorted(symbols), ((next_marker or last_raw_prefix) if is_truncated else None)
+
+
+def parse_s3_common_prefixes_xml(xml_text: str, prefix: str) -> list[str]:
+    """Parse ``<CommonPrefixes><Prefix>`` entries from a Binance Vision S3 XML listing."""
+    symbols, _ = _parse_s3_common_prefixes_page(xml_text, prefix)
+    return symbols
 
 
 def archive_date_span(key: str) -> tuple[date, date, bool] | None:
@@ -195,19 +251,22 @@ def _read_binance_csv(
     first_num = raw0[1:] if raw0.startswith(("+", "-")) else raw0
     has_header = bool(raw0) and not first_num.isdigit()
     idx_map = {tok.lower(): i for i, tok in enumerate(tokens)} if has_header else {}
-    indices = [
-        next(
-            (idx_map[name] for name in names if name in idx_map),
-            default if default >= 0 else n_cols + default,
-        )
-        for names, default, _ in col_specs
-    ]
-    overrides = {f"_c{idx}": dt for idx, (_, _, dt) in zip(indices, col_specs, strict=True)}
+    indices: list[int] = []
+    for names, default, _ in col_specs:
+        matched = next((idx_map[name] for name in names if name in idx_map), None)
+        if matched is None:
+            cand = default if default >= 0 else n_cols + default
+            matched = cand if 0 <= cand < n_cols else -1
+        indices.append(matched)
+    present_indices = sorted({idx for idx in indices if idx >= 0})
+    overrides = {
+        f"_c{idx}": dt for idx, (_, _, dt) in zip(indices, col_specs, strict=True) if idx >= 0
+    }
     raw = pl.read_csv(
         io.BytesIO(cleaned),
         has_header=has_header,
         new_columns=[f"_c{i}" for i in range(n_cols)],
-        columns=sorted(set(indices)),
+        columns=present_indices,
         schema_overrides=overrides,
         ignore_errors=False,
         truncate_ragged_lines=True,
@@ -237,7 +296,12 @@ def parse_binance_klines_csv(csv_bytes: bytes, *, timeframe: str) -> pl.DataFram
     )
     if parsed is None:
         return pl.DataFrame(schema=_KLINE_SCHEMA)
-    raw, (i_ts, i_o, i_h, i_l, i_c, i_v) = parsed
+    raw, (i_ts, i_o, i_h, i_l, i_c, i_v, i_qv) = parsed
+    qv_expr = (
+        pl.col(f"_c{i_qv}").cast(pl.Float64).fill_null(0.0)
+        if i_qv >= 0
+        else pl.lit(math.nan, dtype=pl.Float64)
+    )
     out = raw.select(
         (_to_utc_ns_col(pl.col(f"_c{i_ts}")) + step_ns).alias("ts_event"),
         pl.col(f"_c{i_o}").cast(pl.Float64).alias("open"),
@@ -245,6 +309,7 @@ def parse_binance_klines_csv(csv_bytes: bytes, *, timeframe: str) -> pl.DataFram
         pl.col(f"_c{i_l}").cast(pl.Float64).alias("low"),
         pl.col(f"_c{i_c}").cast(pl.Float64).alias("close"),
         pl.col(f"_c{i_v}").cast(pl.Float64).fill_null(0.0).alias("volume"),
+        qv_expr.alias("quote_vol"),
     ).filter(
         pl.col("ts_event").is_not_null()
         & pl.all_horizontal(pl.col("open", "high", "low", "close", "volume").is_finite())
@@ -353,12 +418,14 @@ __all__ = [
     "_FUNDING_SCHEMA",
     "_KLINE_SCHEMA",
     "_ONE_MIN_NS",
+    "_parse_s3_common_prefixes_page",
     "align_binance_funding",
     "archive_date_span",
     "extract_csv_from_zip",
     "parse_binance_funding_csv",
     "parse_binance_klines_csv",
     "parse_bound_utc_ns",
+    "parse_s3_common_prefixes_xml",
     "parse_s3_listing_xml",
     "resample_binance_bars",
     "snap_funding_ts_ms",

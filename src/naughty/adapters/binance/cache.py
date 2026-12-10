@@ -1,5 +1,6 @@
 """Thread-safe local Parquet + metadata cache sync and interval coverage for Binance Vision."""
 
+import math
 import re
 import threading
 from collections.abc import Mapping
@@ -12,7 +13,7 @@ lazy from pathlib import Path
 lazy import polars as pl
 
 from naughty.adapters._http import atomic_write_file, atomic_write_json
-from naughty.adapters.base import coerce_date, sort_and_dedup_ts
+from naughty.adapters.base import coerce_date, sort_and_dedup_ts, timeframe_to_ns
 from naughty.adapters.binance.parsers import (
     archive_date_span,
     extract_csv_from_zip,
@@ -207,6 +208,74 @@ def ts_window_expr(start_ns: int | None = None, end_ns: int | None = None) -> pl
     return (pl.col("ts_event") <= end_ns) if end_ns is not None else None
 
 
+def _align_frame_to_schema(
+    df: pl.DataFrame,
+    schema: Mapping[str, pl.DataType],
+) -> pl.DataFrame:
+    """Ensure ``df`` contains all columns in ``schema`` (padding missing floats with ``NaN``)."""
+    if df.columns == list(schema):
+        return df
+    existing = set(df.columns)
+    exprs: list[pl.Expr] = []
+    for col, dt in schema.items():
+        if col in existing:
+            exprs.append(pl.col(col).cast(dt))
+        elif dt.is_float():
+            exprs.append(pl.lit(math.nan, dtype=dt).alias(col))
+        else:
+            exprs.append(pl.lit(None, dtype=dt).alias(col))
+    extra = [pl.col(c) for c in df.columns if c not in schema]
+    return df.select([*exprs, *extra])
+
+
+def _is_valid_timeframe_suffix(token: str) -> bool:
+    try:
+        timeframe_to_ns(token)
+    except ValueError:
+        return False
+    return True
+
+
+def discover_cached_kline_symbols(cache_dir: Path) -> list[str]:
+    """Discover canonical Binance symbols from offline local kline directories/Parquets."""
+    if not cache_dir.is_dir():
+        return []
+    found: set[str] = set()
+
+    def _add_if_valid(raw: str) -> None:
+        if _VALID_BINANCE_SYMBOL_RE.fullmatch(sym := raw.strip().upper()):
+            found.add(sym)
+
+    klines_dir = cache_dir / "klines"
+    if klines_dir.is_dir():
+        for entry in klines_dir.iterdir():
+            if entry.name.startswith("."):
+                continue
+            if entry.is_dir():
+                _add_if_valid(entry.name)
+            elif entry.name.endswith(".meta.json"):
+                if isinstance(raw_sym := read_meta(entry).get("symbol"), str):
+                    _add_if_valid(raw_sym)
+            elif entry.suffix == ".parquet":
+                stem = entry.stem
+                prefix, sep, suffix = stem.rpartition("_")
+                _add_if_valid(prefix if (sep and _is_valid_timeframe_suffix(suffix)) else stem)
+
+    mirror_dirs = [
+        cache_dir / "monthly" / "klines",
+        cache_dir / "daily" / "klines",
+        *(cache_dir.glob("data/**/klines") if (cache_dir / "data").is_dir() else ()),
+    ]
+    for m_dir in mirror_dirs:
+        if not m_dir.is_dir():
+            continue
+        for entry in m_dir.iterdir():
+            if entry.is_dir() and not entry.name.startswith("."):
+                _add_if_valid(entry.name)
+
+    return sorted(found)
+
+
 def sync_archive_cache(
     *,
     pq_path: Path,
@@ -246,21 +315,24 @@ def sync_archive_cache(
             require_daily=require_daily,
             today=eff_today,
         ):
-            if win_expr is None:
-                return pl.read_parquet(pq_path)
-            return pl.scan_parquet(pq_path).filter(win_expr).collect()
+            cached_df = (
+                pl.read_parquet(pq_path)
+                if win_expr is None
+                else pl.scan_parquet(pq_path).filter(win_expr).collect()
+            )
+            return _align_frame_to_schema(cached_df, schema)
 
         target_keys = resolve_target_keys()
         cached_archives = (
             {a for a in meta.get("archives", []) if isinstance(a, str)} if reuse else set()
         )
-        frames = [pl.read_parquet(pq_path)] if reuse else []
+        frames = [_align_frame_to_schema(pl.read_parquet(pq_path), schema)] if reuse else []
 
         new_keys = [k for k in target_keys if k not in cached_archives]
         for key in new_keys:
             parsed = parse_csv(extract_csv_from_zip(download_zip(key), source_label=key))
             if not parsed.is_empty():
-                frames.append(parsed)
+                frames.append(_align_frame_to_schema(parsed, schema))
             cached_archives.add(key)
 
         combined = (
@@ -310,6 +382,7 @@ def sync_archive_cache(
 
 __all__ = [
     "compact_covered_ranges",
+    "discover_cached_kline_symbols",
     "filter_archive_keys",
     "get_cache_lock",
     "is_cache_hit",

@@ -14,6 +14,8 @@ lazy import polars as pl
 lazy from naughty.adapters.hyperliquid import build_hl_fee_presets
 lazy from naughty.compiler import BarrierPhase, FlushBatch, NaughtyStrategy, _is_timeframe_boundary
 lazy from naughty.expr import (
+    BarStateExpr,
+    BarStateKind,
     CompilationError,
     FfillLimitInput,
     parse_timeframe_ns,
@@ -92,6 +94,7 @@ class _StepSnapshot:
     hold_latches: dict[str, Any]
     value_when_latches: dict[str, list[float | None]]
     session_range_states: dict[str, dict[str, list[int] | list[float | None]]]
+    universe_select_states: dict[str, dict[str, Any]]
 
 
 def _clone_strategy_fresh(strategy: Strategy) -> Strategy:
@@ -247,6 +250,7 @@ def _capture_step_snapshot(
         hold_latches=tape.dump_hold_state(),
         value_when_latches=tape.dump_value_when_state(),
         session_range_states=tape.dump_session_range_state(),
+        universe_select_states=tape.dump_universe_select_state(),
     )
 
 
@@ -410,6 +414,10 @@ def _compare_step_traces(
                 math.nan if ov is None else float(ov),
             )
 
+    def _check_eq(ts: int, tag: str, rv: object, ov: object) -> None:
+        if rv != ov:
+            mismatches.append(f"{label} ts={ts} {tag} ref={rv} != {ov}")
+
     for ref_s, oth_s in zip(ref_trace, other_trace, strict=False):
         if ref_s.ts_event != oth_s.ts_event:
             mismatches.append(
@@ -424,36 +432,28 @@ def _compare_step_traces(
             for sym in sorted(set(r_nested) | set(o_nested)):
                 _check_map(ts, kind, r_nested.get(sym, {}), o_nested.get(sym, {}), f"{sym}.")
         _check_map(ts, "weight", ref_s.weights, oth_s.weights)
-        if ref_s.hold_latches != oth_s.hold_latches:
-            mismatches.append(
-                f"{label} ts={ts} hold_latches ref={ref_s.hold_latches} != {oth_s.hold_latches}"
-            )
-        if set(ref_s.value_when_latches) != set(oth_s.value_when_latches):
-            mismatches.append(
-                f"{label} ts={ts} value_when_latches keys "
-                f"ref={sorted(ref_s.value_when_latches)} != {sorted(oth_s.value_when_latches)}"
-            )
+        _check_eq(ts, "hold_latches", ref_s.hold_latches, oth_s.hold_latches)
+        _check_eq(
+            ts, "universe_select_states", ref_s.universe_select_states, oth_s.universe_select_states
+        )
+        r_vw, o_vw = ref_s.value_when_latches, oth_s.value_when_latches
+        if set(r_vw) != set(o_vw):
+            _check_eq(ts, "value_when_latches keys", sorted(r_vw), sorted(o_vw))
         else:
-            for sid_k in sorted(ref_s.value_when_latches):
-                _check_opt_float_list(
+            for sid_k in sorted(r_vw):
+                _check_opt_float_list(ts, f"value_when[{sid_k}]", r_vw[sid_k], o_vw[sid_k])
+        r_srs, o_srs = ref_s.session_range_states, oth_s.session_range_states
+        if set(r_srs) != set(o_srs):
+            _check_eq(ts, "session_range_states keys", sorted(r_srs), sorted(o_srs))
+        else:
+            for sid_k in sorted(r_srs):
+                r_sr, o_sr = r_srs[sid_k], o_srs[sid_k]
+                _check_eq(
                     ts,
-                    f"value_when[{sid_k}]",
-                    ref_s.value_when_latches[sid_k],
-                    oth_s.value_when_latches[sid_k],
+                    f"session_range[{sid_k}].last_session_ids",
+                    r_sr.get("last_session_ids"),
+                    o_sr.get("last_session_ids"),
                 )
-        if set(ref_s.session_range_states) != set(oth_s.session_range_states):
-            mismatches.append(
-                f"{label} ts={ts} session_range_states keys "
-                f"ref={sorted(ref_s.session_range_states)} != {sorted(oth_s.session_range_states)}"
-            )
-        else:
-            for sid_k in sorted(ref_s.session_range_states):
-                r_sr, o_sr = ref_s.session_range_states[sid_k], oth_s.session_range_states[sid_k]
-                if r_sr.get("last_session_ids") != o_sr.get("last_session_ids"):
-                    mismatches.append(
-                        f"{label} ts={ts} session_range[{sid_k}].last_session_ids "
-                        f"ref={r_sr.get('last_session_ids')} != {o_sr.get('last_session_ids')}"
-                    )
                 for field_k in ("running_high", "running_low"):
                     _check_opt_float_list(
                         ts,
@@ -465,7 +465,9 @@ def _compare_step_traces(
 
 
 def _plan_has_iir_indicator(plan: StrategyPlan) -> bool:
-    """Return True if ``plan`` contains any infinite-impulse-response indicator slot."""
+    """Return True if ``plan`` contains any infinite-impulse-response or path-dependent slot."""
+    if plan.universe_spec.needs_select_exec:
+        return True
     iir_types = (
         EmaExpr,
         RmaExpr,
@@ -481,6 +483,7 @@ def _plan_has_iir_indicator(plan: StrategyPlan) -> bool:
     return any(
         isinstance(slot.expr, iir_types)
         or (isinstance(slot.expr, BBandsNode) and slot.expr.ma == "ema")
+        or (isinstance(slot.expr, BarStateExpr) and slot.expr.kind is BarStateKind.LISTING_AGE)
         for slot in plan.slots
     )
 

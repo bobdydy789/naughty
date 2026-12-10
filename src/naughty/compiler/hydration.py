@@ -1,7 +1,9 @@
 """Warmup frame hydration, historical bar ingestion, reference bars, and aux stepping."""
 
 import math
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, NamedTuple
+lazy import contextlib
 lazy from collections import deque
 lazy from collections.abc import Callable, Mapping, Sequence
 
@@ -19,12 +21,47 @@ lazy from naughty.compiler.tape import (
     BarFreshness,
     CompiledSubTape,
     CompiledTape,
+    _BinaryExec,
+    _ClipExec,
+    _CsExec,
     _TimeframeBridgeExec,
+    _UnaryExec,
+    _UniverseSelectExec,
+    _WhenExec,
 )
 lazy from naughty.expr import parse_timeframe_ns
 lazy from naughty.portfolio import BarHistoryEntry, BarSnapshot, PortfolioModel
 lazy from naughty.runner.data import normalize_ohlcv_frame, resample_closed_bars
 lazy from naughty.strategy import MissingBarPolicy
+
+
+@dataclass(slots=True)
+class _AuxStreamCursor:
+    """Mutable cursor over a pre-indexed backtest auxiliary stream aligned to bar ``ts_event``."""
+
+    ts_event: np.ndarray
+    columns: dict[int, np.ndarray]
+    cursor: int = 0
+
+    def reset(self) -> None:
+        self.cursor = 0
+
+
+class _HydrationEvent(NamedTuple):
+    ts_event: int
+    neg_tf_ns: int
+    tf_idx: int
+    sym_idx: int
+    feed_idx: int
+    row_idx: int
+
+
+@dataclass(frozen=True, slots=True)
+class _HydrationFeed:
+    sub: CompiledSubTape
+    sym_idx: int
+    series: Any
+    mapped_aux: tuple[tuple[int, np.ndarray], ...]
 
 
 def classify_bar_freshness(
@@ -48,6 +85,91 @@ def classify_bar_freshness(
     return BarFreshness.FFILLED, next_streak
 
 
+def apply_bar_freshness_step(
+    *,
+    tape: CompiledTape,
+    tf_idx: int,
+    missing_bar: MissingBarPolicy,
+    ffill_limit: int | None,
+    has_bar_fn: Callable[[int], bool],
+    on_fresh: Callable[[int], None],
+    on_active: Callable[[int], None] | None = None,
+) -> None:
+    """Clear per-step buffers and apply causal bar freshness transitions for ``tf_idx``."""
+    ohlcv_tf = tape.ohlcv[tf_idx]
+    active_tf = tape.step_active[tf_idx]
+    prev_c_tf = tape.prev_close[tf_idx]
+    init_tf = tape.has_init_bar[tf_idx]
+    streak_tf = tape.missing_streak[tf_idx]
+    ffilled_tf = tape.bar_is_ffilled[tf_idx]
+    stale_tf = tape.stale_expired[tf_idx]
+    age_tf = tape.active_age[tf_idx]
+
+    ohlcv_tf.fill(math.nan)
+    active_tf.fill(False)
+    ffilled_tf.fill(False)
+    stale_tf.fill(False)
+
+    for sym_i in tape.sub_tapes[tf_idx].sym_indices:
+        freshness, new_streak = classify_bar_freshness(
+            has_bar=has_bar_fn(sym_i),
+            has_init=bool(init_tf[sym_i]),
+            prev_streak=int(streak_tf[sym_i]),
+            missing_bar=missing_bar,
+            ffill_limit=ffill_limit,
+        )
+        streak_tf[sym_i] = new_streak
+        match freshness:
+            case BarFreshness.FRESH:
+                on_fresh(sym_i)
+                active_tf[sym_i] = True
+            case BarFreshness.FFILLED:
+                ohlcv_tf[sym_i, :4] = float(prev_c_tf[sym_i])
+                ohlcv_tf[sym_i, 4] = 0.0
+                active_tf[sym_i] = True
+                ffilled_tf[sym_i] = True
+                age_tf[sym_i] += 1
+            case BarFreshness.STALE_EXPIRED:
+                stale_tf[sym_i] = True
+                age_tf[sym_i] = 0
+                continue
+            case BarFreshness.UNINITIALIZED | BarFreshness.SKIPPED:
+                age_tf[sym_i] = 0
+                continue
+        if on_active is not None:
+            on_active(sym_i)
+
+
+def _refresh_base_bridged_universe(tape: CompiledTape, ts_event: int) -> None:
+    """Re-step bridged, ``_UniverseSelectExec``, and ``_CsExec`` base slots after HTF warmup."""
+    base_sub = tape.sub_tapes[tape.base_tf_idx]
+    ohlcv_base = tape.ohlcv[tape.base_tf_idx]
+    active_base = tape.step_active[tape.base_tf_idx]
+    prev_ts = int(tape.ts_box[0])
+    if ts_event > 0:
+        tape.ts_box[0] = ts_event
+    pure_types = (
+        _TimeframeBridgeExec,
+        _UnaryExec,
+        _BinaryExec,
+        _ClipExec,
+        _WhenExec,
+        _CsExec,
+        _UniverseSelectExec,
+    )
+    err_ctx = (
+        np.errstate(divide="ignore", invalid="ignore", over="ignore")
+        if base_sub.needs_errstate
+        else contextlib.nullcontext()
+    )
+    with err_ctx:
+        for ex in base_sub.executors:
+            if isinstance(ex, pure_types):
+                ex.step(tape.fbuf, tape.bbuf, ohlcv_base, active_base)
+    if ts_event <= 0:
+        tape.ts_box[0] = prev_ts
+
+
 def sync_timeframe_bridges(tape: CompiledTape) -> None:
     """Propagate higher-timeframe slot values into base ``_TimeframeBridgeExec`` slots."""
     base_sub = tape.sub_tapes[tape.base_tf_idx]
@@ -61,7 +183,7 @@ def sync_timeframe_bridges(tape: CompiledTape) -> None:
 def populate_aux_for_step(
     *,
     tape: CompiledTape,
-    aux_series: dict[tuple[int, int], tuple[np.ndarray, dict[int, np.ndarray], int]],
+    aux_series: dict[tuple[int, int], _AuxStreamCursor],
     live_aux_by_tf_sym: dict[tuple[int | None, int], dict[int, float]],
     tf_idx: int,
     sym_i: int,
@@ -70,21 +192,21 @@ def populate_aux_for_step(
 ) -> None:
     if not tape.aux_name_to_col:
         return
-    entry = aux_series.get((tf_idx, sym_i))
-    if entry is not None:
-        ts_arr, col_map, cursor = entry
+    stream = aux_series.get((tf_idx, sym_i))
+    if stream is not None:
+        ts_arr = stream.ts_event
+        cursor = stream.cursor
         n_ts = int(ts_arr.shape[0])
         while cursor < n_ts and int(ts_arr[cursor]) < ts_event:
             cursor += 1
         if cursor < n_ts and int(ts_arr[cursor]) == ts_event:
-            for col_i, arr in col_map.items():
+            for col_i, arr in stream.columns.items():
                 ohlcv_tf[sym_i, col_i] = float(arr[cursor])
             cursor += 1
-        aux_series[(tf_idx, sym_i)] = (ts_arr, col_map, cursor)
+        stream.cursor = cursor
         return
     for key in ((None, sym_i), (tf_idx, sym_i)):
-        vals = live_aux_by_tf_sym.get(key)
-        if vals is not None:
+        if (vals := live_aux_by_tf_sym.get(key)) is not None:
             for col_i, val in vals.items():
                 ohlcv_tf[sym_i, col_i] = val
 
@@ -99,6 +221,7 @@ def _write_ohlcv_row(
     c_v: float,
     vol_v: float,
     *,
+    ts_event: int | None = None,
     clear_missing: bool = False,
 ) -> None:
     ohlcv_tf = tape.ohlcv[tf_idx]
@@ -111,12 +234,72 @@ def _write_ohlcv_row(
         tape.prev_close[tf_idx, sym_i] = c_v
         tape.has_init_bar[tf_idx, sym_i] = True
         tape.active_age[tf_idx, sym_i] += 1
+        tape.valid_bars_seen[tf_idx, sym_i] += 1
+        if tape.first_valid_ts_ns[tf_idx, sym_i] < 0:
+            eff_ts = int(tape.ts_box[0]) if ts_event is None else int(ts_event)
+            if eff_ts >= 0:
+                tape.first_valid_ts_ns[tf_idx, sym_i] = eff_ts
     else:
         tape.active_age[tf_idx, sym_i] = 0
     if clear_missing:
         tape.missing_streak[tf_idx, sym_i] = 0
         tape.bar_is_ffilled[tf_idx, sym_i] = False
         tape.stale_expired[tf_idx, sym_i] = False
+
+
+def _reset_sub_tape_state(
+    tape: CompiledTape,
+    sub: CompiledSubTape,
+    last_ref_bar_ts: dict[tuple[int, int], int],
+) -> None:
+    tf_i = sub.tf_idx
+    tape.ohlcv[tf_i].fill(math.nan)
+    tape.prev_close[tf_i].fill(math.nan)
+    tape.has_init_bar[tf_i].fill(False)
+    tape.step_active[tf_i].fill(False)
+    tape.missing_streak[tf_i].fill(0)
+    tape.bar_is_ffilled[tf_i].fill(False)
+    tape.stale_expired[tf_i].fill(False)
+    tape.active_age[tf_i].fill(0)
+    tape.first_valid_ts_ns[tf_i].fill(-1)
+    tape.valid_bars_seen[tf_i].fill(0)
+    for ex in (*sub.const_executors, *sub.executors):
+        ex.reset(tape.fbuf, tape.bbuf)
+    for s_i in sub.sym_indices:
+        last_ref_bar_ts.pop((tf_i, s_i), None)
+
+
+def _step_single_bar(
+    *,
+    tape: CompiledTape,
+    tf_idx: int,
+    sym_idx: int,
+    ohlcv_vals: tuple[float, float, float, float, float],
+    ts_int: int,
+    update_ts: bool,
+    aux_series: dict[tuple[int, int], _AuxStreamCursor],
+    live_aux_by_tf_sym: dict[tuple[int | None, int], dict[int, float]],
+    last_ref_bar_ts: dict[tuple[int, int], int],
+) -> np.ndarray:
+    ohlcv_tf = tape.ohlcv[tf_idx]
+    active_tf = tape.step_active[tf_idx]
+    _write_ohlcv_row(tape, tf_idx, sym_idx, *ohlcv_vals, ts_event=ts_int, clear_missing=True)
+    active_tf.fill(False)
+    active_tf[sym_idx] = True
+    if update_ts:
+        tape.ts_box[0] = ts_int
+        last_ref_bar_ts[(tf_idx, sym_idx)] = ts_int
+    populate_aux_for_step(
+        tape=tape,
+        aux_series=aux_series,
+        live_aux_by_tf_sym=live_aux_by_tf_sym,
+        tf_idx=tf_idx,
+        sym_i=sym_idx,
+        ts_event=ts_int,
+        ohlcv_tf=ohlcv_tf,
+    )
+    tape.sub_tapes[tf_idx].step(tape.fbuf, tape.bbuf, ohlcv_tf, active_tf)
+    return ohlcv_tf
 
 
 def _prepare_checkpoint_restore(
@@ -128,6 +311,8 @@ def _prepare_checkpoint_restore(
     saved_state = tape.dump_stateful_slots()
     saved_bar_state = tape.snapshot_bar_state()
     tape.reset_bar_state()
+    for us_ex in tape.universe_select_execs.values():
+        us_ex.reset(tape.fbuf, tape.bbuf)
 
     def _restore() -> None:
         tape.load_stateful_slots(saved_state)
@@ -158,8 +343,16 @@ def hydrate_frames(
         return 0
 
     base_ns = parse_timeframe_ns(base_timeframe)
-    tf_series_list: list[tuple[CompiledSubTape, int, Any, list[tuple[int, np.ndarray]]]] = []
-    events: list[tuple[int, int, int, int, int, int]] = []
+    is_explicit_htf = base_timeframe != tape.sub_tapes[tape.base_tf_idx].timeframe
+    if is_explicit_htf and cross_sectional and not loaded_from_state:
+        for sub in tape.sub_tapes:
+            if sub.timeframe == base_timeframe and any(
+                (sub.tf_idx, s_i) in last_ref_bar_ts for s_i in sub.sym_indices
+            ):
+                _reset_sub_tape_state(tape, sub, last_ref_bar_ts)
+
+    feeds: list[_HydrationFeed] = []
+    events: list[_HydrationEvent] = []
     total_base_bars = 0
 
     for symbol, df in frames.items():
@@ -172,9 +365,10 @@ def hydrate_frames(
         if len(base_series) == 0:
             continue
         total_base_bars += len(base_series)
+        has_ge_sub = any(s.tf_ns >= base_ns and sym_idx in s.sym_indices for s in tape.sub_tapes)
 
         for sub in tape.sub_tapes:
-            if sym_idx not in sub.sym_indices:
+            if sym_idx not in sub.sym_indices or (has_ge_sub and sub.tf_ns < base_ns):
                 continue
             series_tf = (
                 base_series
@@ -187,19 +381,21 @@ def hydrate_frames(
             )
             if len(series_tf) == 0:
                 continue
-            mapped_aux = [
+            mapped_aux = tuple(
                 (col_i, arr)
                 for sname, arr in series_tf.aux.items()
                 if (col_i := tape.aux_name_to_col.get(sname)) is not None
-            ]
-            list_idx = len(tf_series_list)
-            tf_series_list.append((sub, sym_idx, series_tf, mapped_aux))
+            )
+            feed_idx = len(feeds)
+            feeds.append(_HydrationFeed(sub, sym_idx, series_tf, mapped_aux))
             ts_arr = series_tf.ts_event
             neg_tf_ns = -sub.tf_ns
             tf_idx = sub.tf_idx
+            prev_max_ts = -1 if loaded_from_state else last_ref_bar_ts.get((tf_idx, sym_idx), -1)
             events.extend(
-                (int(ts_arr[row_i]), neg_tf_ns, tf_idx, sym_idx, list_idx, row_i)
+                _HydrationEvent(ts_v, neg_tf_ns, tf_idx, sym_idx, feed_idx, row_i)
                 for row_i in range(len(series_tf))
+                if (ts_v := int(ts_arr[row_i])) > prev_max_ts
             )
 
     if not events:
@@ -212,11 +408,11 @@ def hydrate_frames(
     latest_finite_aux_by_sym: dict[int, dict[int, float]] = {}
     max_tradable_ts = -1
 
-    def _write_fresh_row(
-        tf_idx: int, sym_i: int, l_idx: int, row_i: int, ts_ev: int, *, clear_missing: bool = False
-    ) -> None:
+    def _write_fresh_row(ev: _HydrationEvent, *, clear_missing: bool = False) -> None:
         nonlocal max_tradable_ts
-        _, _, series_tf, mapped_aux = tf_series_list[l_idx]
+        feed = feeds[ev.feed_idx]
+        series_tf = feed.series
+        row_i, tf_idx, sym_i, ts_ev = ev.row_idx, ev.tf_idx, ev.sym_idx, ev.ts_event
         ohlcv_tf = tape.ohlcv[tf_idx]
         _write_ohlcv_row(
             tape,
@@ -227,10 +423,11 @@ def hydrate_frames(
             float(series_tf.low[row_i]),
             float(series_tf.close[row_i]),
             float(series_tf.volume[row_i]),
+            ts_event=ts_ev,
             clear_missing=clear_missing,
         )
         sym_aux_latest = latest_finite_aux_by_sym.setdefault(sym_i, {})
-        for col_i, arr in mapped_aux:
+        for col_i, arr in feed.mapped_aux:
             a_v = float(arr[row_i])
             ohlcv_tf[sym_i, col_i] = a_v
             if math.isfinite(a_v) and (tf_idx == tape.base_tf_idx or col_i not in sym_aux_latest):
@@ -254,72 +451,39 @@ def hydrate_frames(
             notify_model_cb(ts_ev)
 
     if not cross_sectional:
-        for ts_ev, _neg_tf_ns, tf_idx, sym_i, l_idx, row_i in events:
-            if restore_checkpoint is not None and ts_ev > loaded_last_flushed_ts:
+        for ev in events:
+            if restore_checkpoint is not None and ev.ts_event > loaded_last_flushed_ts:
                 restore_checkpoint()
                 restore_checkpoint = None
-            tape.ohlcv[tf_idx][sym_i, :] = math.nan
-            _write_fresh_row(tf_idx, sym_i, l_idx, row_i, ts_ev, clear_missing=True)
-            active_tf = tape.step_active[tf_idx]
+            tape.ohlcv[ev.tf_idx][ev.sym_idx, :] = math.nan
+            _write_fresh_row(ev, clear_missing=True)
+            active_tf = tape.step_active[ev.tf_idx]
             active_tf.fill(False)
-            active_tf[sym_i] = True
-            _step_and_notify(tf_idx, ts_ev)
+            active_tf[ev.sym_idx] = True
+            _step_and_notify(ev.tf_idx, ev.ts_event)
     else:
         n_events = len(events)
         pos = 0
         while pos < n_events:
-            ts_ev, _neg_tf_ns, tf_idx, _sym_i, _l_idx, _r_i = events[pos]
+            first = events[pos]
+            ts_ev, tf_idx = first.ts_event, first.tf_idx
             if restore_checkpoint is not None and ts_ev > loaded_last_flushed_ts:
                 restore_checkpoint()
                 restore_checkpoint = None
-            present_by_sym: dict[int, tuple[int, int]] = {}
-            while pos < n_events and events[pos][0] == ts_ev and events[pos][2] == tf_idx:
-                _, _, _, e_sym, e_list_idx, e_row_i = events[pos]
-                present_by_sym[e_sym] = (e_list_idx, e_row_i)
+            present_by_sym: dict[int, _HydrationEvent] = {}
+            while pos < n_events and events[pos].ts_event == ts_ev and events[pos].tf_idx == tf_idx:
+                ev = events[pos]
+                present_by_sym[ev.sym_idx] = ev
                 pos += 1
 
-            sub = tape.sub_tapes[tf_idx]
-            ohlcv_tf = tape.ohlcv[tf_idx]
-            active_tf = tape.step_active[tf_idx]
-            prev_c_tf = tape.prev_close[tf_idx]
-            init_tf = tape.has_init_bar[tf_idx]
-            streak_tf = tape.missing_streak[tf_idx]
-            ffilled_tf = tape.bar_is_ffilled[tf_idx]
-            stale_tf = tape.stale_expired[tf_idx]
-            age_tf = tape.active_age[tf_idx]
-
-            ohlcv_tf.fill(math.nan)
-            active_tf.fill(False)
-            ffilled_tf.fill(False)
-            stale_tf.fill(False)
-
-            for sym_i in sub.sym_indices:
-                item = present_by_sym.get(sym_i)
-                freshness, new_streak = classify_bar_freshness(
-                    has_bar=item is not None,
-                    has_init=bool(init_tf[sym_i]),
-                    prev_streak=int(streak_tf[sym_i]),
-                    missing_bar=missing_bar,
-                    ffill_limit=ffill_limit,
-                )
-                streak_tf[sym_i] = new_streak
-                match freshness:
-                    case BarFreshness.FRESH:
-                        assert item is not None
-                        _write_fresh_row(tf_idx, sym_i, item[0], item[1], ts_ev)
-                        active_tf[sym_i] = True
-                    case BarFreshness.FFILLED:
-                        ohlcv_tf[sym_i, :4] = float(prev_c_tf[sym_i])
-                        ohlcv_tf[sym_i, 4] = 0.0
-                        active_tf[sym_i] = True
-                        ffilled_tf[sym_i] = True
-                        age_tf[sym_i] += 1
-                    case BarFreshness.STALE_EXPIRED:
-                        stale_tf[sym_i] = True
-                        age_tf[sym_i] = 0
-                    case BarFreshness.UNINITIALIZED | BarFreshness.SKIPPED:
-                        age_tf[sym_i] = 0
-
+            apply_bar_freshness_step(
+                tape=tape,
+                tf_idx=tf_idx,
+                missing_bar=missing_bar,
+                ffill_limit=ffill_limit,
+                has_bar_fn=present_by_sym.__contains__,
+                on_fresh=lambda sym_i, p=present_by_sym: _write_fresh_row(p[sym_i]),
+            )
             _step_and_notify(tf_idx, ts_ev)
 
     if restore_checkpoint is not None:
@@ -336,19 +500,27 @@ def hydrate_frames(
         if bt is not None:
             pre_hydrated_bar_types.add(bt)
 
-    if max_tradable_ts > barrier.ctx.last_flushed_ts_event:
+    if (not is_explicit_htf or barrier.ctx.last_flushed_ts_event < 0) and (
+        max_tradable_ts > barrier.ctx.last_flushed_ts_event
+    ):
         barrier.ctx.last_flushed_ts_event = max_tradable_ts
         if barrier.ctx.phase is BarrierPhase.IDLE:
             barrier.ctx.phase = BarrierPhase.FLUSHED
 
     sync_timeframe_bridges(tape)
+    if (
+        is_explicit_htf
+        and not loaded_from_state
+        and bool(np.any(tape.has_init_bar[tape.base_tf_idx]))
+    ):
+        _refresh_base_bridged_universe(tape, barrier.ctx.last_flushed_ts_event)
     return total_base_bars
 
 
 def update_reference_bar(
     *,
     tape: CompiledTape,
-    aux_series: dict[tuple[int, int], tuple[np.ndarray, dict[int, np.ndarray], int]],
+    aux_series: dict[tuple[int, int], _AuxStreamCursor],
     live_aux_by_tf_sym: dict[tuple[int | None, int], dict[int, float]],
     last_ref_bar_ts: dict[tuple[int, int], int],
     symbol: str,
@@ -365,14 +537,14 @@ def update_reference_bar(
     if sym_idx is None:
         return False
 
-    o_v, h_v, l_v, c_v, vol_v = (
+    ohlcv_vals = (
         float(open_px),
         float(high_px),
         float(low_px),
         float(close_px),
         float(volume),
     )
-    if not all(math.isfinite(v) for v in (o_v, h_v, l_v, c_v, vol_v)):
+    if not all(math.isfinite(v) for v in ohlcv_vals):
         return False
 
     subs_for_sym = [sub for sub in tape.sub_tapes if sym_idx in sub.sym_indices]
@@ -393,31 +565,21 @@ def update_reference_bar(
 
     for sub in matching_subs:
         tf_idx = sub.tf_idx
-        key = (tf_idx, sym_idx)
         if ts_event is not None:
-            last_ts = last_ref_bar_ts.get(key)
+            last_ts = last_ref_bar_ts.get((tf_idx, sym_idx))
             if last_ts is not None and ts_int <= last_ts:
                 continue
-
-        ohlcv_tf = tape.ohlcv[tf_idx]
-        active_tf = tape.step_active[tf_idx]
-        _write_ohlcv_row(tape, tf_idx, sym_idx, o_v, h_v, l_v, c_v, vol_v, clear_missing=True)
-
-        active_tf.fill(False)
-        active_tf[sym_idx] = True
-        if ts_event is not None:
-            tape.ts_box[0] = ts_int
-            last_ref_bar_ts[key] = ts_int
-        populate_aux_for_step(
+        _step_single_bar(
             tape=tape,
+            tf_idx=tf_idx,
+            sym_idx=sym_idx,
+            ohlcv_vals=ohlcv_vals,
+            ts_int=ts_int,
+            update_ts=ts_event is not None,
             aux_series=aux_series,
             live_aux_by_tf_sym=live_aux_by_tf_sym,
-            tf_idx=tf_idx,
-            sym_i=sym_idx,
-            ts_event=ts_int,
-            ohlcv_tf=ohlcv_tf,
+            last_ref_bar_ts=last_ref_bar_ts,
         )
-        sub.step(tape.fbuf, tape.bbuf, ohlcv_tf, active_tf)
         updated = True
 
     if updated:
@@ -432,7 +594,7 @@ def ingest_historical_warmup_bars(
     bar_type_to_feed: dict[BarType, tuple[int, int]],
     pre_hydrated_bar_types: set[BarType],
     last_ref_bar_ts: dict[tuple[int, int], int],
-    aux_series: dict[tuple[int, int], tuple[np.ndarray, dict[int, np.ndarray], int]],
+    aux_series: dict[tuple[int, int], _AuxStreamCursor],
     live_aux_by_tf_sym: dict[tuple[int | None, int], dict[int, float]],
     loaded_from_state: bool,
     loaded_last_flushed_ts: int,
@@ -487,23 +649,17 @@ def ingest_historical_warmup_bars(
         if restore_checkpoint is not None and bar_ts > loaded_last_flushed_ts:
             restore_checkpoint()
             restore_checkpoint = None
-        ohlcv_tf = tape.ohlcv[tf_idx]
-        active_tf = tape.step_active[tf_idx]
-        _write_ohlcv_row(tape, tf_idx, sym_idx, *_bar_ohlcv_tuple(bar), clear_missing=True)
-        active_tf.fill(False)
-        active_tf[sym_idx] = True
-        tape.ts_box[0] = bar_ts
-        populate_aux_for_step(
+        ohlcv_tf = _step_single_bar(
             tape=tape,
+            tf_idx=tf_idx,
+            sym_idx=sym_idx,
+            ohlcv_vals=_bar_ohlcv_tuple(bar),
+            ts_int=bar_ts,
+            update_ts=True,
             aux_series=aux_series,
             live_aux_by_tf_sym=live_aux_by_tf_sym,
-            tf_idx=tf_idx,
-            sym_i=sym_idx,
-            ts_event=bar_ts,
-            ohlcv_tf=ohlcv_tf,
+            last_ref_bar_ts=last_ref_bar_ts,
         )
-        tape.sub_tapes[tf_idx].step(tape.fbuf, tape.bbuf, ohlcv_tf, active_tf)
-        last_ref_bar_ts[(tf_idx, sym_idx)] = bar_ts
         if portfolio_model is not None and tf_idx == tape.base_tf_idx:
             pending_model_ts = bar_ts
             sym = tape.all_symbols[sym_idx]

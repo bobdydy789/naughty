@@ -71,6 +71,7 @@ lazy from naughty.live.state import (
 lazy from naughty.portfolio import model_exclude_symbols
 lazy from naughty.runner.venues import Fees
 lazy from naughty.strategy import (
+    DurationKind,
     InstrumentsInput,
     StalePositionPolicy,
     Strategy,
@@ -114,6 +115,7 @@ type LiveModeLiteral = Literal["paper", "live"]
 type CacheDatabaseConfig = PostgresCacheConfig | RedisCacheConfig
 
 _STOP_WATCHER_POLL_SECS: Final[float] = 0.05
+_MINUTE_NS: Final[int] = 60 * 1_000_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,7 +168,7 @@ def _extract_adapters(
     tuple[LiveAuxPollerProtocol, ...],
     tuple[Any, ...],
 ]:
-    raw_adapters = tuple(getattr(strategy, "adapters", None) or getattr(strategy, "_adapters", ()))
+    raw_adapters = strategy.adapters
     hl = next((a for a in raw_adapters if isinstance(a, Hyperliquid)), None)
     ox = next((a for a in raw_adapters if isinstance(a, OxArchive)), None)
     tradfi = tuple(a for a in raw_adapters if isinstance(a, YahooTradFi | ParquetTradFi))
@@ -177,16 +179,29 @@ def _extract_adapters(
 
 def _strategy_excluded_symbols(strategy: Strategy) -> frozenset[str]:
     """Collect symbols excluded by ``universe_spec`` and any attached ``PortfolioModel``."""
-    excluded: set[str] = set()
-    if (uni := getattr(strategy, "universe_spec", None)) is not None and getattr(
-        uni, "exclude", None
-    ):
-        excluded.update(str(s) for s in uni.exclude)
-    if (w_spec := getattr(strategy, "weights_spec", None)) is not None and getattr(
-        w_spec, "model", None
-    ) is not None:
+    excluded = set(strategy.universe_spec.exclude)
+    w_spec = strategy.weights_spec
+    if w_spec is not None and w_spec.model is not None:
         excluded.update(model_exclude_symbols(w_spec.model))
     return frozenset(excluded)
+
+
+def _strategy_uses_dynamic_universe(
+    strategy: Strategy,
+    *,
+    plan_probe: StrategyPlan | None = None,
+    timeframe: str = "1m",
+) -> bool:
+    """Return ``True`` when ``strategy`` requires multi-symbol Hyperliquid universe discovery."""
+    probe = strategy.inspect(timeframe=timeframe) if plan_probe is None else plan_probe
+    uni = strategy.universe_spec
+    return (
+        probe.uses_portfolio_model
+        or uni.is_ranked
+        or uni.where is not None
+        or probe.universe_where_slot is not None
+        or any(s.is_cs for s in probe.slots)
+    )
 
 
 def _build_live_instrument_map(
@@ -204,42 +219,40 @@ def _build_live_instrument_map(
     else:
         plan_probe = strategy.inspect(timeframe=timeframe)
         exclude_set = _strategy_excluded_symbols(strategy)
-        syms = list(dict.fromkeys([*([] if symbol is None else [symbol]), *(symbols or ())]))
-        if not syms:
-            traded = (
-                getattr(plan_probe, "traded_symbols", ())
-                or getattr(plan_probe, "tradable_symbols", ())
-                or ()
-            )
-            syms = list(dict.fromkeys([*traded, *getattr(plan_probe, "reference_symbols", ())]))
-        if not syms:
+        traded_candidates = list(
+            dict.fromkeys([*([] if symbol is None else [symbol]), *(symbols or ())])
+        )
+        if not traded_candidates:
+            traded_candidates = list(dict.fromkeys(plan_probe.traded_symbols))
+        if not traded_candidates:
             for ad in raw_adapters:
                 cap = ad.capabilities()
                 if cap.tradeable and cap.symbols:
-                    syms = sorted(cap.symbols)
+                    traded_candidates = sorted(cap.symbols)
                     break
-        if (
-            not syms
-            and not hl_adapter.hip3
-            and bool(getattr(plan_probe, "uses_portfolio_model", False))
+        if not traded_candidates and _strategy_uses_dynamic_universe(
+            strategy, plan_probe=plan_probe, timeframe=timeframe
         ):
             try:
-                syms = hl_adapter.fetch_perp_universe(exclude=exclude_set)
+                traded_candidates = hl_adapter.fetch_perp_universe(exclude=exclude_set)
             except Exception as exc:
                 raise CompilationError(
-                    f"Failed to discover Hyperliquid perpetual universe for PortfolioModel "
-                    f"strategy {getattr(strategy, 'name', '<unknown>')!r}: {exc}. "
+                    f"Failed to discover Hyperliquid perpetual universe for strategy "
+                    f"{strategy.name!r}: {exc}. "
                     "Pass explicit symbols=/instruments= or verify Hyperliquid connectivity."
                 ) from exc
-            if not syms:
+            if not traded_candidates:
                 raise CompilationError(
                     f"Hyperliquid perpetual universe discovery returned zero tradeable symbols "
-                    f"for PortfolioModel strategy {getattr(strategy, 'name', '<unknown>')!r}."
+                    f"for strategy {strategy.name!r}."
                 )
         if exclude_set:
-            syms = [s for s in syms if s not in exclude_set]
-        if not syms:
-            syms = ["xyz:XYZ100" if hl_adapter.hip3 else "BTC"]
+            traded_candidates = [s for s in traded_candidates if s not in exclude_set]
+
+        extra_refs = [*plan_probe.reference_symbols, *sorted(plan_probe.referenced_symbols)]
+        syms = list(dict.fromkeys([*traded_candidates, *extra_refs]))
+        if not any(not is_tradfi_reference_symbol(s) for s in syms):
+            syms.insert(0, "xyz:XYZ100" if hl_adapter.hip3 else "BTC")
 
         resolved = {
             s: (
@@ -279,6 +292,19 @@ def _seed_from_warmup_frame(
         seeded_aux[sym] = aux_vals
 
 
+def _resolve_htf_warmup_lookback(plan: StrategyPlan, htf: str, htf_ns: int) -> int:
+    """Compute required historical bar lookback for coarser timeframe ``htf``."""
+    base_req = max(1, int(plan.warmup_by_tf.get(htf, 0)))
+    age_spec = plan.universe_spec.min_age_spec
+    if (
+        age_spec is not None
+        and age_spec.kind is DurationKind.WALL
+        and age_spec.nanoseconds is not None
+    ):
+        base_req = max(base_req, math.ceil(age_spec.nanoseconds / htf_ns) + 1)
+    return base_req
+
+
 def _hydrate_live_warmup(
     compiled: NaughtyStrategy,
     *,
@@ -298,44 +324,94 @@ def _hydrate_live_warmup(
     seeded_aux: dict[str, dict[str, float]] = {}
     seeded_prices: dict[str, float] = {}
     tf_ns = parse_timeframe_ns(timeframe)
+    coarser_htfs = sorted(
+        (
+            (htf, htf_ns)
+            for htf in plan.timeframes
+            if htf != timeframe and (htf_ns := parse_timeframe_ns(htf)) > tf_ns
+        ),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+
+    def _ingest_frames(frames: Mapping[str, Any], tf: str, *, allow_single: bool = False) -> None:
+        nonlocal warmup_bars_loaded
+        if not frames:
+            return
+        if allow_single and len(frames) == 1:
+            sym0, wdf0 = next(iter(frames.items()))
+            warmup_bars_loaded += int(
+                compiled.naughty_hydrate_warmup_frame(sym0, wdf0, base_timeframe=tf)
+            )
+        else:
+            warmup_bars_loaded += int(
+                compiled.naughty_hydrate_warmup_frames(frames, base_timeframe=tf)
+            )
+        for sym, wdf in frames.items():
+            _seed_from_warmup_frame(sym, wdf, seeded_aux, seeded_prices)
 
     if hydrate_warmup and warmup_adapters:
-        min_bars = max(1, math.ceil((warmup_minutes * 60 * 1_000_000_000) / tf_ns))
-        lookback = (
+        min_bars = max(1, math.ceil((warmup_minutes * _MINUTE_NS) / tf_ns))
+        base_lookback = (
             int(warmup_bars)
             if warmup_bars is not None
             else max(int(plan.warmup_by_tf.get(timeframe, 0)), min_bars)
         )
-        for w_ad in warmup_adapters:
-            frames = w_ad.hydrate_warmup_bulk(
-                traded_syms,
-                timeframe=timeframe,
-                lookback_bars=lookback,
-                required_streams=plan.required_streams,
-            )
-            if not frames:
-                continue
-            warmup_bars_loaded += int(
-                compiled.naughty_hydrate_warmup_frames(frames, base_timeframe=timeframe)
-            )
-            for sym, wdf in frames.items():
-                _seed_from_warmup_frame(sym, wdf, seeded_aux, seeded_prices)
+        schedule = [
+            *(
+                (htf, _resolve_htf_warmup_lookback(plan, htf, htf_ns))
+                for htf, htf_ns in coarser_htfs
+            ),
+            (timeframe, base_lookback),
+        ]
+        for tf, lookback in schedule:
+            for w_ad in warmup_adapters:
+                _ingest_frames(
+                    w_ad.hydrate_warmup_bulk(
+                        traded_syms,
+                        timeframe=tf,
+                        lookback_bars=lookback,
+                        required_streams=plan.required_streams,
+                    ),
+                    tf,
+                )
     elif hydrate_warmup and ox_adapter is not None:
-        eff_mins = (
-            math.ceil((int(warmup_bars) * tf_ns) / (60 * 1_000_000_000))
+        req_streams = plan.required_streams or frozenset({"oi", "premium", "l1_depth_usd"})
+        base_mins = (
+            math.ceil((int(warmup_bars) * tf_ns) / _MINUTE_NS)
             if warmup_bars is not None
             else warmup_minutes
         )
-        req_streams = plan.required_streams or frozenset({"oi", "premium", "l1_depth_usd"})
-        for sym in traded_syms:
-            wdf = ox_adapter.hydrate_warmup(
-                sym, lookback_minutes=eff_mins, timeframe=timeframe, required_streams=req_streams
-            )
-            if not wdf.is_empty():
-                warmup_bars_loaded += int(
-                    compiled.naughty_hydrate_warmup_frame(sym, wdf, base_timeframe=timeframe)
+        ox_schedule = [
+            *(
+                (
+                    htf,
+                    max(
+                        1,
+                        math.ceil(
+                            (_resolve_htf_warmup_lookback(plan, htf, htf_ns) * htf_ns) / _MINUTE_NS
+                        ),
+                    ),
+                    False,
                 )
-                _seed_from_warmup_frame(sym, wdf, seeded_aux, seeded_prices)
+                for htf, htf_ns in coarser_htfs
+            ),
+            (timeframe, base_mins, True),
+        ]
+        for tf, lookback_mins, allow_single in ox_schedule:
+            frames_ox = {
+                sym: wdf
+                for sym in traded_syms
+                if not (
+                    wdf := ox_adapter.hydrate_warmup(
+                        sym,
+                        lookback_minutes=lookback_mins,
+                        timeframe=tf,
+                        required_streams=req_streams,
+                    )
+                ).is_empty()
+            }
+            _ingest_frames(frames_ox, tf, allow_single=allow_single)
     elif hydrate_warmup:
         # Pure HL strategies without an external warmup adapter use native Strategy.request_bars.
         event_logger.log(
@@ -350,11 +426,7 @@ def _hydrate_live_warmup(
             try:
                 bundle = tf_ad.load_backtest(plan, timeframe=timeframe, symbols=ref_syms)
             except Exception as exc:
-                event_logger.log(
-                    "warmup_warning",
-                    source=getattr(tf_ad, "name", type(tf_ad).__name__),
-                    error=str(exc),
-                )
+                event_logger.log("warmup_warning", source=tf_ad.name, error=str(exc))
                 continue
             if bundle is None or not bundle.bars:
                 continue
@@ -458,7 +530,7 @@ def _wire_signal_feed(
             feed,
             symbol_by_inst_id=symbol_by_inst_id,
             last_prices=last_prices,
-            inner=getattr(compiled, "_observer", None),
+            inner=compiled._observer,
         )
     )
 
@@ -572,9 +644,11 @@ def _run_node(
                 else ()
             ),
         ]
-        hl_adapter = Hyperliquid(
-            hip3=not probe_syms or any(":" in s or "XYZ100" in s.upper() for s in probe_syms)
-        )
+        if probe_syms:
+            default_hip3 = any(":" in s or "XYZ100" in s.upper() for s in probe_syms)
+        else:
+            default_hip3 = not _strategy_uses_dynamic_universe(strategy, timeframe=timeframe)
+        hl_adapter = Hyperliquid(hip3=default_hip3)
 
     inst_map, traded_syms, ref_syms = _build_live_instrument_map(
         strategy,

@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Final, overload
 lazy from collections.abc import Sequence
+lazy from datetime import date
 
 lazy from nautilus_trader.model import InstrumentId
 
@@ -21,6 +22,7 @@ from naughty.expr import (
 from naughty.expr.validation import require_bool_flag, require_finite_number
 from naughty.strategy.specs import (
     _DEFAULT_MARKET_ORDER,
+    _UNSET,
     DriftMode,
     DriftModeLiteral,
     DurationSpec,
@@ -51,6 +53,8 @@ from naughty.strategy.specs import (
     StopRef,
     StopRefLiteral,
     StrategyMode,
+    Universe,
+    UniverseDropPolicy,
     UniverseSpec,
     WeightsSpec,
     _coerce_bool_expr,
@@ -70,7 +74,13 @@ lazy from naughty.portfolio import (
     model_required_streams,
     model_warmup_bars,
 )
-lazy from naughty.strategy.plan import StrategyPlan, _SlotBuilder, resolve_instrument_map
+lazy from naughty.strategy.plan import (
+    StrategyPlan,
+    UniverseSelectExpr,
+    _collect_by_timeframes,
+    _SlotBuilder,
+    resolve_instrument_map,
+)
 lazy from naughty.streams import AdapterProtocol, ResolutionLiteral
 
 _UNBOUNDED_QTY_GROSS_CAP: Final[float] = 1e9
@@ -179,21 +189,74 @@ class Strategy:
         """Explicitly set execution/data resolution (``'auto'``, ``'bar'``, or ``'tick'``)."""
         return replace(self, resolution_mode=mode)
 
+    @overload
+    def universe(self, spec: Universe, /) -> Strategy: ...
+
+    @overload
     def universe(
         self,
+        /,
         *,
         where: Expr[bool] | bool | None = None,
+        by: Expr[float] | None = None,
+        top: int | None = None,
+        bottom: int | None = None,
+        every: str | None = None,
+        anchor: str | date | None = None,
+        buffer: int = 0,
+        min_age: int | str | None = None,
+        min_size: int | None = None,
+        max_stale: FfillLimitInput = None,
+        on_drop: UniverseDropPolicy = "hold",
         exclude: Sequence[str] = (),
+    ) -> Strategy: ...
+
+    def universe(
+        self,
+        spec: Any = _UNSET,
+        /,
+        *,
+        where: Any = _UNSET,
+        by: Any = _UNSET,
+        top: Any = _UNSET,
+        bottom: Any = _UNSET,
+        every: Any = _UNSET,
+        anchor: Any = _UNSET,
+        buffer: Any = _UNSET,
+        min_age: Any = _UNSET,
+        min_size: Any = _UNSET,
+        max_stale: Any = _UNSET,
+        on_drop: Any = _UNSET,
+        exclude: Any = _UNSET,
     ) -> Strategy:
-        """Return a new ``Strategy`` restricting the tradable instrument universe."""
-        if isinstance(exclude, str | bytes):
-            raise InvalidExprError("universe(exclude=...) must be a sequence of symbol strings.")
-        where_expr = _coerce_bool_expr(where, "universe(where=...)") if where is not None else None
-        dedup_exclude = tuple(dict.fromkeys(validate_symbol(s) for s in exclude))
-        return replace(
-            self,
-            universe_spec=UniverseSpec(where=where_expr, exclude=dedup_exclude),
-        )
+        """Return a new ``Strategy`` configuring the Stage-1 point-in-time tradable universe."""
+        kw = {
+            k: v
+            for k, v in (
+                ("where", where),
+                ("by", by),
+                ("top", top),
+                ("bottom", bottom),
+                ("every", every),
+                ("anchor", anchor),
+                ("buffer", buffer),
+                ("min_age", min_age),
+                ("min_size", min_size),
+                ("max_stale", max_stale),
+                ("on_drop", on_drop),
+                ("exclude", exclude),
+            )
+            if v is not _UNSET
+        }
+        if spec is not _UNSET:
+            _require_type(spec, Universe, "universe(spec)")
+            if kw:
+                raise InvalidExprError(
+                    "universe() cannot combine a positional Universe instance with "
+                    "keyword arguments."
+                )
+            return replace(self, universe_spec=spec)
+        return replace(self, universe_spec=Universe(**kw))
 
     @staticmethod
     def _build_side_rule(
@@ -653,49 +716,62 @@ class Strategy:
         mode = self._validate_mode_and_specs(
             timeframe=timeframe, excluded_set=excluded_set, warnings=warnings
         )
+        resolved_uni = self.universe_spec.resolve_for_timeframe(timeframe)
 
         builder = _SlotBuilder(base_tf=timeframe)
+
+        # Preserve strict topological interning order: Stage-1 universe MUST precede
+        # Stage-2 cross-sectional weights/signals so tapes evaluate the universe mask first.
+        if resolved_uni.needs_select_exec:
+            uni_select_expr = UniverseSelectExpr(
+                spec=resolved_uni,
+                where=resolved_uni.where,
+                by=resolved_uni.by,
+                by_timeframes=_collect_by_timeframes(resolved_uni.by),
+            )
+            universe_where_slot: int | None = builder.intern_root(uni_select_expr)
+        else:
+            universe_where_slot = builder.intern_opt(resolved_uni.where)
+
+        stage2 = builder.for_mask(universe_where_slot)
 
         def _intern_side(side: SideRule | None) -> tuple[int | None, int | None, int | None]:
             if side is None:
                 return None, None, None
             return (
-                builder.intern_root(side.enter),
-                builder.intern_root(side.exit),
-                builder.intern_rule(side.order.price),
+                stage2.root(side.enter),
+                stage2.root(side.exit),
+                stage2.rule(side.order.price),
             )
 
-        # Preserve strict topological interning order: universe_where MUST precede
-        # cross-sectional weights/signals so compiled tapes evaluate the universe mask first.
-        universe_where_slot = builder.intern_opt(self.universe_spec.where)
         long_enter_slot, long_exit_slot, long_order_price_slot = _intern_side(self.long_rule)
         short_enter_slot, short_exit_slot, short_order_price_slot = _intern_side(self.short_rule)
-        size_slot = builder.intern_opt(self.size_spec.expr) if self.size_spec else None
-        rank_by_slot = builder.intern_opt(self.size_spec.rank_by) if self.size_spec else None
+        size_slot = stage2.opt(self.size_spec.expr) if self.size_spec else None
+        rank_by_slot = stage2.opt(self.size_spec.rank_by) if self.size_spec else None
 
         weights_slot: int | None = None
         leg_weight_slots: dict[str, int] = {}
         if self.weights_spec is not None:
             if self.weights_spec.expr is not None:
-                weights_slot = builder.intern_root(self.weights_spec.expr)
+                weights_slot = stage2.root(self.weights_spec.expr)
             elif self.weights_spec.legs is not None:
                 for sym, leg_expr in self.weights_spec.legs:
                     builder.add_explicit_symbol(sym)
-                    leg_weight_slots[sym] = builder.intern_root(leg_expr)
+                    leg_weight_slots[sym] = stage2.root(leg_expr)
 
         stop_loss_slot, stop_loss_long_slot, stop_loss_short_slot = (
-            builder.intern_rule(s.rule if s is not None else None)
+            stage2.rule(s.rule if s is not None else None)
             for s in (self.stop_loss_spec, self.long_stop_loss_spec, self.short_stop_loss_spec)
         )
         take_profit_slot, take_profit_long_slot, take_profit_short_slot = (
-            builder.intern_rule(r)
+            stage2.rule(r)
             for r in (
                 self.take_profit_rule,
                 self.long_take_profit_rule,
                 self.short_take_profit_rule,
             )
         )
-        trailing_stop_slot = builder.intern_rule(self.trailing_stop_rule)
+        trailing_stop_slot = stage2.rule(self.trailing_stop_rule)
         so = self.scale_out_spec
 
         def _intern_so(
@@ -703,7 +779,7 @@ class Strategy:
         ) -> tuple[int | None, int | None, int | None]:
             if so is None:
                 return None, None, None
-            fn = builder.intern_rule if is_rule else builder.intern_opt
+            fn = stage2.rule if is_rule else stage2.opt
             return (
                 fn(getattr(so, attr)),
                 fn(getattr(so, f"long_{attr}")),
@@ -724,7 +800,7 @@ class Strategy:
             scale_out_short_runner_target_slot,
         ) = _intern_so("runner_target")
         watch_slots = {
-            watch_name: builder.intern_root(watch_expr) for watch_name, watch_expr in self.watched
+            watch_name: stage2.root(watch_expr) for watch_name, watch_expr in self.watched
         }
 
         ref_symbols = builder.referenced_symbols
@@ -758,7 +834,11 @@ class Strategy:
             and self.size_spec is not None
             and self.size_spec.max_slots is not None
             and self.size_spec.rank_by is None
-            and (builder.has_any_cs or (tradable_symbols is not None and len(tradable_symbols) > 1))
+            and (
+                resolved_uni.is_ranked
+                or builder.has_any_cs
+                or (tradable_symbols is not None and len(tradable_symbols) > 1)
+            )
         ):
             raise InvalidExprError(
                 "Mode A .size(max_slots=...) on a multi-asset or cross-sectional strategy "
@@ -789,6 +869,7 @@ class Strategy:
             adapter_names=adapter_names,
             uses_portfolio_model=model_obj is not None,
             entry_conflict_policy=self.entry_conflict_policy,
+            universe_spec=resolved_uni,
             universe_where_slot=universe_where_slot,
             long_enter_slot=long_enter_slot,
             long_exit_slot=long_exit_slot,
@@ -826,11 +907,6 @@ class Strategy:
         excluded_set: frozenset[str],
         warnings: list[str],
     ) -> StrategyMode:
-        if self.universe_spec.where is not None and self.universe_spec.where.has_cs_node():
-            raise InvalidExprError(
-                "universe(where=...) cannot contain cross-sectional (.cs) operators."
-            )
-
         has_mode_a = self.long_rule is not None or self.short_rule is not None
         weights_spec = self.weights_spec
         has_mode_b = weights_spec is not None

@@ -3,11 +3,12 @@
 import math
 import os
 import re
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import Final
+from typing import Final, Literal
 lazy import json
 lazy import urllib.parse
-lazy from collections.abc import Iterable, Mapping, Sequence
+lazy from collections.abc import Collection, Iterable, Mapping, Sequence
 lazy from pathlib import Path
 
 lazy import numpy as np
@@ -17,11 +18,14 @@ from naughty.adapters._http import atomic_write_file
 from naughty.adapters.base import (
     _HOUR_NS,
     _MIN_NS,
+    _MONDAY_EPOCH_OFFSET_NS,
     coerce_date,
     sort_and_dedup_ts,
+    timeframe_to_ns,
     weeknight_session_close_ms,
 )
 from naughty.adapters.hyperliquid import canonical_hl_coin
+from naughty.streams import AUX_RESAMPLE_AGG
 
 LEGACY_BOOK_SCALE: Final[float] = 1000.0
 CONSOLIDATED_1H_BARS_FILE: Final[str] = "hl_1h_all.parquet"
@@ -32,36 +36,58 @@ _OHLCV_COVERAGE_KEY: Final[str] = "__ohlcv__"
 _BASE_BAR_COLS: Final[frozenset[str]] = frozenset(
     {"ts_event", "open", "high", "low", "close", "volume"}
 )
-_CONSOLIDATED_OI_STREAMS: Final[frozenset[str]] = frozenset(
+_OI_RAW_COL_CANDIDATES: Final[frozendict[str, tuple[str, ...]]] = frozendict(
     {
-        "oi",
-        "oi_one_side_usd",
-        "mark_px",
-        "oracle_px",
-        "mid_px",
-        "impact_bid",
-        "impact_ask",
-        "impact_spread_bps",
-        "spread",
-        "premium",
+        "oi": ("oi", "open_interest"),
+        "mark_px": ("mark_px", "mark_price", "mark"),
+        "oracle_px": ("oracle_px", "oracle_price", "oracle"),
+        "mid_px": ("mid_px", "mid_price", "mid"),
+        "impact_bid": ("impact_bid", "impact_bid_price"),
+        "impact_ask": ("impact_ask", "impact_ask_price"),
     }
 )
+# Output stream -> required raw roles (all must exist in archive schema to emit the stream).
+_OI_STREAM_REQUIRED_ROLES: Final[frozendict[str, tuple[str, ...]]] = frozendict(
+    {
+        "oi": ("oi",),
+        "oi_one_side_usd": ("oi", "mark_px"),
+        "mark_px": ("mark_px",),
+        "oracle_px": ("oracle_px",),
+        "mid_px": ("mid_px",),
+        "impact_bid": ("impact_bid",),
+        "impact_ask": ("impact_ask",),
+        "impact_spread_bps": ("impact_bid", "impact_ask"),
+        "spread": ("impact_bid", "impact_ask"),
+        "premium": ("mark_px", "oracle_px"),
+    }
+)
+# Output stream -> optional raw roles read when available to improve derived calculations.
+_OI_STREAM_OPTIONAL_ROLES: Final[frozendict[str, tuple[str, ...]]] = frozendict(
+    {
+        "impact_spread_bps": ("mid_px", "mark_px"),
+    }
+)
+_CONSOLIDATED_OI_STREAMS: Final[frozenset[str]] = frozenset(_OI_STREAM_REQUIRED_ROLES)
 _DATE_RE: Final[re.Pattern[str]] = re.compile(r"(\d{8})")
-_FLOW_COLUMN_SPECS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
-    ("buy_vol", ("buy_vol", "buy")),
-    ("sell_vol", ("sell_vol", "sell")),
+_FLOW_COLUMN_SPECS: Final[frozendict[str, tuple[str, ...]]] = frozendict(
+    {
+        "buy_vol": ("buy_vol", "buy"),
+        "sell_vol": ("sell_vol", "sell"),
+    }
 )
-_DERIV_COLUMN_SPECS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
-    ("oi", ("oi", "open_interest")),
-    ("premium", ("premium",)),
-    ("funding", ("funding", "fr", "funding_rate")),
-    ("oracle_px", ("oracle_px", "oracle", "oracle_price")),
-    ("mark_px", ("mark_px", "mark", "mark_price")),
-    ("liq_buy_usd", ("liq_buy_usd",)),
-    ("liq_sell_usd", ("liq_sell_usd",)),
-    ("force_cancels", ("force_cancels", "orders_force_canceled")),
+_DERIV_COLUMN_SPECS: Final[frozendict[str, tuple[str, ...]]] = frozendict(
+    {
+        "oi": ("oi", "open_interest"),
+        "premium": ("premium",),
+        "funding": ("funding", "fr", "funding_rate"),
+        "oracle_px": ("oracle_px", "oracle", "oracle_price"),
+        "mark_px": ("mark_px", "mark", "mark_price"),
+        "liq_buy_usd": ("liq_buy_usd",),
+        "liq_sell_usd": ("liq_sell_usd",),
+        "force_cancels": ("force_cancels", "orders_force_canceled"),
+    }
 )
-_DERIV_STREAMS: Final[frozenset[str]] = frozenset(name for name, _ in _DERIV_COLUMN_SPECS)
+_DERIV_STREAMS: Final[frozenset[str]] = frozenset(_DERIV_COLUMN_SPECS)
 
 
 def _parse_ymd_token(token: str) -> date | None:
@@ -239,7 +265,7 @@ def _resolve_deriv_path(
 
 
 def _pick_spec_cols(
-    specs: tuple[tuple[str, tuple[str, ...]], ...],
+    specs: Mapping[str, tuple[str, ...]],
     available: set[str],
     needed: list[str],
     *,
@@ -247,7 +273,7 @@ def _pick_spec_cols(
     skip: set[str] | frozenset[str] = frozenset(),
 ) -> list[tuple[str, str]]:
     picked: list[tuple[str, str]] = []
-    for target, candidates in specs:
+    for target, candidates in specs.items():
         if target in skip or (requested_streams and target not in requested_streams):
             continue
         for cand in candidates:
@@ -274,17 +300,11 @@ def _load_one_session_polars(
         return not requested_streams or stream in requested_streams
 
     bar_col_set = set(pl.read_parquet_schema(bar_path))
-    base_bar_candidates = (
-        "ts_close_ms",
-        "ts_event",
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "spread",
-    )
-    needed_bar_cols = [c for c in base_bar_candidates if c in bar_col_set]
+    needed_bar_cols = [
+        c
+        for c in ("ts_close_ms", "ts_event", "open", "high", "low", "close", "volume", "spread")
+        if c in bar_col_set
+    ]
     need_book = ("bid_sz" in bar_col_set and "ask_sz" in bar_col_set) and (
         _want("bid_sz") or _want("ask_sz") or _want("l1_depth_usd")
     )
@@ -301,10 +321,8 @@ def _load_one_session_polars(
         deriv_col_set = set(pl.read_parquet_schema(deriv_path))
         if "in_session" in deriv_col_set:
             needed_deriv_cols.append("in_session")
-        if "close_ms" in deriv_col_set:
-            needed_deriv_cols.append("close_ms")
-        elif "ts_event" in deriv_col_set:
-            needed_deriv_cols.append("ts_event")
+        if (d_ts_col := _pick_first_col(deriv_col_set, "close_ms", "ts_event")) is not None:
+            needed_deriv_cols.append(d_ts_col)
         if want_deriv:
             deriv_srcs = _pick_spec_cols(
                 _DERIV_COLUMN_SPECS,
@@ -366,18 +384,15 @@ def _load_one_session_polars(
         else close_expr.shift(1).fill_null(close_expr).alias("open")
     )
 
-    select_exprs: list[pl.Expr] = [ts_expr] if ts_expr is not None else []
-    select_exprs.extend(
-        (
-            open_expr,
-            pl.col("high").cast(pl.Float64).alias("high"),
-            pl.col("low").cast(pl.Float64).alias("low"),
-            close_expr.alias("close"),
-            pl.col("volume").cast(pl.Float64).alias("volume"),
-        )
-    )
-    if "spread" in bar_col_set:
-        select_exprs.append(pl.col("spread").cast(pl.Float64).alias("spread"))
+    select_exprs: list[pl.Expr] = [
+        *([ts_expr] if ts_expr is not None else ()),
+        open_expr,
+        pl.col("high").cast(pl.Float64).alias("high"),
+        pl.col("low").cast(pl.Float64).alias("low"),
+        close_expr.alias("close"),
+        pl.col("volume").cast(pl.Float64).alias("volume"),
+        *([pl.col("spread").cast(pl.Float64).alias("spread")] if "spread" in bar_col_set else ()),
+    ]
 
     if need_book:
         inv_scale = 1.0 / book_scale
@@ -441,11 +456,7 @@ def load_local_1m_sessions(
 ) -> pl.DataFrame | None:
     """Load and concatenate local 1m Parquet sessions strictly scoped to ``symbol``."""
     b_dir, d_dir, glob_pat, book_scale, is_sym_scoped = _resolve_local_dirs(
-        cache_dir,
-        legacy_nq_dir,
-        bars_dir,
-        deriv_dir,
-        symbol=symbol,
+        cache_dir, legacy_nq_dir, bars_dir, deriv_dir, symbol=symbol
     )
     if b_dir is None or not glob_pat or not b_dir.is_dir():
         return None
@@ -753,8 +764,7 @@ def discover_consolidated_1h_symbols(cache_dir: Path | None) -> list[str]:
     """Return sorted unique symbols present in a consolidated ``hl_1h_all.parquet`` archive."""
     if cache_dir is None or not (bars_path := cache_dir / CONSOLIDATED_1H_BARS_FILE).is_file():
         return []
-    schema = pl.read_parquet_schema(bars_path)
-    sym_col = "sym" if "sym" in schema else ("symbol" if "symbol" in schema else None)
+    sym_col = _pick_first_col(pl.read_parquet_schema(bars_path), "sym", "symbol")
     if sym_col is None:
         return []
     raw_syms = (
@@ -799,8 +809,6 @@ def _parse_utc_bound_ns(raw: str | date | datetime, *, is_end: bool) -> int:
     if isinstance(raw, datetime):
         dt = raw.astimezone(UTC) if raw.tzinfo is not None else raw.replace(tzinfo=UTC)
         return round(dt.timestamp() * 1_000_000_000)
-
-    day_only: date | None = None
     if isinstance(raw, date):
         day_only = raw
     else:
@@ -811,17 +819,63 @@ def _parse_utc_bound_ns(raw: str | date | datetime, *, is_end: bool) -> int:
             day_only = coerce_date(text)
         else:
             dt = datetime.fromisoformat(text)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=UTC)
-            return round(dt.astimezone(UTC).timestamp() * 1_000_000_000)
-
+            dt = dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+            return round(dt.timestamp() * 1_000_000_000)
     base = datetime(day_only.year, day_only.month, day_only.day, tzinfo=UTC)
-    shifted = base + (timedelta(days=1) if is_end else timedelta(hours=1))
-    return round(shifted.timestamp() * 1_000_000_000)
+    return round((base + (timedelta(days=1) if is_end else timedelta(hours=1))).timestamp() * 1e9)
 
 
-def _pick_first_col(schema: Mapping[str, pl.DataType], *candidates: str) -> str | None:
-    return next((cand for cand in candidates if cand in schema), None)
+_PACKED_KEY_MUL: Final[int] = 1 << 32
+
+
+@dataclass(frozen=True, slots=True)
+class _ArchiveHeader:
+    schema: dict[str, pl.DataType]
+    sym_col: str
+    ts_col: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ConsolidatedJoinCtx:
+    sym_enum: pl.Enum
+    allow_coins: Sequence[str] | None
+    min_ts_i: int | None
+    max_ts_i: int | None
+    base_hr: int | None
+
+
+def _packed_hour_key_expr(base_hr: int) -> pl.Expr:
+    return (pl.col("_sid") * _PACKED_KEY_MUL + ((pl.col("ts_event") // _HOUR_NS) - base_hr)).alias(
+        "_jkey"
+    )
+
+
+def _pick_first_col(cols: Collection[str], *candidates: str) -> str | None:
+    return next((cand for cand in candidates if cand in cols), None)
+
+
+def _pushdown_raw_ts_bounds(
+    lf: pl.LazyFrame,
+    dt: pl.DataType,
+    col: str,
+    lo_ns: int | None,
+    hi_ns: int | None,
+    *,
+    shift_ns: int,
+) -> pl.LazyFrame:
+    """Push conservative row-group predicates onto a raw UTC/naive ``pl.Datetime`` column."""
+    if (lo_ns is None and hi_ns is None) or not isinstance(dt, pl.Datetime):
+        return lf
+    if dt.time_zone not in (None, "UTC"):
+        return lf
+    unit_ns = 1 if dt.time_unit == "ns" else (1_000_000 if dt.time_unit == "ms" else 1_000)
+    if lo_ns is not None:
+        raw_lo = (lo_ns - shift_ns) // unit_ns
+        lf = lf.filter(pl.col(col) >= pl.lit(raw_lo, dtype=pl.Int64).cast(dt))
+    if hi_ns is not None:
+        raw_hi = -(-(hi_ns - shift_ns) // unit_ns)
+        lf = lf.filter(pl.col(col) <= pl.lit(raw_hi, dtype=pl.Int64).cast(dt))
+    return lf
 
 
 def _filter_lf_ts(lf: pl.LazyFrame, lo_ns: int | None, hi_ns: int | None) -> pl.LazyFrame:
@@ -832,20 +886,455 @@ def _filter_lf_ts(lf: pl.LazyFrame, lo_ns: int | None, hi_ns: int | None) -> pl.
     return lf
 
 
+def _sort_and_dedup_sid_ts(df: pl.DataFrame) -> pl.DataFrame:
+    """Sort ``df`` ascending by ``(_sid, ts_event)`` with last-write-wins deduplication."""
+    if df.height <= 1:
+        return df
+    strictly_sorted = bool(
+        df.select(
+            (
+                (pl.col("_sid") > pl.col("_sid").shift(1))
+                | (
+                    (pl.col("_sid") == pl.col("_sid").shift(1))
+                    & (pl.col("ts_event") > pl.col("ts_event").shift(1))
+                )
+            )
+            .slice(1)
+            .all()
+        ).item()
+    )
+    if strictly_sorted:
+        return df
+    out = df.sort(["_sid", "ts_event"], maintain_order=True)
+    keep_last = (pl.col("_sid") != pl.col("_sid").shift(-1)).fill_null(True) | (
+        pl.col("ts_event") != pl.col("ts_event").shift(-1)
+    ).fill_null(True)
+    if not bool(out.select(keep_last.all()).item()):
+        out = out.filter(keep_last)
+    return out
+
+
+def _dedup_packed_key_last(df: pl.DataFrame, key_col: str = "_jkey") -> pl.DataFrame:
+    """Deduplicate ``df`` on non-null ``Int64`` ``key_col`` keeping the last occurrence."""
+    if df.height <= 1:
+        return df
+    strictly_inc = bool(
+        df.select((pl.col(key_col) > pl.col(key_col).shift(1)).slice(1).all()).item()
+    )
+    if strictly_inc:
+        return df
+    out = df.sort(key_col, maintain_order=True)
+    keep_last = (pl.col(key_col) != pl.col(key_col).shift(-1)).fill_null(True)
+    if not bool(out.select(keep_last.all()).item()):
+        out = out.filter(keep_last)
+    return out
+
+
 def _left_join_consolidated(
     bars_df: pl.DataFrame,
     lf: pl.LazyFrame,
-    *,
-    min_ts_i: int | None,
-    max_ts_i: int | None,
+    ctx: _ConsolidatedJoinCtx,
     fill_exprs: Sequence[pl.Expr],
 ) -> pl.DataFrame:
-    aux_df = (
-        _filter_lf_ts(lf, min_ts_i, max_ts_i)
-        .collect()
-        .unique(subset=["_sym", "ts_event"], keep="last", maintain_order=True)
+    lf_filtered = _filter_lf_ts(lf, ctx.min_ts_i, ctx.max_ts_i)
+    if ctx.base_hr is not None:
+        aux_cols = [
+            c for c in lf_filtered.collect_schema().names() if c not in ("_sid", "ts_event")
+        ]
+        aux_df = _dedup_packed_key_last(
+            lf_filtered.filter((pl.col("ts_event") % _HOUR_NS) == 0)
+            .select(_packed_hour_key_expr(ctx.base_hr), *(pl.col(c) for c in aux_cols))
+            .collect()
+        )
+        return bars_df.join(aux_df, on="_jkey", how="left", maintain_order="left").with_columns(
+            fill_exprs
+        )
+    aux_df = _sort_and_dedup_sid_ts(lf_filtered.collect())
+    return bars_df.join(
+        aux_df, on=["_sid", "ts_event"], how="left", maintain_order="left"
+    ).with_columns(fill_exprs)
+
+
+def _aux_agg_expr(col: str) -> pl.Expr:
+    agg = AUX_RESAMPLE_AGG.get(col, "last")
+    c = pl.col(col)
+    return (c.sum() if agg == "sum" else c.mean() if agg == "mean" else c.last()).alias(col)
+
+
+def _resample_consolidated_bars(
+    bars_df: pl.DataFrame,
+    *,
+    tgt_tf: str,
+    tgt_ns: int,
+    n_syms: int,
+    min_ts_i: int,
+    max_ts_i: int,
+    aux_cols: Sequence[str],
+    allow_incomplete_fallback: bool,
+) -> pl.DataFrame:
+    """Vectorized multi-symbol ``1h -> tgt_tf`` resampling onto closed grid-aligned buckets."""
+    origin_ns = _MONDAY_EPOCH_OFFSET_NS if tgt_tf.endswith("w") else 0
+    bkt_col = "_naughty_bucket"
+    sym_bounds = bars_df.group_by("_sid", maintain_order=True).agg(
+        (pl.col("ts_event").min() - _HOUR_NS).alias("_first_open_ns"),
+        pl.col("ts_event").max().alias("_last_close_ns"),
     )
-    return bars_df.join(aux_df, on=["_sym", "ts_event"], how="left").with_columns(fill_exprs)
+    work = bars_df.with_columns(((pl.col("ts_event") - origin_ns - 1) // tgt_ns).alias(bkt_col))
+
+    min_bkt = (min_ts_i - origin_ns - 1) // tgt_ns
+    max_bkt = (max_ts_i - origin_ns - 1) // tgt_ns
+    use_packed_gkey = n_syms < (1 << 30) and (max_bkt - min_bkt) < (1 << 31)
+
+    aggs: list[pl.Expr] = []
+    if use_packed_gkey:
+        work = work.with_columns(
+            (pl.col("_sid") * _PACKED_KEY_MUL + (pl.col(bkt_col) - min_bkt)).alias("_gkey")
+        )
+        aggs.extend((pl.col("_sid").first().alias("_sid"), pl.col(bkt_col).first().alias(bkt_col)))
+    if allow_incomplete_fallback:
+        aggs.append(pl.col("ts_event").last().alias("_last_ts"))
+    aggs.extend(
+        (
+            pl.col("open").first().alias("open"),
+            pl.col("high").max().alias("high"),
+            pl.col("low").min().alias("low"),
+            pl.col("close").last().alias("close"),
+            pl.col("volume").sum().alias("volume"),
+            *(_aux_agg_expr(col) for col in aux_cols),
+        )
+    )
+
+    group_keys: str | list[str] = "_gkey" if use_packed_gkey else ["_sid", bkt_col]
+    grouped = (
+        work.group_by(group_keys, maintain_order=True)
+        .agg(aggs)
+        .join(sym_bounds, on="_sid", how="left", maintain_order="left")
+    )
+
+    bucket_close_expr = (pl.col(bkt_col) + 1) * tgt_ns + origin_ns
+    is_complete_expr = ((bucket_close_expr - tgt_ns) >= pl.col("_first_open_ns")) & (
+        bucket_close_expr <= pl.col("_last_close_ns")
+    )
+    if allow_incomplete_fallback:
+        grouped = grouped.with_columns(is_complete_expr.alias("_is_complete"))
+        has_any_complete = pl.col("_is_complete").any().over("_sid")
+        grouped = grouped.filter(pl.col("_is_complete") | ~has_any_complete).with_columns(
+            pl.when(pl.col("_is_complete") | (bucket_close_expr <= pl.col("_last_close_ns")))
+            .then(bucket_close_expr)
+            .otherwise(pl.col("_last_ts"))
+            .cast(pl.Int64)
+            .alias("ts_event")
+        )
+    else:
+        grouped = grouped.filter(is_complete_expr).with_columns(
+            bucket_close_expr.cast(pl.Int64).alias("ts_event")
+        )
+
+    return grouped.select(["_sid", "ts_event", "open", "high", "low", "close", "volume", *aux_cols])
+
+
+def _read_consolidated_header(path: Path) -> _ArchiveHeader | None:
+    """Read schema and resolve ``(schema, sym_col, ts_col)`` for a consolidated Parquet archive."""
+    schema = dict(pl.read_parquet_schema(path))
+    sym_col = _pick_first_col(schema, "sym", "symbol")
+    ts_col = _pick_first_col(schema, "t", "timestamp", "ts_event")
+    return None if (sym_col is None or ts_col is None) else _ArchiveHeader(schema, sym_col, ts_col)
+
+
+def _scan_consolidated_archive(
+    path: Path,
+    header: _ArchiveHeader,
+    *,
+    extra_cols: Iterable[str],
+    lo_ns: int | None,
+    hi_ns: int | None,
+    allow_coins: Sequence[str] | None,
+    shift_open_to_close: bool,
+    sym_enum: pl.Enum | None = None,
+) -> tuple[pl.LazyFrame, pl.Expr, pl.Expr]:
+    """Scan a consolidated archive with ts predicate pushdown, coin filtering, and key exprs."""
+    shift_ns = _HOUR_NS if (shift_open_to_close and header.ts_col != "ts_event") else 0
+    read_cols = list(dict.fromkeys((header.sym_col, header.ts_col, *extra_cols)))
+    lf = _pushdown_raw_ts_bounds(
+        pl.scan_parquet(path).select(read_cols),
+        header.schema[header.ts_col],
+        header.ts_col,
+        lo_ns,
+        hi_ns,
+        shift_ns=shift_ns,
+    )
+    if allow_coins is not None:
+        lf = lf.filter(pl.col(header.sym_col).is_in(allow_coins))
+    raw_ts = _ts_col_to_utc_ns(header.schema[header.ts_col], header.ts_col)
+    ts_expr = (raw_ts + shift_ns if shift_ns else raw_ts).alias("ts_event")
+    sym_str = pl.col(header.sym_col).cast(pl.String)
+    sym_expr = (
+        sym_str.cast(sym_enum, strict=False).to_physical().cast(pl.Int64).alias("_sid")
+        if sym_enum is not None
+        else sym_str.alias("_sym")
+    )
+    return lf, sym_expr, ts_expr
+
+
+def _nonneg_f64(col_name: str) -> pl.Expr:
+    c = pl.col(col_name).cast(pl.Float64, strict=False)
+    return pl.when(c.is_finite() & (c >= 0.0)).then(c).otherwise(0.0)
+
+
+def _pos_ohlc_expr(
+    schema: Mapping[str, pl.DataType],
+    col: str,
+    close_expr: pl.Expr,
+    *,
+    bound: Literal["none", "max", "min"] = "none",
+    open_expr: pl.Expr | None = None,
+) -> pl.Expr:
+    if col not in schema:
+        return close_expr
+    raw = pl.col(col).cast(pl.Float64, strict=False)
+    valid = raw.is_finite() & (raw > 0.0)
+    if bound == "none":
+        return pl.when(valid).then(raw).otherwise(close_expr)
+    assert open_expr is not None
+    fn = pl.max_horizontal if bound == "max" else pl.min_horizontal
+    return pl.when(valid).then(fn(raw, open_expr, close_expr)).otherwise(fn(open_expr, close_expr))
+
+
+def _load_consolidated_bars(
+    bars_path: Path,
+    *,
+    want_qv: bool,
+    start_ns: int | None,
+    end_ns: int | None,
+    trailing_hours: int | None,
+    allow_coins: Sequence[str] | None,
+) -> tuple[pl.DataFrame, list[str], pl.Enum] | None:
+    """Load, sanitize, encode ``_sid``, and sort/dedup ``hl_1h_all.parquet``."""
+    if (header := _read_consolidated_header(bars_path)) is None or "close" not in header.schema:
+        return None
+    schema = header.schema
+    qv_col = _pick_first_col(schema, "quote_vol", "quote_volume", "qv")
+    vol_col = _pick_first_col(schema, "volume", "v")
+    eff_qv_col = qv_col if (want_qv or vol_col is None) else None
+    extra_cols = [
+        "close",
+        *(c for c in ("open", "high", "low") if c in schema),
+        *(c for c in (vol_col, eff_qv_col) if c is not None),
+    ]
+    lf_bars, sym_expr, ts_expr = _scan_consolidated_archive(
+        bars_path,
+        header,
+        extra_cols=extra_cols,
+        lo_ns=start_ns,
+        hi_ns=end_ns,
+        allow_coins=allow_coins,
+        shift_open_to_close=True,
+    )
+
+    close_expr = pl.col("close").cast(pl.Float64, strict=False)
+    open_expr = _pos_ohlc_expr(schema, "open", close_expr)
+    high_expr = _pos_ohlc_expr(schema, "high", close_expr, bound="max", open_expr=open_expr)
+    low_expr = _pos_ohlc_expr(schema, "low", close_expr, bound="min", open_expr=open_expr)
+    if vol_col is not None:
+        vol_expr = _nonneg_f64(vol_col)
+        qv_expr = _nonneg_f64(eff_qv_col) if eff_qv_col is not None else (vol_expr * close_expr)
+    else:
+        qv_expr = (
+            _nonneg_f64(eff_qv_col) if eff_qv_col is not None else pl.lit(0.0, dtype=pl.Float64)
+        )
+        vol_expr = qv_expr / close_expr
+
+    select_exprs = [
+        sym_expr,
+        ts_expr,
+        open_expr.alias("open"),
+        high_expr.alias("high"),
+        low_expr.alias("low"),
+        close_expr.alias("close"),
+        vol_expr.alias("volume"),
+        *([qv_expr.alias("quote_vol")] if want_qv else ()),
+    ]
+    lf_bars = lf_bars.select(select_exprs).filter(
+        pl.col("_sym").is_not_null()
+        & pl.col("ts_event").is_not_null()
+        & pl.col("close").is_finite()
+        & (pl.col("close") > 0.0)
+    )
+    bars_df = _filter_lf_ts(lf_bars, start_ns, end_ns).collect()
+    if bars_df.is_empty():
+        return None
+    if (
+        trailing_hours is not None
+        and trailing_hours > 0
+        and isinstance(max_ts_raw := bars_df["ts_event"].max(), int)
+    ):
+        bars_df = bars_df.filter(
+            pl.col("ts_event") >= max_ts_raw - (int(trailing_hours) - 1) * _HOUR_NS
+        )
+        if bars_df.is_empty():
+            return None
+
+    sym_list: list[str] = bars_df["_sym"].rle().struct.field("value").unique().sort().to_list()
+    sym_enum = pl.Enum(sym_list)
+    bars_df = _sort_and_dedup_sid_ts(
+        bars_df.with_columns(
+            pl.col("_sym").cast(sym_enum).to_physical().cast(pl.Int64).alias("_sid")
+        ).drop("_sym")
+    )
+    return bars_df, sym_list, sym_enum
+
+
+def _join_consolidated_funding(
+    bars_df: pl.DataFrame,
+    fund_path: Path,
+    ctx: _ConsolidatedJoinCtx,
+    *,
+    want_premium: bool,
+) -> tuple[pl.DataFrame, list[str]]:
+    """Left-join consolidated ``hl_funding_all.parquet`` onto ``bars_df``."""
+    if (header := _read_consolidated_header(fund_path)) is None:
+        return bars_df, []
+    if (f_rate := _pick_first_col(header.schema, "rate", "funding", "funding_rate")) is None:
+        return bars_df, []
+
+    has_f_prem = want_premium and "premium" in header.schema
+    lf_fund, sid_expr, ts_expr = _scan_consolidated_archive(
+        fund_path,
+        header,
+        extra_cols=(f_rate, *(["premium"] if has_f_prem else ())),
+        lo_ns=ctx.min_ts_i,
+        hi_ns=ctx.max_ts_i,
+        allow_coins=ctx.allow_coins,
+        shift_open_to_close=False,
+        sym_enum=ctx.sym_enum,
+    )
+    f_exprs = [
+        sid_expr,
+        ts_expr,
+        pl.col(f_rate).cast(pl.Float64, strict=False).alias("funding"),
+        *(
+            [pl.col("premium").cast(pl.Float64, strict=False).alias("premium")]
+            if has_f_prem
+            else ()
+        ),
+    ]
+    lf_fund = lf_fund.select(f_exprs).filter(
+        pl.col("_sid").is_not_null()
+        & pl.col("ts_event").is_not_null()
+        & pl.col("funding").is_finite()
+    )
+    joined = _left_join_consolidated(
+        bars_df,
+        lf_fund,
+        ctx,
+        [
+            pl.col("funding").fill_null(0.0),
+            *([pl.col("premium").fill_null(math.nan)] if has_f_prem else ()),
+        ],
+    )
+    return joined, ["funding", *(["premium"] if has_f_prem else ())]
+
+
+def _build_oi_stream_exprs(
+    active_streams: Sequence[str],
+    raw_exprs: Mapping[str, pl.Expr],
+) -> list[pl.Expr]:
+    """Build derived Polars expressions for active OI/impact output streams."""
+    oi_e, mk_e, or_e, mid_e, ib_e, ia_e = (raw_exprs[r] for r in _OI_RAW_COL_CANDIDATES)
+    valid_imp = ib_e.is_finite() & ia_e.is_finite() & (ib_e > 0.0) & (ia_e >= ib_e)
+    ref_e = (
+        pl.when(mid_e.is_finite() & (mid_e > 0.0))
+        .then(mid_e)
+        .when(mk_e.is_finite() & (mk_e > 0.0))
+        .then(mk_e)
+        .otherwise(0.5 * (ib_e + ia_e))
+    )
+    derived = {
+        "oi_one_side_usd": (
+            pl.when(oi_e.is_finite() & (oi_e > 0.0) & mk_e.is_finite() & (mk_e > 0.0))
+            .then(oi_e * 0.5 * mk_e)
+            .otherwise(0.0)
+        ),
+        "impact_spread_bps": (
+            pl.when(valid_imp & ref_e.is_finite() & (ref_e > 0.0))
+            .then((ia_e - ib_e) / ref_e * 1e4)
+            .otherwise(math.nan)
+        ),
+        "spread": pl.when(valid_imp).then(ia_e - ib_e).otherwise(math.nan),
+        "premium": (
+            pl.when(mk_e.is_finite() & or_e.is_finite() & (or_e > 0.0))
+            .then((mk_e - or_e) / or_e)
+            .otherwise(math.nan)
+        ),
+    }
+    return [
+        (derived[name] if name in derived else raw_exprs[name]).alias(name)
+        for name in active_streams
+    ]
+
+
+def _join_consolidated_oi_impact(
+    bars_df: pl.DataFrame,
+    oi_path: Path,
+    ctx: _ConsolidatedJoinCtx,
+    *,
+    required_streams: frozenset[str],
+    existing_aux: frozenset[str],
+) -> tuple[pl.DataFrame, list[str]]:
+    """Left-join derived OI/impact/mark/oracle/spread streams from ``hl_oi_impact_1h.parquet``."""
+    if (header := _read_consolidated_header(oi_path)) is None:
+        return bars_df, []
+    raw_cols = {
+        role: col
+        for role, cands in _OI_RAW_COL_CANDIDATES.items()
+        if (col := _pick_first_col(header.schema, *cands)) is not None
+    }
+    active_streams = [
+        stream
+        for stream, req_roles in _OI_STREAM_REQUIRED_ROLES.items()
+        if (not required_streams or stream in required_streams)
+        and stream not in existing_aux
+        and all(role in raw_cols for role in req_roles)
+    ]
+    if not active_streams:
+        return bars_df, []
+
+    needed_roles = {
+        role
+        for stream in active_streams
+        for role in (
+            *_OI_STREAM_REQUIRED_ROLES[stream],
+            *_OI_STREAM_OPTIONAL_ROLES.get(stream, ()),
+        )
+        if role in raw_cols
+    }
+    lf_oi, sid_expr, ts_expr = _scan_consolidated_archive(
+        oi_path,
+        header,
+        extra_cols=(raw_cols[r] for r in _OI_RAW_COL_CANDIDATES if r in needed_roles),
+        lo_ns=ctx.min_ts_i,
+        hi_ns=ctx.max_ts_i,
+        allow_coins=ctx.allow_coins,
+        shift_open_to_close=True,
+        sym_enum=ctx.sym_enum,
+    )
+    nan_lit = pl.lit(math.nan, dtype=pl.Float64)
+    raw_exprs = {
+        role: (
+            pl.when((c := pl.col(raw_cols[role]).cast(pl.Float64, strict=False)).is_finite())
+            .then(c)
+            .otherwise(math.nan)
+            if role in needed_roles
+            else nan_lit
+        )
+        for role in _OI_RAW_COL_CANDIDATES
+    }
+    lf_oi = lf_oi.select([sid_expr, ts_expr, *_build_oi_stream_exprs(active_streams, raw_exprs)])
+    lf_oi = lf_oi.filter(pl.col("_sid").is_not_null() & pl.col("ts_event").is_not_null())
+    joined = _left_join_consolidated(
+        bars_df, lf_oi, ctx, [pl.col(c).fill_null(math.nan) for c in active_streams]
+    )
+    return joined, active_streams
 
 
 def load_consolidated_1h_cache(
@@ -856,8 +1345,10 @@ def load_consolidated_1h_cache(
     start: str | date | datetime | None = None,
     end: str | date | datetime | None = None,
     trailing_hours: int | None = None,
+    target_timeframe: str = "1h",
+    allow_incomplete_fallback: bool = False,
 ) -> dict[str, pl.DataFrame]:
-    """Load causally close-aligned 1h frames from multi-symbol consolidated Parquet archives.
+    """Load causally close-aligned frames from multi-symbol consolidated 1h Parquet archives.
 
     Reads ``hl_1h_all.parquet`` plus optional ``hl_funding_all.parquet`` and
     ``hl_oi_impact_1h.parquet`` under ``cache_dir``:
@@ -867,17 +1358,17 @@ def load_consolidated_1h_cache(
       and left-joined directly onto ``ts_event``.
     - Derives ``quote_vol``, ``mid_px``, ``impact_bid``, ``impact_ask``, ``impact_spread_bps``
       (plus standard OHLCV/OI/funding/spread columns).
+    - When ``target_timeframe`` is coarser than ``"1h"`` (e.g. ``"4h"``, ``"1d"``), resamples all
+      symbols in one vectorized Polars pass before partitioning, emitting strictly completed
+      grid-aligned buckets (so mid-bucket delisted coins never emit off-grid partial timestamps).
     """
+    tgt_tf = target_timeframe.strip().lower()
+    tgt_ns = timeframe_to_ns(tgt_tf)
+    if tgt_ns < _HOUR_NS:
+        raise ValueError(
+            f"Cannot resample '1h' consolidated cache to finer timeframe {target_timeframe!r}"
+        )
     if cache_dir is None or not (bars_path := cache_dir / CONSOLIDATED_1H_BARS_FILE).is_file():
-        return {}
-
-    def _want(stream: str) -> bool:
-        return not required_streams or stream in required_streams
-
-    bars_schema = dict(pl.read_parquet_schema(bars_path))
-    sym_col = _pick_first_col(bars_schema, "sym", "symbol")
-    ts_col = _pick_first_col(bars_schema, "t", "timestamp", "ts_event")
-    if sym_col is None or ts_col is None or "close" not in bars_schema:
         return {}
 
     coin_to_requested: dict[str, list[str]] | None = None
@@ -885,10 +1376,9 @@ def load_consolidated_1h_cache(
     if symbols is not None:
         coin_to_requested = {}
         for s in symbols:
-            coin = canonical_hl_coin(s)
-            coin_to_requested.setdefault(coin, [])
-            if s not in coin_to_requested[coin]:
-                coin_to_requested[coin].append(s)
+            bucket = coin_to_requested.setdefault(canonical_hl_coin(s), [])
+            if s not in bucket:
+                bucket.append(s)
         allow_coins = sorted(coin_to_requested)
         if not allow_coins:
             return {}
@@ -898,278 +1388,99 @@ def load_consolidated_1h_cache(
     if start_ns is not None and end_ns is not None and start_ns > end_ns:
         return {}
 
-    qv_col = _pick_first_col(bars_schema, "quote_vol", "quote_volume", "qv")
-    vol_col = _pick_first_col(bars_schema, "volume", "v")
-    read_cols = [
-        sym_col,
-        ts_col,
-        "close",
-        *(c for c in ("open", "high", "low") if c in bars_schema),
-        *([vol_col] if vol_col is not None else ()),
-        *([qv_col] if qv_col is not None else ()),
-    ]
-    lf_bars = pl.scan_parquet(bars_path).select(list(dict.fromkeys(read_cols)))
-    if allow_coins is not None:
-        lf_bars = lf_bars.filter(pl.col(sym_col).is_in(allow_coins))
-
-    raw_ts_ns = _ts_col_to_utc_ns(bars_schema[ts_col], ts_col)
-    ts_close_ns = raw_ts_ns if ts_col == "ts_event" else (raw_ts_ns + _HOUR_NS)
-    close_expr = pl.col("close").cast(pl.Float64, strict=False)
-    open_expr = (
-        pl.when((o := pl.col("open").cast(pl.Float64, strict=False)).is_finite() & (o > 0.0))
-        .then(o)
-        .otherwise(close_expr)
-        if "open" in bars_schema
-        else close_expr
+    want_qv = not required_streams or "quote_vol" in required_streams
+    loaded = _load_consolidated_bars(
+        bars_path,
+        want_qv=want_qv,
+        start_ns=start_ns,
+        end_ns=end_ns,
+        trailing_hours=trailing_hours,
+        allow_coins=allow_coins,
     )
-    high_expr = (
-        pl.when((h := pl.col("high").cast(pl.Float64, strict=False)).is_finite() & (h > 0.0))
-        .then(pl.max_horizontal(h, open_expr, close_expr))
-        .otherwise(pl.max_horizontal(open_expr, close_expr))
-        if "high" in bars_schema
-        else close_expr
-    )
-    low_expr = (
-        pl.when((lo := pl.col("low").cast(pl.Float64, strict=False)).is_finite() & (lo > 0.0))
-        .then(pl.min_horizontal(lo, open_expr, close_expr))
-        .otherwise(pl.min_horizontal(open_expr, close_expr))
-        if "low" in bars_schema
-        else close_expr
-    )
-
-    if qv_col is not None:
-        qv_raw = pl.col(qv_col).cast(pl.Float64, strict=False)
-        qv_expr = pl.when(qv_raw.is_finite() & (qv_raw >= 0.0)).then(qv_raw).otherwise(0.0)
-    elif vol_col is not None:
-        v_raw = pl.col(vol_col).cast(pl.Float64, strict=False)
-        qv_expr = (
-            pl.when(v_raw.is_finite() & (v_raw >= 0.0)).then(v_raw * close_expr).otherwise(0.0)
-        )
-    else:
-        qv_expr = pl.lit(0.0, dtype=pl.Float64)
-
-    if vol_col is not None:
-        v_raw = pl.col(vol_col).cast(pl.Float64, strict=False)
-        vol_expr = pl.when(v_raw.is_finite() & (v_raw >= 0.0)).then(v_raw).otherwise(0.0)
-    else:
-        vol_expr = qv_expr / close_expr
-
-    lf_bars = lf_bars.select(
-        pl.col(sym_col).cast(pl.String).alias("_sym"),
-        ts_close_ns.alias("ts_event"),
-        open_expr.alias("open"),
-        high_expr.alias("high"),
-        low_expr.alias("low"),
-        close_expr.alias("close"),
-        vol_expr.alias("volume"),
-        qv_expr.alias("quote_vol"),
-    ).filter(
-        pl.col("_sym").is_not_null()
-        & pl.col("ts_event").is_not_null()
-        & pl.col("close").is_finite()
-        & (pl.col("close") > 0.0)
-    )
-    lf_bars = _filter_lf_ts(lf_bars, start_ns, end_ns)
-
-    bars_df = (
-        lf_bars.collect()
-        .unique(subset=["_sym", "ts_event"], keep="last", maintain_order=True)
-        .sort(["_sym", "ts_event"])
-    )
-    if bars_df.is_empty():
+    if loaded is None:
         return {}
+    bars_df, sym_list, sym_enum = loaded
 
-    if trailing_hours is not None and trailing_hours > 0:
-        max_ts_raw = bars_df["ts_event"].max()
-        if isinstance(max_ts_raw, int):
-            cutoff_ns = max_ts_raw - (int(trailing_hours) - 1) * _HOUR_NS
-            bars_df = bars_df.filter(pl.col("ts_event") >= cutoff_ns)
-            if bars_df.is_empty():
-                return {}
-
-    min_ts_raw = bars_df["ts_event"].min()
-    max_ts_raw = bars_df["ts_event"].max()
+    min_ts_raw, max_ts_raw = bars_df["ts_event"].min(), bars_df["ts_event"].max()
     min_ts_i = int(min_ts_raw) if isinstance(min_ts_raw, int) else None
     max_ts_i = int(max_ts_raw) if isinstance(max_ts_raw, int) else None
 
-    keep_aux: list[str] = []
-    if _want("quote_vol"):
-        keep_aux.append("quote_vol")
-
+    keep_aux: list[str] = ["quote_vol"] if want_qv else []
     fund_path = cache_dir / CONSOLIDATED_FUNDING_FILE
-    if fund_path.is_file():
-        f_schema = dict(pl.read_parquet_schema(fund_path))
-        f_sym = _pick_first_col(f_schema, "sym", "symbol")
-        f_ts = _pick_first_col(f_schema, "t", "timestamp", "ts_event")
-        f_rate = _pick_first_col(f_schema, "rate", "funding", "funding_rate")
-        if f_sym is not None and f_ts is not None and f_rate is not None:
-            f_cols = [f_sym, f_ts, f_rate]
-            has_f_prem = "premium" in f_schema and _want("premium")
-            if has_f_prem:
-                f_cols.append("premium")
-            lf_fund = pl.scan_parquet(fund_path).select(f_cols)
-            if allow_coins is not None:
-                lf_fund = lf_fund.filter(pl.col(f_sym).is_in(allow_coins))
-            f_exprs: list[pl.Expr] = [
-                pl.col(f_sym).cast(pl.String).alias("_sym"),
-                _ts_col_to_utc_ns(f_schema[f_ts], f_ts).alias("ts_event"),
-                pl.col(f_rate).cast(pl.Float64, strict=False).alias("funding"),
-            ]
-            if has_f_prem:
-                f_exprs.append(pl.col("premium").cast(pl.Float64, strict=False).alias("premium"))
-            lf_fund = lf_fund.select(f_exprs).filter(
-                pl.col("_sym").is_not_null()
-                & pl.col("ts_event").is_not_null()
-                & pl.col("funding").is_finite()
-            )
-            bars_df = _left_join_consolidated(
-                bars_df,
-                lf_fund,
-                min_ts_i=min_ts_i,
-                max_ts_i=max_ts_i,
-                fill_exprs=[
-                    pl.col("funding").fill_null(0.0),
-                    *([pl.col("premium").fill_null(math.nan)] if has_f_prem else []),
-                ],
-            )
-            keep_aux.append("funding")
-            if has_f_prem:
-                keep_aux.append("premium")
-
     oi_path = cache_dir / CONSOLIDATED_OI_IMPACT_FILE
-    if oi_path.is_file() and (
+    need_fund = fund_path.is_file()
+    need_oi = oi_path.is_file() and (
         not required_streams or bool(required_streams & _CONSOLIDATED_OI_STREAMS)
+    )
+
+    base_hr: int | None = None
+    if (
+        (need_fund or need_oi)
+        and min_ts_i is not None
+        and max_ts_i is not None
+        and len(sym_list) < (1 << 30)
+        and ((max_ts_i - min_ts_i) // _HOUR_NS) < (1 << 31)
+        and bool(bars_df.select(((pl.col("ts_event") % _HOUR_NS) == 0).all()).item())
     ):
-        o_schema = dict(pl.read_parquet_schema(oi_path))
-        o_sym = _pick_first_col(o_schema, "sym", "symbol")
-        o_ts = _pick_first_col(o_schema, "t", "timestamp", "ts_event")
-        if o_sym is not None and o_ts is not None:
-            oi_col = _pick_first_col(o_schema, "oi", "open_interest")
-            mk_col = _pick_first_col(o_schema, "mark_px", "mark_price", "mark")
-            or_col = _pick_first_col(o_schema, "oracle_px", "oracle_price", "oracle")
-            mid_col = _pick_first_col(o_schema, "mid_px", "mid_price", "mid")
-            ib_col = _pick_first_col(o_schema, "impact_bid", "impact_bid_price")
-            ia_col = _pick_first_col(o_schema, "impact_ask", "impact_ask_price")
+        base_hr = min_ts_i // _HOUR_NS
+        bars_df = bars_df.with_columns(_packed_hour_key_expr(base_hr))
 
-            o_read = [
-                c
-                for c in (o_sym, o_ts, oi_col, mk_col, or_col, mid_col, ib_col, ia_col)
-                if c is not None
-            ]
-            lf_oi = pl.scan_parquet(oi_path).select(list(dict.fromkeys(o_read)))
-            if allow_coins is not None:
-                lf_oi = lf_oi.filter(pl.col(o_sym).is_in(allow_coins))
-            o_raw_ns = _ts_col_to_utc_ns(o_schema[o_ts], o_ts)
-            o_close_ns = o_raw_ns if o_ts == "ts_event" else (o_raw_ns + _HOUR_NS)
-
-            def _f64_or_nan(col_name: str | None) -> pl.Expr:
-                if col_name is None:
-                    return pl.lit(math.nan, dtype=pl.Float64)
-                c = pl.col(col_name).cast(pl.Float64, strict=False)
-                return pl.when(c.is_finite()).then(c).otherwise(math.nan)
-
-            oi_e = _f64_or_nan(oi_col)
-            mk_e = _f64_or_nan(mk_col)
-            or_e = _f64_or_nan(or_col)
-            mid_e = _f64_or_nan(mid_col)
-            ib_e = _f64_or_nan(ib_col)
-            ia_e = _f64_or_nan(ia_col)
-            valid_impact = ib_e.is_finite() & ia_e.is_finite() & (ib_e > 0.0) & (ia_e >= ib_e)
-            ref_e = (
-                pl.when(mid_e.is_finite() & (mid_e > 0.0))
-                .then(mid_e)
-                .when(mk_e.is_finite() & (mk_e > 0.0))
-                .then(mk_e)
-                .otherwise(0.5 * (ib_e + ia_e))
-            )
-
-            oi_select: list[pl.Expr] = [
-                pl.col(o_sym).cast(pl.String).alias("_sym"),
-                o_close_ns.alias("ts_event"),
-            ]
-            added_oi_cols: list[str] = []
-            for target_name, col_present, expr in (
-                ("oi", oi_col is not None, oi_e),
-                (
-                    "oi_one_side_usd",
-                    oi_col is not None and mk_col is not None,
-                    pl.when(oi_e.is_finite() & (oi_e > 0.0) & mk_e.is_finite() & (mk_e > 0.0))
-                    .then(oi_e * 0.5 * mk_e)
-                    .otherwise(0.0),
-                ),
-                ("mark_px", mk_col is not None, mk_e),
-                ("oracle_px", or_col is not None, or_e),
-                ("mid_px", mid_col is not None, mid_e),
-                ("impact_bid", ib_col is not None, ib_e),
-                ("impact_ask", ia_col is not None, ia_e),
-                (
-                    "impact_spread_bps",
-                    ib_col is not None and ia_col is not None,
-                    pl.when(valid_impact & ref_e.is_finite() & (ref_e > 0.0))
-                    .then((ia_e - ib_e) / ref_e * 1e4)
-                    .otherwise(math.nan),
-                ),
-                (
-                    "spread",
-                    ib_col is not None and ia_col is not None,
-                    pl.when(valid_impact).then(ia_e - ib_e).otherwise(math.nan),
-                ),
-                (
-                    "premium",
-                    "premium" not in keep_aux and mk_col is not None and or_col is not None,
-                    pl.when(mk_e.is_finite() & or_e.is_finite() & (or_e > 0.0))
-                    .then((mk_e - or_e) / or_e)
-                    .otherwise(math.nan),
-                ),
-            ):
-                if col_present and _want(target_name):
-                    oi_select.append(expr.alias(target_name))
-                    added_oi_cols.append(target_name)
-
-            if added_oi_cols:
-                lf_oi = lf_oi.select(oi_select).filter(
-                    pl.col("_sym").is_not_null() & pl.col("ts_event").is_not_null()
-                )
-                bars_df = _left_join_consolidated(
-                    bars_df,
-                    lf_oi,
-                    min_ts_i=min_ts_i,
-                    max_ts_i=max_ts_i,
-                    fill_exprs=[pl.col(c).fill_null(math.nan) for c in added_oi_cols],
-                )
-                keep_aux.extend(added_oi_cols)
+    join_ctx = _ConsolidatedJoinCtx(sym_enum, allow_coins, min_ts_i, max_ts_i, base_hr)
+    if need_fund:
+        bars_df, added_fund = _join_consolidated_funding(
+            bars_df,
+            fund_path,
+            join_ctx,
+            want_premium=not required_streams or "premium" in required_streams,
+        )
+        keep_aux.extend(added_fund)
+    if need_oi:
+        bars_df, added_oi = _join_consolidated_oi_impact(
+            bars_df,
+            oi_path,
+            join_ctx,
+            required_streams=required_streams,
+            existing_aux=frozenset(keep_aux),
+        )
+        keep_aux.extend(added_oi)
 
     if "venue_is_hip3" in required_streams:
-        bars_df = bars_df.with_columns(
-            pl.when(pl.col("_sym").str.contains(":", literal=True))
-            .then(1.0)
-            .otherwise(0.0)
-            .alias("venue_is_hip3")
+        hip3_sids = [idx for idx, s in enumerate(sym_list) if ":" in s]
+        hip3_expr = (
+            pl.when(pl.col("_sid").is_in(hip3_sids)).then(1.0).otherwise(0.0)
+            if hip3_sids
+            else pl.lit(0.0, dtype=pl.Float64)
         )
+        bars_df = bars_df.with_columns(hip3_expr.alias("venue_is_hip3"))
         keep_aux.append("venue_is_hip3")
 
-    final_cols = [
-        "_sym",
-        "ts_event",
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        *dict.fromkeys(keep_aux),
-    ]
-    bars_df = bars_df.select(final_cols)
+    unique_aux = list(dict.fromkeys(keep_aux))
+    bars_df = bars_df.select(
+        ["_sid", "ts_event", "open", "high", "low", "close", "volume", *unique_aux]
+    )
+    if tgt_ns > _HOUR_NS and min_ts_i is not None and max_ts_i is not None:
+        bars_df = _resample_consolidated_bars(
+            bars_df,
+            tgt_tf=tgt_tf,
+            tgt_ns=tgt_ns,
+            n_syms=len(sym_list),
+            min_ts_i=min_ts_i,
+            max_ts_i=max_ts_i,
+            aux_cols=unique_aux,
+            allow_incomplete_fallback=allow_incomplete_fallback,
+        )
+        if bars_df.is_empty():
+            return {}
 
-    partitions = bars_df.partition_by("_sym", as_dict=True, maintain_order=True)
+    partitions = bars_df.partition_by("_sid", as_dict=True, include_key=False, maintain_order=True)
     out: dict[str, pl.DataFrame] = {}
     for key_tuple, sub_df in partitions.items():
-        coin = str(key_tuple[0])
-        clean_sub = sub_df.drop("_sym")
+        coin = sym_list[int(key_tuple[0])]
         if coin_to_requested is not None:
-            for req_sym in coin_to_requested.get(coin, (coin,)):
-                out[req_sym] = clean_sub
+            for idx, req_sym in enumerate(coin_to_requested.get(coin, (coin,))):
+                out[req_sym] = sub_df if idx == 0 else sub_df.clone()
         else:
-            out[coin] = clean_sub
+            out[coin] = sub_df
     return out
 
 

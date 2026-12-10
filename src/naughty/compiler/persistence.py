@@ -60,9 +60,13 @@ def save_strategy_state(
             [_encode_opt_float(float(v)) for v in row] for row in tape.prev_close.tolist()
         ],
         "has_init_bar": tape.has_init_bar.tolist(),
+        "step_active": tape.step_active.tolist(),
         "missing_streak": tape.missing_streak.tolist(),
+        "bar_is_ffilled": tape.bar_is_ffilled.tolist(),
         "stale_expired": tape.stale_expired.tolist(),
         "active_age": tape.active_age.tolist(),
+        "first_valid_ts_ns": tape.first_valid_ts_ns.tolist(),
+        "valid_bars_seen": tape.valid_bars_seen.tolist(),
         **tape.dump_stateful_slots(),
         "lifecycles": {
             sym: lfsm.ctx.to_dict() for sym, lfsm in zip(tradable_symbols, lifecycles, strict=True)
@@ -106,9 +110,13 @@ def load_strategy_state(
 
     _load_2d_array(payload.get("prev_close"), tape.prev_close, _decode_opt_float)
     _load_2d_array(payload.get("has_init_bar"), tape.has_init_bar, bool)
+    _load_2d_array(payload.get("step_active"), tape.step_active, bool)
     _load_2d_array(payload.get("missing_streak"), tape.missing_streak, int)
+    _load_2d_array(payload.get("bar_is_ffilled"), tape.bar_is_ffilled, bool)
     _load_2d_array(payload.get("stale_expired"), tape.stale_expired, bool)
     _load_2d_array(payload.get("active_age"), tape.active_age, int)
+    _load_2d_array(payload.get("first_valid_ts_ns"), tape.first_valid_ts_ns, int)
+    _load_2d_array(payload.get("valid_bars_seen"), tape.valid_bars_seen, int)
 
     tape.load_stateful_slots(payload)
     sync_timeframe_bridges(tape)
@@ -132,7 +140,7 @@ def load_strategy_state(
 
     diag_raw = payload.get("diagnostics")
     if isinstance(diag_raw, Mapping):
-        for k in _DIAGNOSTIC_KEYS:
+        for k in (*_DIAGNOSTIC_KEYS, "universe_drop_exits"):
             if k in diag_raw:
                 diagnostics[k] = int(diag_raw[k])
         barrier.late_bars = diagnostics["late_bars"]

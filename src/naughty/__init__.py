@@ -58,6 +58,7 @@ lazy from naughty.expr import (
     high,
     hold,
     in_session,
+    listing_age,
     low,
     not_,
     open_,
@@ -148,6 +149,10 @@ lazy from naughty.strategy import (
     StrategyMode,
     StrategyPlan,
     StrategyTemplate,
+    Universe,
+    UniverseDropPolicy,
+    UniverseSelectExpr,
+    UniverseSpec,
     WeightsSpec,
     parse_duration,
     resolve_instrument_map,
@@ -235,7 +240,7 @@ sys.modules[__name__].__class__ = _NaughtyModule
 try:
     __version__: str = _pkg_version("naughty")
 except PackageNotFoundError:
-    __version__ = "0.9.0"
+    __version__ = "0.10.0"
 
 __all__ = [
     "BINANCE_FEE_PRESETS",
@@ -347,6 +352,10 @@ __all__ = [
     "TradFi",
     "TradeGwSignalFeed",
     "TradeMonteCarloResult",
+    "Universe",
+    "UniverseDropPolicy",
+    "UniverseSelectExpr",
+    "UniverseSpec",
     "ValidationReport",
     "ValueWhenExpr",
     "VenueSpec",
@@ -385,6 +394,7 @@ __all__ = [
     "l1_depth_usd",
     "liq_buy_usd",
     "liq_sell_usd",
+    "listing_age",
     "live",
     "load_live_state",
     "low",

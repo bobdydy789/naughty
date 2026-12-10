@@ -48,6 +48,7 @@ class _PortfolioValuation:
         "_inst_map",
         "_tradable_inst_ids",
         "_tradable_symbols",
+        "_universe_where_slot",
         "_venues",
         "flat_bar_streak",
         "flat_cash_total",
@@ -66,11 +67,13 @@ class _PortfolioValuation:
         tradable_symbols: tuple[str, ...],
         tradable_inst_ids: tuple[InstrumentId, ...],
         venues: tuple[Venue, ...],
+        universe_where_slot: int | None = None,
     ) -> None:
         self._inst_map = inst_map
         self._tradable_symbols = tradable_symbols
         self._tradable_inst_ids = tradable_inst_ids
         self._venues = venues
+        self._universe_where_slot = universe_where_slot
         self.inst_meta_by_idx: list[_InstMeta | None] = [None] * len(tradable_symbols)
         self.venue_meta_list: list[_VenueEquityMeta] | None = None
         self.open_inst_ids: set[InstrumentId] = set()
@@ -298,9 +301,15 @@ class _PortfolioValuation:
         active_map: dict[str, bool] = {}
         bars_map: dict[str, BarSnapshot] = {}
 
+        uni_slot = self._universe_where_slot
         for idx, sym in enumerate(self._tradable_symbols):
             is_act = bool(base_active[idx])
-            active_map[sym] = is_act
+            in_uni = (
+                precomp.read_bool(tape, uni_slot, idx)
+                if (is_act and uni_slot is not None)
+                else True
+            )
+            active_map[sym] = is_act and bool(in_uni)
             pos_map[sym] = float(signed_qtys[idx]) if signed_qtys is not None else 0.0
             act_w_map[sym] = float(actual_weights[idx]) if actual_weights is not None else 0.0
             if not is_act:

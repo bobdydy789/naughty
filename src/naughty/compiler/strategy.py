@@ -46,7 +46,9 @@ lazy from naughty.compiler._primitives import (
 )
 lazy from naughty.compiler.barrier import BarrierFSM, BarrierPhase, FlushBatch
 lazy from naughty.compiler.hydration import (
+    _AuxStreamCursor,
     _write_ohlcv_row,
+    apply_bar_freshness_step,
     classify_bar_freshness,
     hydrate_frames,
     ingest_historical_warmup_bars,
@@ -238,7 +240,7 @@ class NaughtyStrategy(NautilusStrategy):
 
         self._tape = _compile_tape(plan)
         self._precomp = PrecomputedTapeState()
-        self._aux_series: dict[tuple[int, int], tuple[np.ndarray, dict[int, np.ndarray], int]] = {}
+        self._aux_series: dict[tuple[int, int], _AuxStreamCursor] = {}
         self._live_aux_by_tf_sym: dict[tuple[int | None, int], dict[int, float]] = {}
         self._bar_type_to_feed: dict[BarType, tuple[int, int]] = {}
         self._feed_to_bar_type: dict[tuple[int, int], BarType] = {}
@@ -304,7 +306,9 @@ class NaughtyStrategy(NautilusStrategy):
             else None
         )
 
-        self._diagnostics: dict[str, int] = dict.fromkeys(_DIAGNOSTIC_KEYS, 0)
+        self._diagnostics: dict[str, int] = dict.fromkeys(
+            (*_DIAGNOSTIC_KEYS, "universe_drop_exits"), 0
+        )
         self._watch_items: tuple[tuple[str, int, bool], ...] = tuple(
             (name, sid, plan.slots[sid].dtype is ExprDType.BOOL)
             for name, sid in plan.watch_slots.items()
@@ -338,6 +342,7 @@ class NaughtyStrategy(NautilusStrategy):
             tradable_symbols=self._tradable_symbols,
             tradable_inst_ids=self._tradable_inst_ids,
             venues=self._venues,
+            universe_where_slot=self._plan.universe_where_slot,
         )
         self._mode_a = _ModeAExecutor(
             host=self,
@@ -369,6 +374,9 @@ class NaughtyStrategy(NautilusStrategy):
             build_ctx_cb=self.naughty_build_portfolio_context,
             timeout_cb=self._on_rebalance_timeout_alert,
             stale_position=config.stale_position,
+            max_stale_bars=resolve_ffill_limit(
+                self._plan.universe_spec.max_stale, plan.base_timeframe
+            ),
         )
 
     # --- Public Introspection & Telemetry Hooks ---
@@ -497,6 +505,15 @@ class NaughtyStrategy(NautilusStrategy):
         """Attach or clear an optional fill/position lifecycle observer (zero overhead if None)."""
         self._observer = observer
 
+    def naughty_set_stage1_universe_override(
+        self,
+        ts_to_symbols: Mapping[int, frozenset[str]] | None,
+    ) -> None:
+        """Install or clear an exact pre-computed Stage-1 universe cohort override schedule."""
+        self._tape.set_stage1_universe_override(ts_to_symbols)
+        if self._precomp.active:
+            self._precomp.disable()
+
     def naughty_set_subscribed_bar_types(self, bar_types: Sequence[BarType]) -> None:
         """Restrict live bar subscriptions and ``BarrierFSM`` expected feeds to ``bar_types``."""
         filtered = list(bar_types)
@@ -525,16 +542,15 @@ class NaughtyStrategy(NautilusStrategy):
             tf_i = tf_to_idx.get(tf)
             if sym_i is None or tf_i is None:
                 continue
-            mapped: dict[int, np.ndarray] = {}
-            for sname, vals in col_map.items():
-                col_i = self._tape.aux_name_to_col.get(sname)
-                if col_i is not None:
-                    mapped[col_i] = np.ascontiguousarray(vals, dtype=np.float64)
+            mapped = {
+                col_i: np.ascontiguousarray(vals, dtype=np.float64)
+                for sname, vals in col_map.items()
+                if (col_i := self._tape.aux_name_to_col.get(sname)) is not None
+            }
             if mapped:
-                self._aux_series[(tf_i, sym_i)] = (
-                    np.ascontiguousarray(ts_arr, dtype=np.int64),
-                    mapped,
-                    0,
+                self._aux_series[(tf_i, sym_i)] = _AuxStreamCursor(
+                    ts_event=np.ascontiguousarray(ts_arr, dtype=np.int64),
+                    columns=mapped,
                 )
 
     def naughty_set_aux(
@@ -642,62 +658,35 @@ class NaughtyStrategy(NautilusStrategy):
     def naughty_step_timeframe(self, tf_idx: int, batch: FlushBatch) -> None:
         tape = self._tape
         ohlcv_tf = tape.ohlcv[tf_idx]
-        active_tf = tape.step_active[tf_idx]
-        prev_c_tf = tape.prev_close[tf_idx]
-        init_tf = tape.has_init_bar[tf_idx]
-        streak_tf = tape.missing_streak[tf_idx]
-        ffilled_tf = tape.bar_is_ffilled[tf_idx]
-        stale_tf = tape.stale_expired[tf_idx]
-        age_tf = tape.active_age[tf_idx]
-        ohlcv_tf.fill(_NAN)
-        active_tf.fill(False)
-        ffilled_tf.fill(False)
-        stale_tf.fill(False)
         ts_ev = batch.ts_event
         tape.ts_box[0] = ts_ev
-
         bars = batch.bars
-        is_skip = self._missing_bar == "skip"
-        ffill_lim = self._ffill_limit
-        has_aux = bool(tape.aux_name_to_col)
-
-        for sym_i in tape.sub_tapes[tf_idx].sym_indices:
-            bar_vals = bars.get((tf_idx, sym_i))
-            if bar_vals is not None:
-                streak_tf[sym_i] = 0
-                _write_ohlcv_row(tape, tf_idx, sym_i, *bar_vals)
-                active_tf[sym_i] = True
-            elif init_tf[sym_i]:
-                next_streak = int(streak_tf[sym_i]) + 1
-                streak_tf[sym_i] = next_streak
-                if is_skip:
-                    age_tf[sym_i] = 0
-                    continue
-                if ffill_lim is not None and next_streak > ffill_lim:
-                    stale_tf[sym_i] = True
-                    age_tf[sym_i] = 0
-                    continue
-                ohlcv_tf[sym_i, :4] = float(prev_c_tf[sym_i])
-                ohlcv_tf[sym_i, 4] = 0.0
-                active_tf[sym_i] = True
-                ffilled_tf[sym_i] = True
-                age_tf[sym_i] += 1
-            else:
-                streak_tf[sym_i] = 0
-                age_tf[sym_i] = 0
-                continue
-            if has_aux:
-                populate_aux_for_step(
-                    tape=tape,
-                    aux_series=self._aux_series,
-                    live_aux_by_tf_sym=self._live_aux_by_tf_sym,
-                    tf_idx=tf_idx,
-                    sym_i=sym_i,
-                    ts_event=ts_ev,
-                    ohlcv_tf=ohlcv_tf,
+        apply_bar_freshness_step(
+            tape=tape,
+            tf_idx=tf_idx,
+            missing_bar=self._missing_bar,
+            ffill_limit=self._ffill_limit,
+            has_bar_fn=lambda sym_i: (tf_idx, sym_i) in bars,
+            on_fresh=lambda sym_i: _write_ohlcv_row(
+                tape, tf_idx, sym_i, *bars[(tf_idx, sym_i)], ts_event=ts_ev
+            ),
+            on_active=(
+                (
+                    lambda sym_i: populate_aux_for_step(
+                        tape=tape,
+                        aux_series=self._aux_series,
+                        live_aux_by_tf_sym=self._live_aux_by_tf_sym,
+                        tf_idx=tf_idx,
+                        sym_i=sym_i,
+                        ts_event=ts_ev,
+                        ohlcv_tf=ohlcv_tf,
+                    )
                 )
-
-        tape.sub_tapes[tf_idx].step(tape.fbuf, tape.bbuf, ohlcv_tf, active_tf)
+                if tape.aux_name_to_col
+                else None
+            ),
+        )
+        tape.sub_tapes[tf_idx].step(tape.fbuf, tape.bbuf, ohlcv_tf, tape.step_active[tf_idx])
 
     def naughty_notify_portfolio_bar(self, ts_event: int) -> None:
         model = self._portfolio_model
@@ -997,8 +986,9 @@ class NaughtyStrategy(NautilusStrategy):
             lfsm.ctx = LifecycleContext()
         self._order_to_tradable_idx.clear()
         self._mode_a.reset()
+        self._mode_b.reset()
         self._rebalancer.reset()
-        for k in _DIAGNOSTIC_KEYS:
+        for k in (*_DIAGNOSTIC_KEYS, "universe_drop_exits"):
             self._diagnostics[k] = 0
         for col in self._watched_cols.values():
             col.clear()
@@ -1007,8 +997,8 @@ class NaughtyStrategy(NautilusStrategy):
         self._live_aux_by_tf_sym.clear()
         self._pre_hydrated_bar_types.clear()
         self._last_ref_bar_ts.clear()
-        for key, (ts_arr, col_map, _) in list(self._aux_series.items()):
-            self._aux_series[key] = (ts_arr, col_map, 0)
+        for stream in self._aux_series.values():
+            stream.reset()
         for hist in self._bar_history.values():
             hist.clear()
         if self._portfolio_model is not None:
@@ -1166,7 +1156,9 @@ class NaughtyStrategy(NautilusStrategy):
         tape = self._tape
         ohlcv_tf = tape.ohlcv[0]
         active_tf = tape.step_active[0]
-        _write_ohlcv_row(tape, 0, 0, o_v, h_v, l_v, c_v, vol_v, clear_missing=True)
+        _write_ohlcv_row(
+            tape, 0, 0, o_v, h_v, l_v, c_v, vol_v, ts_event=ts_event, clear_missing=True
+        )
         if ohlcv_tf.shape[1] > 5:
             ohlcv_tf[0, 5:] = _NAN
             populate_aux_for_step(

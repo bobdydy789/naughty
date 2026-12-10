@@ -10,7 +10,7 @@ from math import isfinite as _isfinite
 from math import isnan as _isnan
 from math import nan as _NAN
 from typing import Any, Final, Protocol
-lazy from collections.abc import Callable, Mapping
+lazy from collections.abc import Callable, Mapping, Sequence
 
 lazy import numpy as np
 
@@ -54,17 +54,281 @@ from naughty.expr import (
     UnaryOp,
     WhenExpr,
     parse_timeframe_ns,
+    resolve_ffill_limit,
 )
 lazy from naughty.cs import CsExpr, CsOp, eval_cs_op
 lazy from naughty.expr.ast import ValueWhenExpr
 lazy from naughty.expr.session import _NO_SESSION, SessionRangeFieldExpr, SessionRangeNode
-lazy from naughty.strategy import SlotSpec, StrategyPlan
+lazy from naughty.strategy import (
+    DurationKind,
+    DurationSpec,
+    SlotSpec,
+    StrategyPlan,
+    UniverseSelectExpr,
+)
 lazy from naughty.ta import (
     MultiOutputRoot,
     OutputFieldExpr,
     RingBuffer,
     UdfExpr,
 )
+
+_DAY_NS_F: Final[float] = 86_400_000_000_000.0
+
+
+def _unpack_cs_child_slots(
+    expr: CsExpr[Any], child_slots: tuple[int, ...]
+) -> tuple[int, int | None, int | None, int | None]:
+    """Unpack ``CsExpr`` child slots in ``(operand, factor, weight_by, where)`` order."""
+    src_sid = child_slots[0]
+    idx = 1
+    fac_sid: int | None = None
+    wb_sid: int | None = None
+    where_sid: int | None = None
+    if expr.factor is not None:
+        fac_sid = child_slots[idx]
+        idx += 1
+    if expr.weight_by is not None:
+        wb_sid = child_slots[idx]
+        idx += 1
+    if expr.where is not None:
+        where_sid = child_slots[idx]
+    return src_sid, fac_sid, wb_sid, where_sid
+
+
+def _select_ranked_cohort(
+    eligible: list[int],
+    by_vals: Any,
+    tradable_symbols: tuple[str, ...],
+    *,
+    is_top: bool,
+    k: int,
+    buffer: int,
+    prev_latched: frozenset[int],
+) -> frozenset[int]:
+    """Select ``k`` ranked indices from ``eligible`` with deterministic tie-break and hysteresis."""
+    if is_top:
+        ranked = sorted(eligible, key=lambda i: (-float(by_vals[i]), tradable_symbols[i]))
+    else:
+        ranked = sorted(eligible, key=lambda i: (float(by_vals[i]), tradable_symbols[i]))
+    if len(ranked) <= k:
+        return frozenset(ranked)
+    if buffer <= 0 or not prev_latched:
+        return frozenset(ranked[:k])
+    window = ranked[: k + buffer]
+    kept = [i for i in window if i in prev_latched]
+    if len(kept) >= k:
+        return frozenset(kept[:k])
+    kept_set = set(kept)
+    need = k - len(kept)
+    fill = [i for i in ranked if i not in kept_set][:need]
+    return frozenset((*kept, *fill))
+
+
+class UniverseCohortPhase(StrEnum):
+    """Explicit lifecycle phase of a ``UniverseSelectExpr`` cohort state machine."""
+
+    UNINITIALIZED = "uninitialized"
+    UNDERFILLED = "underfilled"
+    LATCHED = "latched"
+
+
+@dataclass(slots=True)
+class UniverseCohortState:
+    """Explicit cohort reconstitution state shared by streaming and batch evaluators."""
+
+    phase: UniverseCohortPhase = UniverseCohortPhase.UNINITIALIZED
+    bucket_id: int | None = None
+    cohort: frozenset[int] = frozenset()
+
+    @property
+    def is_active(self) -> bool:
+        return self.phase is UniverseCohortPhase.LATCHED
+
+    def copy(self) -> UniverseCohortState:
+        return UniverseCohortState(
+            phase=self.phase,
+            bucket_id=self.bucket_id,
+            cohort=self.cohort,
+        )
+
+    def reset(self) -> None:
+        self.phase = UniverseCohortPhase.UNINITIALIZED
+        self.bucket_id = None
+        self.cohort = frozenset()
+
+    def should_reconstitute(self, every_ns: int | None, bucket_id: int | None) -> bool:
+        return (
+            every_ns is None
+            or self.phase is not UniverseCohortPhase.LATCHED
+            or bucket_id != self.bucket_id
+        )
+
+    def apply_reconstitution(
+        self,
+        eligible: list[int],
+        *,
+        eff_min_size: int,
+        is_ranked: bool,
+        by_vals: Any,
+        tradable_symbols: tuple[str, ...],
+        is_top: bool,
+        k: int,
+        buffer: int,
+        every_ns: int | None,
+        bucket_id: int | None,
+    ) -> bool:
+        """Apply a reconstitution step; return ``True`` when the cohort is latched active."""
+        if len(eligible) < eff_min_size:
+            self.phase = UniverseCohortPhase.UNDERFILLED
+            return False
+        if is_ranked:
+            assert by_vals is not None
+            new_cohort = _select_ranked_cohort(
+                eligible,
+                by_vals,
+                tradable_symbols,
+                is_top=is_top,
+                k=k,
+                buffer=buffer,
+                prev_latched=self.cohort,
+            )
+        else:
+            new_cohort = frozenset(eligible)
+        self.phase = UniverseCohortPhase.LATCHED
+        if every_ns is not None:
+            self.bucket_id = bucket_id
+        self.cohort = new_cohort
+        return True
+
+    def to_payload(
+        self,
+        tradable_symbols: tuple[str, ...],
+        outputs: list[bool],
+    ) -> dict[str, Any]:
+        return {
+            "phase": self.phase.value,
+            "latched_bucket_id": self.bucket_id,
+            "latched_symbols": [tradable_symbols[i] for i in sorted(self.cohort)],
+            "outputs": outputs,
+        }
+
+    @classmethod
+    def from_payload(
+        cls,
+        entry: Mapping[str, object],
+        *,
+        tradable_sym_to_idx: Mapping[str, int],
+        excluded_mask: np.ndarray,
+    ) -> UniverseCohortState:
+        raw_phase = entry.get("phase")
+        if isinstance(raw_phase, str):
+            try:
+                phase = UniverseCohortPhase(raw_phase)
+            except ValueError:
+                phase = UniverseCohortPhase.UNINITIALIZED
+        else:
+            underfilled = bool(entry.get("underfilled_this_step", False))
+            has_init = bool(entry.get("has_initial_pick", False))
+            if underfilled:
+                phase = UniverseCohortPhase.UNDERFILLED
+            elif has_init:
+                phase = UniverseCohortPhase.LATCHED
+            else:
+                phase = UniverseCohortPhase.UNINITIALIZED
+
+        raw_bid = entry.get("latched_bucket_id")
+        bucket_id = (
+            int(raw_bid) if isinstance(raw_bid, int) and not isinstance(raw_bid, bool) else None
+        )
+        raw_syms = entry.get("latched_symbols")
+        if isinstance(raw_syms, list):
+            cohort = frozenset(
+                idx
+                for s in raw_syms
+                if isinstance(s, str)
+                and (idx := tradable_sym_to_idx.get(s)) is not None
+                and not bool(excluded_mask[idx])
+            )
+        else:
+            cohort = frozenset()
+        return cls(phase=phase, bucket_id=bucket_id, cohort=cohort)
+
+
+def _compute_universe_live_mask(
+    active_base: np.ndarray,
+    stale_base: np.ndarray,
+    streak_base: np.ndarray,
+    max_stale_bars: int | None,
+) -> np.ndarray:
+    """Compute per-step live tradability mask (1D ``(u,)`` or 2D ``(t, u)``)."""
+    live = active_base & (~stale_base)
+    if max_stale_bars is not None:
+        live = live & (streak_base <= max_stale_bars)
+    return live
+
+
+def _compute_universe_candidate_mask(
+    *,
+    active_base: np.ndarray,
+    ffilled_base: np.ndarray,
+    stale_base: np.ndarray,
+    live_base: np.ndarray,
+    excluded_mask: np.ndarray,
+    htf_fresh_masks: Sequence[np.ndarray],
+    min_age_spec: DurationSpec | None,
+    valid_bars_base: np.ndarray,
+    first_valid_ts_base: np.ndarray,
+    ts_ns: int | np.ndarray,
+    where_vals: np.ndarray | None,
+    by_vals: np.ndarray | None,
+) -> np.ndarray:
+    """Compute reconstitution candidate eligibility mask (1D ``(u,)`` or 2D ``(t, u)``)."""
+    if htf_fresh_masks:
+        cand = live_base.copy()
+        for htf_ok in htf_fresh_masks:
+            cand &= htf_ok
+    else:
+        cand = active_base & (~stale_base) & (~ffilled_base)
+
+    cand &= ~excluded_mask
+
+    if min_age_spec is not None:
+        if min_age_spec.kind is DurationKind.BARS:
+            assert min_age_spec.bars is not None
+            cand &= valid_bars_base >= min_age_spec.bars
+        else:
+            assert min_age_spec.nanoseconds is not None
+            if isinstance(ts_ns, int):
+                cand &= (first_valid_ts_base >= 0) & (
+                    (ts_ns - first_valid_ts_base) >= min_age_spec.nanoseconds
+                )
+            else:
+                cand &= (valid_bars_base > 0) & (
+                    (ts_ns[:, None] - first_valid_ts_base[None, :]) >= min_age_spec.nanoseconds
+                )
+
+    if where_vals is not None:
+        cand &= where_vals
+    if by_vals is not None:
+        cand &= np.isfinite(by_vals)
+    return cand
+
+
+@dataclass(frozen=True, slots=True)
+class _Stage1OverrideSchedule:
+    """Pre-indexed causal Stage-1 universe cohort override schedule."""
+
+    sorted_ts: np.ndarray
+    masks_2d: np.ndarray
+
+    def mask_at(self, ts_event: int, num_tradable: int) -> np.ndarray | None:
+        if self.sorted_ts.size == 0:
+            return np.zeros(num_tradable, dtype=np.bool_)
+        row = int(np.searchsorted(self.sorted_ts, ts_event, side="right")) - 1
+        if row < 0:
+            return np.zeros(num_tradable, dtype=np.bool_)
+        return self.masks_2d[row, :num_tradable]
 
 
 class _SlotExecutor(Protocol):
@@ -160,10 +424,12 @@ class _BarFieldExec:
 @dataclass(slots=True)
 class _BarStateExec:
     slot_id: int
-    is_stale: bool
+    kind: BarStateKind
     num_tradable: int
     missing_streak_tf: np.ndarray
     active_age_tf: np.ndarray
+    first_valid_ts_ns_tf: np.ndarray
+    ts_box: np.ndarray
     sym_idx: int | None = None
 
     def step(
@@ -174,7 +440,7 @@ class _BarStateExec:
         step_active_tf: np.ndarray,
     ) -> None:
         del bbuf
-        if self.is_stale:
+        if self.kind is BarStateKind.STALE_BARS:
             if self.sym_idx is not None:
                 si = self.sym_idx
                 val = (
@@ -189,6 +455,19 @@ class _BarStateExec:
                 fbuf[self.slot_id, :u] = np.where(
                     valid, self.missing_streak_tf[:u].astype(np.float64), _NAN
                 )
+        elif self.kind is BarStateKind.LISTING_AGE:
+            ts_ev = int(self.ts_box[0])
+            if self.sym_idx is not None:
+                fv = int(self.first_valid_ts_ns_tf[self.sym_idx])
+                fbuf[self.slot_id, :] = float(ts_ev - fv) / _DAY_NS_F if fv >= 0 else _NAN
+            else:
+                u = self.num_tradable
+                fv_arr = self.first_valid_ts_ns_tf[:u]
+                fbuf[self.slot_id, :u] = np.where(
+                    fv_arr >= 0,
+                    (ts_ev - fv_arr).astype(np.float64) / _DAY_NS_F,
+                    _NAN,
+                )
         elif self.sym_idx is not None:
             fbuf[self.slot_id, :] = float(self.active_age_tf[self.sym_idx])
         else:
@@ -197,7 +476,7 @@ class _BarStateExec:
 
     def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
         del bbuf
-        fbuf[self.slot_id, :] = _NAN if self.is_stale else 0.0
+        fbuf[self.slot_id, :] = 0.0 if self.kind is BarStateKind.ACTIVE_AGE else _NAN
 
 
 @dataclass(slots=True)
@@ -783,9 +1062,10 @@ class _CsExec:
     slot_id: int
     src_slot_id: int
     node: CsExpr[Any]
-    universe_where_slot: int | None
+    uni_mask_slot: int | None
     num_tradable: int
     factor_slot_id: int | None = None
+    weight_by_slot_id: int | None = None
     where_slot_id: int | None = None
 
     def step(
@@ -798,12 +1078,19 @@ class _CsExec:
         del ohlcv_tf
         u = self.num_tradable
         mask = step_active_tf[:u]
-        if self.universe_where_slot is not None:
-            mask = mask & bbuf[self.universe_where_slot, :u]
+        if self.uni_mask_slot is not None:
+            mask = mask & bbuf[self.uni_mask_slot, :u]
         if self.where_slot_id is not None:
             mask = mask & bbuf[self.where_slot_id, :u]
         fac = fbuf[self.factor_slot_id, :u] if self.factor_slot_id is not None else None
-        res = eval_cs_op(self.node, fbuf[self.src_slot_id, :u], universe_mask=mask, factor=fac)
+        wb = fbuf[self.weight_by_slot_id, :u] if self.weight_by_slot_id is not None else None
+        res = eval_cs_op(
+            self.node,
+            fbuf[self.src_slot_id, :u],
+            universe_mask=mask,
+            factor=fac,
+            weight_by=wb,
+        )
         if self.node.op in (CsOp.TOP, CsOp.BOTTOM):
             bbuf[self.slot_id, :u] = res
         else:
@@ -814,6 +1101,115 @@ class _CsExec:
             bbuf[self.slot_id, :] = False
         else:
             fbuf[self.slot_id, :] = _NAN
+
+
+@dataclass(slots=True)
+class _UniverseSelectExec:
+    slot_id: int
+    where_slot_id: int | None
+    by_slot_id: int | None
+    is_ranked: bool
+    is_top: bool
+    k: int
+    buffer: int
+    eff_min_size: int
+    every_ns: int | None
+    anchor_ns: int
+    min_age_spec: DurationSpec | None
+    max_stale_bars: int | None
+    by_htf_indices: tuple[int, ...]
+    tradable_symbols: tuple[str, ...]
+    tradable_sym_to_idx: dict[str, int]
+    excluded_mask: np.ndarray
+    num_tradable: int
+    base_tf_idx: int
+    ts_box: np.ndarray
+    step_active: np.ndarray
+    bar_is_ffilled: np.ndarray
+    stale_expired: np.ndarray
+    missing_streak: np.ndarray
+    first_valid_ts_ns: np.ndarray
+    valid_bars_seen: np.ndarray
+    stage1_override_box: list[_Stage1OverrideSchedule | None]
+    state: UniverseCohortState = field(default_factory=UniverseCohortState)
+
+    def step(
+        self,
+        fbuf: np.ndarray,
+        bbuf: np.ndarray,
+        ohlcv_tf: np.ndarray,
+        step_active_tf: np.ndarray,
+    ) -> None:
+        del ohlcv_tf
+        u = self.num_tradable
+        sid = self.slot_id
+        if u <= 0:
+            bbuf[sid, :] = False
+            return
+
+        ts_ev = int(self.ts_box[0])
+        b_idx = self.base_tf_idx
+        active_base = step_active_tf[:u]
+        stale_base = self.stale_expired[b_idx, :u]
+        streak_base = self.missing_streak[b_idx, :u]
+        live = _compute_universe_live_mask(
+            active_base, stale_base, streak_base, self.max_stale_bars
+        )
+
+        override = self.stage1_override_box[0]
+        if override is not None:
+            ov_mask = override.mask_at(ts_ev, u)
+            assert ov_mask is not None
+            bbuf[sid, :u] = ov_mask & live & (~self.excluded_mask)
+            return
+
+        every_ns = self.every_ns
+        bucket_id = (ts_ev - self.anchor_ns) // every_ns if every_ns is not None else None
+        if self.state.should_reconstitute(every_ns, bucket_id):
+            where_vals = bbuf[self.where_slot_id, :u] if self.where_slot_id is not None else None
+            by_vals = fbuf[self.by_slot_id, :u] if self.by_slot_id is not None else None
+            htf_fresh = tuple(
+                self.step_active[tf_i, :u] & (~self.bar_is_ffilled[tf_i, :u])
+                for tf_i in self.by_htf_indices
+            )
+            cand_mask = _compute_universe_candidate_mask(
+                active_base=active_base,
+                ffilled_base=self.bar_is_ffilled[b_idx, :u],
+                stale_base=stale_base,
+                live_base=live,
+                excluded_mask=self.excluded_mask,
+                htf_fresh_masks=htf_fresh,
+                min_age_spec=self.min_age_spec,
+                valid_bars_base=self.valid_bars_seen[b_idx, :u],
+                first_valid_ts_base=self.first_valid_ts_ns[b_idx, :u],
+                ts_ns=ts_ev,
+                where_vals=where_vals,
+                by_vals=by_vals,
+            )
+            eligible = np.flatnonzero(cand_mask).tolist()
+            self.state.apply_reconstitution(
+                eligible,
+                eff_min_size=self.eff_min_size,
+                is_ranked=self.is_ranked,
+                by_vals=by_vals,
+                tradable_symbols=self.tradable_symbols,
+                is_top=self.is_top,
+                k=self.k,
+                buffer=self.buffer,
+                every_ns=every_ns,
+                bucket_id=bucket_id,
+            )
+
+        bbuf[sid, :] = False
+        if self.state.is_active:
+            for i in self.state.cohort:
+                if bool(live[i]):
+                    bbuf[sid, i] = True
+
+    def reset(self, fbuf: np.ndarray, bbuf: np.ndarray) -> None:
+        del fbuf
+        self.state.reset()
+        bbuf[self.slot_id, :] = False
 
 
 @dataclass(slots=True)
@@ -1028,6 +1424,21 @@ class BarFreshness(StrEnum):
     SKIPPED = "skipped"
 
 
+@dataclass(frozen=True, slots=True)
+class BarStateSnapshot:
+    """Defensive snapshot of causal bar-freshness, active-age, and listing-age arrays."""
+
+    prev_close: np.ndarray
+    has_init_bar: np.ndarray
+    step_active: np.ndarray
+    missing_streak: np.ndarray
+    bar_is_ffilled: np.ndarray
+    stale_expired: np.ndarray
+    active_age: np.ndarray
+    first_valid_ts_ns: np.ndarray
+    valid_bars_seen: np.ndarray
+
+
 @dataclass(slots=True)
 class CompiledTape:
     """Flat array-indexed execution tape over contiguous float64/bool_ buffers."""
@@ -1047,6 +1458,7 @@ class CompiledTape:
     value_when_execs: dict[int, _ValueWhenExec]
     session_range_execs: dict[int, _SessionRangeExec]
     udf_execs: dict[int, _StreamingExec]
+    universe_select_execs: dict[int, _UniverseSelectExec]
     fbuf: np.ndarray
     bbuf: np.ndarray
     ohlcv: np.ndarray
@@ -1057,7 +1469,42 @@ class CompiledTape:
     bar_is_ffilled: np.ndarray
     stale_expired: np.ndarray
     active_age: np.ndarray
+    first_valid_ts_ns: np.ndarray
+    valid_bars_seen: np.ndarray
     ts_box: np.ndarray
+    stage1_override_box: list[_Stage1OverrideSchedule | None] = field(
+        default_factory=lambda: [None]
+    )
+    raw_stage1_override: Mapping[int, frozenset[str]] | None = None
+
+    def set_stage1_universe_override(
+        self, ts_to_symbols: Mapping[int, frozenset[str]] | None
+    ) -> None:
+        """Install or clear an exact pre-computed Stage-1 universe cohort override schedule."""
+        self.raw_stage1_override = ts_to_symbols
+        if ts_to_symbols is None:
+            self.stage1_override_box[0] = None
+            return
+        u = self.num_tradable
+        if not ts_to_symbols or u <= 0:
+            self.stage1_override_box[0] = _Stage1OverrideSchedule(
+                sorted_ts=np.empty(0, dtype=np.int64),
+                masks_2d=np.empty((0, max(1, u)), dtype=np.bool_),
+            )
+            return
+        sorted_items = sorted((int(k), v) for k, v in ts_to_symbols.items())
+        sorted_ts = np.asarray([k for k, _ in sorted_items], dtype=np.int64)
+        masks_2d = np.zeros((len(sorted_items), u), dtype=np.bool_)
+        trad_map = {self.all_symbols[i]: i for i in range(u)}
+        for row_i, (_, syms) in enumerate(sorted_items):
+            for s in syms:
+                col_i = trad_map.get(s)
+                if col_i is not None:
+                    masks_2d[row_i, col_i] = True
+        self.stage1_override_box[0] = _Stage1OverrideSchedule(
+            sorted_ts=sorted_ts,
+            masks_2d=masks_2d,
+        )
 
     def reset(self) -> None:
         self.fbuf.fill(_NAN)
@@ -1072,37 +1519,43 @@ class CompiledTape:
             for ex in sub.executors:
                 ex.reset(self.fbuf, self.bbuf)
 
-    def snapshot_bar_state(
-        self,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Return defensive copies of causal bar-freshness and active-age arrays."""
-        return (
-            self.prev_close.copy(),
-            self.has_init_bar.copy(),
-            self.missing_streak.copy(),
-            self.stale_expired.copy(),
-            self.active_age.copy(),
+    def snapshot_bar_state(self) -> BarStateSnapshot:
+        """Return defensive copies of causal bar-freshness, active-age, and listing-age arrays."""
+        return BarStateSnapshot(
+            prev_close=self.prev_close.copy(),
+            has_init_bar=self.has_init_bar.copy(),
+            step_active=self.step_active.copy(),
+            missing_streak=self.missing_streak.copy(),
+            bar_is_ffilled=self.bar_is_ffilled.copy(),
+            stale_expired=self.stale_expired.copy(),
+            active_age=self.active_age.copy(),
+            first_valid_ts_ns=self.first_valid_ts_ns.copy(),
+            valid_bars_seen=self.valid_bars_seen.copy(),
         )
 
     def reset_bar_state(self) -> None:
-        """Reset causal bar-freshness and active-age arrays prior to checkpoint replay."""
+        """Reset causal bar-freshness, active-age, and listing-age arrays prior to replay."""
         self.prev_close.fill(_NAN)
         self.has_init_bar.fill(False)
+        self.step_active.fill(False)
         self.missing_streak.fill(0)
         self.bar_is_ffilled.fill(False)
         self.stale_expired.fill(False)
         self.active_age.fill(0)
+        self.first_valid_ts_ns.fill(-1)
+        self.valid_bars_seen.fill(0)
 
-    def restore_bar_state(
-        self,
-        snap: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
-    ) -> None:
-        """Restore causal bar-freshness and active-age arrays from ``snapshot_bar_state``."""
-        self.prev_close[...] = snap[0]
-        self.has_init_bar[...] = snap[1]
-        self.missing_streak[...] = snap[2]
-        self.stale_expired[...] = snap[3]
-        self.active_age[...] = snap[4]
+    def restore_bar_state(self, snap: BarStateSnapshot) -> None:
+        """Restore causal bar-freshness, active-age, and listing-age arrays from snapshot."""
+        self.prev_close[...] = snap.prev_close
+        self.has_init_bar[...] = snap.has_init_bar
+        self.step_active[...] = snap.step_active
+        self.missing_streak[...] = snap.missing_streak
+        self.bar_is_ffilled[...] = snap.bar_is_ffilled
+        self.stale_expired[...] = snap.stale_expired
+        self.active_age[...] = snap.active_age
+        self.first_valid_ts_ns[...] = snap.first_valid_ts_ns
+        self.valid_bars_seen[...] = snap.valid_bars_seen
 
     def _load_1d_list(self, raw: object, target: np.ndarray, cast_fn: Callable[[Any], Any]) -> bool:
         if not isinstance(raw, list) or len(raw) != target.shape[0]:
@@ -1210,6 +1663,42 @@ class CompiledTape:
                     ev.load_state(st)
                     _write_slot(self.fbuf, sid, idx, ev.value, ex.is_vec)
 
+    def dump_universe_select_state(self) -> dict[str, dict[str, Any]]:
+        return {
+            str(sid): ex.state.to_payload(
+                ex.tradable_symbols,
+                self.bbuf[sid, : self.num_tradable].tolist(),
+            )
+            for sid, ex in self.universe_select_execs.items()
+        }
+
+    def load_universe_select_state(self, raw: Mapping[str, object]) -> None:
+        u = self.num_tradable
+        b_idx = self.base_tf_idx
+        for sid_str, entry in raw.items():
+            sid = int(sid_str)
+            ex = self.universe_select_execs.get(sid)
+            if ex is None or not isinstance(entry, Mapping):
+                continue
+            ex.state = UniverseCohortState.from_payload(
+                entry,
+                tradable_sym_to_idx=ex.tradable_sym_to_idx,
+                excluded_mask=ex.excluded_mask,
+            )
+            self.bbuf[sid, :] = False
+            out_raw = entry.get("outputs")
+            if isinstance(out_raw, list) and len(out_raw) == u:
+                for i, v in enumerate(out_raw):
+                    self.bbuf[sid, i] = bool(v)
+            elif ex.state.is_active:
+                max_sb = ex.max_stale_bars
+                for i in ex.state.cohort:
+                    self.bbuf[sid, i] = (
+                        bool(self.has_init_bar[b_idx, i])
+                        and not bool(self.stale_expired[b_idx, i])
+                        and (max_sb is None or int(self.missing_streak[b_idx, i]) <= max_sb)
+                    )
+
     def dump_stateful_slots(self) -> dict[str, Any]:
         """Dump all stateful slot maps under their canonical persisted-payload keys."""
         return {
@@ -1218,6 +1707,7 @@ class CompiledTape:
             "value_when_latches": self.dump_value_when_state(),
             "session_range_states": self.dump_session_range_state(),
             "udf_states": self.dump_udf_state(),
+            "universe_select_states": self.dump_universe_select_state(),
         }
 
     def load_stateful_slots(self, raw: Mapping[str, object]) -> None:
@@ -1228,6 +1718,7 @@ class CompiledTape:
             ("value_when_latches", self.load_value_when_state),
             ("session_range_states", self.load_session_range_state),
             ("udf_states", self.load_udf_state),
+            ("universe_select_states", self.load_universe_select_state),
         ):
             section = raw.get(key)
             if isinstance(section, Mapping):
@@ -1239,10 +1730,19 @@ def _build_slot_executor(
     *,
     plan: StrategyPlan,
     sym_to_idx: dict[str, int],
+    tf_to_idx: dict[str, int],
+    base_tf_idx: int,
     aux_name_to_col: dict[str, int],
     ts_box: np.ndarray,
-    missing_streak_tf: np.ndarray,
-    active_age_tf: np.ndarray,
+    step_active: np.ndarray,
+    bar_is_ffilled: np.ndarray,
+    stale_expired: np.ndarray,
+    missing_streak: np.ndarray,
+    active_age: np.ndarray,
+    first_valid_ts_ns: np.ndarray,
+    valid_bars_seen: np.ndarray,
+    tf_i: int,
+    stage1_override_box: list[_Stage1OverrideSchedule | None],
     num_tradable: int,
     width: int,
     multi_buffers: dict[int, np.ndarray],
@@ -1251,6 +1751,7 @@ def _build_slot_executor(
     value_when_execs: dict[int, _ValueWhenExec],
     session_range_execs: dict[int, _SessionRangeExec],
     udf_execs: dict[int, _StreamingExec],
+    universe_select_execs: dict[int, _UniverseSelectExec],
 ) -> _SlotExecutor:
     sid = slot.slot_id
     expr = slot.expr
@@ -1297,10 +1798,12 @@ def _build_slot_executor(
         case BarStateExpr(kind=bs_kind, symbol=bs_sym):
             return _BarStateExec(
                 slot_id=sid,
-                is_stale=(bs_kind is BarStateKind.STALE_BARS),
+                kind=bs_kind,
                 num_tradable=num_tradable,
-                missing_streak_tf=missing_streak_tf,
-                active_age_tf=active_age_tf,
+                missing_streak_tf=missing_streak[tf_i],
+                active_age_tf=active_age[tf_i],
+                first_valid_ts_ns_tf=first_valid_ts_ns[tf_i],
+                ts_box=ts_box,
                 sym_idx=sym_to_idx[bs_sym] if bs_sym is not None else None,
             )
 
@@ -1462,23 +1965,66 @@ def _build_slot_executor(
             )
 
         case CsExpr():
-            fac_sid = slot.child_slots[1] if expr.factor is not None else None
-            where_sid = (
-                slot.child_slots[2 if expr.factor is not None else 1]
-                if expr.where is not None
-                else None
-            )
+            src_sid, fac_sid, wb_sid, where_sid = _unpack_cs_child_slots(expr, slot.child_slots)
             return _CsExec(
                 slot_id=sid,
-                src_slot_id=slot.child_slots[0],
+                src_slot_id=src_sid,
                 node=expr,
-                universe_where_slot=(
-                    plan.universe_where_slot if slot.tf_scope == plan.base_timeframe else None
-                ),
+                uni_mask_slot=slot.uni_mask_slot,
                 num_tradable=num_tradable,
                 factor_slot_id=fac_sid,
+                weight_by_slot_id=wb_sid,
                 where_slot_id=where_sid,
             )
+
+        case UniverseSelectExpr():
+            assert plan.base_timeframe is not None and plan.tradable_symbols is not None
+            base_tf = plan.base_timeframe
+            u_spec = expr.spec
+            where_sid, by_sid = expr.resolve_child_slots(slot.child_slots)
+            every_ns = (
+                None
+                if u_spec.every is None or u_spec.every == "base"
+                else u_spec.resolve_every_ns(base_tf)
+            )
+            anchor_ns = u_spec.resolve_anchor_ns(every_ns) if every_ns is not None else 0
+            max_stale_bars = resolve_ffill_limit(u_spec.max_stale, base_tf)
+            by_htf_indices = tuple(tf_to_idx[tf] for tf in expr.by_timeframes if tf != base_tf)
+            trad_syms = plan.tradable_symbols
+            excl_set = frozenset(u_spec.exclude)
+            excl_mask = np.asarray([s in excl_set for s in trad_syms], dtype=np.bool_)
+            is_top = u_spec.top is not None
+            k_val = u_spec.top if u_spec.top is not None else (u_spec.bottom or 0)
+            us_exec = _UniverseSelectExec(
+                slot_id=sid,
+                where_slot_id=where_sid,
+                by_slot_id=by_sid,
+                is_ranked=u_spec.is_ranked,
+                is_top=is_top,
+                k=k_val,
+                buffer=u_spec.buffer,
+                eff_min_size=u_spec.min_size if u_spec.min_size is not None else 1,
+                every_ns=every_ns,
+                anchor_ns=anchor_ns,
+                min_age_spec=u_spec.min_age_spec,
+                max_stale_bars=max_stale_bars,
+                by_htf_indices=by_htf_indices,
+                tradable_symbols=trad_syms,
+                tradable_sym_to_idx={s: i for i, s in enumerate(trad_syms)},
+                excluded_mask=excl_mask,
+                num_tradable=num_tradable,
+                base_tf_idx=base_tf_idx,
+                ts_box=ts_box,
+                step_active=step_active,
+                bar_is_ffilled=bar_is_ffilled,
+                stale_expired=stale_expired,
+                missing_streak=missing_streak,
+                first_valid_ts_ns=first_valid_ts_ns,
+                valid_bars_seen=valid_bars_seen,
+                stage1_override_box=stage1_override_box,
+            )
+            universe_select_execs[sid] = us_exec
+            return us_exec
 
         case MultiOutputRoot():
             kind, n_fields, min_valid, factory = _make_multi_output_spec(expr)
@@ -1528,8 +2074,12 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
     bar_is_ffilled = np.zeros((num_tfs, num_all_syms), dtype=np.bool_)
     stale_expired = np.zeros((num_tfs, num_all_syms), dtype=np.bool_)
     active_age = np.zeros((num_tfs, num_all_syms), dtype=np.int64)
+    first_valid_ts_ns = np.full((num_tfs, num_all_syms), -1, dtype=np.int64)
+    valid_bars_seen = np.zeros((num_tfs, num_all_syms), dtype=np.int64)
     ts_box = np.zeros(1, dtype=np.int64)
+    stage1_override_box: list[_Stage1OverrideSchedule | None] = [None]
     tf_to_idx = {tf: i for i, tf in enumerate(plan.timeframes)}
+    base_tf_idx = tf_to_idx[plan.base_timeframe]
 
     multi_buffers: dict[int, np.ndarray] = {}
     hold_execs: dict[int, _HoldExec] = {}
@@ -1537,6 +2087,7 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
     value_when_execs: dict[int, _ValueWhenExec] = {}
     session_range_execs: dict[int, _SessionRangeExec] = {}
     udf_execs: dict[int, _StreamingExec] = {}
+    universe_select_execs: dict[int, _UniverseSelectExec] = {}
     execs_by_tf: dict[str, list[_SlotExecutor]] = {tf: [] for tf in plan.timeframes}
     consts_by_tf: dict[str, list[_LiteralExec]] = {tf: [] for tf in plan.timeframes}
     sym_sets_by_tf: dict[str, set[int]] = {tf: set() for tf in plan.timeframes}
@@ -1550,14 +2101,27 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
                 sym_sets_by_tf[tf_key].add(sym_to_idx[slot.expr.symbol])
             else:
                 sym_sets_by_tf[tf_key].update(range(num_tradable))
+        elif isinstance(slot.expr, UniverseSelectExpr):
+            for htf in slot.expr.by_timeframes:
+                if htf in sym_sets_by_tf:
+                    sym_sets_by_tf[htf].update(range(num_tradable))
         ex = _build_slot_executor(
             slot,
             plan=plan,
             sym_to_idx=sym_to_idx,
+            tf_to_idx=tf_to_idx,
+            base_tf_idx=base_tf_idx,
             aux_name_to_col=aux_name_to_col,
             ts_box=ts_box,
-            missing_streak_tf=missing_streak[tf_i],
-            active_age_tf=active_age[tf_i],
+            step_active=step_active,
+            bar_is_ffilled=bar_is_ffilled,
+            stale_expired=stale_expired,
+            missing_streak=missing_streak,
+            active_age=active_age,
+            first_valid_ts_ns=first_valid_ts_ns,
+            valid_bars_seen=valid_bars_seen,
+            tf_i=tf_i,
+            stage1_override_box=stage1_override_box,
             num_tradable=num_tradable,
             width=width,
             multi_buffers=multi_buffers,
@@ -1566,6 +2130,7 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
             value_when_execs=value_when_execs,
             session_range_execs=session_range_execs,
             udf_execs=udf_execs,
+            universe_select_execs=universe_select_execs,
         )
         ex.reset(fbuf, bbuf)
         if isinstance(ex, _LiteralExec):
@@ -1595,7 +2160,6 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
         )
         for tf_i, tf in enumerate(plan.timeframes)
     )
-    base_tf_idx = plan.timeframes.index(plan.base_timeframe)
     htf_indices_desc = tuple(i for i in reversed(range(num_tfs)) if i != base_tf_idx)
 
     return CompiledTape(
@@ -1614,6 +2178,7 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
         value_when_execs=value_when_execs,
         session_range_execs=session_range_execs,
         udf_execs=udf_execs,
+        universe_select_execs=universe_select_execs,
         fbuf=fbuf,
         bbuf=bbuf,
         ohlcv=ohlcv,
@@ -1624,5 +2189,8 @@ def _compile_tape(plan: StrategyPlan) -> CompiledTape:
         bar_is_ffilled=bar_is_ffilled,
         stale_expired=stale_expired,
         active_age=active_age,
+        first_valid_ts_ns=first_valid_ts_ns,
+        valid_bars_seen=valid_bars_seen,
         ts_box=ts_box,
+        stage1_override_box=stage1_override_box,
     )

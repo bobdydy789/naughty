@@ -1,25 +1,30 @@
 """Typed order, duration, price rule, sizing, risk, and mode specification value objects."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, TypedDict, Unpack
 lazy import math
 lazy from collections.abc import Mapping, Sequence
+lazy from datetime import date, datetime
 
 lazy from nautilus_trader.model import InstrumentId
 
 from naughty.expr import (
     Expr,
     ExprDType,
+    ExprKey,
+    FfillLimitInput,
     InvalidExprError,
     LiteralExpr,
     UnaryExpr,
     UnaryOp,
     parse_clock_time_sec,
     parse_timeframe_ns,
+    parse_wall_duration_ns,
     require_bool_expr,
     require_float_expr,
+    resolve_ffill_limit,
     resolve_zoneinfo,
     validate_symbol,
 )
@@ -47,11 +52,24 @@ type StopCooldownLiteral = Literal["next_rebalance", "on_sign_flip"]
 type DriftModeLiteral = Literal["per_leg", "basket_max", "basket_l1"]
 type MissingBarPolicy = Literal["ffill", "skip"]
 type StalePositionPolicy = Literal["flatten", "hold"]
+type UniverseDropPolicy = Literal["hold", "exit"]
 type ResolutionModeLiteral = Literal["auto", "bar", "tick"]
 type InstrumentsInput = Mapping[str, str | InstrumentId] | Sequence[str | InstrumentId]
 
 _DURATION_RE: Final[re.Pattern[str]] = re.compile(r"([0-9]+)(b|ms|s|m|h|d|w)")
+_ISO_DATE_RE: Final[re.Pattern[str]] = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
 _WALL_DURATION_NS: Final[frozendict[str, int]] = frozendict({"ms": 1_000_000, **UNIT_NS})
+_EPOCH_ORDINAL: Final[int] = 719_163
+_DAY_NS: Final[int] = 86_400 * 1_000_000_000
+_WEEK_NS: Final[int] = 7 * _DAY_NS
+_MONDAY_1970_01_05_NS: Final[int] = 4 * _DAY_NS
+
+
+class _Unset(StrEnum):
+    UNSET = "__UNSET__"
+
+
+_UNSET: Final[Any] = _Unset.UNSET
 
 
 def _require_type[T](val: object, cls: type[T], label: str | None = None) -> T:
@@ -636,18 +654,369 @@ class StrategyMode(StrEnum):
     MODE_B = "mode_b"
 
 
-@dataclass(frozen=True, slots=True)
-class UniverseSpec:
-    """Dynamic universe filter expression and static symbol exclusion set."""
+class ScheduleOrigin(StrEnum):
+    """Origin of ``Universe.every`` (implicit default vs explicit caller value)."""
+
+    DEFAULT = "default"
+    EXPLICIT = "explicit"
+
+
+class _RankedUniverseKwargs(TypedDict, total=False):
+    where: Expr[bool] | bool | None
+    every: str | None
+    anchor: str | date | None
+    buffer: int
+    min_age: int | str | None
+    min_size: int | None
+    max_stale: FfillLimitInput
+    on_drop: UniverseDropPolicy
+    exclude: Sequence[str]
+
+
+def _parse_min_age_spec(min_age: object) -> DurationSpec:
+    """Parse ``Universe(min_age=...)`` (integer base bars, ``'<N>b'``, or wall duration)."""
+    if isinstance(min_age, int) and not isinstance(min_age, bool):
+        require_int_ge(min_age, "Universe(min_age=...)", 1)
+        return DurationSpec(raw=f"{min_age}b", kind=DurationKind.BARS, bars=min_age)
+    if isinstance(min_age, str):
+        raw = min_age.strip()
+        if not raw:
+            raise InvalidExprError("Universe(min_age=...) cannot be an empty string.")
+        try:
+            return parse_duration(raw)
+        except InvalidExprError as first_exc:
+            if "b" not in raw:
+                try:
+                    ns = parse_wall_duration_ns(raw)
+                    return DurationSpec(raw=raw, kind=DurationKind.WALL, nanoseconds=ns)
+                except InvalidExprError:
+                    pass
+            raise InvalidExprError(f"Invalid Universe(min_age={min_age!r}): {first_exc}") from None
+    raise InvalidExprError(
+        f"Universe(min_age=...) must be an integer >= 1 or duration string, got {min_age!r}."
+    )
+
+
+def _normalize_anchor(anchor: object) -> str | None:
+    """Validate and normalize ``Universe(anchor=...)`` into canonical ISO ``'YYYY-MM-DD'``."""
+    if anchor is None:
+        return None
+    if isinstance(anchor, datetime):
+        raise InvalidExprError(
+            "Universe(anchor=...) must be an ISO 'YYYY-MM-DD' string or datetime.date "
+            f"(not datetime), got {anchor!r}."
+        )
+    if isinstance(anchor, date):
+        return anchor.isoformat()
+    if isinstance(anchor, str):
+        raw = anchor.strip()
+        if _ISO_DATE_RE.fullmatch(raw) is not None:
+            try:
+                return date.fromisoformat(raw).isoformat()
+            except ValueError as exc:
+                raise InvalidExprError(f"Invalid Universe(anchor={anchor!r}): {exc}.") from exc
+    raise InvalidExprError(
+        f"Invalid Universe(anchor={anchor!r}); expected ISO 'YYYY-MM-DD' or datetime.date."
+    )
+
+
+def _normalize_exclude(exclude: object) -> tuple[str, ...]:
+    """Validate and deduplicate ``Universe(exclude=...)`` into a ``tuple[str, ...]``."""
+    if isinstance(exclude, str | bytes):
+        raise InvalidExprError("Universe(exclude=...) must be a sequence of symbol strings.")
+    if isinstance(exclude, set | frozenset):
+        return tuple(sorted(validate_symbol(s) for s in exclude))
+    if isinstance(exclude, Sequence):
+        return tuple(dict.fromkeys(validate_symbol(s) for s in exclude))
+    raise InvalidExprError(
+        "Universe(exclude=...) must be a sequence of symbol strings, "
+        f"got {type(exclude).__name__!r}."
+    )
+
+
+_UNIVERSE_COPY_FIELDS: Final[tuple[str, ...]] = (
+    "where",
+    "by",
+    "top",
+    "bottom",
+    "every",
+    "anchor",
+    "buffer",
+    "min_age",
+    "min_size",
+    "max_stale",
+    "on_drop",
+    "exclude",
+    "_schedule_origin",
+)
+
+
+@dataclass(frozen=True, slots=True, init=False, eq=False)
+class Universe:
+    """Point-in-time Stage-1 tradable instrument universe specification."""
 
     where: Expr[bool] | None = None
+    by: Expr[float] | None = None
+    top: int | None = None
+    bottom: int | None = None
+    every: str | None = None
+    anchor: str | None = None
+    buffer: int = 0
+    min_age: int | str | None = None
+    min_size: int | None = None
+    max_stale: FfillLimitInput = None
+    on_drop: UniverseDropPolicy = "hold"
     exclude: tuple[str, ...] = ()
+    _schedule_origin: ScheduleOrigin = field(
+        default=ScheduleOrigin.DEFAULT, init=False, repr=False, compare=False
+    )
+    _min_age_spec: DurationSpec | None = field(default=None, init=False, repr=False, compare=False)
 
-    def __post_init__(self) -> None:
-        if self.where is not None:
-            require_bool_expr(self.where, "UniverseSpec.where")
-        for sym in self.exclude:
-            validate_symbol(sym)
+    def __init__(
+        self,
+        where: Expr[bool] | bool | None = None,
+        by: Expr[float] | None = None,
+        top: int | None = None,
+        bottom: int | None = None,
+        every: str | None = None,
+        anchor: str | date | None = None,
+        buffer: int = 0,
+        min_age: int | str | None = None,
+        min_size: int | None = None,
+        max_stale: FfillLimitInput = _UNSET,
+        on_drop: UniverseDropPolicy = "hold",
+        exclude: Sequence[str] = (),
+        *,
+        _schedule_origin: ScheduleOrigin | None = None,
+    ) -> None:
+        where_expr = _coerce_bool_expr(where, "Universe(where=...)") if where is not None else None
+        if top is not None:
+            require_int_ge(top, "Universe(top=...)", 1)
+        if bottom is not None:
+            require_int_ge(bottom, "Universe(bottom=...)", 1)
+        if top is not None and bottom is not None:
+            raise InvalidExprError("Universe cannot specify both top= and bottom=.")
+
+        ranked = top is not None or bottom is not None
+        if ranked:
+            if by is None:
+                raise InvalidExprError("Universe with top= or bottom= requires by=Expr[float].")
+            require_float_expr(by, "Universe(by=...)")
+        elif by is not None:
+            raise InvalidExprError("Universe(by=...) requires top= or bottom= to be set.")
+
+        require_int_ge(buffer, "Universe(buffer=...)", 0)
+        if buffer > 0 and not ranked:
+            raise InvalidExprError("Universe(buffer=...) > 0 requires top= or bottom= to be set.")
+
+        if every is None:
+            resolved_every: str | None = "1d" if ranked else None
+        else:
+            if not isinstance(every, str):
+                raise InvalidExprError(
+                    "Universe(every=...) must be a timeframe string, 'base', or None, "
+                    f"got {every!r}."
+                )
+            if every != "base":
+                parse_timeframe_ns(every)
+            resolved_every = every
+
+        if _schedule_origin is not None:
+            origin = _require_type(
+                _schedule_origin, ScheduleOrigin, "Universe(_schedule_origin=...)"
+            )
+        else:
+            origin = ScheduleOrigin.DEFAULT if every is None else ScheduleOrigin.EXPLICIT
+
+        canon_anchor = _normalize_anchor(anchor)
+
+        norm_min_age: int | str | None = min_age
+        parsed_min_age: DurationSpec | None = None
+        if norm_min_age is not None:
+            if isinstance(norm_min_age, str):
+                norm_min_age = norm_min_age.strip()
+            parsed_min_age = _parse_min_age_spec(norm_min_age)
+
+        if min_size is not None:
+            require_int_ge(min_size, "Universe(min_size=...)", 1)
+
+        if max_stale is _UNSET:
+            resolved_max_stale: FfillLimitInput = "1d" if ranked else None
+        else:
+            resolved_max_stale = max_stale.strip() if isinstance(max_stale, str) else max_stale
+            if resolved_max_stale is not None:
+                resolve_ffill_limit(resolved_max_stale, "1m")
+
+        if not isinstance(on_drop, str) or on_drop not in ("hold", "exit"):
+            raise InvalidExprError(
+                f"Universe(on_drop=...) must be 'hold' or 'exit', got {on_drop!r}."
+            )
+
+        dedup_exclude = _normalize_exclude(exclude)
+
+        object.__setattr__(self, "where", where_expr)
+        object.__setattr__(self, "by", by)
+        object.__setattr__(self, "top", top)
+        object.__setattr__(self, "bottom", bottom)
+        object.__setattr__(self, "every", resolved_every)
+        object.__setattr__(self, "anchor", canon_anchor)
+        object.__setattr__(self, "buffer", buffer)
+        object.__setattr__(self, "min_age", norm_min_age)
+        object.__setattr__(self, "min_size", min_size)
+        object.__setattr__(self, "max_stale", resolved_max_stale)
+        object.__setattr__(self, "on_drop", on_drop)
+        object.__setattr__(self, "exclude", dedup_exclude)
+        object.__setattr__(self, "_schedule_origin", origin)
+        object.__setattr__(self, "_min_age_spec", parsed_min_age)
+
+    @classmethod
+    def _from_ranked_k(
+        cls, k: int, *, is_top: bool, by: Expr[float], kwargs: dict[str, Any]
+    ) -> Universe:
+        require_int_ge(k, f"Universe.{'top' if is_top else 'bottom'}_k(k)", 1)
+        return cls(by=by, top=k, **kwargs) if is_top else cls(by=by, bottom=k, **kwargs)
+
+    @classmethod
+    def top_k(
+        cls,
+        k: int,
+        /,
+        *,
+        by: Expr[float],
+        **kwargs: Unpack[_RankedUniverseKwargs],
+    ) -> Universe:
+        """Construct a top-K ranked point-in-time ``Universe``."""
+        return cls._from_ranked_k(k, is_top=True, by=by, kwargs=dict(kwargs))
+
+    @classmethod
+    def bottom_k(
+        cls,
+        k: int,
+        /,
+        *,
+        by: Expr[float],
+        **kwargs: Unpack[_RankedUniverseKwargs],
+    ) -> Universe:
+        """Construct a bottom-K ranked point-in-time ``Universe``."""
+        return cls._from_ranked_k(k, is_top=False, by=by, kwargs=dict(kwargs))
+
+    def _copy(self, **overrides: Any) -> Universe:
+        return Universe(**{k: overrides.get(k, getattr(self, k)) for k in _UNIVERSE_COPY_FIELDS})
+
+    def with_exclude(self, exclude: Sequence[str]) -> Universe:
+        """Return a copy of this ``Universe`` with updated ``exclude``, keeping schedule origin."""
+        dedup = _normalize_exclude(exclude)
+        return self if dedup == self.exclude else self._copy(exclude=dedup)
+
+    @property
+    def schedule_origin(self) -> ScheduleOrigin:
+        """Whether ``every`` was implicitly defaulted or explicitly provided."""
+        return self._schedule_origin
+
+    @property
+    def is_ranked(self) -> bool:
+        """Return ``True`` when cross-sectional top-K or bottom-K selection is enabled."""
+        return self.top is not None or self.bottom is not None
+
+    @property
+    def needs_select_exec(self) -> bool:
+        """Return ``True`` when Stage-1 ``UniverseSelectExpr`` execution is required."""
+        return (
+            self.is_ranked
+            or self.every is not None
+            or self.min_age is not None
+            or self.min_size is not None
+            or self.max_stale is not None
+        )
+
+    @property
+    def min_age_spec(self) -> DurationSpec | None:
+        """Return pre-parsed ``DurationSpec`` for ``min_age`` (or ``None`` when unset)."""
+        return self._min_age_spec
+
+    def resolve_anchor_ns(self, every_ns: int) -> int:
+        """Resolve bucket anchor epoch timestamp in UTC nanoseconds for ``every_ns``."""
+        require_int_ge(every_ns, "every_ns", 1)
+        if self.anchor is not None:
+            return (date.fromisoformat(self.anchor).toordinal() - _EPOCH_ORDINAL) * _DAY_NS
+        return _MONDAY_1970_01_05_NS if (every_ns % _WEEK_NS == 0) else 0
+
+    def resolve_for_timeframe(self, base_timeframe: str | None) -> Universe:
+        """Validate ``every`` against ``base_timeframe``, lifting implicit ``'1d'`` if coarser."""
+        if base_timeframe is None or self.every is None or self.every == "base":
+            return self
+        base_ns = parse_timeframe_ns(base_timeframe)
+        every_ns = parse_timeframe_ns(self.every)
+        if every_ns >= base_ns:
+            return self
+        if self._schedule_origin is ScheduleOrigin.EXPLICIT:
+            raise InvalidExprError(
+                f"Universe rebalance schedule every={self.every!r} cannot be finer than "
+                f"execution timeframe {base_timeframe!r}."
+            )
+        return self._copy(every=base_timeframe, _schedule_origin=ScheduleOrigin.DEFAULT)
+
+    def resolve_every_ns(self, base_timeframe: str) -> int | None:
+        """Resolve effective reconstitution interval in nanoseconds for ``base_timeframe``."""
+        resolved = self.resolve_for_timeframe(base_timeframe)
+        if resolved.every is None:
+            return None
+        if resolved.every == "base":
+            return parse_timeframe_ns(base_timeframe)
+        return parse_timeframe_ns(resolved.every)
+
+    def cse_key(self) -> tuple[Any, ...]:
+        """Return a hashable, ``Expr``-safe structural key covering all canonicalized fields."""
+        every_key: tuple[Any, ...] | None
+        if self.every is None:
+            every_key = None
+        elif self.every == "base":
+            every_key = ("base",)
+        else:
+            every_key = ("ns", parse_timeframe_ns(self.every))
+
+        age_spec = self._min_age_spec
+        age_key = (
+            (age_spec.kind.value, age_spec.bars, age_spec.nanoseconds)
+            if age_spec is not None
+            else None
+        )
+
+        stale_key: tuple[Any, ...] | None
+        if self.max_stale is None:
+            stale_key = None
+        elif isinstance(self.max_stale, int):
+            stale_key = ("bars", self.max_stale)
+        else:
+            stale_key = ("ns", parse_wall_duration_ns(self.max_stale))
+
+        return (
+            ExprKey(self.where) if self.where is not None else None,
+            ExprKey(self.by) if self.by is not None else None,
+            self.top,
+            self.bottom,
+            every_key,
+            self.anchor,
+            self.buffer,
+            age_key,
+            self.min_size,
+            stale_key,
+            self.on_drop,
+            tuple(sorted(self.exclude)),
+        )
+
+    def __hash__(self) -> int:
+        return hash(self.cse_key())
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if not isinstance(other, Universe):
+            return False
+        return self.cse_key() == other.cse_key()
+
+
+UniverseSpec = Universe
 
 
 @dataclass(frozen=True, slots=True)
@@ -751,6 +1120,7 @@ __all__ = [
     "ReenterMode",
     "ResolutionModeLiteral",
     "ScaleOutSpec",
+    "ScheduleOrigin",
     "SessionFlattenSpec",
     "SideRule",
     "SizeKind",
@@ -764,6 +1134,8 @@ __all__ = [
     "StopRef",
     "StopRefLiteral",
     "StrategyMode",
+    "Universe",
+    "UniverseDropPolicy",
     "UniverseSpec",
     "WeightsSpec",
     "parse_duration",

@@ -25,6 +25,7 @@ lazy from naughty.expr import (
     parse_timeframe_ns,
     resolve_ffill_limit,
 )
+lazy from naughty.runner._stage1 import universe_with_common_excludes
 lazy from naughty.runner.data import (
     BarTimestampAlignment,
     DataInput,
@@ -186,7 +187,7 @@ class _SweepSharedConfig:
         dataset: _PreparedDataset | None = None,
     ) -> Any:
         ds = self.dataset if dataset is None else dataset
-        return item.strategy.compile(
+        compiled = item.strategy.compile(
             instruments=ds.instrument_id_strs,
             timeframe=ds.timeframe,
             missing_bar=self.missing_bar,
@@ -197,6 +198,11 @@ class _SweepSharedConfig:
             reference_only=self.ref_tuple,
             _plan=item.bound_plan,
         )
+        if ds.stage1_universe_overrides:
+            override = ds.stage1_universe_overrides.get(item.bound_plan.universe_spec.cse_key())
+            if override is not None:
+                compiled.naughty_set_stage1_universe_override(override)
+        return compiled
 
 
 @dataclass(frozen=True, slots=True)
@@ -356,6 +362,9 @@ def _prepare_grid_and_dataset[**P](
     fees: Fees | None,
     bar_timestamps: BarTimestampAlignment,
     allow_empty: bool = False,
+    missing_bar: MissingBarPolicy = "ffill",
+    ffill_limit: FfillLimitInput = None,
+    enable_stage1_pruning: bool = False,
 ) -> _PreparedGrid | None:
     if isinstance(strategy_or_template, Strategy):
         grid: list[tuple[dict[str, Any], Strategy]] = [({}, strategy_or_template)]
@@ -379,12 +388,15 @@ def _prepare_grid_and_dataset[**P](
     union_refs: dict[str, None] = {}
     union_tradable: dict[str, None] = {}
     union_adapters: dict[Any, Any] = {}
+    grid_plans: list[StrategyPlan] = []
     needs_tick = False
+    any_portfolio_model = False
     first_plan: StrategyPlan | None = None
     for _, strat in grid:
         for ad in strat.adapters:
             union_adapters.setdefault(_adapter_dedup_key(ad), ad)
         plan = strat.inspect(timeframe=timeframe, symbol=symbol)
+        grid_plans.append(plan)
         if first_plan is None:
             first_plan = plan
         union_tfs.update(dict.fromkeys(plan.timeframes))
@@ -394,9 +406,15 @@ def _prepare_grid_and_dataset[**P](
         if plan.tradable_symbols is not None:
             union_tradable.update(dict.fromkeys(plan.tradable_symbols))
         needs_tick = needs_tick or plan.min_resolution == "tick"
+        any_portfolio_model = any_portfolio_model or plan.uses_portfolio_model
 
     assert first_plan is not None
     tfs_tuple = tuple(union_tfs)
+    union_uni = universe_with_common_excludes(grid_plans)
+    representative_uni_slot = next(
+        (p.universe_where_slot for p in grid_plans if p.universe_where_slot is not None),
+        first_plan.universe_where_slot,
+    )
     union_plan = replace(
         first_plan,
         timeframes=tfs_tuple,
@@ -405,6 +423,9 @@ def _prepare_grid_and_dataset[**P](
         reference_only_symbols=tuple(union_refs),
         tradable_symbols=(tuple(union_tradable) if union_tradable else first_plan.tradable_symbols),
         min_resolution="tick" if needs_tick else "bar",
+        uses_portfolio_model=any_portfolio_model,
+        universe_spec=union_uni,
+        universe_where_slot=representative_uni_slot,
     )
     dataset = _prepare_execution_dataset(
         data,
@@ -423,6 +444,10 @@ def _prepare_grid_and_dataset[**P](
         venue=venue,
         fees=fees,
         bar_timestamps=bar_timestamps,
+        missing_bar=missing_bar,
+        ffill_limit=ffill_limit,
+        universe_plans=grid_plans,
+        enable_stage1_pruning=enable_stage1_pruning,
     )
     ref_tuple = tuple(sorted(dataset.reference_symbols))
     indexed_items = [
@@ -599,6 +624,9 @@ def run(
         venue=venue,
         fees=fees,
         bar_timestamps=bar_timestamps,
+        missing_bar=missing_bar,
+        ffill_limit=ffill_limit,
+        enable_stage1_pruning=True,
     )
     ref_only = tuple(sorted(dataset.reference_symbols))
     bound_plan = strategy.inspect(
@@ -618,6 +646,10 @@ def run(
         reference_only=ref_only,
         _plan=bound_plan,
     )
+    if dataset.stage1_universe_overrides:
+        override = dataset.stage1_universe_overrides.get(bound_plan.universe_spec.cse_key())
+        if override is not None:
+            compiled.naughty_set_stage1_universe_override(override)
     return execute_nautilus_backtest(
         compiled,
         dataset=dataset,
@@ -680,6 +712,9 @@ def sweep[**P](
         fees=fees,
         bar_timestamps=bar_timestamps,
         allow_empty=True,
+        missing_bar=missing_bar,
+        ffill_limit=ffill_limit,
+        enable_stage1_pruning=True,
     )
     if prepared is None:
         return SweepResult(template_name=template.name, results=())

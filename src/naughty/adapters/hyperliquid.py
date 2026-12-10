@@ -83,9 +83,9 @@ class HLFeePreset(StrEnum):
 type HLEnvironmentLiteral = HLEnvironment | HyperliquidEnvironment | Literal["mainnet", "testnet"]
 type HLFeePresetLiteral = HLFeePreset | Literal["retail_tt", "median_tt", "conserv_tm", "vip_tt"]
 
-HYPERLIQUID_MAINNET_INFO_URL = "https://api.hyperliquid.xyz/info"
-HYPERLIQUID_TESTNET_INFO_URL = "https://api.hyperliquid-testnet.xyz/info"
-HL_PRIVATE_KEY_ENV_NAMES: tuple[str, ...] = (
+HYPERLIQUID_MAINNET_INFO_URL: Final[str] = "https://api.hyperliquid.xyz/info"
+HYPERLIQUID_TESTNET_INFO_URL: Final[str] = "https://api.hyperliquid-testnet.xyz/info"
+HL_PRIVATE_KEY_ENV_NAMES: Final[tuple[str, ...]] = (
     "HL_PRIVATE_KEY",
     "HYPERLIQUID_PRIVATE_KEY",
 )
@@ -99,7 +99,7 @@ HYPERLIQUID_LIVE_POLL_STREAMS: Final[frozenset[str]] = frozenset(
     }
 )
 
-HYPERLIQUID_LIVE_STREAMS: frozenset[str] = frozenset(
+HYPERLIQUID_LIVE_STREAMS: Final[frozenset[str]] = frozenset(
     {
         "oi",
         "premium",
@@ -118,7 +118,7 @@ HYPERLIQUID_LIVE_STREAMS: frozenset[str] = frozenset(
 )
 
 
-_ASSET_CTX_FIELDS: tuple[tuple[str, str], ...] = (
+_ASSET_CTX_FIELDS: Final[tuple[tuple[str, str], ...]] = (
     ("openInterest", "oi"),
     ("premium", "premium"),
     ("funding", "funding"),
@@ -127,7 +127,7 @@ _ASSET_CTX_FIELDS: tuple[tuple[str, str], ...] = (
     ("midPx", "mid_px"),
 )
 
-_WS_ALL_DEX_CTX_FIELDS: tuple[tuple[str, str], ...] = (
+_WS_ALL_DEX_CTX_FIELDS: Final[tuple[tuple[str, str], ...]] = (
     ("open_interest", "oi"),
     ("premium", "premium"),
     ("funding_rate", "funding"),
@@ -142,7 +142,7 @@ _WS_ALL_DEX_CTX_FIELDS: tuple[tuple[str, str], ...] = (
     ("impact_ask", "impact_ask"),
 )
 
-_DEFAULT_HL_RETRY = RetryPolicy(
+_DEFAULT_HL_RETRY: Final[RetryPolicy] = RetryPolicy(
     retries=3,
     status_backoff_factor=0.25,
     transport_backoff_factor=0.25,
@@ -188,9 +188,7 @@ def canonical_hl_coin(symbol: str) -> str:
     s = symbol.strip()
     if ".HYPERLIQUID" in s:
         s = s.split(".HYPERLIQUID", 1)[0]
-    if s.endswith("-USD-PERP"):
-        s = s[: -len("-USD-PERP")]
-    return s
+    return s.removesuffix("-USD-PERP")
 
 
 def _run_coro_sync[T](coro_factory: Callable[[], Coroutine[Any, Any, T]]) -> T:
@@ -224,12 +222,10 @@ def _parse_ctx_fields(
         if math.isfinite(prem):
             out["premium"] = prem
 
-    raw_impact = ctx.get("impactPxs")
-    if raw_impact is None:
-        raw_impact = ctx.get("impact_pxs")
+    raw_impact = ctx.get("impactPxs") or ctx.get("impact_pxs")
     if (
         isinstance(raw_impact, Sequence)
-        and not isinstance(raw_impact, (str, bytes))
+        and not isinstance(raw_impact, str | bytes)
         and len(raw_impact) >= 2
     ):
         bid = parse_finite_float(raw_impact[0])
@@ -286,7 +282,7 @@ def _post_hl_info(
     req_kwargs: dict[str, Any] = {"json": payload}
     if timeout is not None:
         req_kwargs["timeout"] = timeout
-    resp = request_with_retry(
+    return request_with_retry(
         http,
         "POST",
         url,
@@ -294,8 +290,7 @@ def _post_hl_info(
         sleeper=sleeper,
         service_label="Hyperliquid",
         **req_kwargs,
-    )
-    return resp.json()
+    ).json()
 
 
 def _iter_meta_and_asset_ctxs(
@@ -354,6 +349,7 @@ def discover_hl_universe(
     top_n: int | None = None,
     min_day_ntl_vlm: float = 0.0,
     include_hip3: bool = False,
+    include_delisted: bool = False,
     dex: str = "xyz",
     exclude: Collection[str] = (),
     transport: httpx.BaseTransport | None = None,
@@ -362,11 +358,12 @@ def discover_hl_universe(
     retries: int = 3,
     sleeper: Callable[[float], None] | None = None,
 ) -> list[str]:
-    """Discover active Hyperliquid perpetual symbols ranked by 24h notional volume.
+    """Discover Hyperliquid perpetual symbols ranked by 24h notional volume.
 
     Queries ``metaAndAssetCtxs`` (plus HIP-3 dex ``metaAndAssetCtxs`` when ``include_hip3=True``),
-    skips ``isDelisted`` entries, filters ``dayNtlVlm >= min_day_ntl_vlm``, sorts by
-    ``(dayNtlVlm desc, coin asc)``, and slices ``top_n`` if specified.
+    skips ``isDelisted`` entries unless ``include_delisted=True``, filters
+    ``dayNtlVlm >= min_day_ntl_vlm``, sorts by ``(dayNtlVlm desc, coin asc)``, and slices
+    ``top_n`` if specified.
     """
     if top_n is not None and (isinstance(top_n, bool) or int(top_n) < 0):
         raise ValueError(f"top_n must be a non-negative integer or None, got {top_n!r}")
@@ -387,7 +384,7 @@ def discover_hl_universe(
             for info, ctx in _iter_meta_and_asset_ctxs(
                 http, url, dex=dex_name, policy=policy, sleeper=sleeper
             ):
-                if bool(info.get("isDelisted", False)):
+                if not include_delisted and bool(info.get("isDelisted", False)):
                     continue
                 coin = str(info.get("name", "")).strip()
                 if not coin or coin in excluded:
@@ -399,11 +396,8 @@ def discover_hl_universe(
                 if prev is None or vlm > prev:
                     vlm_by_coin[coin] = vlm
 
-    ranked = sorted(vlm_by_coin.items(), key=lambda item: (-item[1], item[0]))
-    coins = [coin for coin, _ in ranked]
-    if top_n is not None:
-        return coins[: int(top_n)]
-    return coins
+    coins = [coin for coin, _ in sorted(vlm_by_coin.items(), key=lambda item: (-item[1], item[0]))]
+    return coins if top_n is None else coins[: int(top_n)]
 
 
 def fetch_hl_listing_timestamps_ms(
@@ -727,6 +721,22 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         with _hl_http_client(client, timeout=timeout, transport=transport) as http:
             yield http
 
+    def _iter_dex_ctxs(
+        self,
+        http: httpx.Client,
+        dex: str | None,
+        *,
+        timeout: float,
+    ) -> Iterator[tuple[Mapping[str, Any], Mapping[str, Any]]]:
+        return _iter_meta_and_asset_ctxs(
+            http,
+            self.info_url,
+            dex=dex,
+            timeout=timeout,
+            policy=self._retry_policy,
+            sleeper=self._sleeper,
+        )
+
     def fetch_all_asset_ctxs(
         self,
         *,
@@ -750,21 +760,12 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         out: dict[str, dict[str, float]] = {}
         with self._resolve_http(timeout=timeout, client=client, transport=transport) as http:
             for dex_name in dexes:
-                for info, ctx in _iter_meta_and_asset_ctxs(
-                    http,
-                    self.info_url,
-                    dex=dex_name,
-                    timeout=timeout,
-                    policy=self._retry_policy,
-                    sleeper=self._sleeper,
-                ):
+                for info, ctx in self._iter_dex_ctxs(http, dex_name, timeout=timeout):
                     if bool(info.get("isDelisted", False)):
                         continue
-                    name = str(info.get("name", "")).strip()
-                    if not name:
-                        continue
-                    parsed = parse_asset_ctx_entry(ctx)
-                    if parsed:
+                    if (name := str(info.get("name", "")).strip()) and (
+                        parsed := parse_asset_ctx_entry(ctx)
+                    ):
                         out[name] = parsed
         return out
 
@@ -852,14 +853,7 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         out: dict[str, dict[str, float]] = {}
         with self._resolve_http(timeout=timeout, client=client, transport=transport) as http:
             for dex in dexes:
-                for info, ctx in _iter_meta_and_asset_ctxs(
-                    http,
-                    self.info_url,
-                    dex=dex,
-                    timeout=timeout,
-                    policy=self._retry_policy,
-                    sleeper=self._sleeper,
-                ):
+                for info, ctx in self._iter_dex_ctxs(http, dex, timeout=timeout):
                     name = str(info.get("name", ""))
                     if name in wanted_by_coin:
                         out[wanted_by_coin[name]] = parse_asset_ctx_entry(ctx)
@@ -871,12 +865,13 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         top_n: int | None = None,
         min_day_ntl_vlm: float = 0.0,
         include_hip3: bool | None = None,
+        include_delisted: bool = False,
         exclude: Collection[str] = (),
         transport: httpx.BaseTransport | None = None,
         client: httpx.Client | None = None,
         timeout: float = 20.0,
     ) -> list[str]:
-        """Discover active Hyperliquid perpetuals sorted by ``(dayNtlVlm desc, coin asc)``."""
+        """Discover Hyperliquid perpetuals sorted by ``(dayNtlVlm desc, coin asc)``."""
         eff_hip3 = self.hip3 if include_hip3 is None else bool(include_hip3)
         eff_dex = self.dex or "xyz"
         eff_transport = transport if transport is not None else self._http_transport
@@ -885,6 +880,7 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
             top_n=None if self._symbols is not None else top_n,
             min_day_ntl_vlm=min_day_ntl_vlm,
             include_hip3=eff_hip3,
+            include_delisted=include_delisted,
             dex=eff_dex,
             exclude=exclude,
             transport=eff_transport,
