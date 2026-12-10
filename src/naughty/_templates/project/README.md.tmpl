@@ -30,8 +30,7 @@ uv run python strategies/ema_cross.py
 # Backtest with custom parameters
 uv run naughty backtest strategies/ema_cross.py --param fast=12 --param slow=26
 
-# Backtest on local Parquet / CSV data and export an interactive Plotly tearsheet
-# (install optional tearsheet extra first: uv add "naughty[tearsheet]")
+# Backtest on local Parquet / CSV data and export an interactive uPlot HTML (or .md) tearsheet
 uv run naughty backtest strategies/ema_cross.py \
   --data data/btc_1h.parquet \
   --timeframe 1h \

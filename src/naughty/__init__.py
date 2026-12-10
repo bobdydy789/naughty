@@ -119,6 +119,8 @@ lazy from naughty.runner import (
     Fees,
     FeeTierMode,
     SweepResult,
+    TearsheetFormat,
+    TearsheetTheme,
     TieredFeeConfig,
     TieredFeeModel,
     VenueSpec,
@@ -240,7 +242,7 @@ sys.modules[__name__].__class__ = _NaughtyModule
 try:
     __version__: str = _pkg_version("naughty")
 except PackageNotFoundError:
-    __version__ = "0.10.0"
+    __version__ = "0.11.0"
 
 __all__ = [
     "BINANCE_FEE_PRESETS",
@@ -347,6 +349,8 @@ __all__ = [
     "StressResult",
     "SweepResult",
     "SynthesizedBar",
+    "TearsheetFormat",
+    "TearsheetTheme",
     "TieredFeeConfig",
     "TieredFeeModel",
     "TradFi",

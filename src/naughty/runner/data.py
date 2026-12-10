@@ -449,8 +449,7 @@ def _require_pandas(feature: str) -> Any:
     except ImportError as exc:
         raise ImportError(
             f"pandas is required for {feature}. "
-            "Install optional support with `pip install 'naughty[pandas]'` "
-            "(or `pip install 'naughty[tearsheet]'`)."
+            "Install optional support with `pip install 'naughty[pandas]'`."
         ) from exc
     return pd
 

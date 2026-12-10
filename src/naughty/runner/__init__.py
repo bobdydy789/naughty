@@ -23,6 +23,7 @@ lazy from naughty.runner.data import (
 lazy from naughty.runner.results import BacktestResult, SweepResult
 lazy from naughty.runner.session import execute_nautilus_backtest
 lazy from naughty.runner.sweep import run, shutdown_sweep_pool, sweep
+lazy from naughty.runner.tearsheet import TearsheetFormat, TearsheetTheme
 lazy from naughty.runner.venues import (
     PRESET_VENUES,
     AssetClass,
@@ -65,6 +66,8 @@ __all__ = [
     "QuantizedOhlcv",
     "SingleDataSource",
     "SweepResult",
+    "TearsheetFormat",
+    "TearsheetTheme",
     "TieredFeeConfig",
     "TieredFeeModel",
     "VenueSpec",

@@ -322,7 +322,9 @@ def test_single_asset_mode_a_backtest_outcomes_and_reports(tmp_path: Path) -> No
     ts_path = res.tearsheet(tmp_path / "mode_a_tearsheet.html", theme="nautilus_dark")
     html_text = ts_path.read_text(encoding="utf-8")
     assert len(html_text) > 1_000
-    assert "plotly" in html_text.lower()
+    assert "uplot" in html_text.lower()
+    assert "IBM Plex Mono" in html_text
+    assert 'data-theme="dark"' in html_text
 
 
 @pytest.mark.parametrize(

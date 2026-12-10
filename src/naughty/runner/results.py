@@ -4,22 +4,26 @@ import logging
 import math
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final, overload
 lazy from pathlib import Path
 
 import numpy as np
 import polars as pl
-lazy from nautilus_trader.analysis import TearsheetConfig, create_tearsheet_from_stats
 
 lazy from naughty.expr import InvalidExprError, parse_timeframe_ns
-lazy from naughty.runner.data import _DAY_NS, _require_pandas
+lazy from naughty.runner import tearsheet as _tearsheet
+lazy from naughty.runner.data import _DAY_NS
 lazy from naughty.runner.venues import AssetClass
 lazy from naughty.validation import stats as _vstats
+
+if TYPE_CHECKING:
+    from naughty.runner.tearsheet import TearsheetFormat, TearsheetTheme
 
 logger = logging.getLogger(__name__)
 
 _NS_PER_YEAR: Final[float] = 365.25 * 86_400.0 * 1_000_000_000.0
 _EQUITY_RTH_NS_PER_YEAR: Final[float] = 252.0 * 6.5 * 3_600.0 * 1_000_000_000.0
+_DAY_NS_F: Final[float] = 86_400.0 * 1_000_000_000.0
 _DEFAULT_DIAGNOSTIC_KEYS: Final[tuple[str, ...]] = (
     "stop_hits",
     "tp_hits",
@@ -66,6 +70,19 @@ _MONTHLY_SCHEMA: Final[frozendict[str, Any]] = frozendict(
         "win_rate": pl.Float64,
     }
 )
+_DRAWDOWNS_SCHEMA: Final[frozendict[str, Any]] = frozendict(
+    {
+        "rank": pl.Int64,
+        "peak_ts": pl.Int64,
+        "trough_ts": pl.Int64,
+        "recovery_ts": pl.Int64,
+        "depth": pl.Float64,
+        "duration_bars": pl.Int64,
+        "duration_days": pl.Float64,
+        "recovery_bars": pl.Int64,
+        "recovered": pl.Boolean,
+    }
+)
 _SWEEP_METRIC_COLS: Final[tuple[str, ...]] = (
     "total_return",
     "cagr",
@@ -81,13 +98,6 @@ _SWEEP_METRIC_COLS: Final[tuple[str, ...]] = (
     "stop_hit_rate",
     "final_equity",
 )
-
-
-def _has_finite_stat_values(stats: Mapping[str, Any]) -> bool:
-    return any(
-        isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(float(v))
-        for v in stats.values()
-    )
 
 
 def _step_returns(eq_vals: np.ndarray, initial_capital: float) -> np.ndarray:
@@ -153,6 +163,18 @@ class BacktestResult:
     _asset_class: AssetClass | None = field(default=None, repr=False)
 
     __hash__ = None  # type: ignore[assignment]
+
+    def __repr__(self) -> str:
+        m = self.metrics
+        return (
+            f"BacktestResult(strategy_name={self.strategy_name!r}, timeframe={self.timeframe!r}, "
+            f"params={self.params!r}, "
+            f"equity={self.initial_capital:,.2f}->{self.final_equity:,.2f}, "
+            f"return={float(m.get('total_return', 0.0)) * 100.0:+.2f}%, "
+            f"sharpe={float(m.get('sharpe', 0.0)):.3f}, "
+            f"max_dd={float(m.get('max_drawdown', 0.0)) * 100.0:.2f}%, "
+            f"trades={int(m.get('trade_count', 0))})"
+        )
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, BacktestResult):
@@ -320,77 +342,96 @@ class BacktestResult:
             prev_eq = end_eq
         return pl.DataFrame(rows, schema=_MONTHLY_SCHEMA)
 
+    def drawdowns(self, top: int = 5) -> pl.DataFrame:
+        """Return the top ``top`` underwater drawdown episodes sorted by depth descending."""
+        if top < 1:
+            raise InvalidExprError(f"top must be >= 1, got {top!r}.")
+        eq_ts, _ = self._equity_arrays()
+        if self._equity_raw is not None:
+            dd_vals = self._equity_raw[2]
+        else:
+            dd_vals = (
+                self._ensure_equity_df().get_column("drawdown").to_numpy().astype(np.float64)
+            )
+        episodes = _tearsheet.detect_drawdown_episodes(
+            eq_ts, dd_vals, parse_timeframe_ns(self.timeframe)
+        )[:top]
+        if not episodes:
+            return pl.DataFrame(schema=_DRAWDOWNS_SCHEMA)
+        rows = [
+            {
+                "rank": ep.rank,
+                "peak_ts": ep.peak_ts,
+                "trough_ts": ep.trough_ts,
+                "recovery_ts": ep.recovery_ts,
+                "depth": ep.depth,
+                "duration_bars": ep.duration_bars,
+                "duration_days": ep.duration_days,
+                "recovery_bars": ep.recovery_bars,
+                "recovered": ep.recovered,
+            }
+            for ep in episodes
+        ]
+        return pl.DataFrame(rows, schema=_DRAWDOWNS_SCHEMA)
+
+    def tearsheet_stats(
+        self,
+        *,
+        benchmark: pl.DataFrame | Sequence[float] | np.ndarray | None = None,
+    ) -> dict[str, Any]:
+        """Return a structured, JSON-safe quant tearsheet report dictionary."""
+        data = _tearsheet.build_tearsheet_data(self, benchmark=benchmark)
+        return _tearsheet.tearsheet_to_dict(data)
+
+    @overload
     def tearsheet(
         self,
-        path: str | Path = "tearsheet.html",
+        path: str | Path,
         *,
+        format: TearsheetFormat = "auto",
         title: str | None = None,
-        theme: str = "nautilus_dark",
-    ) -> Path:
-        """Render interactive Nautilus v2 Plotly HTML tearsheet via ``nautilus_trader.analysis``."""
-        pd = _require_pandas("BacktestResult.tearsheet()")
-        out_path = Path(path)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        resolved_title = title or f"{self.strategy_name} ({self.timeframe})"
-        if self._nautilus_returns_ts.size > 0:
-            idx = pd.to_datetime(self._nautilus_returns_ts, unit="ns", utc=True)
-            ret_series = pd.Series(self._nautilus_returns_vals, index=idx, dtype=float)
-        else:
-            eq_ts, eq_vals = self._equity_arrays()
-            if eq_vals.size >= 2:
-                idx = pd.to_datetime(eq_ts, unit="ns", utc=True)
-                ret_series = pd.Series(
-                    _step_returns(eq_vals, self.initial_capital), index=idx, dtype=float
-                )
-            else:
-                ret_series = pd.Series(
-                    [0.0],
-                    index=pd.to_datetime([0], unit="ns", utc=True),
-                    dtype=float,
-                )
+        theme: TearsheetTheme = "auto",
+        benchmark: pl.DataFrame | Sequence[float] | np.ndarray | None = None,
+        width: int = 80,
+    ) -> Path: ...
 
-        stats_pnls = self._nautilus_stats_pnls or {
-            "USD": {
-                "PnL (total)": self.final_equity - self.initial_capital,
-                "PnL% (total)": float(self.metrics.get("total_return", 0.0)) * 100.0,
-                "Win Rate": float(self.metrics.get("win_rate", 0.0)),
-                "Expectancy": float(self.metrics.get("expectancy", 0.0)),
-            }
-        }
-        stats_returns = (
-            self._nautilus_stats_returns
-            if (
-                self._nautilus_returns_ts.size > 0
-                and _has_finite_stat_values(self._nautilus_stats_returns)
-            )
-            else {
-                "Sharpe Ratio (252 days)": float(self.metrics.get("sharpe", 0.0)),
-                "Sortino Ratio (252 days)": float(self.metrics.get("sortino", 0.0)),
-                "Profit Factor": float(self.metrics.get("profit_factor", 0.0)),
-                "Max Drawdown": -abs(float(self.metrics.get("max_drawdown", 0.0))),
-                "CAGR (252 days)": float(self.metrics.get("cagr", 0.0)),
-                "Calmar Ratio (252 days)": float(self.metrics.get("calmar", 0.0)),
-            }
+    @overload
+    def tearsheet(
+        self,
+        path: None = None,
+        *,
+        format: TearsheetFormat = "terminal",
+        title: str | None = None,
+        theme: TearsheetTheme = "auto",
+        benchmark: pl.DataFrame | Sequence[float] | np.ndarray | None = None,
+        width: int = 80,
+    ) -> str: ...
+
+    def tearsheet(
+        self,
+        path: str | Path | None = None,
+        *,
+        format: TearsheetFormat = "auto",  # noqa: A002 - public tearsheet keyword argument
+        title: str | None = None,
+        theme: TearsheetTheme = "auto",
+        benchmark: pl.DataFrame | Sequence[float] | np.ndarray | None = None,
+        width: int = 80,
+    ) -> Path | str:
+        """Render a quant tearsheet in ``terminal`` (Braille), ``markdown``, or ``html`` (uPlot).
+
+        When ``path`` is provided, infers format from file extension (``.html`` / ``.md`` /
+        ``.txt``) unless ``format`` is explicitly specified, writes UTF-8 to disk, and returns
+        the written ``Path``. When ``path`` is ``None``, returns the rendered string directly.
+        """
+        return _tearsheet.render_tearsheet(
+            self,
+            path,
+            format=format,
+            title=title,
+            theme=theme,
+            benchmark=benchmark,
+            width=width,
         )
-        stats_general = (
-            self._nautilus_stats_general
-            if _has_finite_stat_values(self._nautilus_stats_general)
-            else {
-                "Win Rate": float(self.metrics.get("win_rate", 0.0)),
-                "Expectancy": float(self.metrics.get("expectancy", 0.0)),
-            }
-        )
-        cfg = TearsheetConfig(theme=theme, title=resolved_title)
-        create_tearsheet_from_stats(
-            stats_pnls=stats_pnls,
-            stats_returns=stats_returns,
-            stats_general=stats_general,
-            returns=ret_series,
-            output_path=str(out_path),
-            title=resolved_title,
-            config=cfg,
-        )
-        return out_path
 
     def diagnose(self) -> dict[str, Any]:
         """Return an LLM-friendly dictionary of risk/return ratios and execution diagnostics."""
@@ -754,6 +795,109 @@ def _annualization_periods(tf_ns: int, asset_class: AssetClass | None = None) ->
     return _NS_PER_YEAR / float(tf_ns)
 
 
+def _summarize_drawdown_episodes(
+    eq_ts: np.ndarray,
+    drawdowns: np.ndarray,
+    tf_ns: int,
+) -> tuple[float, int, float, float]:
+    """Return ``(avg_dd_depth, max_dd_dur_bars, max_dd_dur_days, time_underwater_pct)``."""
+    n = int(drawdowns.size)
+    if n == 0:
+        return 0.0, 0, 0.0, 0.0
+
+    underwater_bars = 0
+    ep_depths: list[float] = []
+    max_dur_bars = 0
+    max_dur_days = 0.0
+    in_dd = False
+    peak_idx = 0
+    cur_depth = 0.0
+
+    for i in range(n):
+        dd = float(drawdowns[i])
+        if dd > 1e-12:
+            underwater_bars += 1
+            if not in_dd:
+                in_dd = True
+                peak_idx = i - 1 if i > 0 else 0
+                cur_depth = dd
+            elif dd > cur_depth:
+                cur_depth = dd
+        elif in_dd:
+            dur_bars = max(1, i - peak_idx)
+            dur_ns = max(tf_ns, int(eq_ts[i]) - int(eq_ts[peak_idx]))
+            dur_days = float(dur_ns) / _DAY_NS_F
+            ep_depths.append(cur_depth)
+            if dur_bars > max_dur_bars:
+                max_dur_bars = dur_bars
+            if dur_days > max_dur_days:
+                max_dur_days = dur_days
+            in_dd = False
+
+    if in_dd:
+        last_idx = n - 1
+        dur_bars = max(1, last_idx - peak_idx + (1 if peak_idx == last_idx else 0))
+        dur_ns = max(tf_ns, int(eq_ts[last_idx]) - int(eq_ts[peak_idx]) + tf_ns)
+        dur_days = float(dur_ns) / _DAY_NS_F
+        ep_depths.append(cur_depth)
+        if dur_bars > max_dur_bars:
+            max_dur_bars = dur_bars
+        if dur_days > max_dur_days:
+            max_dur_days = dur_days
+
+    avg_dd = (sum(ep_depths) / len(ep_depths)) if ep_depths else 0.0
+    time_uw = float(underwater_bars) / float(n)
+    return avg_dd, max_dur_bars, max_dur_days, time_uw
+
+
+def _compute_exposure_pct(
+    eq_ts: np.ndarray,
+    trades_raw: Mapping[str, list[Any]],
+) -> float:
+    """Compute exact fraction of bars with at least one open position via interval sweep."""
+    n = int(eq_ts.size)
+    ts_opened = trades_raw.get("ts_opened")
+    if n == 0 or not ts_opened:
+        return 0.0
+    ts_closed = trades_raw["ts_closed"]
+    is_closed = trades_raw["is_closed"]
+
+    diff = np.zeros(n + 1, dtype=np.int64)
+    for t_open, t_close, closed in zip(ts_opened, ts_closed, is_closed, strict=True):
+        s = int(np.searchsorted(eq_ts, int(t_open), side="left"))
+        e = (
+            int(np.searchsorted(eq_ts, int(t_close), side="right"))
+            if (closed and t_close is not None)
+            else n
+        )
+        s = min(max(s, 0), n)
+        e = min(max(e, s), n)
+        if e > s:
+            diff[s] += 1
+            diff[e] -= 1
+    active = np.cumsum(diff[:-1]) > 0
+    return float(np.mean(active))
+
+
+def _compute_trade_streaks(closed_pnls: Sequence[float]) -> tuple[int, int]:
+    max_wins = max_losses = cur_wins = cur_losses = 0
+    for pnl in closed_pnls:
+        if pnl > 0.0:
+            cur_wins += 1
+            cur_losses = 0
+            if cur_wins > max_wins:
+                max_wins = cur_wins
+        elif pnl < 0.0:
+            cur_losses += 1
+            cur_wins = 0
+            if cur_losses > max_losses:
+                max_losses = cur_losses
+        else:
+            cur_wins = 0
+            cur_losses = 0
+    return max_wins, max_losses
+
+
 def _compute_return_metrics(
     eq_ts: np.ndarray,
     eq_vals: np.ndarray,
@@ -765,6 +909,7 @@ def _compute_return_metrics(
     step_rets: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float, float, float, float, float, float]:
     periods_per_year = _annualization_periods(tf_ns, asset_class)
+    sqrt_ppy = math.sqrt(periods_per_year)
     peaks = np.maximum.accumulate(np.maximum(eq_vals, initial_capital))
     drawdowns = np.where(peaks > 0.0, np.maximum((peaks - eq_vals) / peaks, 0.0), 0.0)
     max_dd = float(np.max(drawdowns)) if drawdowns.size > 0 else 0.0
@@ -775,17 +920,16 @@ def _compute_return_metrics(
         else (_step_returns(eq_vals, initial_capital) if eq_vals.size > 0 else np.empty(0))
     )
 
-    sharpe = 0.0
-    sortino = 0.0
+    sharpe = sortino = 0.0
     if rets.size >= 2:
         mean_r = float(np.mean(rets))
         std_r = float(np.std(rets, ddof=1))
         if std_r > 1e-15:
-            sharpe = (mean_r / std_r) * math.sqrt(periods_per_year)
+            sharpe = (mean_r / std_r) * sqrt_ppy
         downside = np.minimum(rets, 0.0)
         downside_rms = float(np.sqrt(np.mean(downside * downside)))
         if downside_rms > 1e-15:
-            sortino = (mean_r / downside_rms) * math.sqrt(periods_per_year)
+            sortino = (mean_r / downside_rms) * sqrt_ppy
 
     total_return = (final_equity / initial_capital) - 1.0 if initial_capital > 0.0 else 0.0
     cagr = 0.0
@@ -798,11 +942,74 @@ def _compute_return_metrics(
     return drawdowns, max_dd, total_return, cagr, sharpe, sortino, calmar
 
 
+def _compute_extended_return_metrics(
+    eq_ts: np.ndarray,
+    drawdowns: np.ndarray,
+    rets: np.ndarray,
+    *,
+    total_return: float,
+    cagr: float,
+    max_dd: float,
+    tf_ns: int,
+    asset_class: AssetClass | None = None,
+) -> dict[str, float | int]:
+    sqrt_ppy = math.sqrt(_annualization_periods(tf_ns, asset_class))
+    ulcer_index = float(np.sqrt(np.mean(drawdowns * drawdowns))) if drawdowns.size > 0 else 0.0
+    avg_dd, max_dd_bars, max_dd_days, time_uw = _summarize_drawdown_episodes(
+        eq_ts, drawdowns, tf_ns
+    )
+
+    volatility = downside_vol = omega = gain_to_pain = 0.0
+    var_95 = cvar_95 = var_99 = cvar_99 = tail_ratio = 0.0
+    if rets.size >= 2:
+        volatility = float(np.std(rets, ddof=1)) * sqrt_ppy
+        downside = np.minimum(rets, 0.0)
+        downside_vol = float(np.sqrt(np.mean(downside * downside))) * sqrt_ppy
+
+        pos_sum = float(np.sum(np.maximum(rets, 0.0)))
+        neg_sum = abs(float(np.sum(downside)))
+        if neg_sum > 1e-15:
+            omega = pos_sum / neg_sum
+            gain_to_pain = float(np.sum(rets)) / neg_sum
+        elif pos_sum > 1e-15:
+            omega = float("inf")
+            gain_to_pain = float("inf")
+
+        q01, q05, q95 = (float(q) for q in np.quantile(rets, (0.01, 0.05, 0.95)))
+        var_95, var_99 = q05, q01
+        tail_95 = rets[rets <= q05]
+        cvar_95 = float(np.mean(tail_95)) if tail_95.size > 0 else q05
+        tail_99 = rets[rets <= q01]
+        cvar_99 = float(np.mean(tail_99)) if tail_99.size > 0 else q01
+        if abs(q05) > 1e-15:
+            tail_ratio = abs(q95 / q05)
+
+    return {
+        "volatility": volatility,
+        "downside_volatility": downside_vol,
+        "avg_drawdown": avg_dd,
+        "ulcer_index": ulcer_index,
+        "max_drawdown_duration_bars": max_dd_bars,
+        "max_drawdown_duration_days": max_dd_days,
+        "time_underwater_pct": time_uw,
+        "omega": omega,
+        "martin_ratio": (cagr / ulcer_index) if ulcer_index > 1e-12 else 0.0,
+        "recovery_factor": (total_return / max_dd) if max_dd > 1e-12 else 0.0,
+        "gain_to_pain": gain_to_pain,
+        "var_95": var_95,
+        "cvar_95": cvar_95,
+        "var_99": var_99,
+        "cvar_99": cvar_99,
+        "tail_ratio": tail_ratio,
+    }
+
+
 def _extract_trades_columns(
     positions: Sequence[Any],
-) -> tuple[dict[str, list[Any]], list[float]]:
+) -> tuple[dict[str, list[Any]], list[float], list[int]]:
     trades_raw: dict[str, list[Any]] = {k: [] for k in _TRADES_SCHEMA}
     closed_pnls: list[float] = []
+    closed_durations_ns: list[int] = []
 
     for pos in _dedup_positions(positions):
         rpnl = pos.realized_pnl
@@ -810,8 +1017,10 @@ def _extract_trades_columns(
         pos_comms = pos.commissions()
         comm_val = sum(float(m.as_double()) for m in pos_comms) if pos_comms else 0.0
         is_closed = bool(pos.is_closed)
+        dur_ns = int(pos.duration_ns)
         if is_closed:
             closed_pnls.append(pnl_val)
+            closed_durations_ns.append(dur_ns)
         avg_c = pos.avg_px_close
         ts_c = pos.ts_closed
         for key, val in (
@@ -825,11 +1034,11 @@ def _extract_trades_columns(
             ("commission", comm_val),
             ("ts_opened", int(pos.ts_opened)),
             ("ts_closed", int(ts_c) if ts_c is not None else None),
-            ("duration_ns", int(pos.duration_ns)),
+            ("duration_ns", dur_ns),
             ("is_closed", is_closed),
         ):
             trades_raw[key].append(val)
-    return trades_raw, closed_pnls
+    return trades_raw, closed_pnls, closed_durations_ns
 
 
 def _compute_order_totals(orders: Sequence[Any]) -> tuple[float, float]:
@@ -895,10 +1104,23 @@ def _compute_metrics_and_frames(
         asset_class=asset_class,
         step_rets=step_rets,
     )
-    trades_raw, closed_pnls = _extract_trades_columns(positions)
+    ext_metrics = _compute_extended_return_metrics(
+        eq_ts,
+        drawdowns,
+        step_rets,
+        total_return=total_return,
+        cagr=cagr,
+        max_dd=max_dd,
+        tf_ns=tf_ns,
+        asset_class=asset_class,
+    )
+    trades_raw, closed_pnls, closed_durs_ns = _extract_trades_columns(positions)
     trade_count = len(trades_raw["position_id"])
 
-    expectancy = t_stat = win_rate = profit_factor = 0.0
+    expectancy = t_stat = win_rate = profit_factor = payoff_ratio = 0.0
+    avg_win = avg_loss = largest_win = largest_loss = kelly_fraction = 0.0
+    avg_trade_dur_hours = 0.0
+    max_consec_wins = max_consec_losses = 0
     if closed_pnls:
         wins = [p for p in closed_pnls if p > 0.0]
         losses = [p for p in closed_pnls if p < 0.0]
@@ -912,7 +1134,25 @@ def _compute_metrics_and_frames(
             if gross_loss > 1e-12
             else (float("inf") if gross_win > 0.0 else 0.0)
         )
+        avg_win = (gross_win / len(wins)) if wins else 0.0
+        avg_loss = (sum(losses) / len(losses)) if losses else 0.0
+        largest_win = max(wins) if wins else 0.0
+        largest_loss = min(losses) if losses else 0.0
+        abs_avg_loss = abs(avg_loss)
+        payoff_ratio = (
+            avg_win / abs_avg_loss
+            if abs_avg_loss > 1e-12
+            else (float("inf") if avg_win > 0.0 else 0.0)
+        )
+        if math.isfinite(payoff_ratio) and payoff_ratio > 1e-12:
+            kelly_fraction = win_rate - (1.0 - win_rate) / payoff_ratio
+        elif math.isinf(payoff_ratio) and win_rate > 0.0:
+            kelly_fraction = win_rate
+        max_consec_wins, max_consec_losses = _compute_trade_streaks(closed_pnls)
+        if closed_durs_ns:
+            avg_trade_dur_hours = float(np.mean(closed_durs_ns)) / 3_600_000_000_000.0
 
+    exposure_pct = _compute_exposure_pct(eq_ts, trades_raw)
     total_notional, total_commissions = _compute_order_totals(orders)
     mean_eq = float(np.mean(eq_vals)) if eq_vals.size > 0 else initial_capital
     turnover = (total_notional / mean_eq) if mean_eq > 0.0 else 0.0
@@ -937,12 +1177,24 @@ def _compute_metrics_and_frames(
         "max_drawdown": max_dd,
         "max_drawdown_pct": max_dd,
         "calmar": calmar,
+        **ext_metrics,
         "win_rate": win_rate,
         "expectancy": expectancy,
         "t_stat": t_stat,
         "profit_factor": profit_factor,
+        "payoff_ratio": payoff_ratio,
+        "avg_win": avg_win,
+        "avg_loss": avg_loss,
+        "largest_win": largest_win,
+        "largest_loss": largest_loss,
+        "max_consec_wins": max_consec_wins,
+        "max_consec_losses": max_consec_losses,
+        "avg_trade_duration_hours": avg_trade_dur_hours,
+        "kelly_fraction": kelly_fraction,
+        "exposure_pct": exposure_pct,
         "trade_count": trade_count,
         "turnover": turnover,
+        "total_commissions": total_commissions,
         "fee_drag_pct": fee_drag_pct,
         "stop_hit_rate": stop_hit_rate,
         "total_funding_pnl": float(total_funding_pnl),

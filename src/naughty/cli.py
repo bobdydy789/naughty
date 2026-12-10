@@ -780,7 +780,21 @@ def _cmd_backtest(args: argparse.Namespace) -> int:
         venue=args.venue,
         fee_model=loaded.fee_model,
     )
-    tearsheet_path = res.tearsheet(args.tearsheet) if args.tearsheet else None
+    tearsheet_path: Path | None = None
+    tearsheet_stdout: str | None = None
+    if args.tearsheet:
+        if args.tearsheet == "-":
+            tearsheet_stdout = res.tearsheet(
+                None,
+                format=args.tearsheet_format,
+                theme=args.theme,
+            )
+        else:
+            tearsheet_path = res.tearsheet(
+                args.tearsheet,
+                format=args.tearsheet_format,
+                theme=args.theme,
+            )
 
     if args.json:
         _print_json(
@@ -795,7 +809,12 @@ def _cmd_backtest(args: argparse.Namespace) -> int:
             }
         )
     elif not args.quiet:
-        print(res.summary())
+        if tearsheet_stdout is not None:
+            print(tearsheet_stdout)
+        elif args.chart:
+            print(res.tearsheet(None, format="terminal"))
+        else:
+            print(res.summary())
         if args.diagnose:
             print(_style("\nDiagnostics:", _ANSI_BOLD))
             for key, value in res.diagnose().items():
@@ -1493,7 +1512,29 @@ def _build_parser() -> argparse.ArgumentParser:
     bt_p.add_argument(
         "--tearsheet",
         metavar="PATH",
-        help="Write an interactive Nautilus HTML tearsheet to `PATH`.",
+        help=(
+            "Write a quant tearsheet to `PATH` (infers uPlot `.html`, `.md`, or `.txt` from "
+            "extension; pass `-` to print to stdout)."
+        ),
+    )
+    bt_p.add_argument(
+        "--tearsheet-format",
+        choices=("auto", "html", "markdown", "terminal"),
+        default="auto",
+        help=(
+            "Tearsheet output format (default: `auto` from file extension, or `terminal` for `-`)."
+        ),
+    )
+    bt_p.add_argument(
+        "--theme",
+        choices=("auto", "dark", "light"),
+        default="auto",
+        help="HTML tearsheet color theme (default: `auto` following system preference).",
+    )
+    bt_p.add_argument(
+        "--chart",
+        action="store_true",
+        help="Print a terminal Braille equity/drawdown chart and full quant tearsheet to stdout.",
     )
     bt_p.add_argument(
         "--diagnose", action="store_true", help="Print detailed execution and OMS diagnostics."
