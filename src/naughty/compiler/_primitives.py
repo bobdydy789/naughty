@@ -301,24 +301,16 @@ def _resolve_price_rule(
     return px
 
 
-def _resolve_target_price_unrestricted(
-    rule_kind: PriceRuleKind,
-    val: float,
-    side: OrderSide,
-    anchor_px: float,
-) -> float:
-    """Resolve target price allowing dynamic AT prices that have crossed entry."""
-    return _resolve_price_rule(rule_kind, val, side, anchor_px, favorable=True, strict_side=False)
-
-
 def _compute_sl_price(
     rule_kind: PriceRuleKind,
     frozen_val: float,
     side: OrderSide,
     anchor_px: float,
+    *,
+    strict_side: bool = True,
 ) -> float:
     return _resolve_price_rule(
-        rule_kind, frozen_val, side, anchor_px, favorable=False, strict_side=True
+        rule_kind, frozen_val, side, anchor_px, favorable=False, strict_side=strict_side
     )
 
 
@@ -327,9 +319,11 @@ def _compute_tp_price(
     frozen_val: float,
     side: OrderSide,
     anchor_px: float,
+    *,
+    strict_side: bool = True,
 ) -> float:
     return _resolve_price_rule(
-        rule_kind, frozen_val, side, anchor_px, favorable=True, strict_side=True
+        rule_kind, frozen_val, side, anchor_px, favorable=True, strict_side=strict_side
     )
 
 

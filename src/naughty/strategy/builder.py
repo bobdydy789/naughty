@@ -420,8 +420,15 @@ class Strategy:
         sl_anchor: StopAnchorLiteral | StopAnchor = "fill_price",
         ref: StopRefLiteral | StopRef = "rebalance_px",
         cooldown: StopCooldownLiteral | StopCooldown = "next_rebalance",
+        dynamic: bool = False,
     ) -> Strategy:
-        """Return a new ``Strategy`` with Mode A (shared or directional) or Mode B stop-loss."""
+        """Return a new ``Strategy`` with Mode A (shared or directional) or Mode B stop-loss.
+
+        ``dynamic=True`` (Mode A, ``sl_anchor="fill_price"``) re-evaluates the stop expression
+        on each bar while open and moves the resting stop to it; a non-finite value at entry
+        enters unprotected, and a non-finite value later keeps the last resting stop.
+        """
+        require_bool_flag(dynamic, "stop_loss(dynamic=...)")
         shared_rule, long_rule, short_rule = _parse_directional_price_rules(
             pct=pct,
             offset=offset,
@@ -445,7 +452,11 @@ class Strategy:
                 None
                 if rule is None
                 else StopLossSpec(
-                    rule=rule, sl_anchor=anchor_enum, ref=ref_enum, cooldown=cooldown_enum
+                    rule=rule,
+                    sl_anchor=anchor_enum,
+                    ref=ref_enum,
+                    cooldown=cooldown_enum,
+                    dynamic=dynamic,
                 )
             )
 
@@ -1015,6 +1026,16 @@ class Strategy:
                 raise InvalidExprError(
                     "stop_loss(ref=..., cooldown=...) options are only valid in Mode B (.weights)."
                 )
+            if sl_spec is not None and sl_spec.dynamic:
+                if sl_spec.sl_anchor is not StopAnchor.FILL_PRICE:
+                    raise InvalidExprError(
+                        "stop_loss(dynamic=True) requires sl_anchor='fill_price'."
+                    )
+                if self.scale_out_spec is not None:
+                    raise InvalidExprError(
+                        "stop_loss(dynamic=True) cannot be combined with .scale_out(...); both "
+                        "move the resting stop."
+                    )
         for side_label, side_rule, side_sl in sides:
             if side_rule is None:
                 continue
@@ -1073,6 +1094,10 @@ class Strategy:
             if spec_val is not None:
                 raise InvalidExprError(msg)
         if self.stop_loss_spec is not None:
+            if self.stop_loss_spec.dynamic:
+                raise InvalidExprError(
+                    "stop_loss(dynamic=True) is only valid for Mode A (.long/.short)."
+                )
             if self.stop_loss_spec.sl_anchor is not StopAnchor.FILL_PRICE:
                 raise InvalidExprError(
                     "stop_loss(sl_anchor=...) is only valid for Mode A (.long/.short)."
