@@ -139,7 +139,7 @@ sys.modules[__name__].__class__ = _NaughtyModule
 try:
     __version__: str = _pkg_version("naughty")
 except PackageNotFoundError:
-    __version__ = "0.11.4"
+    __version__ = "0.12.0"
 
 __all__ = [
     "BacktestResult",

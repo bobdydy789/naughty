@@ -29,7 +29,10 @@ lazy from naughty.live.state import (
     _atomic_write_json,
     consume_flatten_request,
     has_flatten_request,
+    read_strategy_halt_status,
     write_flatten_request,
+    write_halt_request,
+    write_resume_request,
 )
 
 if sys.platform == "win32":  # pragma: no cover - Windows fallback
@@ -63,9 +66,15 @@ _FORBIDDEN_UNIT_SECRETS: Final[tuple[str, ...]] = (
     "COINBASE_API_SECRET",
     "POLYMARKET_PRIVATE_KEY",
     "KALSHI_PRIVATE_KEY",
+    "NAUGHTY_OPS_TOKEN",
+    "NAUGHTY_OPS_CONTROL_TOKEN",
+    "NAUGHTY_WEBHOOK_URL",
+    "NAUGHTY_TELEGRAM_BOT_TOKEN",
+    "NAUGHTY_DISCORD_WEBHOOK_URL",
 )
 _FORBIDDEN_UNIT_SECRET_RE: Final[re.Pattern[str]] = re.compile(
-    r"\b[A-Z][A-Z0-9_]*(?:_PRIVATE_KEY|_API_SECRET|_API_PASSPHRASE|_SECRET_KEY|_AUTH_TOKEN)\b"
+    r"(?:\b[A-Z][A-Z0-9_]*(?:_PRIVATE_KEY|_API_SECRET|_API_PASSPHRASE|_SECRET_KEY|_AUTH_TOKEN|_BOT_TOKEN|_OPS_TOKEN|_CONTROL_TOKEN|_WEBHOOK_URL)\b"
+    r"|https?://(?:discord(?:app)?\.com/api/webhooks/|api\.telegram\.org/bot))"
 )
 type LogSource = Literal["auto", "events", "journal"]
 type ResolvedLogSource = Literal["events", "journal"]
@@ -173,6 +182,22 @@ class RunInspection:
     unit_path: Path | None
     unit_active: bool
     manifest: RunManifest | None
+    halted: bool = False
+    risk_tripped: bool = False
+    halt_reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HaltResult:
+    """Result of ``halt_run(...)`` or ``resume_run(...)``."""
+
+    name: str
+    state_dir: Path
+    status: RunStatus
+    action: Literal["halt", "resume"]
+    reason: str
+    request_written: bool
+    request_path: Path | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -551,6 +576,7 @@ def inspect_run_status(
     else:
         status = RunStatus.UNKNOWN
 
+    halted, risk_tripped, halt_reason = read_strategy_halt_status(resolved_dir)
     return RunInspection(
         state_dir=resolved_dir,
         name=name,
@@ -561,6 +587,9 @@ def inspect_run_status(
         unit_path=unit_path,
         unit_active=unit_active,
         manifest=manifest,
+        halted=halted,
+        risk_tripped=risk_tripped,
+        halt_reason=halt_reason,
     )
 
 
@@ -654,6 +683,7 @@ def build_service_exec_start(
     signal_no_announce: bool = False,
     risk_limits: RiskLimits | None = None,
     flatten_on_stop: bool = False,
+    on_disconnect: str | None = None,
     allocated_capital: float | None = None,
     isolate_positions: bool = False,
     python_executable: str | None = None,
@@ -741,6 +771,8 @@ def build_service_exec_start(
         _add_opts((("--account-address", account_address), ("--vault-address", vault_address)))
         if confirm_live:
             cmd.append("--confirm-live")
+    if on_disconnect and on_disconnect != "restart":
+        cmd.extend(("--on-disconnect", str(on_disconnect)))
     return " ".join(_quote_systemd_arg(tok) for tok in cmd)
 
 
@@ -1034,6 +1066,75 @@ def _count_ledger_open_positions(state_dir: Path) -> int:
             return len(reader.positions())
     except Exception:
         return 0
+
+
+def _control_run(
+    state_dir: str | Path,
+    *,
+    action: Literal["halt", "resume"],
+    reason: str,
+    require_active: bool,
+    systemd_dir: Path | None = None,
+    command_runner: CommandRunner | None = None,
+) -> HaltResult:
+    inspection = inspect_run_status(
+        state_dir,
+        systemd_dir=systemd_dir,
+        command_runner=command_runner or default_command_runner,
+    )
+    resolved_dir = inspection.state_dir
+    is_active = (
+        inspection.unit_name is not None and inspection.unit_active
+    ) or inspection.lock_held
+    req_path: Path | None = None
+    if not require_active or is_active:
+        writer = write_halt_request if action == "halt" else write_resume_request
+        req_path = writer(resolved_dir, reason=reason)
+    return HaltResult(
+        name=inspection.name,
+        state_dir=resolved_dir,
+        status=inspection.status,
+        action=action,
+        reason=reason,
+        request_written=req_path is not None,
+        request_path=req_path,
+    )
+
+
+def halt_run(
+    state_dir: str | Path,
+    *,
+    reason: str = "cli_halt",
+    systemd_dir: Path | None = None,
+    command_runner: CommandRunner | None = None,
+) -> HaltResult:
+    """Signal a running managed session to enter reduce-only halt mode."""
+    return _control_run(
+        state_dir,
+        action="halt",
+        reason=reason,
+        require_active=True,
+        systemd_dir=systemd_dir,
+        command_runner=command_runner,
+    )
+
+
+def resume_run(
+    state_dir: str | Path,
+    *,
+    reason: str = "cli_resume",
+    systemd_dir: Path | None = None,
+    command_runner: CommandRunner | None = None,
+) -> HaltResult:
+    """Signal a halted managed session to clear halt state and resume new entries."""
+    return _control_run(
+        state_dir,
+        action="resume",
+        reason=reason,
+        require_active=False,
+        systemd_dir=systemd_dir,
+        command_runner=command_runner,
+    )
 
 
 def flatten_run(
@@ -1490,6 +1591,7 @@ __all__ = [
     "CommandResult",
     "CommandRunner",
     "FlattenResult",
+    "HaltResult",
     "LogSource",
     "ResolvedLogSource",
     "RunInspection",
@@ -1506,6 +1608,7 @@ __all__ = [
     "default_systemd_user_dir",
     "flatten_run",
     "follow_events_log",
+    "halt_run",
     "inspect_run_status",
     "install_and_start_service",
     "is_pid_alive",
@@ -1518,6 +1621,7 @@ __all__ = [
     "render_systemd_unit",
     "resolve_log_source",
     "resolve_run_dir",
+    "resume_run",
     "sanitize_run_name",
     "save_run_manifest",
     "stop_run",

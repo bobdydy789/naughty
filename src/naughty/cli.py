@@ -38,7 +38,18 @@ lazy from naughty.compiler.risk import RiskLimits
 lazy from naughty.expr import InvalidExprError, NaughtyError, parse_wall_duration_ns
 lazy from naughty.live.ledger import (
     DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
+    DEFAULT_SQL_MAX_ROWS,
+    DEFAULT_SQL_TIMEOUT_MS,
     LEDGER_FILENAME,
+    LiveLedgerReader,
+    ledger_schema_prompt,
+)
+lazy from naughty.live.ops import (
+    DEFAULT_OPS_HOST,
+    DEFAULT_OPS_POLL_SECS,
+    DEFAULT_OPS_PORT,
+    OpsServer,
+    ops_config_from_env,
 )
 lazy from naughty.live.report import (
     CellAlign,
@@ -63,16 +74,19 @@ lazy from naughty.live.service import (
     default_runs_root,
     flatten_run,
     follow_events_log,
+    halt_run,
     inspect_run_status,
     install_and_start_service,
     read_events_log,
     resolve_log_source,
     resolve_run_dir,
+    resume_run,
     sanitize_run_name,
     stop_run,
     stream_journal_logs,
     unit_name_for_run,
 )
+lazy from naughty.live.sinks import WebhookSink
 lazy from naughty.live.state import DEFAULT_EVENTS_BACKUP_COUNT, DEFAULT_EVENTS_MAX_BYTES
 lazy from naughty.live.watchdog import (
     DEFAULT_WATCHDOG_SECS,
@@ -1903,6 +1917,15 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             hint="Pass --service to install a systemd user unit with EnvironmentFile=.",
             exit_code=2,
         )
+    if getattr(args, "webhook", None) is not None and args.service:
+        raise CliError(
+            "--webhook cannot be combined with --service (webhook URLs may contain secrets).",
+            hint=(
+                "Run `naughty ops serve --service --env-file ops.env` for fleet alerting, "
+                "or pass webhook credentials via --env-file."
+            ),
+            exit_code=2,
+        )
 
     env_file_path: Path | None = None
     if args.env_file is not None:
@@ -1990,6 +2013,7 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             confirm_live=bool(getattr(args, "confirm_live", False)),
             risk_limits=risk_limits,
             flatten_on_stop=flatten_on_stop,
+            on_disconnect=str(getattr(args, "on_disconnect", "restart")),
             allocated_capital=allocated_capital,
             isolate_positions=isolate_positions,
             **signal_service_kwargs,
@@ -2045,6 +2069,9 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             print(f"  stop:      naughty stop {install_res.name}")
         return 0
 
+    webhook_url = getattr(args, "webhook", None)
+    event_sink = WebhookSink(str(webhook_url)) if webhook_url else None
+
     common_kwargs: dict[str, Any] = {
         "timeframe": timeframe,
         "venue": venue_name,
@@ -2059,6 +2086,8 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
         "warmup_bars": warmup_bars,
         "risk_limits": risk_limits,
         "flatten_on_stop": flatten_on_stop,
+        "on_disconnect": str(getattr(args, "on_disconnect", "restart")),
+        "event_sink": event_sink,
         "allocated_capital": allocated_capital,
         "isolate_positions": isolate_positions,
         "stale_feed_timeout": stale_feed_spec,
@@ -2171,6 +2200,121 @@ def _cmd_stop(args: argparse.Namespace) -> int:
     if res.removed_unit_path is not None:
         print(f"  removed unit: {res.removed_unit_path}")
     print(f"  state_dir:    {res.state_dir} (preserved for `naughty report`)")
+    return 0
+
+
+def _cmd_halt_or_resume(args: argparse.Namespace, *, action: str) -> int:
+    state_dir = _resolve_run_dir_cli(
+        args.target,
+        hint="Pass a run name from `naughty run --name/--service` or a valid --state-dir path.",
+    )
+    fn = halt_run if action == "halt" else resume_run
+    res = fn(state_dir, reason=str(args.reason), command_runner=_SERVICE_COMMAND_RUNNER)
+    if args.json:
+        _print_json(
+            {
+                "name": res.name,
+                "state_dir": str(res.state_dir),
+                "status": res.status.value,
+                "action": res.action,
+                "reason": res.reason,
+                "request_written": res.request_written,
+            }
+        )
+        return 0
+    if not args.quiet:
+        if not res.request_written:
+            print(
+                f"{_style('Not running:', f'{_ANSI_BOLD}{_ANSI_YELLOW}')} "
+                f"{res.name} (status={res.status.value})"
+            )
+        elif action == "halt":
+            print(
+                f"{_style('Halt requested:', f'{_ANSI_BOLD}{_ANSI_YELLOW}')} "
+                f"{res.name} (reduce-only mode; reason={res.reason})"
+            )
+        else:
+            print(
+                f"{_style('Resume requested:', f'{_ANSI_BOLD}{_ANSI_GREEN}')} "
+                f"{res.name} (reason={res.reason})"
+            )
+    return 0
+
+
+def _cmd_halt(args: argparse.Namespace) -> int:
+    return _cmd_halt_or_resume(args, action="halt")
+
+
+def _cmd_resume(args: argparse.Namespace) -> int:
+    return _cmd_halt_or_resume(args, action="resume")
+
+
+def _cmd_ops_serve(args: argparse.Namespace) -> int:
+    poll_secs = _validate_positive_float(args.poll_interval, "--poll-interval")
+    port = _validate_nonneg_int(args.port, "--port")
+    if port > 65_535:
+        raise CliError(f"--port must be in [0, 65535], got {port}.", exit_code=2)
+    cfg = ops_config_from_env(
+        runs_dir=args.runs_dir,
+        host=str(args.host),
+        port=port,
+        allow_control=bool(args.allow_control),
+        poll_interval_secs=poll_secs,
+    )
+    server = OpsServer(cfg)
+    server.serve_forever()
+    return 0
+
+
+def _cmd_ops_schema(args: argparse.Namespace) -> int:
+    prompt = ledger_schema_prompt()
+    if args.json:
+        _print_json({"prompt": prompt})
+        return 0
+    print(prompt)
+    return 0
+
+
+def _cmd_ops_sql(args: argparse.Namespace) -> int:
+    max_rows = _validate_positive_int(args.max_rows, "--max-rows")
+    timeout_ms = _validate_positive_int(args.timeout_ms, "--timeout-ms")
+    state_dir = _resolve_run_dir_cli(
+        args.target,
+        hint="Pass a run name or a state_dir containing ledger.db.",
+    )
+    db_path = state_dir / LEDGER_FILENAME
+    if not db_path.is_file():
+        raise CliError(
+            f"Ledger not found: {db_path}",
+            hint="Verify the run has started and created ledger.db.",
+            exit_code=1,
+        )
+    try:
+        with LiveLedgerReader(db_path) as rdr:
+            res = rdr.query_sql(args.sql, max_rows=max_rows, timeout_ms=timeout_ms)
+    except (ValueError, PermissionError, TimeoutError) as exc:
+        raise CliError(str(exc), exit_code=2) from exc
+    if args.json:
+        _print_json(
+            {
+                "columns": list(res.columns),
+                "rows": [list(r) for r in res.rows],
+                "row_count": len(res.rows),
+                "truncated": res.truncated,
+                "elapsed_ms": res.elapsed_ms,
+            }
+        )
+        return 0
+    if not res.columns:
+        return 0
+    print(
+        render_table(
+            list(res.columns),
+            [["" if v is None else str(v) for v in row] for row in res.rows],
+        )
+    )
+    if res.truncated:
+        print(f"(truncated at {len(res.rows)} rows; pass --max-rows to adjust)")
     return 0
 
 
@@ -2699,6 +2843,23 @@ def _add_live_session_flags(
         "--flatten-on-stop",
         action="store_true",
         help="Cancel open orders and submit reduce-only market closes on graceful shutdown.",
+    )
+    parser.add_argument(
+        "--on-disconnect",
+        choices=("restart", "flatten_and_halt"),
+        default="restart",
+        help=(
+            "Action when stale-feed tripwire fires: `restart` (default) or "
+            "`flatten_and_halt` (best-effort flatten + persist halted state)."
+        ),
+    )
+    parser.add_argument(
+        "--webhook",
+        metavar="URL",
+        help=(
+            "Optional webhook URL for foreground runs (cannot be combined with `--service`; "
+            "for fleet alerting use `naughty ops serve`)."
+        ),
     )
     parser.add_argument(
         "--max-drawdown-pct",
@@ -3438,6 +3599,113 @@ def _build_parser() -> argparse.ArgumentParser:
         "--flatten",
         action="store_true",
         help="Request emergency flatten (cancel open orders + reduce-only closes) before stopping.",
+    )
+
+    halt_p = _add_subparser(
+        subparsers,
+        "halt",
+        help_text="Put a running session into reduce-only halt mode (keeps stops/exits active).",
+        epilog="Examples:\n  `naughty halt ema-cross-live --reason manual_pause`\n",
+        handler=_cmd_halt,
+    )
+    halt_p.add_argument("target", help="Run name (under runs root) or `state_dir` path.")
+    halt_p.add_argument(
+        "--reason",
+        default="cli_halt",
+        help="Audit reason recorded in `.halt_request` and `events.jsonl`.",
+    )
+
+    resume_p = _add_subparser(
+        subparsers,
+        "resume",
+        help_text="Clear halt state on a managed session so new entries may resume.",
+        epilog="Examples:\n  `naughty resume ema-cross-live`\n",
+        handler=_cmd_resume,
+    )
+    resume_p.add_argument("target", help="Run name (under runs root) or `state_dir` path.")
+    resume_p.add_argument(
+        "--reason",
+        default="cli_resume",
+        help="Audit reason recorded in `.resume_request` and `events.jsonl`.",
+    )
+
+    ops_p = _add_subparser(
+        subparsers,
+        "ops",
+        help_text="Fleet operations HTTP daemon, LLM ledger schema, and read-only SQL queries.",
+        epilog=(
+            "Examples:\n"
+            "  `naughty ops serve --port 8790`\n"
+            "  `naughty ops schema`\n"
+            '  `naughty ops sql ema-cross-live "SELECT * FROM v_execution_tca"`\n'
+        ),
+    )
+    ops_p.set_defaults(help_parser=ops_p)
+    ops_sub = ops_p.add_subparsers(dest="ops_cmd", metavar="{serve,schema,sql}")
+
+    ops_serve_p = _add_subparser(
+        ops_sub,
+        "serve",
+        help_text="Run the fleet operations HTTP server, Prometheus `/metrics`, and alert watcher.",
+        epilog="Examples:\n  `naughty ops serve --host 127.0.0.1 --port 8790 --allow-control`\n",
+        handler=_cmd_ops_serve,
+    )
+    ops_serve_p.add_argument(
+        "--host",
+        default=DEFAULT_OPS_HOST,
+        help=f"Bind host (default: `{DEFAULT_OPS_HOST}`).",
+    )
+    ops_serve_p.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_OPS_PORT,
+        help=f"Bind port (default: `{DEFAULT_OPS_PORT}`).",
+    )
+    ops_serve_p.add_argument(
+        "--runs-dir",
+        metavar="DIR",
+        help="Override runs root directory (default: `NAUGHTY_RUNS_DIR` or XDG data runs dir).",
+    )
+    ops_serve_p.add_argument(
+        "--allow-control",
+        action="store_true",
+        help="Enable `/halt`, `/resume`, `/flatten` routes (requires `NAUGHTY_OPS_CONTROL_TOKEN`).",
+    )
+    ops_serve_p.add_argument(
+        "--poll-interval",
+        type=float,
+        default=DEFAULT_OPS_POLL_SECS,
+        help=f"Background watcher poll interval in seconds (default: `{DEFAULT_OPS_POLL_SECS}`).",
+    )
+
+    _add_subparser(
+        ops_sub,
+        "schema",
+        help_text="Print the LLM-ready SQLite ledger schema & TCA/PnL views prompt.",
+        epilog="Examples:\n  `naughty ops schema`\n",
+        handler=_cmd_ops_schema,
+    )
+
+    ops_sql_p = _add_subparser(
+        ops_sub,
+        "sql",
+        help_text="Execute a C-sandboxed read-only SQL query against a run's `ledger.db`.",
+        epilog='Examples:\n  `naughty ops sql ema-cross-live "SELECT * FROM v_daily_pnl"`\n',
+        handler=_cmd_ops_sql,
+    )
+    ops_sql_p.add_argument("target", help="Run name (under runs root) or `state_dir` path.")
+    ops_sql_p.add_argument("sql", help="Single read-only SQL SELECT/PRAGMA statement.")
+    ops_sql_p.add_argument(
+        "--max-rows",
+        type=int,
+        default=DEFAULT_SQL_MAX_ROWS,
+        help=f"Maximum rows to return (default: `{DEFAULT_SQL_MAX_ROWS}`).",
+    )
+    ops_sql_p.add_argument(
+        "--timeout-ms",
+        type=int,
+        default=DEFAULT_SQL_TIMEOUT_MS,
+        help=f"Query deadline in milliseconds (default: `{DEFAULT_SQL_TIMEOUT_MS}`).",
     )
 
     flatten_p = _add_subparser(

@@ -69,6 +69,16 @@ class _ModeBHost(_OmsHostBase, Protocol):
         equity: float,
         is_reduce_only: bool = False,
     ) -> bool: ...
+    def naughty_emit_operational_event(self, event: str, **fields: Any) -> None: ...
+    def naughty_track_order_tca(
+        self,
+        cid: ClientOrderId,
+        *,
+        decision_px: float | None,
+        reduce_only: bool,
+        order_context: str,
+        ts_submitted: int | None = None,
+    ) -> None: ...
 
 
 class LegDisposition(IntEnum):
@@ -845,11 +855,53 @@ class _ModeBExecutor:
                 qty=qty_f,
                 position_sign=pos_sign,
             )
+            self._host.naughty_track_order_tca(
+                stop_order.client_order_id,
+                decision_px=trig_f,
+                reduce_only=True,
+                order_context="stop",
+            )
             self._host.submit_order(stop_order)
 
     def cancel_rebalance_timeout_timer(self) -> None:
         _cancel_timer_if_active(self._host.clock, self._rebalancer.ctx.timeout_alert_name)
         self._rebalancer.ctx.timeout_alert_name = None
+
+    def _portfolio_skew_snapshot(
+        self, *, precomp: PrecomputedTapeState, is_live: bool
+    ) -> dict[str, float]:
+        """Compute current net/gross exposure (USD), equity, and net leverage across Mode B legs."""
+        net_usd = 0.0
+        gross_usd = 0.0
+        for idx, iid in enumerate(self._tradable_inst_ids):
+            net_qty = float(self._host.portfolio.net_position(iid))
+            if abs(net_qty) <= _QTY_EPS:
+                continue
+            mark_px = self._valuation.latest_mark_price(
+                idx, tape=self._tape, precomp=precomp, cache=self._host.cache
+            )
+            if not _isfinite(mark_px) or mark_px <= 0.0:
+                continue
+            meta = self._valuation.get_inst_meta(idx, self._host.cache)
+            if meta is None:
+                continue
+            signed = _unit_notional(meta, mark_px) * net_qty
+            net_usd += signed
+            gross_usd += abs(signed)
+        equity = self._valuation.compute_portfolio_equity(
+            portfolio=self._host.portfolio,
+            cache=self._host.cache,
+            is_live=is_live,
+            tape=self._tape,
+            precomp=precomp,
+        )
+        net_lev = (net_usd / equity) if (_isfinite(equity) and equity > 0.0) else 0.0
+        return {
+            "net_exposure_usd": round(net_usd, 2),
+            "gross_exposure_usd": round(gross_usd, 2),
+            "equity": round(equity, 2) if _isfinite(equity) else 0.0,
+            "net_leverage": round(net_lev, 4),
+        }
 
     def on_rebalance_timeout_alert(
         self, event: TimeEvent, *, precomp: PrecomputedTapeState, is_live: bool
@@ -860,6 +912,17 @@ class _ModeBExecutor:
         ctx.timeout_alert_name = None
         if ctx.phase is RebalancePhase.PHASE1_REDUCING:
             stale_p1 = list(ctx.pending_p1_ids)
+            unfilled_orders = [
+                {
+                    "client_order_id": str(cid),
+                    "symbol": (
+                        self._tradable_symbols[task.leg_idx]
+                        if (task := self._exec_tasks.get(cid)) is not None
+                        else None
+                    ),
+                }
+                for cid in stale_p1
+            ]
             ctx.pending_p1_ids.clear()
             ctx.dispatching_batch = True
             try:
@@ -867,6 +930,29 @@ class _ModeBExecutor:
                     _safe_cancel_order(self._host, cid)
             finally:
                 ctx.dispatching_batch = False
+            self._diagnostics["rebalance_timeouts"] += 1
+            on_timeout = (
+                self._spec.weights_spec.on_timeout
+                if self._spec.weights_spec is not None
+                else "proceed"
+            )
+            skew = self._portfolio_skew_snapshot(precomp=precomp, is_live=is_live)
+            self._host.naughty_emit_operational_event(
+                "rebalance_timeout",
+                severity="error" if on_timeout == "abort_increases" else "warning",
+                on_timeout=on_timeout,
+                unfilled_count=len(unfilled_orders),
+                unfilled_orders=unfilled_orders,
+                pending_p2_count=len(ctx.pending_p2_targets),
+                **skew,
+            )
+            if on_timeout == "abort_increases":
+                self.cancel_all_exec_tasks()
+                ctx.pending_p2_targets.clear()
+                ctx.pending_p2_ids.clear()
+                ctx.phase = RebalancePhase.IDLE
+                self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
+                return
             self.execute_phase2_increases(precomp=precomp, is_live=is_live)
 
     def on_order_filled(
@@ -936,6 +1022,12 @@ class _ModeBExecutor:
         self._valuation.invalidate_step_equity()
         self._diagnostics[diag_key] += 1
         on_built(order.client_order_id)
+        self._host.naughty_track_order_tca(
+            order.client_order_id,
+            decision_px=self._fresh_mark_price(idx, _NAN),
+            reduce_only=True,
+            order_context="stop" if diag_key == "stop_hits" else "flatten",
+        )
         self._host.cancel_all_orders(self._tradable_inst_ids[idx])
         self._host.submit_order(order)
         return True
@@ -972,6 +1064,14 @@ class _ModeBExecutor:
             )
             if task is not None:
                 self._exec_tasks[cid] = task
+            self._host.naughty_track_order_tca(
+                cid,
+                decision_px=px,
+                reduce_only=bool(getattr(ord_obj, "is_reduce_only", False)),
+                order_context=(
+                    "rebalance_p1" if phase is RebalancePhase.PHASE1_REDUCING else "rebalance_p2"
+                ),
+            )
             self._host.submit_order(ord_obj)
         ctx.dispatching_batch = False
 

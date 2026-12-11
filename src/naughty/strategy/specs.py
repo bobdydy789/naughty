@@ -1174,6 +1174,10 @@ class SideRule:
         _require_type(self.on_opposite, OppositePolicy)
 
 
+type RebalanceTimeoutLiteral = Literal["proceed", "abort_increases"]
+_REBALANCE_TIMEOUT_POLICIES: Final[frozenset[str]] = frozenset({"proceed", "abort_increases"})
+
+
 @dataclass(frozen=True, slots=True)
 class WeightsSpec:
     """Mode B continuous target-weight specification."""
@@ -1187,6 +1191,7 @@ class WeightsSpec:
     always_close_zero: bool = True
     drift_mode: DriftMode = DriftMode.PER_LEG
     order: OrderSpec = _DEFAULT_MARKET_ORDER
+    on_timeout: RebalanceTimeoutLiteral = "proceed"
 
     def __post_init__(self) -> None:
         active_sources = (
@@ -1231,6 +1236,14 @@ class WeightsSpec:
             raise InvalidExprError(
                 f"Mode B weights(order=...) does not support Order.{self.order.kind.value}(); "
                 "use Order.market(), Order.post_only(), Order.limit_chase(), or Order.twap()."
+            )
+        if (
+            not isinstance(self.on_timeout, str)
+            or self.on_timeout not in _REBALANCE_TIMEOUT_POLICIES
+        ):
+            raise InvalidExprError(
+                "weights(on_timeout=...) must be 'proceed' or 'abort_increases', "
+                f"got {self.on_timeout!r}."
             )
 
     @property

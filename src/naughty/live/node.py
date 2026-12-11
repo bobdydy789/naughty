@@ -68,6 +68,7 @@ lazy from naughty.live.service import (
     mark_manifest_started,
     mark_manifest_stopped,
 )
+lazy from naughty.live.sinks import EventBus, EventSinkProtocol
 lazy from naughty.live.state import (
     DEFAULT_EVENTS_BACKUP_COUNT,
     DEFAULT_EVENTS_MAX_BYTES,
@@ -139,6 +140,8 @@ class _PaperKwargs(TypedDict, total=False, closed=True):
     exec_engine_config: LiveExecutionEngineConfig | None
     risk_limits: RiskLimits | None
     flatten_on_stop: bool
+    on_disconnect: Literal["restart", "flatten_and_halt"]
+    event_sink: EventSinkProtocol | None
     allocated_capital: float | None
     isolate_positions: bool
     _manifest_target: str | None
@@ -147,7 +150,10 @@ class _PaperKwargs(TypedDict, total=False, closed=True):
 logger = logging.getLogger(__name__)
 
 type LiveModeLiteral = Literal["paper", "live"]
+type OnDisconnectLiteral = Literal["restart", "flatten_and_halt"]
 type CacheDatabaseConfig = PostgresCacheConfig | RedisCacheConfig
+
+_ON_DISCONNECT_POLICIES: Final[frozenset[str]] = frozenset({"restart", "flatten_and_halt"})
 
 _STOP_WATCHER_POLL_SECS: Final[float] = 0.05
 _MINUTE_NS: Final[int] = 60 * 1_000_000_000
@@ -389,7 +395,7 @@ def _hydrate_live_warmup(
     warmup_adapters: tuple[WarmupAdapterProtocol, ...],
     ox_adapter: OxArchive | None,
     tradfi_adapters: tuple[YahooTradFi | ParquetTradFi, ...],
-    event_logger: _JsonlEventLogger,
+    event_logger: _JsonlEventLogger | EventBus,
 ) -> tuple[int, dict[str, dict[str, float]], dict[str, float]]:
     warmup_bars_loaded = 0
     seeded_aux: dict[str, dict[str, float]] = {}
@@ -674,11 +680,22 @@ def _run_node(
     exec_engine_config: LiveExecutionEngineConfig | None = None,
     risk_limits: RiskLimits | None = None,
     flatten_on_stop: bool = False,
+    on_disconnect: OnDisconnectLiteral = "restart",
+    event_sink: EventSinkProtocol | None = None,
     allocated_capital: float | None = None,
     isolate_positions: bool = False,
     _manifest_target: str | None = None,
     signal_feed: SignalFeedProtocol | None = None,
 ) -> LiveResult:
+    if not isinstance(on_disconnect, str) or on_disconnect not in _ON_DISCONNECT_POLICIES:
+        raise ValueError(
+            f"on_disconnect must be 'restart' or 'flatten_and_halt', got {on_disconnect!r}."
+        )
+    if on_disconnect == "flatten_and_halt" and state_dir is None:
+        raise ValueError(
+            "on_disconnect='flatten_and_halt' requires state_dir so halted state persists "
+            "across process restarts."
+        )
     if signal_feed is not None:
         if mode != "paper":
             raise ValueError(
@@ -839,6 +856,14 @@ def _run_node(
     with contextlib.ExitStack() as stack:
         ledger: LiveLedger | None = None
         eff_run_name = run_name or (state_root.name if state_root is not None else strategy.name)
+        eff_manifest_mode = "signal-feed" if signal_feed is not None else mode
+        manifest_started = False
+        unhandled_crash = False
+
+        def _maybe_mark_manifest_stopped() -> None:
+            if manifest_started and not unhandled_crash and state_root is not None:
+                mark_manifest_stopped(state_root)
+
         if state_root is not None:
             stack.enter_context(StateDirLock(state_root))
             if (
@@ -859,23 +884,32 @@ def _run_node(
                 mark_manifest_started(
                     state_dir=state_root,
                     name=eff_run_name,
-                    mode=mode,
+                    mode=eff_manifest_mode,
                     strategy_name=strategy.name,
                     target=eff_target,
                     timeframe=timeframe,
                     symbols=traded_syms,
                 )
-                stack.callback(mark_manifest_stopped, state_root)
+                manifest_started = True
+                stack.callback(_maybe_mark_manifest_stopped)
             ledger = LiveLedger.for_state_dir(state_root)
             stack.callback(ledger.close)
             ledger_path = ledger.path
 
-        event_logger = _JsonlEventLogger(
+        jsonl_logger = _JsonlEventLogger(
             events_path,
             max_bytes=events_max_bytes,
             backup_count=events_backup_count,
         )
-        stack.callback(event_logger.close)
+        stack.callback(jsonl_logger.close)
+        event_bus = EventBus(
+            jsonl_logger=jsonl_logger,
+            ledger=ledger,
+            sink=event_sink,
+            run_name=eff_run_name,
+        )
+        stack.callback(event_bus.close)
+        event_logger = event_bus
         close_fn = getattr(live_venue, "close", None)
         if callable(close_fn):
             stack.callback(close_fn)
@@ -920,7 +954,7 @@ def _run_node(
             )
             ledger.record_session_start(
                 run_name=eff_run_name,
-                mode=mode,
+                mode=eff_manifest_mode,
                 strategy_name=strategy.name,
                 trader_id=trader_id,
                 timeframe=timeframe,
@@ -1053,7 +1087,9 @@ def _run_node(
             builder.with_reconciliation_lookback_mins(int(reconciliation_lookback_mins))
         builder.with_timeout_connection_secs(int(timeout_connection_secs))
         builder.with_timeout_disconnection_secs(2)
-        builder.with_delay_post_stop_secs(2 if (mode == "live" or flatten_on_stop) else 1)
+        builder.with_delay_post_stop_secs(
+            2 if (mode == "live" or flatten_on_stop or on_disconnect == "flatten_and_halt") else 1
+        )
         node = builder.build()
 
         handle = node.handle()
@@ -1067,6 +1103,20 @@ def _run_node(
         if state_root is not None:
             _sr = state_root
             compiled.naughty_set_flatten_request_checker(lambda: consume_flatten_request(_sr))
+        if isinstance(signal_feed, TradeGwSignalFeed):
+            prev_disconnect_cb = signal_feed._on_disconnect_timeout
+
+            def _chained_disconnect_cb(info: dict[str, Any]) -> None:
+                event_logger.log(
+                    "signal_feed_disconnect_timeout",
+                    severity="critical",
+                    **info,
+                )
+                if prev_disconnect_cb is not None:
+                    prev_disconnect_cb(info)
+
+            signal_feed.set_disconnect_timeout_callback(_chained_disconnect_cb)
+            stack.callback(signal_feed.set_disconnect_timeout_callback, prev_disconnect_cb)
 
         bridge = _LiveAuxBridgeActor(DataActorConfig())
         effective_on_bar_step = on_bar_step
@@ -1132,6 +1182,8 @@ def _run_node(
             systemd_notifier=notifier if notifier.enabled else None,
             universe_refresh_secs=eff_universe_refresh_secs,
             universe_exclude=_strategy_excluded_symbols(strategy),
+            on_disconnect=on_disconnect,
+            state_root=state_root,
         )
         bridge.last_aux.update(seeded_aux)
         bridge.last_prices.update(seeded_prices)
@@ -1164,6 +1216,15 @@ def _run_node(
 
         try:
             node.run()
+        except Exception as exc:
+            unhandled_crash = True
+            event_logger.log(
+                "session_error",
+                severity="critical",
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
+            raise
         finally:
             watcher_done.set()
             if stop_watcher is not None and stop_watcher.is_alive():
@@ -1283,6 +1344,8 @@ def paper(
     exec_engine_config: LiveExecutionEngineConfig | None = None,
     risk_limits: RiskLimits | None = None,
     flatten_on_stop: bool = False,
+    on_disconnect: OnDisconnectLiteral = "restart",
+    event_sink: EventSinkProtocol | None = None,
     allocated_capital: float | None = None,
     isolate_positions: bool = False,
     _manifest_target: str | None = None,
@@ -1343,6 +1406,8 @@ def paper(
         exec_engine_config=exec_engine_config,
         risk_limits=risk_limits,
         flatten_on_stop=flatten_on_stop,
+        on_disconnect=on_disconnect,
+        event_sink=event_sink,
         allocated_capital=allocated_capital,
         isolate_positions=isolate_positions,
         _manifest_target=_manifest_target,
@@ -1439,6 +1504,8 @@ def live(
     exec_engine_config: LiveExecutionEngineConfig | None = None,
     risk_limits: RiskLimits | None = None,
     flatten_on_stop: bool = False,
+    on_disconnect: OnDisconnectLiteral = "restart",
+    event_sink: EventSinkProtocol | None = None,
     allocated_capital: float | None = None,
     isolate_positions: bool = False,
     _manifest_target: str | None = None,
@@ -1498,6 +1565,8 @@ def live(
         exec_engine_config=exec_engine_config,
         risk_limits=risk_limits,
         flatten_on_stop=flatten_on_stop,
+        on_disconnect=on_disconnect,
+        event_sink=event_sink,
         allocated_capital=allocated_capital,
         isolate_positions=isolate_positions,
         _manifest_target=_manifest_target,
@@ -1508,6 +1577,7 @@ __all__ = [
     "CacheDatabaseConfig",
     "LiveModeLiteral",
     "LiveResult",
+    "OnDisconnectLiteral",
     "_build_live_instrument_map",
     "live",
     "paper",

@@ -36,6 +36,7 @@ from naughty.strategy.specs import (
     OrderSpec,
     PriceRule,
     PriceRuleKind,
+    RebalanceTimeoutLiteral,
     ReenterLiteral,
     ReenterMode,
     ResolutionModeLiteral,
@@ -390,6 +391,7 @@ class Strategy:
         always_close_zero: bool = True,
         drift_mode: DriftModeLiteral | DriftMode | None = None,
         order: OrderSpec | None = None,
+        on_timeout: RebalanceTimeoutLiteral = "proceed",
     ) -> Strategy: ...
 
     @overload
@@ -404,6 +406,7 @@ class Strategy:
         always_close_zero: bool = True,
         drift_mode: DriftModeLiteral | DriftMode | None = None,
         order: OrderSpec | None = None,
+        on_timeout: RebalanceTimeoutLiteral = "proceed",
     ) -> Strategy: ...
 
     def weights(
@@ -417,6 +420,7 @@ class Strategy:
         always_close_zero: bool = True,
         drift_mode: DriftModeLiteral | DriftMode | None = None,
         order: OrderSpec | None = None,
+        on_timeout: RebalanceTimeoutLiteral = "proceed",
     ) -> Strategy:
         """Return a new ``Strategy`` with Mode B continuous target portfolio weights."""
         if target is not None and model is not None:
@@ -467,6 +471,7 @@ class Strategy:
             always_close_zero=always_close_zero,
             drift_mode=resolved_mode,
             order=_DEFAULT_MARKET_ORDER if order is None else order,
+            on_timeout=on_timeout,
         )
         return replace(self, weights_spec=w_spec)
 

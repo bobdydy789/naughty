@@ -117,12 +117,15 @@ class StrategyLifecycleObserver(Protocol):
     def on_position_closed(self, event: PositionClosed, *, strategy: NaughtyStrategy) -> None: ...
 
 
-class _FlattenPhase(StrEnum):
-    """Explicit emergency-flatten lifecycle phase of ``NaughtyStrategy``."""
+class _RunPhase(StrEnum):
+    """Explicit execution, halt, and emergency-flatten FSM state of ``NaughtyStrategy``."""
 
     ACTIVE = "active"
+    HALTED = "halted"
     FLATTENED = "flattened"
+    FLATTENED_HALTED = "flattened_halted"
     STOPPED_FLATTENED = "stopped_flattened"
+    STOPPED_FLATTENED_HALTED = "stopped_flattened_halted"
 
 
 class NaughtyStrategyConfig(StrategyConfig):
@@ -327,7 +330,9 @@ class NaughtyStrategy(NautilusStrategy):
         self._risk_guard: RiskGuard | None = (
             RiskGuard(config.risk_limits) if config.risk_limits is not None else None
         )
-        self._flatten_phase: _FlattenPhase = _FlattenPhase.ACTIVE
+        self._run_phase: _RunPhase = _RunPhase.ACTIVE
+        self._halt_reason: str | None = None
+        self._order_tca: dict[ClientOrderId, dict[str, Any]] = {}
         self._risk_callback: Callable[[str, dict[str, Any]], None] | None = None
         self._flatten_request_checker: Callable[[], dict[str, Any] | None] | None = None
         self._stop_callback: Callable[[], None] | None = None
@@ -460,7 +465,10 @@ class NaughtyStrategy(NautilusStrategy):
     @property
     def flattened_on_stop(self) -> bool:
         """Return ``True`` if ``on_stop()`` executed an emergency flatten."""
-        return self._flatten_phase is _FlattenPhase.STOPPED_FLATTENED
+        return self._run_phase in (
+            _RunPhase.STOPPED_FLATTENED,
+            _RunPhase.STOPPED_FLATTENED_HALTED,
+        )
 
     def naughty_set_risk_callback(
         self, callback: Callable[[str, dict[str, Any]], None] | None
@@ -478,9 +486,125 @@ class NaughtyStrategy(NautilusStrategy):
         """Attach a callback checking for external flatten-on-stop control requests."""
         self._flatten_request_checker = checker
 
+    @property
+    def is_halted(self) -> bool:
+        """Return ``True`` when manually/disconnect halted (reduce-only mode)."""
+        return self._run_phase in (
+            _RunPhase.HALTED,
+            _RunPhase.FLATTENED_HALTED,
+            _RunPhase.STOPPED_FLATTENED_HALTED,
+        )
+
+    @property
+    def halt_reason(self) -> str | None:
+        """Return the active halt reason if halted, else ``None``."""
+        return self._halt_reason
+
+    def naughty_track_order_tca(
+        self,
+        cid: ClientOrderId,
+        *,
+        decision_px: float | None,
+        reduce_only: bool,
+        order_context: str,
+        ts_submitted: int | None = None,
+    ) -> None:
+        """Record submission-time TCA metadata when a live observer is attached."""
+        if self._observer is None:
+            return
+        if len(self._order_tca) >= 4096:
+            with contextlib.suppress(StopIteration):
+                self._order_tca.pop(next(iter(self._order_tca)))
+        eff_px = (
+            float(decision_px)
+            if decision_px is not None
+            and _isfinite(float(decision_px))
+            and float(decision_px) > 0.0
+            else None
+        )
+        eff_ts = int(self.clock.timestamp_ns()) if ts_submitted is None else int(ts_submitted)
+        self._order_tca[cid] = {
+            "decision_px": eff_px,
+            "ts_submitted": eff_ts,
+            "reduce_only": bool(reduce_only),
+            "order_context": str(order_context),
+        }
+
+    def submit_order(self, order: Any, *args: Any, **kwargs: Any) -> None:
+        """Auto-record submission-time TCA metadata for every live/paper order."""
+        if self._observer is not None:
+            cid = getattr(order, "client_order_id", None)
+            if cid is not None and cid not in self._order_tca:
+                reduce_only = bool(getattr(order, "is_reduce_only", False))
+                trigger_px = getattr(order, "trigger_price", None)
+                if trigger_px is not None:
+                    ctx = "stop"
+                elif reduce_only:
+                    ctx = "exit"
+                else:
+                    ctx = "entry"
+                decision_px: float | None = None
+                if trigger_px is not None:
+                    with contextlib.suppress(TypeError, ValueError):
+                        decision_px = float(trigger_px)
+                if decision_px is None:
+                    iid = getattr(order, "instrument_id", None)
+                    idx = self._inst_id_to_tradable_idx.get(iid) if iid is not None else None
+                    if idx is not None:
+                        decision_px = self._valuation.latest_mark_price(
+                            idx, tape=self._tape, precomp=self._precomp, cache=self.cache
+                        )
+                self.naughty_track_order_tca(
+                    cid,
+                    decision_px=decision_px,
+                    reduce_only=reduce_only,
+                    order_context=ctx,
+                )
+        super().submit_order(order, *args, **kwargs)
+
+    def naughty_pop_order_tca(self, cid: ClientOrderId) -> dict[str, Any] | None:
+        """Read submission-time TCA metadata for ``cid`` (retained across partial fills)."""
+        return self._order_tca.get(cid)
+
+    def naughty_emit_operational_event(self, event: str, **fields: Any) -> None:
+        """Emit a structured operational event through the strategy's attached event callback."""
+        self._emit_risk_event(event, **fields)
+
+    def naughty_halt(self, reason: str = "manual_halt") -> dict[str, Any]:
+        """Enter reduce-only halt mode: cancel open entry orders, keep stops/exits active."""
+        self._halt_reason = str(reason)
+        if self._run_phase is _RunPhase.FLATTENED:
+            self._run_phase = _RunPhase.FLATTENED_HALTED
+        elif self._run_phase is _RunPhase.STOPPED_FLATTENED:
+            self._run_phase = _RunPhase.STOPPED_FLATTENED_HALTED
+        elif self._run_phase is not _RunPhase.STOPPED_FLATTENED_HALTED:
+            self._run_phase = _RunPhase.HALTED
+        self._cancel_open_entry_orders(reason=self._halt_reason)
+        summary = {"halted": True, "reason": self._halt_reason}
+        self._emit_risk_event("run_halted", **summary)
+        return summary
+
+    def naughty_resume(self, reason: str = "manual_resume") -> bool:
+        """Clear manual/disconnect halt state so new entries may resume."""
+        was_halted = self._run_phase in (
+            _RunPhase.HALTED,
+            _RunPhase.FLATTENED,
+            _RunPhase.FLATTENED_HALTED,
+        )
+        self._halt_reason = None
+        if was_halted:
+            self._run_phase = _RunPhase.ACTIVE
+            self._emit_risk_event("run_resumed", reason=str(reason))
+        return was_halted
+
     def _emit_risk_event(self, event: str, **fields: Any) -> None:
         log = logging.getLogger(__name__)
-        if event in ("risk_breaker_tripped", "emergency_flatten"):
+        if event in (
+            "risk_breaker_tripped",
+            "emergency_flatten",
+            "disconnect_flatten",
+            "session_error",
+        ) or (event in ("order_rejected", "order_denied") and bool(fields.get("reduce_only"))):
             log.error("naughty[%s] %s", event, fields)
         else:
             log.warning("naughty[%s] %s", event, fields)
@@ -491,8 +615,8 @@ class NaughtyStrategy(NautilusStrategy):
                 log.warning("risk_callback failed for %s: %s", event, exc)
 
     def naughty_can_open_positions(self) -> bool:
-        """Return ``True`` when neither flatten nor a tripped risk breaker blocks entry."""
-        if self._flatten_phase is not _FlattenPhase.ACTIVE:
+        """Return ``True`` when neither halt, flatten, nor a tripped risk breaker blocks entry."""
+        if self._run_phase is not _RunPhase.ACTIVE:
             return False
         return self._risk_guard is None or not self._risk_guard.is_tripped
 
@@ -513,7 +637,9 @@ class NaughtyStrategy(NautilusStrategy):
         if is_reduce_only:
             return True
         block_reason: str | None = None
-        if self._flatten_phase is not _FlattenPhase.ACTIVE:
+        if self.is_halted:
+            block_reason = f"halted:{self._halt_reason or 'manual'}"
+        elif self._run_phase is not _RunPhase.ACTIVE:
             block_reason = "flatten_halted"
         elif self._risk_guard is not None:
             block_reason = self._risk_guard.check_new_order(
@@ -647,6 +773,14 @@ class NaughtyStrategy(NautilusStrategy):
                     self._mode_a._stray_flatten_cids[cid] = idx
             else:
                 self._mode_b._stale_flatten_cids[idx] = cid
+            self.naughty_track_order_tca(
+                cid,
+                decision_px=self._valuation.latest_mark_price(
+                    idx, tape=self._tape, precomp=self._precomp, cache=self.cache
+                ),
+                reduce_only=True,
+                order_context="flatten",
+            )
             self.submit_order(close_order)
         else:
             try:
@@ -673,9 +807,16 @@ class NaughtyStrategy(NautilusStrategy):
         self, reason: str = "emergency_flatten", *, from_stop: bool = False
     ) -> dict[str, Any]:
         """Cancel open strategy orders and submit ``reduce_only`` market closes for positions."""
-        self._flatten_phase = (
-            _FlattenPhase.STOPPED_FLATTENED if from_stop else _FlattenPhase.FLATTENED
-        )
+        if from_stop:
+            self._run_phase = (
+                _RunPhase.STOPPED_FLATTENED_HALTED
+                if self.is_halted
+                else _RunPhase.STOPPED_FLATTENED
+            )
+        elif self.is_halted:
+            self._run_phase = _RunPhase.FLATTENED_HALTED
+        else:
+            self._run_phase = _RunPhase.FLATTENED
         self._diagnostics["emergency_flattens"] += 1
         canceled_symbols: list[str] = []
         submitted_closes: list[dict[str, Any]] = []
@@ -1258,7 +1399,7 @@ class NaughtyStrategy(NautilusStrategy):
         if (
             allow_orders
             and self._risk_guard is None
-            and self._flatten_phase is _FlattenPhase.ACTIVE
+            and self._run_phase is _RunPhase.ACTIVE
             and precomp.active
             and self._plan.mode is StrategyMode.MODE_A
             and len(self._lifecycles) == 1
@@ -1457,7 +1598,7 @@ class NaughtyStrategy(NautilusStrategy):
         self._mode_b.cancel_all_timers()
         req = self._flatten_request_checker() if self._flatten_request_checker is not None else None
         if (
-            self._cfg.flatten_on_stop and self._flatten_phase is _FlattenPhase.ACTIVE
+            self._cfg.flatten_on_stop and self._run_phase in (_RunPhase.ACTIVE, _RunPhase.HALTED)
         ) or req is not None:
             reason = (
                 str(req.get("reason", "flatten_request"))
@@ -1477,7 +1618,9 @@ class NaughtyStrategy(NautilusStrategy):
         self._rebalancer.reset()
         if self._risk_guard is not None:
             self._risk_guard.reset()
-        self._flatten_phase = _FlattenPhase.ACTIVE
+        self._run_phase = _RunPhase.ACTIVE
+        self._halt_reason = None
+        self._order_tca.clear()
         self._pos_realized_pnl_seen.clear()
         for k in (*_DIAGNOSTIC_KEYS, "universe_drop_exits"):
             self._diagnostics[k] = 0
@@ -1519,10 +1662,12 @@ class NaughtyStrategy(NautilusStrategy):
             risk_guard=self._risk_guard,
             valuation=self._valuation,
             spec=self._spec,
+            halted=self.is_halted,
+            halt_reason=self._halt_reason,
         )
 
     def on_load(self, state: dict[str, bytes]) -> None:
-        loaded_ok, last_ts, mb_flat_ns = load_strategy_state(
+        loaded_ok, last_ts, mb_flat_ns, halted, halt_reason = load_strategy_state(
             state,
             plan=self._plan,
             tape=self._tape,
@@ -1541,6 +1686,8 @@ class NaughtyStrategy(NautilusStrategy):
             return
         self._loaded_last_flushed_ts = last_ts
         self._mode_b.next_flatten_ns = mb_flat_ns
+        self._run_phase = _RunPhase.HALTED if halted else _RunPhase.ACTIVE
+        self._halt_reason = halt_reason if halted else None
         self._precomp.disable()
         self._valuation.invalidate_equity()
         self._loaded_from_state = True
@@ -1762,14 +1909,43 @@ class NaughtyStrategy(NautilusStrategy):
         if self._plan.mode is StrategyMode.MODE_A:
             self._mode_a.on_order_accepted(event, precomp=self._precomp)
 
-    def _record_order_rejection(self, event: OrderRejected | OrderDenied) -> None:
+    def _record_order_rejection(
+        self,
+        event: OrderRejected | OrderDenied,
+        *,
+        event_name: str,
+    ) -> None:
+        diag_key = "order_denials" if event_name == "order_denied" else "order_rejections"
+        self._diagnostics[diag_key] += 1
+        cid = event.client_order_id
+        tca = self._order_tca.pop(cid, None)
+        reduce_only = bool(tca["reduce_only"]) if tca is not None else False
+        order_context = str(tca["order_context"]) if tca is not None else None
+        if not reduce_only:
+            with contextlib.suppress(RuntimeError, AttributeError):
+                ord_obj = self.cache.order(cid)
+                if ord_obj is not None:
+                    reduce_only = bool(getattr(ord_obj, "is_reduce_only", False))
+        idx = self._inst_id_to_tradable_idx.get(event.instrument_id)
+        sym = self._tradable_symbols[idx] if idx is not None else str(event.instrument_id)
+        reason = str(getattr(event, "reason", ""))
+        ts_ev = int(getattr(event, "ts_event", 0))
+        self._emit_risk_event(
+            event_name,
+            severity="critical" if reduce_only else "error",
+            symbol=sym,
+            client_order_id=str(cid),
+            reason=reason,
+            reduce_only=reduce_only,
+            order_context=order_context,
+            ts_event=ts_ev,
+        )
         rg = self._risk_guard
         if rg is None:
             return
-        reason = str(getattr(event, "reason", ""))
         trip = rg.on_order_rejected(
-            ts_event=int(getattr(event, "ts_event", 0)),
-            client_order_id=str(event.client_order_id),
+            ts_event=ts_ev,
+            client_order_id=str(cid),
             reason=reason,
         )
         if trip is not None:
@@ -1779,18 +1955,20 @@ class NaughtyStrategy(NautilusStrategy):
         self._handle_terminal_nonfill_order(
             event.client_order_id, event.instrument_id, is_rejected=True
         )
-        self._record_order_rejection(event)
+        self._record_order_rejection(event, event_name="order_rejected")
 
     def on_order_denied(self, event: OrderDenied) -> None:
         self._handle_terminal_nonfill_order(
             event.client_order_id, event.instrument_id, is_rejected=True
         )
-        self._record_order_rejection(event)
+        self._record_order_rejection(event, event_name="order_denied")
 
     def on_order_canceled(self, event: OrderCanceled) -> None:
+        self._order_tca.pop(event.client_order_id, None)
         self._handle_terminal_nonfill_order(event.client_order_id, event.instrument_id)
 
     def on_order_expired(self, event: OrderExpired) -> None:
+        self._order_tca.pop(event.client_order_id, None)
         self._handle_terminal_nonfill_order(event.client_order_id, event.instrument_id)
 
     def _record_position_realized_pnl_delta(self, event: Any, *, closed: bool) -> None:

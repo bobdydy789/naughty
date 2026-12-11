@@ -761,6 +761,9 @@ def fleet_to_json_payload(
                     else None
                 ),
                 "unit_active": entry.inspection.unit_active,
+                "halted": entry.inspection.halted,
+                "risk_tripped": entry.inspection.risk_tripped,
+                "halt_reason": entry.inspection.halt_reason,
                 "state_dir": str(entry.inspection.state_dir),
                 "started_at_utc": (
                     entry.inspection.manifest.started_at_utc

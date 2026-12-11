@@ -28,6 +28,8 @@ else:
 
 EVENTS_FILENAME: Final[str] = "events.jsonl"
 FLATTEN_REQUEST_FILENAME: Final[str] = ".flatten_request"
+HALT_REQUEST_FILENAME: Final[str] = ".halt_request"
+RESUME_REQUEST_FILENAME: Final[str] = ".resume_request"
 STRATEGY_STATE_ENVELOPE_VERSION: Final[int] = 1
 DEFAULT_EVENTS_MAX_BYTES: Final[int] = 10 * 1024 * 1024
 DEFAULT_EVENTS_BACKUP_COUNT: Final[int] = 5
@@ -112,9 +114,8 @@ def load_live_state(state_dir: str | Path) -> dict[str, Any] | None:
     return dict(json.loads(path.read_text()))
 
 
-def write_flatten_request(state_dir: str | Path, *, reason: str = "cli_flatten") -> Path:
-    """Atomically write ``<state_dir>/.flatten_request`` signaling a running node to flatten."""
-    req_path = Path(state_dir) / FLATTEN_REQUEST_FILENAME
+def _write_control_request(state_dir: str | Path, filename: str, *, reason: str) -> Path:
+    req_path = Path(state_dir) / filename
     _atomic_write_json(
         req_path,
         {
@@ -125,6 +126,55 @@ def write_flatten_request(state_dir: str | Path, *, reason: str = "cli_flatten")
     return req_path
 
 
+def _peek_control_request(
+    state_dir: str | Path, filename: str, *, default_reason: str
+) -> dict[str, Any] | None:
+    req_path = Path(state_dir) / filename
+    if not req_path.is_file():
+        return None
+    try:
+        raw = json.loads(req_path.read_text())
+        payload: dict[str, Any] = (
+            dict(raw) if isinstance(raw, Mapping) else {"reason": default_reason}
+        )
+    except OSError, json.JSONDecodeError:
+        payload = {"reason": default_reason}
+    return payload
+
+
+def _clear_control_request(
+    state_dir: str | Path,
+    filename: str,
+    *,
+    expected_requested_at_utc: str | None = None,
+) -> None:
+    req_path = Path(state_dir) / filename
+    if expected_requested_at_utc is not None:
+        current = _peek_control_request(state_dir, filename, default_reason="")
+        if (
+            current is None
+            or str(current.get("requested_at_utc") or "") != expected_requested_at_utc
+        ):
+            return
+    with contextlib.suppress(OSError):
+        req_path.unlink()
+
+
+def _consume_control_request(
+    state_dir: str | Path, filename: str, *, default_reason: str
+) -> dict[str, Any] | None:
+    payload = _peek_control_request(state_dir, filename, default_reason=default_reason)
+    if payload is None:
+        return None
+    _clear_control_request(state_dir, filename)
+    return payload
+
+
+def write_flatten_request(state_dir: str | Path, *, reason: str = "cli_flatten") -> Path:
+    """Atomically write ``<state_dir>/.flatten_request`` signaling a running node to flatten."""
+    return _write_control_request(state_dir, FLATTEN_REQUEST_FILENAME, reason=reason)
+
+
 def has_flatten_request(state_dir: str | Path) -> bool:
     """Return ``True`` if ``<state_dir>/.flatten_request`` currently exists."""
     return (Path(state_dir) / FLATTEN_REQUEST_FILENAME).is_file()
@@ -132,17 +182,88 @@ def has_flatten_request(state_dir: str | Path) -> bool:
 
 def consume_flatten_request(state_dir: str | Path) -> dict[str, Any] | None:
     """Atomically read and remove ``<state_dir>/.flatten_request`` if present."""
-    req_path = Path(state_dir) / FLATTEN_REQUEST_FILENAME
-    if not req_path.is_file():
-        return None
+    return _consume_control_request(state_dir, FLATTEN_REQUEST_FILENAME, default_reason="flatten")
+
+
+def write_halt_request(state_dir: str | Path, *, reason: str = "cli_halt") -> Path:
+    """Atomically write ``<state_dir>/.halt_request`` signaling reduce-only halt mode."""
+    return _write_control_request(state_dir, HALT_REQUEST_FILENAME, reason=reason)
+
+
+def peek_halt_request(state_dir: str | Path) -> dict[str, Any] | None:
+    """Read ``<state_dir>/.halt_request`` without removing it."""
+    return _peek_control_request(state_dir, HALT_REQUEST_FILENAME, default_reason="halt")
+
+
+def clear_halt_request(
+    state_dir: str | Path, *, expected_requested_at_utc: str | None = None
+) -> None:
+    """Remove ``<state_dir>/.halt_request`` if present (and unchanged when timestamp given)."""
+    _clear_control_request(
+        state_dir,
+        HALT_REQUEST_FILENAME,
+        expected_requested_at_utc=expected_requested_at_utc,
+    )
+
+
+def consume_halt_request(state_dir: str | Path) -> dict[str, Any] | None:
+    """Atomically read and remove ``<state_dir>/.halt_request`` if present."""
+    return _consume_control_request(state_dir, HALT_REQUEST_FILENAME, default_reason="halt")
+
+
+def write_resume_request(state_dir: str | Path, *, reason: str = "cli_resume") -> Path:
+    """Atomically write ``<state_dir>/.resume_request`` signaling a halted node to resume."""
+    return _write_control_request(state_dir, RESUME_REQUEST_FILENAME, reason=reason)
+
+
+def peek_resume_request(state_dir: str | Path) -> dict[str, Any] | None:
+    """Read ``<state_dir>/.resume_request`` without removing it."""
+    return _peek_control_request(state_dir, RESUME_REQUEST_FILENAME, default_reason="resume")
+
+
+def clear_resume_request(
+    state_dir: str | Path, *, expected_requested_at_utc: str | None = None
+) -> None:
+    """Remove ``<state_dir>/.resume_request`` if present (and unchanged when timestamp given)."""
+    _clear_control_request(
+        state_dir,
+        RESUME_REQUEST_FILENAME,
+        expected_requested_at_utc=expected_requested_at_utc,
+    )
+
+
+def consume_resume_request(state_dir: str | Path) -> dict[str, Any] | None:
+    """Atomically read and remove ``<state_dir>/.resume_request`` if present."""
+    return _consume_control_request(state_dir, RESUME_REQUEST_FILENAME, default_reason="resume")
+
+
+def read_strategy_halt_status(state_dir: str | Path) -> tuple[bool, bool, str | None]:
+    """Read ``(halted, risk_tripped, halt_reason)`` from ``strategy_state.json``."""
+    path = Path(state_dir) / "strategy_state.json"
+    if not path.is_file():
+        return False, False, None
     try:
-        raw = json.loads(req_path.read_text())
-        payload: dict[str, Any] = dict(raw) if isinstance(raw, Mapping) else {"reason": "flatten"}
-    except OSError, json.JSONDecodeError:
-        payload = {"reason": "flatten"}
-    with contextlib.suppress(OSError):
-        req_path.unlink()
-    return payload
+        envelope = json.loads(path.read_text())
+        if not isinstance(envelope, Mapping):
+            return False, False, None
+        raw_b64 = envelope.get("strategy_state_b64")
+        if not isinstance(raw_b64, Mapping):
+            return False, False, None
+        blob = raw_b64.get("naughty_state_v1")
+        if not isinstance(blob, str):
+            return False, False, None
+        inner = json.loads(base64.b64decode(blob.encode("ascii")).decode("utf-8"))
+        if not isinstance(inner, Mapping):
+            return False, False, None
+        halted = bool(inner.get("halted", False))
+        raw_reason = inner.get("halt_reason")
+        halt_reason = str(raw_reason) if isinstance(raw_reason, str) and raw_reason else None
+        rg_raw = inner.get("risk_guard")
+        risk_tripped = bool(isinstance(rg_raw, Mapping) and rg_raw.get("tripped"))
+    except Exception:
+        return False, False, None
+    else:
+        return halted, risk_tripped, halt_reason
 
 
 def save_strategy_state(
@@ -407,15 +528,22 @@ __all__ = [
     "DEFAULT_EVENTS_MAX_BYTES",
     "EVENTS_FILENAME",
     "FLATTEN_REQUEST_FILENAME",
+    "HALT_REQUEST_FILENAME",
+    "RESUME_REQUEST_FILENAME",
     "STRATEGY_STATE_ENVELOPE_VERSION",
     "StateDirLock",
     "StateDirLockError",
     "_JsonlEventLogger",
     "_atomic_write_json",
     "consume_flatten_request",
+    "consume_halt_request",
+    "consume_resume_request",
     "has_flatten_request",
     "load_live_state",
     "load_strategy_state",
+    "read_strategy_halt_status",
     "save_strategy_state",
     "write_flatten_request",
+    "write_halt_request",
+    "write_resume_request",
 ]

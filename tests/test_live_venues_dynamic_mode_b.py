@@ -558,6 +558,12 @@ class _SimHarness:
     def naughty_check_new_order(self, *_a: Any, **_kw: Any) -> bool:
         return True
 
+    def naughty_track_order_tca(self, *_a: Any, **_kw: Any) -> None:
+        return None
+
+    def naughty_emit_operational_event(self, *_a: Any, **_kw: Any) -> None:
+        return None
+
     def cancel_all_orders(self, _iid: InstrumentId) -> None:
         for _cid, o in list(self.orders.items()):
             if not o.is_closed:

@@ -111,7 +111,7 @@ def _canonicalize_expr_shallow(expr: Expr[Any]) -> dict[str, Any]:
 
 
 _LEGACY_DEFAULT_OMIT_FIELDS: dict[str, dict[str, Any]] = {
-    "WeightsSpec": {"order": OrderSpec(kind=OrderKind.MARKET)},
+    "WeightsSpec": {"order": OrderSpec(kind=OrderKind.MARKET), "on_timeout": "proceed"},
     "StopLossSpec": {"resting": False},
     "OrderSpec": {
         "offset_bps": 0.0,
@@ -305,6 +305,8 @@ def save_strategy_state(
     risk_guard: RiskGuard | None = None,
     valuation: _PortfolioValuation | None = None,
     spec: Any = None,
+    halted: bool = False,
+    halt_reason: str | None = None,
 ) -> dict[str, bytes]:
     sync_precomp_final_state_to_tape(precomp, tape)
     plan_hash = compute_plan_fingerprint(plan, tape, portfolio_model=portfolio_model, spec=spec)
@@ -342,6 +344,10 @@ def save_strategy_state(
         payload["risk_guard"] = risk_guard.to_dict()
     if valuation is not None:
         payload["valuation"] = valuation.save_state()
+    if halted:
+        payload["halted"] = True
+        if halt_reason:
+            payload["halt_reason"] = str(halt_reason)
     return {_STATE_BLOB_KEY: json.dumps(payload, allow_nan=False).encode()}
 
 
@@ -368,7 +374,7 @@ def load_strategy_state(
     risk_guard: RiskGuard | None = None,
     valuation: _PortfolioValuation | None = None,
     spec: Any = None,
-) -> tuple[bool, int, int | None]:
+) -> tuple[bool, int, int | None, bool, str | None]:
     """Validate and atomically restore persisted strategy state.
 
     Verifies checkpoint ``version``, ``strategy_name``, ``timeframe``, ``timeframes``,
@@ -379,7 +385,7 @@ def load_strategy_state(
     """
     raw_bytes = state.get(_STATE_BLOB_KEY)
     if raw_bytes is None:
-        return False, -1, None
+        return False, -1, None, False, None
     try:
         payload = json.loads(raw_bytes.decode())
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -568,7 +574,12 @@ def load_strategy_state(
         if isinstance(val_raw, Mapping):
             valuation.load_state(val_raw)
 
-    return True, last_ts, mode_b_next_flatten_ns
+    halted = bool(payload.get("halted", False))
+    raw_halt_reason = payload.get("halt_reason")
+    halt_reason = (
+        str(raw_halt_reason) if isinstance(raw_halt_reason, str) and raw_halt_reason else None
+    )
+    return True, last_ts, mode_b_next_flatten_ns, halted, halt_reason
 
 
 def reconcile_open_state(
