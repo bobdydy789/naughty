@@ -232,10 +232,10 @@ class StrategyPlan:
     base_timeframe: str | None
     slots: tuple[SlotSpec, ...]
     timeframes: tuple[str, ...]
-    warmup_by_tf: dict[str, int]
+    warmup_by_tf: frozendict[str, int]
     referenced_symbols: frozenset[str]
     warnings: tuple[str, ...] = ()
-    instrument_map: dict[str, InstrumentId] | None = None
+    instrument_map: frozendict[str, InstrumentId] | None = None
     tradable_symbols: tuple[str, ...] | None = None
     reference_only_symbols: tuple[str, ...] = ()
     required_streams: frozenset[str] = frozenset()
@@ -255,7 +255,7 @@ class StrategyPlan:
     size_slot: int | None = None
     rank_by_slot: int | None = None
     weights_slot: int | None = None
-    leg_weight_slots: dict[str, int] = field(default_factory=dict)
+    leg_weight_slots: frozendict[str, int] = frozendict()
     stop_loss_slot: int | None = None
     stop_loss_long_slot: int | None = None
     stop_loss_short_slot: int | None = None
@@ -272,7 +272,7 @@ class StrategyPlan:
     scale_out_runner_target_slot: int | None = None
     scale_out_long_runner_target_slot: int | None = None
     scale_out_short_runner_target_slot: int | None = None
-    watch_slots: dict[str, int] = field(default_factory=dict)
+    watch_slots: frozendict[str, int] = frozendict()
 
     @property
     def traded_symbols(self) -> tuple[str, ...]:

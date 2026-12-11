@@ -379,7 +379,7 @@ class ParquetTradFi(_TradFiBaseAdapter):
                         chosen_tfs = [cand]
                         break
                 else:
-                    chosen_tfs = [sorted(sources, key=timeframe_to_ns)[0]]
+                    chosen_tfs = [min(sources, key=timeframe_to_ns)]
 
             sym_frames: dict[str, pl.DataFrame] = {}
             for tf in chosen_tfs:

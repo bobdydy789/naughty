@@ -214,24 +214,24 @@ class Strategy:
 
     def universe(
         self,
-        spec: Any = _UNSET,
+        spec: Universe | _UNSET = _UNSET,
         /,
         *,
-        where: Any = _UNSET,
-        by: Any = _UNSET,
-        top: Any = _UNSET,
-        bottom: Any = _UNSET,
-        every: Any = _UNSET,
-        anchor: Any = _UNSET,
-        buffer: Any = _UNSET,
-        min_age: Any = _UNSET,
-        min_size: Any = _UNSET,
-        max_stale: Any = _UNSET,
-        on_drop: Any = _UNSET,
-        exclude: Any = _UNSET,
+        where: Expr[bool] | bool | _UNSET | None = _UNSET,
+        by: Expr[float] | _UNSET | None = _UNSET,
+        top: int | _UNSET | None = _UNSET,
+        bottom: int | _UNSET | None = _UNSET,
+        every: str | _UNSET | None = _UNSET,
+        anchor: str | date | _UNSET | None = _UNSET,
+        buffer: int | _UNSET = _UNSET,
+        min_age: int | str | _UNSET | None = _UNSET,
+        min_size: int | _UNSET | None = _UNSET,
+        max_stale: FfillLimitInput | _UNSET = _UNSET,
+        on_drop: UniverseDropPolicy | _UNSET = _UNSET,
+        exclude: Sequence[str] | _UNSET = _UNSET,
     ) -> Strategy:
         """Return a new ``Strategy`` configuring the Stage-1 point-in-time tradable universe."""
-        kw = {
+        kw: dict[str, Any] = {
             k: v
             for k, v in (
                 ("where", where),
@@ -873,10 +873,10 @@ class Strategy:
             base_timeframe=timeframe,
             slots=builder.slots,
             timeframes=timeframes,
-            warmup_by_tf=warmup_by_tf,
+            warmup_by_tf=frozendict(warmup_by_tf),
             referenced_symbols=ref_symbols,
             warnings=tuple(warnings),
-            instrument_map=inst_map,
+            instrument_map=frozendict(inst_map) if inst_map is not None else None,
             tradable_symbols=tradable_symbols,
             reference_only_symbols=reference_only_symbols,
             required_streams=required_streams,
@@ -895,7 +895,7 @@ class Strategy:
             size_slot=size_slot,
             rank_by_slot=rank_by_slot,
             weights_slot=weights_slot,
-            leg_weight_slots=leg_weight_slots,
+            leg_weight_slots=frozendict(leg_weight_slots),
             stop_loss_slot=stop_loss_slot,
             stop_loss_long_slot=stop_loss_long_slot,
             stop_loss_short_slot=stop_loss_short_slot,
@@ -912,7 +912,7 @@ class Strategy:
             scale_out_runner_target_slot=scale_out_runner_target_slot,
             scale_out_long_runner_target_slot=scale_out_long_runner_target_slot,
             scale_out_short_runner_target_slot=scale_out_short_runner_target_slot,
-            watch_slots=watch_slots,
+            watch_slots=frozendict(watch_slots),
         )
 
     def _validate_mode_and_specs(

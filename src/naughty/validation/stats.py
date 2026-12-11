@@ -803,7 +803,7 @@ def block_bootstrap(
         boot_sr, boot_ret, boot_cagr, boot_dd, boot_gm = (
             np.empty(nb, dtype=np.float64) for _ in range(5)
         )
-        idx_dtype: type[np.int32] | type[np.int64] = np.int32 if n < (1 << 31) else np.int64
+        idx_dtype: type[np.int32 | np.int64] = np.int32 if n < (1 << 31) else np.int64
         arange_n = np.arange(n, dtype=idx_dtype)
         n_blocks = (n + eff_block - 1) // eff_block
         offsets = np.arange(eff_block, dtype=idx_dtype)
@@ -1277,7 +1277,7 @@ def parameter_plateau(
     best_params = dict(param_rows[best_idx])
     best_val = score_vals[best_idx]
 
-    keys = sorted({k for row in param_rows for k in row})
+    keys = sorted({*row for row in param_rows})
     axis_maps: dict[str, dict[tuple[bool, object], int]] = {}
     for k in keys:
         uniq = sorted(

@@ -6,8 +6,6 @@ Coinbase, Lighter, Polymarket, Kalshi, Interactive Brokers, or custom
 user-supplied factories/configs) without hardcoding a single exchange.
 """
 
-from __future__ import annotations
-
 import importlib
 import inspect
 import pkgutil

@@ -32,6 +32,11 @@ lazy from nautilus_trader.model import (
     PositionOpened,
 )
 
+from naughty.live._defaults import (
+    DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
+    DEFAULT_SQL_MAX_ROWS,
+    DEFAULT_SQL_TIMEOUT_MS,
+)
 lazy from naughty.compiler.strategy import NaughtyStrategy
 lazy from naughty.funding import FundingLedgerFSM, FundingSettlementRecord
 lazy from naughty.live.sinks import SEVERITY_RANK, EventSeverity, LiveEvent, parse_severity
@@ -39,9 +44,6 @@ lazy from naughty.live.sinks import SEVERITY_RANK, EventSeverity, LiveEvent, par
 LEDGER_FILENAME: Final[str] = "ledger.db"
 LEDGER_SCHEMA_VERSION: Final[int] = 3
 _BUSY_TIMEOUT_MS: Final[int] = 5_000
-DEFAULT_SQL_MAX_ROWS: Final[int] = 500
-DEFAULT_SQL_TIMEOUT_MS: Final[int] = 2_000
-DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS: Final[float] = 60.0
 DEFAULT_EQUITY_RAW_RETENTION_SECS: Final[int] = 7 * 86_400
 DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS: Final[int] = 3_600
 DEFAULT_EQUITY_COMPACTION_INTERVAL_SECS: Final[float] = 86_400.0

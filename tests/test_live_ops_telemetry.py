@@ -1,7 +1,5 @@
 """Tests for live ops telemetry, schema v3 TCA/SQL, sinks, Mode B, halt/resume, and OpsServer."""
 
-from __future__ import annotations
-
 import gc
 import json
 import os
@@ -9,10 +7,12 @@ import sqlite3
 import time
 from contextlib import ExitStack
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 import pytest
+from nautilus_trader.common import TimeEvent
+from nautilus_trader.core import UUID4
 from nautilus_trader.model import ClientOrderId
 
 import naughty as nt
@@ -549,7 +549,7 @@ def test_mode_b_on_timeout_fingerprint_compat_and_validation() -> None:
     assert fp_abort != fp_default
 
     with pytest.raises(nt.InvalidExprError, match="on_timeout"):
-        nt.Strategy("mb_bad").weights(nt.close * 0.0, on_timeout="explode")  # type: ignore[arg-type]
+        nt.Strategy("mb_bad").weights(nt.close * 0.0, on_timeout=cast("Any", "explode"))
 
 
 def test_mode_b_on_timeout_abort_increases_cleans_up_and_emits_skew() -> None:
@@ -567,10 +567,10 @@ def test_mode_b_on_timeout_abort_increases_cleans_up_and_emits_skew() -> None:
     ctx.timeout_alert_name = "rebal_timeout_1"
     stale_cid = ClientOrderId("O-STALE-P1")
     ctx.pending_p1_ids.add(stale_cid)
-    ctx.pending_p2_targets.append((0, 0.5, 100.0))
+    ctx.pending_p2_targets.append((0, 0.5))
 
     h.mb.on_rebalance_timeout_alert(
-        SimpleNamespace(name="rebal_timeout_1"),
+        TimeEvent("rebal_timeout_1", UUID4(), 0, 0),
         precomp=h.compiled._precomp,
         is_live=True,
     )

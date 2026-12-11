@@ -1,7 +1,5 @@
 """Tests for quant metrics, drawdown episodes, and multi-format tearsheets (terminal/md/uPlot)."""
 
-from __future__ import annotations
-
 import json
 import math
 import sys

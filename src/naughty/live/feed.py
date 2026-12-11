@@ -360,7 +360,7 @@ class TradeGwSignalFeed:
             self._thread.start()
             try:
                 started.result(timeout=_LIFECYCLE_TIMEOUT_SECS)
-            except concurrent.futures.TimeoutError as exc:
+            except TimeoutError as exc:
                 started.cancel()
                 self._stop_locked()
                 raise RuntimeError(

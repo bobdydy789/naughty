@@ -19,8 +19,6 @@ Covers:
   verifying immediate startup latching of ``.tf("1d")`` universe masks.
 """
 
-from __future__ import annotations
-
 import json
 import math
 from datetime import UTC, datetime

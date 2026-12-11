@@ -1,7 +1,5 @@
 """Black-box public API behavioral tests for backtests, windows, sweeps, and portfolios."""
 
-from __future__ import annotations
-
 import gc
 import json
 import math

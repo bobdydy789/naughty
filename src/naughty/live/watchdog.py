@@ -4,20 +4,20 @@ import math
 import os
 import socket
 from enum import StrEnum
-from typing import Any, Final, Literal
+from typing import Any, Final
 
 from naughty.expr import NaughtyError, parse_timeframe_ns, parse_wall_duration_ns
+from naughty.live._defaults import DEFAULT_WATCHDOG_SECS
 
 type StaleFeedTimeoutInput = float | int | str | None
 type EquitySnapshotIntervalInput = float | int | str | None
 
-DEFAULT_WATCHDOG_SECS: Final[int] = 60
 DEFAULT_STALE_FEED_MIN_SECS: Final[float] = 180.0
 _STALE_FEED_BAR_MULTIPLIER: Final[float] = 2.5
 _MIN_WATCHDOG_PING_INTERVAL_SECS: Final[float] = 0.05
 _MAX_WATCHDOG_PING_INTERVAL_SECS: Final[float] = 30.0
 _DISABLE_TOKENS: Final[frozenset[str]] = frozenset({"off", "none", "disabled", "false", "0"})
-_AUTO_TOKEN: Final[Literal["auto"]] = "auto"
+_AUTO_TOKEN: Final = "auto"
 
 
 class StaleFeedError(NaughtyError, RuntimeError):

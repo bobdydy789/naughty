@@ -30,6 +30,17 @@ lazy from typing import Any, Final, TextIO
 
 lazy from nautilus_trader.execution import FeeModel
 
+from naughty.live._defaults import (
+    DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
+    DEFAULT_EVENTS_BACKUP_COUNT,
+    DEFAULT_EVENTS_MAX_BYTES,
+    DEFAULT_OPS_HOST,
+    DEFAULT_OPS_POLL_SECS,
+    DEFAULT_OPS_PORT,
+    DEFAULT_SQL_MAX_ROWS,
+    DEFAULT_SQL_TIMEOUT_MS,
+    DEFAULT_WATCHDOG_SECS,
+)
 lazy import naughty as nt
 lazy from naughty.adapters.base import AdapterError
 lazy from naughty.adapters.hyperliquid import resolve_hl_instrument_id
@@ -37,17 +48,11 @@ lazy from naughty.adapters.live_venue import resolve_live_venue
 lazy from naughty.compiler.risk import RiskLimits
 lazy from naughty.expr import InvalidExprError, NaughtyError, parse_wall_duration_ns
 lazy from naughty.live.ledger import (
-    DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
-    DEFAULT_SQL_MAX_ROWS,
-    DEFAULT_SQL_TIMEOUT_MS,
     LEDGER_FILENAME,
     LiveLedgerReader,
     ledger_schema_prompt,
 )
 lazy from naughty.live.ops import (
-    DEFAULT_OPS_HOST,
-    DEFAULT_OPS_POLL_SECS,
-    DEFAULT_OPS_PORT,
     OpsServer,
     ops_config_from_env,
 )
@@ -87,9 +92,7 @@ lazy from naughty.live.service import (
     unit_name_for_run,
 )
 lazy from naughty.live.sinks import WebhookSink
-lazy from naughty.live.state import DEFAULT_EVENTS_BACKUP_COUNT, DEFAULT_EVENTS_MAX_BYTES
 lazy from naughty.live.watchdog import (
-    DEFAULT_WATCHDOG_SECS,
     require_finite_secs,
     resolve_equity_snapshot_interval_secs,
     resolve_stale_feed_timeout_secs,
@@ -2960,6 +2963,36 @@ def _add_live_session_flags(
     )
 
 
+class _LazyVersionAction(argparse.Action):
+    """Resolve ``nt.__version__`` only when ``-V``/``--version`` is passed."""
+
+    def __init__(
+        self,
+        option_strings: Sequence[str],
+        dest: str = argparse.SUPPRESS,
+        default: str = argparse.SUPPRESS,
+        help: str = "show program's version number and exit",  # noqa: A002 - argparse.Action API
+    ) -> None:
+        super().__init__(
+            option_strings=option_strings,
+            dest=dest,
+            default=default,
+            nargs=0,
+            help=help,
+        )
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        del namespace, values, option_string
+        sys.stdout.write(f"{parser.prog} {nt.__version__}\n")
+        parser.exit()
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="naughty",
@@ -2982,7 +3015,7 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {nt.__version__}")
+    parser.add_argument("-V", "--version", action=_LazyVersionAction)
     parser.add_argument(
         "--debug",
         action="store_true",

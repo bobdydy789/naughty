@@ -1,11 +1,11 @@
 """Black-box CLI behavioral tests for ``naughty.cli.main([...])``."""
 
-from __future__ import annotations
-
 import importlib
 import io
 import json
 import runpy
+import subprocess
+import sys
 import threading
 import time
 import tomllib
@@ -210,6 +210,37 @@ def test_cli_version_and_help_examples(capsys: CaptureFixture[str]) -> None:
         else:
             assert cli.main(argv) == 0
         assert "Examples:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("code", "forbidden"),
+    [
+        ("import naughty", ("importlib.metadata", "nautilus_trader", "polars", "numpy")),
+        (
+            "import naughty.cli; naughty.cli._build_parser()",
+            (
+                "importlib.metadata",
+                "http.server",
+                "naughty.live.ops",
+                "naughty.live.ledger",
+                "naughty.live.state",
+                "naughty.live.watchdog",
+                "nautilus_trader",
+            ),
+        ),
+    ],
+)
+def test_startup_lazy_import_hygiene(code: str, forbidden: tuple[str, ...]) -> None:
+    """Neither ``import naughty`` nor ``_build_parser()`` eagerly triggers heavy lazy imports."""
+    script = (
+        f"{code}; import sys; "
+        f"bad = [m for m in {forbidden!r} if m in sys.modules]; "
+        f"assert not bad, f'Eagerly imported: {{bad}}'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 0, f"{code} failed: {proc.stderr}"
 
 
 def test_cli_init_scaffolds_project_force_skill_only_and_tty_guards(

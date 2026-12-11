@@ -65,11 +65,7 @@ _WEEK_NS: Final[int] = 7 * _DAY_NS
 _MONDAY_1970_01_05_NS: Final[int] = 4 * _DAY_NS
 
 
-class _Unset(StrEnum):
-    UNSET = "__UNSET__"
-
-
-_UNSET: Final[Any] = _Unset.UNSET
+_UNSET = sentinel("_UNSET")
 
 
 def _require_type[T](val: object, cls: type[T], label: str | None = None) -> T:
@@ -793,7 +789,7 @@ class ScheduleOrigin(StrEnum):
     EXPLICIT = "explicit"
 
 
-class _RankedUniverseKwargs(TypedDict, total=False):
+class _RankedUniverseKwargs(TypedDict, total=False, closed=True):
     where: Expr[bool] | bool | None
     every: str | None
     anchor: str | date | None
@@ -915,7 +911,7 @@ class Universe:
         buffer: int = 0,
         min_age: int | str | None = None,
         min_size: int | None = None,
-        max_stale: FfillLimitInput = _UNSET,
+        max_stale: FfillLimitInput | _UNSET = _UNSET,
         on_drop: UniverseDropPolicy = "hold",
         exclude: Sequence[str] = (),
         *,

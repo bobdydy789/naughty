@@ -1,7 +1,5 @@
 """Behavioral, OMS, portfolio, and 3-way parity tests for PIT Universe & Compiler."""
 
-from __future__ import annotations
-
 import math
 from collections.abc import Mapping
 from datetime import UTC, datetime

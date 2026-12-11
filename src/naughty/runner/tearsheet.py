@@ -1,7 +1,5 @@
 """Lightweight zero-dependency quant tearsheets: terminal Braille, Markdown, and uPlot HTML."""
 
-from __future__ import annotations
-
 import html
 import json
 import math
@@ -22,8 +20,8 @@ lazy from naughty.validation import stats as _vstats
 if TYPE_CHECKING:
     from naughty.runner.results import BacktestResult
 
-TearsheetFormat = Literal["auto", "html", "markdown", "terminal"]
-TearsheetTheme = Literal["auto", "dark", "light", "nautilus_dark", "nautilus_light"]
+type TearsheetFormat = Literal["auto", "html", "markdown", "terminal"]
+type TearsheetTheme = Literal["auto", "dark", "light", "nautilus_dark", "nautilus_light"]
 
 _VALID_FORMATS: Final[frozenset[str]] = frozenset({"auto", "html", "markdown", "terminal"})
 _THEME_ALIASES: Final[dict[str, Literal["auto", "dark", "light"]]] = {

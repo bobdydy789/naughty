@@ -13,6 +13,10 @@ lazy from collections.abc import Mapping
 lazy from datetime import UTC, datetime
 
 from naughty.expr import NaughtyError
+from naughty.live._defaults import (
+    DEFAULT_EVENTS_BACKUP_COUNT,
+    DEFAULT_EVENTS_MAX_BYTES,
+)
 lazy from naughty.adapters._http import atomic_write_json as _atomic_write_json
 lazy from naughty.compiler.persistence import CheckpointCompatibilityError
 lazy from naughty.funding import FundingLedgerFSM
@@ -31,8 +35,6 @@ FLATTEN_REQUEST_FILENAME: Final[str] = ".flatten_request"
 HALT_REQUEST_FILENAME: Final[str] = ".halt_request"
 RESUME_REQUEST_FILENAME: Final[str] = ".resume_request"
 STRATEGY_STATE_ENVELOPE_VERSION: Final[int] = 1
-DEFAULT_EVENTS_MAX_BYTES: Final[int] = 10 * 1024 * 1024
-DEFAULT_EVENTS_BACKUP_COUNT: Final[int] = 5
 logger = logging.getLogger(__name__)
 
 

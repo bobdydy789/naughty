@@ -1,7 +1,5 @@
 """Black-box behavioral & differential parity tests for live runtime, ledger, feed, and services."""
 
-from __future__ import annotations
-
 import asyncio
 import base64
 import csv

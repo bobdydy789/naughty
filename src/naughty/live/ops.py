@@ -1,31 +1,44 @@
 """Fleet-wide live operations HTTP server, Prometheus metrics, and crash/event watcher daemon."""
 
-import ipaddress
 import logging
 import os
-import secrets
 import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Final, Self
-from urllib.parse import parse_qs, unquote, urlsplit
 lazy import contextlib
+lazy import ipaddress
 lazy import json
+lazy import secrets
+lazy from http import HTTPStatus
+lazy from urllib.parse import parse_qs, unquote, urlsplit
 
-from naughty.live.ledger import (
+from naughty.live._defaults import (
+    DEFAULT_OPS_HOST,
+    DEFAULT_OPS_MAX_BODY_BYTES,
+    DEFAULT_OPS_POLL_SECS,
+    DEFAULT_OPS_PORT,
     DEFAULT_SQL_MAX_ROWS,
     DEFAULT_SQL_TIMEOUT_MS,
+)
+from naughty.live.sinks import (
+    EventSeverity,
+    EventSinkProtocol,
+    LiveEvent,
+    make_live_event,
+    webhook_sink_from_env,
+)
+lazy from naughty.live.ledger import (
     LEDGER_FILENAME,
     LEDGER_SCHEMA_VERSION,
     LiveLedgerReader,
     ledger_schema_prompt,
 )
-from naughty.live.service import (
+lazy from naughty.live.service import (
     CommandRunner,
     RunInspection,
     RunStatus,
@@ -36,20 +49,9 @@ from naughty.live.service import (
     resume_run,
     sanitize_run_name,
 )
-from naughty.live.sinks import (
-    EventSeverity,
-    EventSinkProtocol,
-    LiveEvent,
-    make_live_event,
-    webhook_sink_from_env,
-)
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_OPS_HOST: Final[str] = "127.0.0.1"
-DEFAULT_OPS_PORT: Final[int] = 8790
-DEFAULT_OPS_POLL_SECS: Final[float] = 5.0
-DEFAULT_OPS_MAX_BODY_BYTES: Final[int] = 65_536
 _OPS_MAX_CONCURRENT_REQUESTS: Final[int] = 64
 _VALID_SEVERITIES: Final[frozenset[str]] = frozenset(s.value for s in EventSeverity)
 _VALID_EXPOSURE_MODES: Final[tuple[str, ...]] = ("live", "paper", "signal-feed", "all")

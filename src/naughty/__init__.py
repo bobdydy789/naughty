@@ -1,9 +1,13 @@
 """naughty -- Declarative, strictly causal DSL and compiler for NautilusTrader."""
 
 import sys
-from importlib.metadata import PackageNotFoundError
-from importlib.metadata import version as _pkg_version
 from types import ModuleType
+from typing import TYPE_CHECKING
+lazy from importlib.metadata import PackageNotFoundError
+lazy from importlib.metadata import version as _pkg_version
+
+if TYPE_CHECKING:
+    __version__: str
 
 lazy from naughty import adapters, cs, portfolio, streams, ta, validation
 lazy from naughty.adapters import (
@@ -136,10 +140,17 @@ class _NaughtyModule(ModuleType):
 
 sys.modules[__name__].__class__ = _NaughtyModule
 
-try:
-    __version__: str = _pkg_version("naughty")
-except PackageNotFoundError:
-    __version__ = "0.12.0"
+
+def __getattr__(name: str) -> object:
+    if name == "__version__":
+        try:
+            ver: str = _pkg_version("naughty")
+        except PackageNotFoundError:
+            ver = "0.12.0"
+        globals()["__version__"] = ver
+        return ver
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "BacktestResult",

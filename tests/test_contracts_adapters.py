@@ -5,8 +5,6 @@ Covers Base/HTTP/Clock, Hyperliquid (+ sub-minute trade bar synthesizer), Binanc
 and TradFi reference adapters. Zero live network calls.
 """
 
-from __future__ import annotations
-
 import asyncio
 import io
 import json

@@ -600,9 +600,7 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
             inst_id = getattr(inst, "id", None)
             if inst_id is None:
                 continue
-            raw_sym = str(inst_id).split(".")[0]
-            if raw_sym.endswith("-PERP"):
-                raw_sym = raw_sym[:-5]
+            raw_sym = str(inst_id).split(".")[0].removesuffix("-PERP")
             if raw_sym.upper() not in excl:
                 out.append(raw_sym)
         return tuple(sorted(set(out)))
