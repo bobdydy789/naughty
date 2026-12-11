@@ -389,6 +389,7 @@ class Strategy:
         rel_drift: float = 0.0,
         always_close_zero: bool = True,
         drift_mode: DriftModeLiteral | DriftMode | None = None,
+        order: OrderSpec | None = None,
     ) -> Strategy: ...
 
     @overload
@@ -402,6 +403,7 @@ class Strategy:
         rel_drift: float = 0.0,
         always_close_zero: bool = True,
         drift_mode: DriftModeLiteral | DriftMode | None = None,
+        order: OrderSpec | None = None,
     ) -> Strategy: ...
 
     def weights(
@@ -414,6 +416,7 @@ class Strategy:
         rel_drift: float = 0.0,
         always_close_zero: bool = True,
         drift_mode: DriftModeLiteral | DriftMode | None = None,
+        order: OrderSpec | None = None,
     ) -> Strategy:
         """Return a new ``Strategy`` with Mode B continuous target portfolio weights."""
         if target is not None and model is not None:
@@ -463,6 +466,7 @@ class Strategy:
             rel_drift=rel_drift,
             always_close_zero=always_close_zero,
             drift_mode=resolved_mode,
+            order=_DEFAULT_MARKET_ORDER if order is None else order,
         )
         return replace(self, weights_spec=w_spec)
 
@@ -484,14 +488,19 @@ class Strategy:
         ref: StopRefLiteral | StopRef = "rebalance_px",
         cooldown: StopCooldownLiteral | StopCooldown = "next_rebalance",
         dynamic: bool = False,
+        resting: bool = False,
     ) -> Strategy:
         """Return a new ``Strategy`` with Mode A (shared or directional) or Mode B stop-loss.
 
         ``dynamic=True`` (Mode A, ``sl_anchor="fill_price"``) re-evaluates the stop expression
         on each bar while open and moves the resting stop to it; a non-finite value at entry
         enters unprotected, and a non-finite value later keeps the last resting stop.
+
+        ``resting=True`` (Mode B) maintains venue-side reduce-only ``StopMarketOrder``s for
+        each open leg rather than relying solely on bar-close emergency stop checks.
         """
         require_bool_flag(dynamic, "stop_loss(dynamic=...)")
+        require_bool_flag(resting, "stop_loss(resting=...)")
         shared_rule, long_rule, short_rule = _parse_directional_price_rules(
             pct=pct,
             offset=offset,
@@ -520,6 +529,7 @@ class Strategy:
                     ref=ref_enum,
                     cooldown=cooldown_enum,
                     dynamic=dynamic,
+                    resting=resting,
                 )
             )
 

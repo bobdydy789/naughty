@@ -43,6 +43,7 @@ lazy from naughty.adapters.hyperliquid_ws import (
     SynthesizedBar,
     is_sub_minute_timeframe,
 )
+lazy from naughty.adapters.live_venue import LiveVenueAdapter
 lazy from naughty.adapters.oxarchive import (
     OxArchive,
     OxArchiveLiveLiquidationStream,
@@ -179,10 +180,13 @@ def build_live_subscription_plan(
     custom_aux_poll_streams: frozenset[str] = frozenset(),
     timeframe: str | None = None,
     has_htf_bars: bool = False,
+    is_hyperliquid: bool = True,
 ) -> LiveSubscriptionPlan:
     """Derive the minimal set of live subscriptions from static strategy capabilities."""
     is_tick = str(min_resolution).strip().lower() == "tick"
-    synth_sub_min = timeframe is not None and is_sub_minute_timeframe(timeframe)
+    synth_sub_min = bool(
+        is_hyperliquid and timeframe is not None and is_sub_minute_timeframe(timeframe)
+    )
     needs_trade_flow = bool(required_streams & _TRADE_STREAMS)
     # Sub-minute trade-bar synthesis already computes exact USD buy_vol/sell_vol/quote_vol
     # for the base timeframe, so avoid opening a duplicate native trades WS unless tick
@@ -194,7 +198,7 @@ def build_live_subscription_plan(
         mark_prices=bool(required_streams & _MARK_PRICE_STREAMS),
         index_prices=bool(required_streams & _INDEX_PRICE_STREAMS),
         funding_rates=bool(settle_funding) or ("funding" in required_streams),
-        asset_ctxs_ws=bool(required_streams & _ASSET_CTX_POLL_STREAMS),
+        asset_ctxs_ws=bool(is_hyperliquid and (required_streams & _ASSET_CTX_POLL_STREAMS)),
         poll_asset_ctxs=False,
         poll_tradfi=bool(has_tradfi_adapters),
         liquidations=bool(required_streams & _LIQUIDATION_STREAMS) and bool(has_oxarchive_adapter),
@@ -208,6 +212,7 @@ class _PollPayloadKind(StrEnum):
 
     AUX = "aux"
     REF_BAR = "ref_bar"
+    UNIVERSE_ADD = "universe_add"
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,17 +229,19 @@ class _PollQueueItem:
     close: float = math.nan
     volume: float = 0.0
     timeframe: str | None = None
+    new_symbols: tuple[str, ...] = ()
 
 
 class _CoalescingPollBuffer:
     """Thread-safe bounded poll buffer coalescing latest ``AUX`` updates per symbol."""
 
-    __slots__ = ("_aux_by_symbol", "_has_items", "_lock", "_ref_bars")
+    __slots__ = ("_aux_by_symbol", "_has_items", "_lock", "_ref_bars", "_universe_adds")
 
     def __init__(self, *, max_ref_bars: int = _MAX_REF_BAR_QUEUE) -> None:
         self._lock = threading.Lock()
         self._aux_by_symbol: dict[str, _PollQueueItem] = {}
         self._ref_bars: deque[_PollQueueItem] = deque(maxlen=max_ref_bars)
+        self._universe_adds: list[_PollQueueItem] = []
         self._has_items: bool = False
 
     def put(self, item: _PollQueueItem) -> None:
@@ -251,6 +258,8 @@ class _CoalescingPollBuffer:
                         aux_values={**prev.aux_values, **item.aux_values},
                     )
                 )
+            elif item.kind is _PollPayloadKind.UNIVERSE_ADD:
+                self._universe_adds.append(item)
             else:
                 self._ref_bars.append(item)
             self._has_items = True
@@ -262,13 +271,14 @@ class _CoalescingPollBuffer:
 
     def __len__(self) -> int:
         with self._lock:
-            return len(self._aux_by_symbol) + len(self._ref_bars)
+            return len(self._universe_adds) + len(self._aux_by_symbol) + len(self._ref_bars)
 
     def drain(self) -> list[_PollQueueItem]:
         if not self._has_items:
             return []
         with self._lock:
-            items = [*self._aux_by_symbol.values(), *self._ref_bars]
+            items = [*self._universe_adds, *self._aux_by_symbol.values(), *self._ref_bars]
+            self._universe_adds.clear()
             self._aux_by_symbol.clear()
             self._ref_bars.clear()
             self._has_items = False
@@ -361,6 +371,9 @@ class _LiveAuxBridgeActor(DataActor):
         self._symbol_by_inst_id: dict[InstrumentId, str] = {}
         self._symbol_by_inst_id_str: dict[str, str] = {}
         self._hl: Hyperliquid | None = None
+        self._live_venue: LiveVenueAdapter | None = None
+        self._universe_refresh_secs: float | None = None
+        self._universe_exclude: frozenset[str] = frozenset()
         self._ox: OxArchive | None = None
         self._tradfi_adapters: tuple[YahooTradFi | ParquetTradFi, ...] = ()
         self._custom_aux_pollers: tuple[_ActiveAuxPoller, ...] = ()
@@ -446,8 +459,9 @@ class _LiveAuxBridgeActor(DataActor):
         *,
         compiled_strategy: Any,
         symbol_by_inst_id: dict[InstrumentId, str],
-        hl_adapter: Hyperliquid,
-        tradfi_adapters: tuple[YahooTradFi | ParquetTradFi, ...],
+        hl_adapter: Hyperliquid | None = None,
+        live_venue: LiveVenueAdapter | None = None,
+        tradfi_adapters: tuple[YahooTradFi | ParquetTradFi, ...] = (),
         event_logger: _JsonlEventLogger,
         state_path: Path | None = None,
         mode: str,
@@ -474,6 +488,8 @@ class _LiveAuxBridgeActor(DataActor):
         equity_compaction_interval_secs: float = DEFAULT_EQUITY_COMPACTION_INTERVAL_SECS,
         stale_feed_timeout_secs: float | None = None,
         systemd_notifier: SystemdNotifier | None = None,
+        universe_refresh_secs: float | None = None,
+        universe_exclude: frozenset[str] = frozenset(),
     ) -> None:
         del state_path  # Retained for backward compatibility with callers/tests.
         self._compiled = compiled_strategy
@@ -483,7 +499,12 @@ class _LiveAuxBridgeActor(DataActor):
         self._update_ref_bar_fn = upd_ref if callable(upd_ref) else None
         self._symbol_by_inst_id = dict(symbol_by_inst_id)
         self._symbol_by_inst_id_str = {str(k): v for k, v in symbol_by_inst_id.items()}
-        self._hl = hl_adapter
+        self._live_venue = live_venue if live_venue is not None else hl_adapter
+        self._hl = (
+            hl_adapter
+            if hl_adapter is not None
+            else (live_venue if isinstance(live_venue, Hyperliquid) else None)
+        )
         self._ox = ox_adapter
         self._tradfi_adapters = tradfi_adapters
         self._logger = event_logger
@@ -495,8 +516,13 @@ class _LiveAuxBridgeActor(DataActor):
         self._tf_ns = parse_timeframe_ns(timeframe)
         self._traded_symbols = traded_symbols
         self._reference_symbols = reference_symbols
+        canon_fn = (
+            self._live_venue.canonical_symbol
+            if self._live_venue is not None
+            else canonical_hl_coin
+        )
         self._coin_to_symbol = {
-            k: sym for sym in traded_symbols for k in (sym, canonical_hl_coin(sym))
+            k: sym for sym in traded_symbols for k in (sym, canon_fn(sym))
         }
         self._funding_ledger = funding_ledger
         self._ledger = ledger
@@ -538,6 +564,10 @@ class _LiveAuxBridgeActor(DataActor):
         )
         self._liveness_timer_name = None
         self.equity_snapshots_compacted = 0
+        self._universe_refresh_secs = require_finite_secs(
+            universe_refresh_secs, "universe_refresh_secs", allow_zero=False, allow_none=True
+        )
+        self._universe_exclude = frozenset(universe_exclude)
         self._on_bar_step = on_bar_step
         self._max_seconds = require_finite_secs(max_seconds, "max_seconds", allow_none=True)
         self._stop_callback = stop_callback
@@ -944,6 +974,9 @@ class _LiveAuxBridgeActor(DataActor):
                 self._log_sampled(
                     self._aux_poll_events, "aux_poll", symbol=item.symbol, values=item.aux_values
                 )
+            elif item.kind is _PollPayloadKind.UNIVERSE_ADD:
+                if item.new_symbols:
+                    self._apply_new_universe_symbols(item.new_symbols)
             else:
                 updated = bool(
                     self._update_ref_bar_fn is not None
@@ -970,11 +1003,111 @@ class _LiveAuxBridgeActor(DataActor):
                         timeframe=item.timeframe,
                     )
 
+    @property
+    def traded_symbols(self) -> tuple[str, ...]:
+        """Current tuple of traded symbols (reflects any dynamically added contracts)."""
+        return self._traded_symbols
+
+    def _discover_new_universe_symbols(self) -> tuple[str, ...]:
+        """Query the live venue for newly listed symbols not yet in ``self._traded_symbols``."""
+        venue = self._live_venue
+        if venue is None:
+            return ()
+        discover_fn = getattr(venue, "discover_live_universe", None)
+        if not callable(discover_fn):
+            discover_fn = getattr(venue, "fetch_perp_universe", None)
+        if not callable(discover_fn):
+            return ()
+        discovered = discover_fn(exclude=set(self._universe_exclude))
+        known = set(self._traded_symbols)
+        return tuple(s for s in discovered if s not in known and s not in self._universe_exclude)
+
+    def _apply_new_universe_symbols(self, new_symbols: Sequence[str]) -> tuple[str, ...]:
+        """Hot-register newly listed symbols on the compiled strategy and live bridge."""
+        venue = self._live_venue
+        if venue is None or not new_symbols:
+            return ()
+        known = set(self._traded_symbols)
+        candidates = [s for s in new_symbols if s not in known and s not in self._universe_exclude]
+        if not candidates:
+            return ()
+        known_iids = set(self._symbol_by_inst_id.keys())
+        new_inst_map: dict[str, InstrumentId] = {}
+        for sym in candidates:
+            iid = InstrumentId.from_str(venue.resolve_instrument_id(sym))
+            if iid in known_iids:
+                continue
+            known_iids.add(iid)
+            new_inst_map[sym] = iid
+        if not new_inst_map:
+            return ()
+        add_fn = getattr(self._compiled, "naughty_add_symbols", None)
+        added: tuple[str, ...] = (
+            tuple(add_fn(new_inst_map, subscribe=True))
+            if callable(add_fn)
+            else tuple(new_inst_map.keys())
+        )
+        if not added:
+            return ()
+
+        canon_fn = getattr(venue, "canonical_symbol", canonical_hl_coin)
+        inst_subs = [
+            fn
+            for enabled, fn in (
+                (self._sub_plan.quotes, self.subscribe_quotes),
+                (self._sub_plan.trades, self.subscribe_trades),
+                (self._sub_plan.mark_prices, self.subscribe_mark_prices),
+                (self._sub_plan.index_prices, self.subscribe_index_prices),
+                (self._sub_plan.funding_rates, self.subscribe_funding_rates),
+            )
+            if enabled
+        ]
+        new_bts: list[BarType] = []
+        compiled_bts = set(getattr(self._compiled, "_subscribe_bar_types", ()))
+        for sym in added:
+            iid = new_inst_map[sym]
+            self._symbol_by_inst_id[iid] = sym
+            self._symbol_by_inst_id_str[str(iid)] = sym
+            self._coin_to_symbol[sym] = sym
+            self._coin_to_symbol[canon_fn(sym)] = sym
+            with contextlib.suppress(RuntimeError, AttributeError):
+                if self.cache.instrument(iid) is None:
+                    self.request_instrument(iid)
+                for subscribe_fn in inst_subs:
+                    subscribe_fn(iid)
+            new_bts.extend(
+                bt
+                for bt in compiled_bts
+                if bt.instrument_id == iid and bt not in self._subscribe_bar_types
+            )
+
+        self._traded_symbols = (*self._traded_symbols, *added)
+        if new_bts:
+            self._subscribe_bar_types = (*self._subscribe_bar_types, *new_bts)
+            for bt in new_bts:
+                with contextlib.suppress(RuntimeError, AttributeError):
+                    self.subscribe_bars(bt)
+
+        self._logger.log(
+            "universe_symbols_added",
+            symbols=list(added),
+            total_symbols=len(self._traded_symbols),
+        )
+        return added
+
+    def poll_universe_once(self) -> tuple[str, ...]:
+        """Synchronously discover and hot-add any newly listed venue contracts."""
+        new_syms = self._discover_new_universe_symbols()
+        if not new_syms:
+            return ()
+        return self._apply_new_universe_symbols(new_syms)
+
     def _has_active_poll_sources(self) -> bool:
         return (
             (self._sub_plan.poll_asset_ctxs and self._hl is not None)
             or (self._sub_plan.poll_tradfi and bool(self._tradfi_adapters))
             or (self._sub_plan.poll_custom_aux and bool(self._custom_aux_pollers))
+            or (self._universe_refresh_secs is not None and self._live_venue is not None)
         )
 
     def _enqueue_aux_updates(self, updates: Mapping[Any, Mapping[str, float]], ts_ns: int) -> None:
@@ -1010,7 +1143,17 @@ class _LiveAuxBridgeActor(DataActor):
         hl_ctx_adapter = self._hl if self._sub_plan.poll_asset_ctxs else None
         poll_tradfi = self._sub_plan.poll_tradfi and bool(self._tradfi_adapters)
         custom_pollers = self._custom_aux_pollers if self._sub_plan.poll_custom_aux else ()
-        if hl_ctx_adapter is None and not poll_tradfi and not custom_pollers:
+        universe_iv = (
+            self._universe_refresh_secs
+            if (self._universe_refresh_secs is not None and self._live_venue is not None)
+            else None
+        )
+        if (
+            hl_ctx_adapter is None
+            and not poll_tradfi
+            and not custom_pollers
+            and universe_iv is None
+        ):
             return
 
         hl_interval = self._hl.poll_asset_ctx_secs if self._hl is not None else 60.0
@@ -1018,6 +1161,9 @@ class _LiveAuxBridgeActor(DataActor):
         next_ctx_mono = -math.inf
         next_tradfi_mono = -math.inf
         next_custom_mono = [-math.inf] * len(custom_pollers)
+        next_universe_mono = (
+            time.monotonic() + universe_iv if universe_iv is not None else math.inf
+        )
 
         while not self._stop_event.is_set():
             deadlines: list[float] = []
@@ -1084,6 +1230,27 @@ class _LiveAuxBridgeActor(DataActor):
                     next_custom_mono[idx] = time.monotonic() + entry.interval_secs
                 deadlines.append(next_custom_mono[idx])
 
+            if universe_iv is not None and not self._stop_event.is_set():
+                if time.monotonic() >= next_universe_mono:
+                    try:
+                        new_syms = self._discover_new_universe_symbols()
+                        if new_syms and not self._stop_event.is_set():
+                            self._poll_queue.put(
+                                _PollQueueItem(
+                                    kind=_PollPayloadKind.UNIVERSE_ADD,
+                                    symbol="",
+                                    ts_event=time.time_ns(),
+                                    new_symbols=new_syms,
+                                )
+                            )
+                    except Exception as exc:
+                        if not self._stop_event.is_set():
+                            self._logger.log(
+                                "poll_warning", source="universe_refresh", error=str(exc)
+                            )
+                    next_universe_mono = time.monotonic() + universe_iv
+                deadlines.append(next_universe_mono)
+
             if self._stop_event.is_set() or not deadlines:
                 break
             wait_secs = min(deadlines) - time.monotonic()
@@ -1095,7 +1262,11 @@ class _LiveAuxBridgeActor(DataActor):
             "session_start",
             mode=self._mode,
             strategy=self._strategy_name,
-            environment=self._hl.environment if self._hl is not None else "mainnet",
+            environment=(
+                self._live_venue.environment_label
+                if self._live_venue is not None
+                else (self._hl.environment if self._hl is not None else "mainnet")
+            ),
             traded_symbols=list(self._traded_symbols),
             reference_symbols=list(self._reference_symbols),
             subscriptions=asdict(self._sub_plan),
@@ -1118,7 +1289,7 @@ class _LiveAuxBridgeActor(DataActor):
                 continue
             for subscribe_fn in inst_subs:
                 subscribe_fn(inst_id)
-        if self._sub_plan.asset_ctxs_ws:
+        if self._sub_plan.asset_ctxs_ws and self._hl is not None:
             self.subscribe_data(_ALL_DEXS_ASSET_CTXS_DATA_TYPE, client_id=HYPERLIQUID_CLIENT_ID)
         for bt in self._subscribe_bar_types:
             self.subscribe_bars(bt)

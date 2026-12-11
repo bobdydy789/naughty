@@ -53,6 +53,13 @@ lazy from naughty.adapters.hyperliquid import (
     is_sub_minute_timeframe,
     resolve_hl_instrument_id,
 )
+lazy from naughty.adapters.live_venue import (
+    LiveVenueAdapter,
+    NautilusVenue,
+    is_live_venue_adapter,
+    list_supported_nautilus_venues,
+    resolve_live_venue,
+)
 lazy from naughty.adapters.oxarchive import (
     OXARCHIVE_LIVE_STREAMS,
     OXARCHIVE_STREAMS,
@@ -99,6 +106,8 @@ __all__ = [
     "HyperliquidTradeBarAggregator",
     "LiquidationSide",
     "LiquidationTick",
+    "LiveVenueAdapter",
+    "NautilusVenue",
     "OxArchive",
     "OxArchiveClient",
     "OxArchiveLiveLiquidationStream",
@@ -115,11 +124,14 @@ __all__ = [
     "canonical_hl_coin",
     "discover_hl_universe",
     "fetch_hl_listing_timestamps_ms",
+    "is_live_venue_adapter",
     "is_sub_minute_timeframe",
     "is_tradfi_reference_symbol",
+    "list_supported_nautilus_venues",
     "load_env_secret",
     "resample_enriched_bars",
     "resolve_binance_instrument_id",
     "resolve_hl_instrument_id",
+    "resolve_live_venue",
     "synthesize_ticks_from_bars",
 ]

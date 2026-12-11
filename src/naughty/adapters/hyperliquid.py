@@ -22,20 +22,22 @@ from typing import Any, Final, Literal
 lazy import asyncio
 lazy import json
 lazy from concurrent.futures import ThreadPoolExecutor
-lazy from decimal import Decimal
 
 from nautilus_trader.adapters.hyperliquid import (
+    HYPERLIQUID,
     HYPERLIQUID_VENUE,
     HyperliquidDataClientConfig,
+    HyperliquidDataClientFactory,
     HyperliquidEnvironment,
     HyperliquidExecutionClientConfig,
+    HyperliquidExecutionClientFactory,
     HyperliquidHttpClient,
     HyperliquidProductType,
 )
 lazy import httpx
 lazy from nautilus_trader.adapters.sandbox import SandboxExecutionClientConfig
-lazy from nautilus_trader.execution import FeeModel, MakerTakerFeeModel
-lazy from nautilus_trader.model import AccountType, Money, OmsType
+lazy from nautilus_trader.execution import FeeModel
+lazy from nautilus_trader.model import AccountType
 
 from naughty.adapters._http import (
     PooledHttpClientMixin,
@@ -61,6 +63,9 @@ from naughty.adapters.hyperliquid_ws import (
 from naughty.expr import bps
 from naughty.runner.venues import PRESET_VENUES, Fees, VenueSpec
 from naughty.streams import AdapterCapabilities, AdapterDataBundle
+lazy from naughty.adapters.live_venue import (
+    build_sandbox_exec_config as _build_sandbox_exec_config,
+)
 lazy from naughty.strategy import StrategyPlan
 
 
@@ -593,6 +598,14 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         return HyperliquidEnvironment.from_str(self.environment.value)
 
     @property
+    def venue_name(self) -> str:
+        return HYPERLIQUID
+
+    @property
+    def environment_label(self) -> str:
+        return self.environment.value
+
+    @property
     def venue_spec(self) -> VenueSpec:
         preset_key = "HYPERLIQUID_HIP3" if self.hip3 else "HYPERLIQUID_PERP"
         return PRESET_VENUES.get(preset_key, PRESET_VENUES["HYPERLIQUID_PERP"])
@@ -616,8 +629,20 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
             self._symbols is None or symbol in self._symbols
         )
 
+    def canonical_symbol(self, symbol: str) -> str:
+        return canonical_hl_coin(symbol)
+
     def resolve_instrument_id(self, symbol: str) -> str:
         return resolve_hl_instrument_id(symbol, hip3=self.hip3)
+
+    def build_data_client_factory(self) -> HyperliquidDataClientFactory:
+        return HyperliquidDataClientFactory()
+
+    def build_exec_client_factory(self) -> HyperliquidExecutionClientFactory:
+        return HyperliquidExecutionClientFactory()
+
+    def discover_live_universe(self, *, exclude: set[str] | None = None) -> tuple[str, ...]:
+        return tuple(self.fetch_perp_universe(exclude=exclude or ()))
 
     def build_data_client_config(
         self,
@@ -629,6 +654,7 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         stale_stream_receive_timeout_secs: int | None = None,
         book_feed: str | None = None,
         proxy_url: str | None = None,
+        **_extra: Any,
     ) -> HyperliquidDataClientConfig:
         """Build Nautilus v2 native Rust ``HyperliquidDataClientConfig``."""
         return HyperliquidDataClientConfig(
@@ -650,21 +676,14 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         fee_model: FeeModel | None = None,
     ) -> SandboxExecutionClientConfig:
         """Build Nautilus v2 ``SandboxExecutionClientConfig`` for paper trading on HYPERLIQUID."""
-        if fee_model is not None:
-            if not isinstance(fee_model, FeeModel):
-                raise TypeError(f"fee_model must be a Nautilus FeeModel, got {type(fee_model)!r}")
-            resolved_fee_model: FeeModel = fee_model
-        else:
-            active_fees = fees if fees is not None else self.fees
-            maker_dec = Decimal(f"{active_fees.maker:.8f}")
-            taker_dec = Decimal(f"{active_fees.taker:.8f}")
-            resolved_fee_model = MakerTakerFeeModel(maker_dec, taker_dec)
-        return SandboxExecutionClientConfig(
+        return _build_sandbox_exec_config(
             venue=HYPERLIQUID_VENUE,
-            starting_balances=[Money.from_str(f"{float(capital):.2f} USD")],
-            oms_type=OmsType.NETTING,
+            quote_currency="USD",
+            default_fees=self.fees,
+            capital=capital,
+            fees=fees,
+            fee_model=fee_model,
             account_type=AccountType.MARGIN,
-            fee_model=resolved_fee_model,
         )
 
     def build_live_exec_config(
@@ -680,6 +699,7 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         include_builder_attribution: bool | None = None,
         scheduled_cancel_timeout_secs: int | None = None,
         proxy_url: str | None = None,
+        **_extra: Any,
     ) -> HyperliquidExecutionClientConfig:
         """Build Nautilus v2 native Rust ``HyperliquidExecutionClientConfig`` for live trading."""
         resolved_pk = (

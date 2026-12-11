@@ -364,53 +364,122 @@ def _parse_directional_price_rules(
 
 
 class OrderKind(StrEnum):
-    """Mode A entry order execution type."""
+    """Order execution policy type for Mode A entries and Mode B rebalancing."""
 
     MARKET = "market"
     LIMIT = "limit"
     STOP = "stop"
+    POST_ONLY = "post_only"
+    LIMIT_CHASE = "limit_chase"
+    TWAP = "twap"
+
+
+_MODE_A_ORDER_KINDS: Final[frozenset[OrderKind]] = frozenset(
+    {OrderKind.MARKET, OrderKind.LIMIT, OrderKind.STOP}
+)
+_MODE_B_ORDER_KINDS: Final[frozenset[OrderKind]] = frozenset(
+    {OrderKind.MARKET, OrderKind.POST_ONLY, OrderKind.LIMIT_CHASE, OrderKind.TWAP}
+)
 
 
 @dataclass(frozen=True, slots=True)
 class OrderSpec:
-    """Immutable Mode A entry order specification built via ``Order``."""
+    """Immutable order execution specification built via ``Order``."""
 
     kind: OrderKind
     price: PriceRule | None = None
     post_only: bool = False
     expire: DurationSpec | None = None
+    offset_bps: float = 0.0
+    chase_interval_secs: float = 2.0
+    max_chases: int = 3
+    fallback_to_market: bool = True
+    fallback_after_secs: float | None = None
+    twap_slices: int = 1
+    twap_interval_secs: float = 15.0
 
     def __post_init__(self) -> None:
         _require_type(self.kind, OrderKind)
         require_bool_flag(self.post_only, "post_only")
+        require_bool_flag(self.fallback_to_market, "fallback_to_market")
         if self.expire is not None:
             _require_type(self.expire, DurationSpec, "expire")
+        offset_f = require_finite_number(self.offset_bps, "Order(offset_bps=...)")
+        object.__setattr__(self, "offset_bps", float(offset_f))
         if self.kind is OrderKind.MARKET:
             if self.price is not None or self.post_only or self.expire is not None:
                 raise InvalidExprError(
                     "Order.market() cannot specify price, post_only=True, or expire."
                 )
-        else:
+        elif self.kind in (OrderKind.LIMIT, OrderKind.STOP):
             if not isinstance(self.price, PriceRule):
                 raise InvalidExprError(f"Order.{self.kind.value}() requires a PriceRule.")
             if self.kind is OrderKind.STOP and self.post_only:
                 raise InvalidExprError("Order.stop() cannot set post_only=True.")
+        elif self.kind is OrderKind.POST_ONLY:
+            if not self.post_only:
+                object.__setattr__(self, "post_only", True)
+            if self.fallback_after_secs is not None:
+                fb = require_finite_number(
+                    self.fallback_after_secs, "Order.post_only(fallback_after_secs=...)"
+                )
+                if fb <= 0.0:
+                    raise InvalidExprError(
+                        f"Order.post_only(fallback_after_secs=...) must be > 0, got {fb}."
+                    )
+                object.__setattr__(self, "fallback_after_secs", float(fb))
+        elif self.kind is OrderKind.LIMIT_CHASE:
+            iv = require_finite_number(
+                self.chase_interval_secs, "Order.limit_chase(chase_interval_secs=...)"
+            )
+            if iv <= 0.0:
+                raise InvalidExprError(
+                    f"Order.limit_chase(chase_interval_secs=...) must be > 0, got {iv}."
+                )
+            object.__setattr__(self, "chase_interval_secs", float(iv))
+            if (
+                isinstance(self.max_chases, bool)
+                or not isinstance(self.max_chases, int)
+                or self.max_chases < 1
+            ):
+                raise InvalidExprError(
+                    "Order.limit_chase(max_chases=...) must be a positive int, "
+                    f"got {self.max_chases!r}."
+                )
+        else:
+            if (
+                isinstance(self.twap_slices, bool)
+                or not isinstance(self.twap_slices, int)
+                or self.twap_slices < 2
+            ):
+                raise InvalidExprError(
+                    f"Order.twap(slices=...) must be an int >= 2, got {self.twap_slices!r}."
+                )
+            t_iv = require_finite_number(
+                self.twap_interval_secs, "Order.twap(interval_secs=...)"
+            )
+            if t_iv <= 0.0:
+                raise InvalidExprError(
+                    f"Order.twap(interval_secs=...) must be > 0, got {t_iv}."
+                )
+            object.__setattr__(self, "twap_interval_secs", float(t_iv))
 
 
 _DEFAULT_MARKET_ORDER: Final[OrderSpec] = OrderSpec(kind=OrderKind.MARKET)
 
 
 class Order:
-    """Namespace factory for immutable Mode A ``OrderSpec`` instances."""
+    """Namespace factory for immutable ``OrderSpec`` instances."""
 
     def __init__(self) -> None:
         raise TypeError(
-            "Order is a static factory; use Order.market(), Order.limit(), Order.stop()."
+            "Order is a static factory; use Order.market(), Order.limit(), Order.stop(), "
+            "Order.post_only(), Order.limit_chase(), or Order.twap()."
         )
 
     @staticmethod
     def market() -> OrderSpec:
-        """Create an immediate market entry order."""
+        """Create an immediate market order."""
         return _DEFAULT_MARKET_ORDER
 
     @staticmethod
@@ -443,6 +512,71 @@ class Order:
         rule = PriceRule.from_kwargs(pct=pct, offset=offset, at=at, context="Order.stop")
         return OrderSpec(kind=OrderKind.STOP, price=rule, expire=_parse_opt_duration(expire))
 
+    @staticmethod
+    def post_only(
+        *,
+        offset_bps: float = 0.0,
+        fallback_after_secs: float | None = None,
+    ) -> OrderSpec:
+        """Create a Mode B passive post-only limit execution policy.
+
+        Places passive ``LIMIT(post_only=True)`` orders at ``offset_bps`` away from the
+        passive touch (best bid for buys, best ask for sells; falling back to mark price).
+        If ``fallback_after_secs`` is set, any unfilled remainder crosses via market order
+        after that timeout.
+        """
+        return OrderSpec(
+            kind=OrderKind.POST_ONLY,
+            post_only=True,
+            offset_bps=offset_bps,
+            fallback_after_secs=fallback_after_secs,
+        )
+
+    @staticmethod
+    def limit_chase(
+        *,
+        offset_bps: float = 0.0,
+        chase_interval_secs: float = 2.0,
+        max_chases: int = 3,
+        post_only: bool = True,
+        fallback_to_market: bool = True,
+    ) -> OrderSpec:
+        """Create a Mode B iterative limit-chase execution policy.
+
+        Submits a limit order (post-only by default), then every ``chase_interval_secs``
+        cancels and reprices any unfilled remainder up to ``max_chases`` times before
+        optionally crossing via market order when ``fallback_to_market=True``.
+        """
+        return OrderSpec(
+            kind=OrderKind.LIMIT_CHASE,
+            post_only=post_only,
+            offset_bps=offset_bps,
+            chase_interval_secs=chase_interval_secs,
+            max_chases=max_chases,
+            fallback_to_market=fallback_to_market,
+        )
+
+    @staticmethod
+    def twap(
+        *,
+        slices: int = 4,
+        interval_secs: float = 15.0,
+        post_only: bool = False,
+        offset_bps: float = 0.0,
+    ) -> OrderSpec:
+        """Create a Mode B time-weighted sliced (TWAP) execution policy.
+
+        Splits each rebalance leg into ``slices`` equal child orders spaced by
+        ``interval_secs`` (automatically clamping slices when the leg is near min qty).
+        """
+        return OrderSpec(
+            kind=OrderKind.TWAP,
+            post_only=post_only,
+            offset_bps=offset_bps,
+            twap_slices=slices,
+            twap_interval_secs=interval_secs,
+        )
+
 
 class StopAnchor(StrEnum):
     """Mode A bracket anchor reference price."""
@@ -474,6 +608,7 @@ class StopLossSpec:
     ref: StopRef = StopRef.REBALANCE_PX
     cooldown: StopCooldown = StopCooldown.NEXT_REBALANCE
     dynamic: bool = False
+    resting: bool = False
 
     def __post_init__(self) -> None:
         _require_type(self.rule, PriceRule)
@@ -482,6 +617,7 @@ class StopLossSpec:
         _require_type(self.ref, StopRef)
         _require_type(self.cooldown, StopCooldown)
         require_bool_flag(self.dynamic, "stop_loss(dynamic=...)")
+        require_bool_flag(self.resting, "stop_loss(resting=...)")
 
 
 class SizeKind(StrEnum):
@@ -1033,6 +1169,11 @@ class SideRule:
         require_bool_expr(self.enter, "SideRule.enter")
         require_bool_expr(self.exit, "SideRule.exit")
         _require_type(self.order, OrderSpec, "SideRule.order")
+        if self.order.kind not in _MODE_A_ORDER_KINDS:
+            raise InvalidExprError(
+                f"Mode A entry order cannot use Order.{self.order.kind.value}(); "
+                "use Order.market(), Order.limit(), or Order.stop()."
+            )
         _require_type(self.reenter, ReenterMode)
         _require_type(self.on_opposite, OppositePolicy)
 
@@ -1049,6 +1190,7 @@ class WeightsSpec:
     rel_drift: float = 0.0
     always_close_zero: bool = True
     drift_mode: DriftMode = DriftMode.PER_LEG
+    order: OrderSpec = _DEFAULT_MARKET_ORDER
 
     def __post_init__(self) -> None:
         active_sources = (
@@ -1088,6 +1230,12 @@ class WeightsSpec:
             object.__setattr__(self, attr, float(num))
         require_bool_flag(self.always_close_zero, "weights(always_close_zero=...)")
         _require_type(self.drift_mode, DriftMode)
+        _require_type(self.order, OrderSpec, "weights(order=...)")
+        if self.order.kind not in _MODE_B_ORDER_KINDS:
+            raise InvalidExprError(
+                f"Mode B weights(order=...) does not support Order.{self.order.kind.value}(); "
+                "use Order.market(), Order.post_only(), Order.limit_chase(), or Order.twap()."
+            )
 
     @property
     def is_dict(self) -> bool:

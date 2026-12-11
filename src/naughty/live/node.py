@@ -18,11 +18,6 @@ lazy from datetime import UTC, datetime
 lazy from pathlib import Path
 lazy from typing import Unpack
 
-lazy from nautilus_trader.adapters.hyperliquid import (
-    HYPERLIQUID,
-    HyperliquidDataClientFactory,
-    HyperliquidExecutionClientFactory,
-)
 lazy from nautilus_trader.adapters.sandbox import SandboxExecutionClientFactory
 lazy from nautilus_trader.common import DataActorConfig, Environment
 lazy from nautilus_trader.execution import FeeModel
@@ -44,8 +39,14 @@ lazy from nautilus_trader.model import (
 
 from naughty.live.feed import TradeGwSignalFeed
 lazy from naughty.adapters.base import is_tradfi_reference_symbol
-lazy from naughty.adapters.hyperliquid import Hyperliquid, canonical_hl_coin
+lazy from naughty.adapters.binance import Binance
+lazy from naughty.adapters.hyperliquid import Hyperliquid
 lazy from naughty.adapters.hyperliquid_ws import SUB_MINUTE_THRESHOLD_NS
+lazy from naughty.adapters.live_venue import (
+    LiveVenueAdapter,
+    is_live_venue_adapter,
+    resolve_live_venue,
+)
 lazy from naughty.adapters.oxarchive import OxArchive
 lazy from naughty.adapters.tradfi import ParquetTradFi, YahooTradFi
 lazy from naughty.compiler import NaughtyStrategy, RiskLimits
@@ -102,6 +103,7 @@ lazy from naughty.streams import LiveAuxPollerProtocol, WarmupAdapterProtocol
 
 class _PaperKwargs(TypedDict, total=False, closed=True):
     timeframe: str
+    venue: str | LiveVenueAdapter | None
     instruments: InstrumentsInput | None
     symbol: str | None
     symbols: Sequence[str] | None
@@ -118,6 +120,10 @@ class _PaperKwargs(TypedDict, total=False, closed=True):
     warmup_minutes: int
     warmup_bars: int | None
     trader_id: str
+    api_key: str | None
+    api_secret: str | None
+    api_passphrase: str | None
+    universe_refresh_secs: float | None
     timeout_connection_secs: int
     stop_event: threading.Event | None
     on_bar_step: Callable[[int, Mapping[str, float]], None] | None
@@ -194,7 +200,7 @@ class LiveResult:
 def _extract_adapters(
     strategy: Strategy,
 ) -> tuple[
-    Hyperliquid | None,
+    LiveVenueAdapter | None,
     OxArchive | None,
     tuple[YahooTradFi | ParquetTradFi, ...],
     tuple[WarmupAdapterProtocol, ...],
@@ -202,12 +208,12 @@ def _extract_adapters(
     tuple[Any, ...],
 ]:
     raw_adapters = strategy.adapters
-    hl = next((a for a in raw_adapters if isinstance(a, Hyperliquid)), None)
+    live_venue = next((a for a in raw_adapters if is_live_venue_adapter(a)), None)
     ox = next((a for a in raw_adapters if isinstance(a, OxArchive)), None)
     tradfi = tuple(a for a in raw_adapters if isinstance(a, YahooTradFi | ParquetTradFi))
     warmup = tuple(a for a in raw_adapters if isinstance(a, WarmupAdapterProtocol))
     custom_aux_pollers = tuple(a for a in raw_adapters if isinstance(a, LiveAuxPollerProtocol))
-    return hl, ox, tradfi, warmup, custom_aux_pollers, raw_adapters
+    return live_venue, ox, tradfi, warmup, custom_aux_pollers, raw_adapters
 
 
 def _strategy_excluded_symbols(strategy: Strategy) -> frozenset[str]:
@@ -237,16 +243,37 @@ def _strategy_uses_dynamic_universe(
     )
 
 
+def _discover_venue_universe(
+    live_venue: Any,
+    *,
+    exclude: set[str] | frozenset[str],
+) -> list[str]:
+    """Discover tradeable symbols from any ``LiveVenueAdapter`` or duck-typed venue adapter."""
+    excl = set(exclude)
+    discover_fn = getattr(live_venue, "discover_live_universe", None)
+    if callable(discover_fn):
+        return list(discover_fn(exclude=excl))
+    fetch_fn = getattr(live_venue, "fetch_perp_universe", None)
+    if callable(fetch_fn):
+        return list(fetch_fn(exclude=excl))
+    raise CompilationError(
+        f"Live venue {live_venue!r} does not implement dynamic universe discovery. "
+        "Pass explicit symbols=/instruments= or provide a universe_fetcher."
+    )
+
+
 def _build_live_instrument_map(
     strategy: Strategy,
-    hl_adapter: Hyperliquid,
+    live_venue: Any,
     instruments: InstrumentsInput | None,
     symbol: str | None,
     symbols: Sequence[str] | None = None,
     raw_adapters: Sequence[Any] = (),
     timeframe: str = "1m",
 ) -> tuple[dict[str, str], tuple[str, ...], tuple[str, ...]]:
-    """Resolve traded HL instruments and optional non-tradeable reference symbols."""
+    """Resolve traded venue instruments and optional non-tradeable reference symbols."""
+    venue_name = str(getattr(live_venue, "venue_name", "HYPERLIQUID")).upper()
+    venue_suffix = f".{venue_name}"
     if instruments is not None:
         resolved = {k: str(v) for k, v in resolve_instrument_map(instruments).items()}
     else:
@@ -266,17 +293,20 @@ def _build_live_instrument_map(
         if not traded_candidates and _strategy_uses_dynamic_universe(
             strategy, plan_probe=plan_probe, timeframe=timeframe
         ):
+            venue_label = "Hyperliquid" if venue_name == "HYPERLIQUID" else venue_name
             try:
-                traded_candidates = hl_adapter.fetch_perp_universe(exclude=exclude_set)
+                traded_candidates = _discover_venue_universe(live_venue, exclude=exclude_set)
+            except CompilationError:
+                raise
             except Exception as exc:
                 raise CompilationError(
-                    f"Failed to discover Hyperliquid perpetual universe for strategy "
+                    f"Failed to discover {venue_label} universe for strategy "
                     f"{strategy.name!r}: {exc}. "
-                    "Pass explicit symbols=/instruments= or verify Hyperliquid connectivity."
+                    f"Pass explicit symbols=/instruments= or verify {venue_label} connectivity."
                 ) from exc
             if not traded_candidates:
                 raise CompilationError(
-                    f"Hyperliquid perpetual universe discovery returned zero tradeable symbols "
+                    f"{venue_label} universe discovery returned zero tradeable symbols "
                     f"for strategy {strategy.name!r}."
                 )
         if exclude_set:
@@ -285,19 +315,27 @@ def _build_live_instrument_map(
         extra_refs = [*plan_probe.reference_symbols, *sorted(plan_probe.referenced_symbols)]
         syms = list(dict.fromkeys([*traded_candidates, *extra_refs]))
         if not any(not is_tradfi_reference_symbol(s) for s in syms):
-            syms.insert(0, "xyz:XYZ100" if hl_adapter.hip3 else "BTC")
+            if isinstance(live_venue, Hyperliquid) or venue_name == "HYPERLIQUID":
+                syms.insert(0, "xyz:XYZ100" if getattr(live_venue, "hip3", False) else "BTC")
+            elif isinstance(live_venue, Binance) or venue_name == "BINANCE":
+                syms.insert(0, "BTCUSDT")
+            else:
+                raise CompilationError(
+                    f"No symbols specified for venue {venue_name!r}. "
+                    "Pass symbol=..., symbols=[...], or instruments={...}."
+                )
 
         resolved = {
             s: (
                 f"{s.replace('^', '').replace('=F', 'F').upper()}.TRADFI"
                 if is_tradfi_reference_symbol(s)
-                else hl_adapter.resolve_instrument_id(s)
+                else live_venue.resolve_instrument_id(s)
             )
             for s in syms
         }
 
-    traded_syms = tuple(s for s, iid in resolved.items() if iid.endswith(".HYPERLIQUID"))
-    ref_syms = tuple(s for s, iid in resolved.items() if not iid.endswith(".HYPERLIQUID"))
+    traded_syms = tuple(s for s, iid in resolved.items() if iid.endswith(venue_suffix))
+    ref_syms = tuple(s for s, iid in resolved.items() if not iid.endswith(venue_suffix))
     return resolved, traded_syms, ref_syms
 
 
@@ -592,6 +630,7 @@ def _run_node(
     *,
     mode: LiveModeLiteral,
     timeframe: str = "1m",
+    venue: str | LiveVenueAdapter | None = None,
     instruments: InstrumentsInput | None = None,
     symbol: str | None = None,
     symbols: Sequence[str] | None = None,
@@ -611,6 +650,10 @@ def _run_node(
     private_key: str | None = None,
     account_address: str | None = None,
     vault_address: str | None = None,
+    api_key: str | None = None,
+    api_secret: str | None = None,
+    api_passphrase: str | None = None,
+    universe_refresh_secs: float | None = None,
     timeout_connection_secs: int = 12,
     stop_event: threading.Event | None = None,
     on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
@@ -692,34 +735,43 @@ def _run_node(
         )
 
     (
-        hl_adapter,
+        attached_venue,
         ox_adapter,
         tradfi_adapters,
         warmup_adapters,
         all_aux_pollers,
         raw_adapters,
     ) = _extract_adapters(strategy)
-    if hl_adapter is None:
-        probe_syms = [
-            *([symbol] if symbol else ()),
-            *(symbols or ()),
-            *(
-                instruments.keys()
-                if isinstance(instruments, Mapping)
-                else (str(x) for x in instruments)
-                if isinstance(instruments, list | tuple | set)
-                else ()
-            ),
-        ]
-        if probe_syms:
-            default_hip3 = any(":" in s or "XYZ100" in s.upper() for s in probe_syms)
-        else:
-            default_hip3 = not _strategy_uses_dynamic_universe(strategy, timeframe=timeframe)
-        hl_adapter = Hyperliquid(hip3=default_hip3)
+    probe_syms = [
+        *([symbol] if symbol else ()),
+        *(symbols or ()),
+        *(
+            instruments.keys()
+            if isinstance(instruments, Mapping)
+            else (str(x) for x in instruments)
+            if isinstance(instruments, list | tuple | set)
+            else ()
+        ),
+    ]
+    if probe_syms:
+        default_hip3 = any(":" in s or "XYZ100" in s.upper() for s in probe_syms)
+    else:
+        default_hip3 = not _strategy_uses_dynamic_universe(strategy, timeframe=timeframe)
+
+    if venue is not None:
+        live_venue: LiveVenueAdapter = resolve_live_venue(venue, default_hip3=default_hip3)
+    elif attached_venue is not None:
+        live_venue = attached_venue
+    else:
+        live_venue = Hyperliquid(hip3=default_hip3)
+
+    venue_name = live_venue.venue_name
+    venue_suffix = f".{venue_name}"
+    is_hl = isinstance(live_venue, Hyperliquid)
 
     inst_map, traded_syms, ref_syms = _build_live_instrument_map(
         strategy,
-        hl_adapter,
+        live_venue,
         instruments,
         symbol,
         symbols=symbols,
@@ -728,9 +780,9 @@ def _run_node(
     )
     if not traded_syms:
         raise CompilationError(
-            "No Hyperliquid traded instruments resolved for live/paper execution. "
-            "Pass instruments={'xyz:XYZ100': 'xyz:XYZ100-USD-PERP.HYPERLIQUID'} or attach "
-            ".use(nt.Hyperliquid(hip3=True))."
+            f"No {venue_name} traded instruments resolved for live/paper execution. "
+            f"Pass instruments={{...}} ending with {venue_suffix!r}, explicit symbols=[...], "
+            "or attach a matching live venue adapter."
         )
 
     plan = strategy.inspect(timeframe=timeframe, instruments=inst_map)
@@ -750,6 +802,7 @@ def _run_node(
         custom_aux_poll_streams=custom_poll_streams,
         timeframe=timeframe,
         has_htf_bars=has_htf_bars,
+        is_hyperliquid=is_hl,
     )
     # In paper mode on sub-minute timeframes, SandboxExecutionClient does not receive native
     # exchange bars; ensure L1 quotes flow into Nautilus DataEngine so simulated orders can fill.
@@ -823,7 +876,9 @@ def _run_node(
             backup_count=events_backup_count,
         )
         stack.callback(event_logger.close)
-        stack.callback(hl_adapter.close)
+        close_fn = getattr(live_venue, "close", None)
+        if callable(close_fn):
+            stack.callback(close_fn)
 
         compiled: NaughtyStrategy = strategy.compile(
             instruments=inst_map,
@@ -869,11 +924,11 @@ def _run_node(
                 strategy_name=strategy.name,
                 trader_id=trader_id,
                 timeframe=timeframe,
-                environment=hl_adapter.environment,
+                environment=live_venue.environment_label,
                 symbols=traded_syms,
                 reference_symbols=ref_syms,
                 initial_capital=init_cap,
-                quote_currency="USDC",
+                quote_currency=getattr(live_venue, "quote_currency", "USDC" if is_hl else "USDT"),
             )
             compiled.naughty_set_observer(
                 LiveLedgerObserver(
@@ -884,18 +939,18 @@ def _run_node(
                 )
             )
 
-        hl_bar_types = tuple(
+        venue_bar_types = tuple(
             bt
             for bt in compiled._subscribe_bar_types
-            if str(bt.instrument_id).endswith(".HYPERLIQUID")
+            if str(bt.instrument_id).endswith(venue_suffix)
         )
         sub_minute_bar_types: dict[str, BarType] = {}
         native_bar_types: list[BarType] = []
         sub_tapes = compiled._tape.sub_tapes
         bt_to_feed = compiled._bar_type_to_feed
-        for bt in hl_bar_types:
+        for bt in venue_bar_types:
             feed = bt_to_feed.get(bt)
-            if feed is not None:
+            if is_hl and feed is not None:
                 sub_tf = sub_tapes[feed[0]]
                 if sub_tf.tf_ns < SUB_MINUTE_THRESHOLD_NS:
                     if sub_tf.tf_ns != base_tf_ns:
@@ -936,31 +991,53 @@ def _run_node(
             Environment.SANDBOX if mode == "paper" else Environment.LIVE,
         )
         eff_stale_recovery = True if stale_stream_recovery is None else bool(stale_stream_recovery)
+        data_cfg_kwargs: dict[str, Any] = {}
+        if is_hl:
+            data_cfg_kwargs["stale_stream_recovery_enabled"] = eff_stale_recovery
+        else:
+            if api_key is not None:
+                data_cfg_kwargs["api_key"] = api_key
+            if api_secret is not None:
+                data_cfg_kwargs["api_secret"] = api_secret
+            if api_passphrase is not None:
+                data_cfg_kwargs["api_passphrase"] = api_passphrase
+            if max_retries is not None:
+                data_cfg_kwargs["max_retries"] = max_retries
         builder.add_data_client(
-            HYPERLIQUID,
-            HyperliquidDataClientFactory(),
-            hl_adapter.build_data_client_config(
-                stale_stream_recovery_enabled=eff_stale_recovery,
-            ),
+            venue_name,
+            live_venue.build_data_client_factory(),
+            live_venue.build_data_client_config(**data_cfg_kwargs),
         )
         if mode == "paper":
             builder.add_simulated_exec_client(
-                HYPERLIQUID,
+                venue_name,
                 SandboxExecutionClientFactory(),
-                hl_adapter.build_sandbox_exec_config(
+                live_venue.build_sandbox_exec_config(
                     capital=capital, fees=fees, fee_model=fee_model
                 ),
             )
         else:
-            builder.add_exec_client(
-                HYPERLIQUID,
-                HyperliquidExecutionClientFactory(),
-                hl_adapter.build_live_exec_config(
+            exec_cfg_kwargs: dict[str, Any] = {}
+            if is_hl:
+                exec_cfg_kwargs.update(
                     private_key=private_key,
                     account_address=account_address,
                     vault_address=vault_address,
                     max_retries=max_retries,
-                ),
+                )
+            else:
+                if api_key is not None:
+                    exec_cfg_kwargs["api_key"] = api_key
+                if api_secret is not None:
+                    exec_cfg_kwargs["api_secret"] = api_secret
+                if api_passphrase is not None:
+                    exec_cfg_kwargs["api_passphrase"] = api_passphrase
+                if max_retries is not None:
+                    exec_cfg_kwargs["max_retries"] = max_retries
+            builder.add_exec_client(
+                venue_name,
+                live_venue.build_exec_client_factory(),
+                live_venue.build_live_exec_config(**exec_cfg_kwargs),
             )
         if cache_database_config is not None:
             builder.with_cache_database_factory(cache_database_config)
@@ -1001,10 +1078,36 @@ def _run_node(
                 last_prices=bridge.last_prices,
                 on_bar_step=on_bar_step,
             )
+        used_dynamic_discovery = (
+            instruments is None
+            and symbol is None
+            and not symbols
+            and _strategy_uses_dynamic_universe(strategy, plan_probe=plan, timeframe=timeframe)
+        )
+        eff_universe_refresh_secs: float | None
+        if universe_refresh_secs is None:
+            eff_universe_refresh_secs = 300.0 if used_dynamic_discovery else None
+        elif isinstance(universe_refresh_secs, bool) or not math.isfinite(
+            float(universe_refresh_secs)
+        ):
+            raise ValueError(
+                f"universe_refresh_secs must be a non-negative finite float or None, "
+                f"got {universe_refresh_secs!r}"
+            )
+        elif float(universe_refresh_secs) < 0.0:
+            raise ValueError(
+                f"universe_refresh_secs must be >= 0, got {universe_refresh_secs!r}"
+            )
+        elif float(universe_refresh_secs) == 0.0:
+            eff_universe_refresh_secs = None
+        else:
+            eff_universe_refresh_secs = float(universe_refresh_secs)
+
         bridge.configure(
             compiled_strategy=compiled,
             symbol_by_inst_id=symbol_by_inst_id,
-            hl_adapter=hl_adapter,
+            hl_adapter=live_venue if is_hl else None,
+            live_venue=live_venue,
             tradfi_adapters=tradfi_adapters,
             event_logger=event_logger,
             mode=mode,
@@ -1029,6 +1132,8 @@ def _run_node(
             equity_downsample_bucket_secs=equity_downsample_bucket_secs,
             stale_feed_timeout_secs=eff_stale_feed_timeout_secs,
             systemd_notifier=notifier if notifier.enabled else None,
+            universe_refresh_secs=eff_universe_refresh_secs,
+            universe_exclude=_strategy_excluded_symbols(strategy),
         )
         bridge.last_aux.update(seeded_aux)
         bridge.last_prices.update(seeded_prices)
@@ -1078,14 +1183,15 @@ def _run_node(
                     event_logger.log("checkpoint_warning", reason="shutdown", error=str(exc))
             node.dispose()
 
+        final_traded_syms = bridge.traded_symbols
         rg = compiled.risk_guard
         result = LiveResult(
             mode=mode,
             strategy_name=strategy.name,
             trader_id=trader_id,
             timeframe=timeframe,
-            environment=hl_adapter.environment,
-            traded_symbols=traded_syms,
+            environment=live_venue.environment_label,
+            traded_symbols=final_traded_syms,
             reference_symbols=ref_syms,
             elapsed_seconds=time.monotonic() - t0,
             quotes_received=bridge.quotes_received,
@@ -1121,7 +1227,7 @@ def _run_node(
                 {
                     "saved_at_utc": datetime.now(tz=UTC).isoformat(),
                     **asdict(result),
-                    "coin_ids": [canonical_hl_coin(s) for s in traded_syms],
+                    "coin_ids": [live_venue.canonical_symbol(s) for s in final_traded_syms],
                 },
             )
 
@@ -1143,6 +1249,7 @@ def paper(
     strategy: Strategy,
     *,
     timeframe: str = "1m",
+    venue: str | LiveVenueAdapter | None = None,
     instruments: InstrumentsInput | None = None,
     symbol: str | None = None,
     symbols: Sequence[str] | None = None,
@@ -1159,6 +1266,10 @@ def paper(
     warmup_minutes: int = 90,
     warmup_bars: int | None = None,
     trader_id: str = "NAUGHTY-PAPER",
+    api_key: str | None = None,
+    api_secret: str | None = None,
+    api_passphrase: str | None = None,
+    universe_refresh_secs: float | None = None,
     timeout_connection_secs: int = 12,
     stop_event: threading.Event | None = None,
     on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None,
@@ -1199,6 +1310,7 @@ def paper(
         strategy,
         mode="paper",
         timeframe=timeframe,
+        venue=venue,
         instruments=instruments,
         symbol=symbol,
         symbols=symbols,
@@ -1215,6 +1327,10 @@ def paper(
         warmup_minutes=warmup_minutes,
         warmup_bars=warmup_bars,
         trader_id=trader_id,
+        api_key=api_key,
+        api_secret=api_secret,
+        api_passphrase=api_passphrase,
+        universe_refresh_secs=universe_refresh_secs,
         timeout_connection_secs=timeout_connection_secs,
         stop_event=stop_event,
         on_bar_step=on_bar_step,
@@ -1284,6 +1400,7 @@ def live(
     strategy: Strategy,
     *,
     timeframe: str = "1m",
+    venue: str | LiveVenueAdapter | None = None,
     instruments: InstrumentsInput | None = None,
     symbol: str | None = None,
     symbols: Sequence[str] | None = None,
@@ -1300,6 +1417,10 @@ def live(
     private_key: str | None = None,
     account_address: str | None = None,
     vault_address: str | None = None,
+    api_key: str | None = None,
+    api_secret: str | None = None,
+    api_passphrase: str | None = None,
+    universe_refresh_secs: float | None = None,
     confirm_live: bool = False,
     timeout_connection_secs: int = 12,
     stop_event: threading.Event | None = None,
@@ -1338,6 +1459,7 @@ def live(
         strategy,
         mode="live",
         timeframe=timeframe,
+        venue=venue,
         instruments=instruments,
         symbol=symbol,
         symbols=symbols,
@@ -1354,6 +1476,10 @@ def live(
         private_key=private_key,
         account_address=account_address,
         vault_address=vault_address,
+        api_key=api_key,
+        api_secret=api_secret,
+        api_passphrase=api_passphrase,
+        universe_refresh_secs=universe_refresh_secs,
         timeout_connection_secs=timeout_connection_secs,
         stop_event=stop_event,
         on_bar_step=on_bar_step,

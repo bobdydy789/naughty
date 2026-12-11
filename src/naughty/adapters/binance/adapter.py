@@ -1,18 +1,23 @@
 """Binance Vision historical data adapter and NautilusTrader Binance config helpers."""
 
+import asyncio
 import logging
 import time
 from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Final, Literal, NamedTuple
+from typing import Any, Final, Literal, NamedTuple
 lazy from collections.abc import Callable, Mapping, Sequence
 lazy from datetime import date, datetime
 
 from nautilus_trader.adapters.binance import (
+    BINANCE,
+    BINANCE_VENUE,
     BinanceDataClientConfig,
+    BinanceDataClientFactory,
     BinanceEnvironment,
     BinanceExecutionClientConfig,
+    BinanceExecutionClientFactory,
     BinanceInstrumentProviderConfig,
     BinanceMarginType,
     BinanceProductType,
@@ -21,7 +26,9 @@ from nautilus_trader.adapters.binance import (
 )
 lazy import httpx
 lazy import polars as pl
-lazy from nautilus_trader.model import AccountId
+lazy from nautilus_trader.adapters.sandbox import SandboxExecutionClientConfig
+lazy from nautilus_trader.execution import FeeModel
+lazy from nautilus_trader.model import AccountId, AccountType
 
 from naughty.adapters._http import (
     PooledHttpClientMixin,
@@ -64,6 +71,9 @@ lazy from naughty.adapters.binance.parsers import (
     parse_bound_utc_ns,
     parse_s3_listing_xml,
     resample_binance_bars,
+)
+lazy from naughty.adapters.live_venue import (
+    build_sandbox_exec_config as _build_sandbox_exec_config,
 )
 lazy from naughty.strategy import StrategyPlan
 
@@ -344,9 +354,20 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         transport: httpx.BaseTransport | None = None,
         retries: int = 3,
         sleeper: Callable[[float], None] | None = None,
+        environment: BinanceEnvironment | BinanceEnvironmentLiteral = "live",
+        us: bool = False,
+        account_id: AccountId | str = "BINANCE-001",
     ) -> None:
         self.market: BinanceMarket = _normalize_binance_market(market)
         self._name = f"binance_{self.market.value}"
+        self._environment: BinanceEnvironment = _normalize_binance_environment(environment)
+        self._environment_label: str = (
+            environment.strip().lower()
+            if isinstance(environment, str)
+            else str(self._environment).split(".")[-1].lower()
+        )
+        self._us: bool = bool(us)
+        self._account_id: AccountId | str = account_id
 
         self.timeout_s = require_finite_float(timeout_s, "timeout_s", strict=True)
 
@@ -421,6 +442,14 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
     def fees(self) -> Fees:
         return self._fees
 
+    @property
+    def venue_name(self) -> str:
+        return BINANCE
+
+    @property
+    def environment_label(self) -> str:
+        return self._environment_label
+
     def capabilities(self) -> AdapterCapabilities:
         return AdapterCapabilities(
             name=self._name,
@@ -430,9 +459,9 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
                 if self.include_funding
                 else BINANCE_KLINE_STREAMS
             ),
-            resolutions=frozenset({"bar"}),
-            supports_execution=False,
-            supports_live=False,
+            resolutions=frozenset({"bar", "tick"}),
+            supports_execution=True,
+            supports_live=True,
             tradeable=True,
             symbols=self._symbols,
             venue_spec=self._venue_spec,
@@ -444,9 +473,139 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
             self._symbols is None or symbol in self._symbols
         )
 
+    def canonical_symbol(self, symbol: str) -> str:
+        """Normalize ``symbol`` to its canonical Binance symbol (e.g. ``'BTCUSDT'``)."""
+        return canonical_binance_symbol(symbol)
+
     def resolve_instrument_id(self, symbol: str) -> str:
         """Map ``symbol`` to its Nautilus ``InstrumentId`` on ``BINANCE``."""
         return resolve_binance_instrument_id(symbol, market=self.market)
+
+    def build_data_client_factory(self) -> BinanceDataClientFactory:
+        """Return the Nautilus v2 ``BinanceDataClientFactory``."""
+        return BinanceDataClientFactory()
+
+    def build_exec_client_factory(self) -> BinanceExecutionClientFactory:
+        """Return the Nautilus v2 ``BinanceExecutionClientFactory``."""
+        return BinanceExecutionClientFactory()
+
+    def build_data_client_config(
+        self,
+        *,
+        environment: BinanceEnvironment | BinanceEnvironmentLiteral | None = None,
+        api_key: str | None = None,
+        api_secret: str | None = None,
+        us: bool | None = None,
+        spot_market_data_mode: BinanceSpotMarketDataMode
+        | BinanceSpotMarketDataModeLiteral
+        | None = None,
+        base_url_http: str | None = None,
+        base_url_ws: str | None = None,
+        instrument_provider: BinanceInstrumentProviderConfig | None = None,
+        max_retries: int | None = None,
+        use_usdm_raw_trades: bool = False,
+        **ignored: Any,
+    ) -> BinanceDataClientConfig:
+        """Build Nautilus v2 ``BinanceDataClientConfig`` for live/paper feeds."""
+        del ignored
+        return self.build_nautilus_configs(
+            environment=self._environment if environment is None else environment,
+            account_id=self._account_id,
+            api_key=api_key,
+            api_secret=api_secret,
+            us=self._us if us is None else us,
+            spot_market_data_mode=spot_market_data_mode,
+            base_url_http=base_url_http,
+            base_url_ws=base_url_ws,
+            instrument_provider=instrument_provider,
+            max_retries=max_retries,
+            use_usdm_raw_trades=use_usdm_raw_trades,
+        ).data
+
+    def build_sandbox_exec_config(
+        self,
+        *,
+        capital: float = 100_000.0,
+        fees: Fees | None = None,
+        fee_model: FeeModel | None = None,
+    ) -> SandboxExecutionClientConfig:
+        """Build Nautilus v2 ``SandboxExecutionClientConfig`` for paper trading on BINANCE."""
+        return _build_sandbox_exec_config(
+            venue=BINANCE_VENUE,
+            quote_currency="USDT" if self.market is not BinanceMarket.COINM else "USD",
+            default_fees=self._fees,
+            capital=capital,
+            fees=fees,
+            fee_model=fee_model,
+            account_type=(
+                AccountType.CASH if self.market is BinanceMarket.SPOT else AccountType.MARGIN
+            ),
+        )
+
+    def build_live_exec_config(
+        self,
+        *,
+        environment: BinanceEnvironment | BinanceEnvironmentLiteral | None = None,
+        account_id: AccountId | str | None = None,
+        api_key: str | None = None,
+        api_secret: str | None = None,
+        us: bool | None = None,
+        base_url_http: str | None = None,
+        base_url_ws: str | None = None,
+        base_url_ws_trading: str | None = None,
+        use_ws_trading: bool = True,
+        default_taker_fee: float | None = None,
+        instrument_provider: BinanceInstrumentProviderConfig | None = None,
+        max_retries: int | None = None,
+        futures_leverages: Mapping[str, int] | None = None,
+        futures_margin_types: Mapping[str, BinanceMarginType] | None = None,
+        **ignored: Any,
+    ) -> BinanceExecutionClientConfig:
+        """Build Nautilus v2 ``BinanceExecutionClientConfig`` for live execution on BINANCE."""
+        del ignored
+        return self.build_nautilus_configs(
+            environment=self._environment if environment is None else environment,
+            account_id=self._account_id if account_id is None else account_id,
+            api_key=api_key,
+            api_secret=api_secret,
+            us=self._us if us is None else us,
+            base_url_http=base_url_http,
+            base_url_ws=base_url_ws,
+            base_url_ws_trading=base_url_ws_trading,
+            use_ws_trading=use_ws_trading,
+            default_taker_fee=default_taker_fee,
+            instrument_provider=instrument_provider,
+            max_retries=max_retries,
+            futures_leverages=futures_leverages,
+            futures_margin_types=futures_margin_types,
+        ).execution
+
+    def discover_live_universe(self, *, exclude: set[str] | None = None) -> tuple[str, ...]:
+        """Discover live tradeable Binance symbols via NautilusTrader's instrument loader."""
+        excl = {s.upper() for s in (exclude or set())}
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None and loop.is_running():
+            raise AdapterError(
+                "Binance.discover_live_universe() cannot block inside a running event loop; "
+                "await load_nautilus_instruments() instead."
+            )
+        instruments = asyncio.run(
+            self.load_nautilus_instruments(environment=self._environment, us=self._us)
+        )
+        out: list[str] = []
+        for inst in instruments:
+            inst_id = getattr(inst, "id", None)
+            if inst_id is None:
+                continue
+            raw_sym = str(inst_id).split(".")[0]
+            if raw_sym.endswith("-PERP"):
+                raw_sym = raw_sym[:-5]
+            if raw_sym.upper() not in excl:
+                out.append(raw_sym)
+        return tuple(sorted(set(out)))
 
     def build_nautilus_configs(
         self,

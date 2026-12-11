@@ -12,6 +12,7 @@ lazy import numpy as np
 lazy from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide, OrderType, StrategyId
 
 from naughty.expr import Expr, NaughtyError
+from naughty.strategy.specs import OrderKind, OrderSpec
 lazy from naughty.compiler._primitives import (
     _DIAGNOSTIC_KEYS,
     _QTY_EPS,
@@ -109,6 +110,21 @@ def _canonicalize_expr_shallow(expr: Expr[Any]) -> dict[str, Any]:
     }
 
 
+_LEGACY_DEFAULT_OMIT_FIELDS: dict[str, dict[str, Any]] = {
+    "WeightsSpec": {"order": OrderSpec(kind=OrderKind.MARKET)},
+    "StopLossSpec": {"resting": False},
+    "OrderSpec": {
+        "offset_bps": 0.0,
+        "chase_interval_secs": 2.0,
+        "max_chases": 3,
+        "fallback_to_market": True,
+        "fallback_after_secs": None,
+        "twap_slices": 1,
+        "twap_interval_secs": 15.0,
+    },
+}
+
+
 def _canonicalize_spec_value(val: Any) -> Any:
     """Deterministically serialize Strategy rule metadata (non-Expr fields) for fingerprinting."""
     if val is None or isinstance(val, bool | int | str):
@@ -124,14 +140,21 @@ def _canonicalize_spec_value(val: Any) -> Any:
     if isinstance(val, Enum):
         return val.value
     if dataclasses.is_dataclass(val) and not isinstance(val, type):
-        return {
-            "__type__": type(val).__qualname__,
-            **{
-                f.name: _canonicalize_spec_value(getattr(val, f.name))
-                for f in dataclasses.fields(val)
-                if f.name != "portfolio_model"
-            },
-        }
+        type_name = type(val).__qualname__
+        omit_defaults = _LEGACY_DEFAULT_OMIT_FIELDS.get(type_name)
+        out: dict[str, Any] = {"__type__": type_name}
+        for f in dataclasses.fields(val):
+            if f.name == "portfolio_model":
+                continue
+            fv = getattr(val, f.name)
+            if (
+                omit_defaults is not None
+                and f.name in omit_defaults
+                and fv == omit_defaults[f.name]
+            ):
+                continue
+            out[f.name] = _canonicalize_spec_value(fv)
+        return out
     if isinstance(val, Mapping):
         return {
             str(k): _canonicalize_spec_value(v)
@@ -284,9 +307,7 @@ def save_strategy_state(
     spec: Any = None,
 ) -> dict[str, bytes]:
     sync_precomp_final_state_to_tape(precomp, tape)
-    plan_hash = compute_plan_fingerprint(
-        plan, tape, portfolio_model=portfolio_model, spec=spec
-    )
+    plan_hash = compute_plan_fingerprint(plan, tape, portfolio_model=portfolio_model, spec=spec)
     payload: dict[str, Any] = {
         "version": STRATEGY_STATE_VERSION,
         "strategy_name": strategy_name,
@@ -402,9 +423,7 @@ def load_strategy_state(
             f"current strategy uses {expected_tfs!r}."
         )
 
-    expected_hash = compute_plan_fingerprint(
-        plan, tape, portfolio_model=portfolio_model, spec=spec
-    )
+    expected_hash = compute_plan_fingerprint(plan, tape, portfolio_model=portfolio_model, spec=spec)
     saved_hash = payload.get("plan_hash")
     if saved_hash is not None and saved_hash != expected_hash:
         raise CheckpointCompatibilityError(
@@ -585,6 +604,14 @@ def reconcile_open_state(
                 leg.stop_close_order_id
             ):
                 leg.stop_close_order_id = None
+                changed_stops = True
+            if leg.resting_stop_order_id is not None and not cache.is_order_open(
+                leg.resting_stop_order_id
+            ):
+                leg.resting_stop_order_id = None
+                leg.resting_stop_px = math.nan
+                leg.resting_stop_qty = 0.0
+                leg.resting_stop_side = 0
                 changed_stops = True
         if changed_stops:
             rebalancer.rebuild_stop_index()

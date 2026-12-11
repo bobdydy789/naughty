@@ -1,5 +1,6 @@
 """PyO3 ``NaughtyStrategyConfig``, thin ``NaughtyStrategy`` facade, and ``compile_strategy``."""
 
+import contextlib
 from enum import StrEnum
 from math import isfinite as _isfinite
 from math import nan as _NAN
@@ -288,47 +289,6 @@ class NaughtyStrategy(NautilusStrategy):
                 self._feed_to_bar_type[(tf_i, sym_i)] = bt
                 self._subscribe_bar_types.append(bt)
 
-        tf_ns_tuple = tuple(sub.tf_ns for sub in self._tape.sub_tapes)
-        tf_sym_indices = tuple(sub.sym_indices for sub in self._tape.sub_tapes)
-        self._barrier = BarrierFSM(
-            tf_ns=tf_ns_tuple,
-            base_tf_idx=self._tape.base_tf_idx,
-            num_symbols=len(self._tape.all_symbols),
-            sync_grace_ms=config.sync_grace_ms,
-            is_live=bool(config.is_live) if config.is_live is not None else False,
-            tf_sym_indices=tf_sym_indices,
-        )
-
-        runner_mh = (
-            strategy_spec.scale_out_spec.runner_max_hold
-            if strategy_spec.scale_out_spec is not None
-            else None
-        )
-        self._lifecycles: tuple[LifecycleFSM, ...] = tuple(
-            LifecycleFSM(
-                symbol=sym,
-                long_rule=strategy_spec.long_rule,
-                short_rule=strategy_spec.short_rule,
-                max_hold=strategy_spec.max_hold_spec,
-                long_max_hold=strategy_spec.long_max_hold_spec,
-                short_max_hold=strategy_spec.short_max_hold_spec,
-                runner_max_hold=runner_mh,
-                session_flatten=strategy_spec.session_flatten_spec,
-                entry_conflict=strategy_spec.entry_conflict_policy,
-            )
-            for sym in self._tradable_symbols
-        )
-        self._order_to_tradable_idx: dict[ClientOrderId, int] = {}
-
-        cooldown_pol = (
-            strategy_spec.stop_loss_spec.cooldown
-            if strategy_spec.stop_loss_spec is not None
-            else StopCooldown.NEXT_REBALANCE
-        )
-        self._rebalancer = RebalancerFSM(
-            num_legs=len(self._tradable_symbols),
-            cooldown_policy=cooldown_pol,
-        )
         self._every_ns: int | None = (
             parse_timeframe_ns(strategy_spec.weights_spec.every)
             if (
@@ -338,7 +298,6 @@ class NaughtyStrategy(NautilusStrategy):
             )
             else None
         )
-
         self._diagnostics: dict[str, int] = dict.fromkeys(
             (*_DIAGNOSTIC_KEYS, "universe_drop_exits"), 0
         )
@@ -361,11 +320,7 @@ class NaughtyStrategy(NautilusStrategy):
         )
         self._loaded_from_state = False
         self._loaded_last_flushed_ts = -1
-        self._single_feed: bool = (
-            len(self._tape.sub_tapes) == 1
-            and len(self._tape.sub_tapes[0].sym_indices) == 1
-            and self._tape.base_tf_idx == 0
-        )
+        self._is_started = False
         self._last_model_bar_ts: int = -1
         self._last_model_bars: Mapping[str, BarSnapshot] = frozendict()
         self._last_model_aux: Mapping[str, Mapping[str, float]] = frozendict()
@@ -378,15 +333,77 @@ class NaughtyStrategy(NautilusStrategy):
         self._flatten_request_checker: Callable[[], dict[str, Any] | None] | None = None
         self._stop_callback: Callable[[], None] | None = None
 
+        self._build_runtime_wiring(
+            is_live=bool(config.is_live) if config.is_live is not None else False,
+            tf_sym_indices=tuple(sub.sym_indices for sub in self._tape.sub_tapes),
+            base_timeframe=plan.base_timeframe,
+        )
+
+    def _build_runtime_wiring(
+        self,
+        *,
+        is_live: bool,
+        tf_sym_indices: tuple[tuple[int, ...], ...],
+        base_timeframe: str,
+    ) -> None:
+        """Build (or rebuild) BarrierFSM, LifecycleFSMs, RebalancerFSM, valuation, and OMS."""
+        self._barrier = BarrierFSM(
+            tf_ns=tuple(sub.tf_ns for sub in self._tape.sub_tapes),
+            base_tf_idx=self._tape.base_tf_idx,
+            num_symbols=len(self._tape.all_symbols),
+            sync_grace_ms=self._cfg.sync_grace_ms,
+            is_live=is_live,
+            tf_sym_indices=tf_sym_indices,
+        )
+        runner_mh = (
+            self._spec.scale_out_spec.runner_max_hold
+            if self._spec.scale_out_spec is not None
+            else None
+        )
+        self._lifecycles: tuple[LifecycleFSM, ...] = tuple(
+            LifecycleFSM(
+                symbol=sym,
+                long_rule=self._spec.long_rule,
+                short_rule=self._spec.short_rule,
+                max_hold=self._spec.max_hold_spec,
+                long_max_hold=self._spec.long_max_hold_spec,
+                short_max_hold=self._spec.short_max_hold_spec,
+                runner_max_hold=runner_mh,
+                session_flatten=self._spec.session_flatten_spec,
+                entry_conflict=self._spec.entry_conflict_policy,
+            )
+            for sym in self._tradable_symbols
+        )
+        self._order_to_tradable_idx: dict[ClientOrderId, int] = {}
+        cooldown_pol = (
+            self._spec.stop_loss_spec.cooldown
+            if self._spec.stop_loss_spec is not None
+            else StopCooldown.NEXT_REBALANCE
+        )
+        self._rebalancer = RebalancerFSM(
+            num_legs=len(self._tradable_symbols),
+            cooldown_policy=cooldown_pol,
+        )
+        self._single_feed: bool = (
+            len(self._tape.sub_tapes) == 1
+            and len(self._tape.sub_tapes[0].sym_indices) == 1
+            and self._tape.base_tf_idx == 0
+        )
         self._valuation = _PortfolioValuation(
             inst_map=self._inst_map,
             tradable_symbols=self._tradable_symbols,
             tradable_inst_ids=self._tradable_inst_ids,
             venues=self._venues,
             universe_where_slot=self._plan.universe_where_slot,
-            allocated_capital=config.allocated_capital,
-            isolate_positions=config.isolate_positions,
+            allocated_capital=self._cfg.allocated_capital,
+            isolate_positions=self._cfg.isolate_positions,
         )
+        if self._is_started:
+            try:
+                self._valuation._strategy_id = self.strategy_id
+                self._valuation.init_runtime_caches(cache=self.cache, portfolio=self.portfolio)
+            except RuntimeError, AttributeError:
+                self._valuation.venue_meta_list = None
         self._mode_a = _ModeAExecutor(
             host=self,
             spec=self._spec,
@@ -416,9 +433,9 @@ class NaughtyStrategy(NautilusStrategy):
             diagnostics=self._diagnostics,
             build_ctx_cb=self.naughty_build_portfolio_context,
             timeout_cb=self._on_rebalance_timeout_alert,
-            stale_position=config.stale_position,
+            stale_position=self._cfg.stale_position,
             max_stale_bars=resolve_ffill_limit(
-                self._plan.universe_spec.max_stale, plan.base_timeframe
+                self._plan.universe_spec.max_stale, base_timeframe
             ),
         )
 
@@ -551,8 +568,11 @@ class NaughtyStrategy(NautilusStrategy):
                         self._cancel_order_safe(order, reason=reason)
                 lctx.entry_order_id = None
                 lctx.oco_entry_order_id = None
-        elif self._rebalancer.ctx.phase is RebalancePhase.PHASE2_INCREASING:
-            self._mode_b._abort_active_rebalance()
+        else:
+            if self._rebalancer.ctx.phase is RebalancePhase.PHASE2_INCREASING:
+                self._mode_b._abort_active_rebalance()
+            else:
+                self._mode_b.cancel_all_exec_tasks()
 
         try:
             open_orders = self.cache.orders_open(strategy_id=getattr(self, "id", None))
@@ -842,9 +862,154 @@ class NaughtyStrategy(NautilusStrategy):
                 by_tf[feed[0]].add(feed[1])
         self._barrier.set_tf_sym_indices(tuple(tuple(sorted(s)) for s in by_tf))
         self._precomp.fast_barrier_ready = False
-        self._single_feed = (
-            len(self._tape.sub_tapes) == 1 and len(by_tf[0]) == 1 and self._tape.base_tf_idx == 0
+
+    def naughty_add_symbols(
+        self,
+        new_instruments: Mapping[str, InstrumentId | str],
+        *,
+        subscribe: bool = True,
+        request_warmup: bool = True,
+    ) -> tuple[str, ...]:
+        """Hot-add newly listed tradeable contracts to a running strategy without restart.
+
+        Snapshots all indicator buffers, stateful latches, OMS lifecycles, rebalancer
+        cooldowns, risk guard, portfolio model, and valuation state, re-compiles the
+        strategy tape with the expanded instrument map, restores all existing symbol
+        state via lane remapping, and subscribes to bar feeds for the new instruments.
+
+        Returns the tuple of newly added symbol names (empty if all were already known).
+        """
+        added: dict[str, InstrumentId] = {}
+        for sym, raw_iid in new_instruments.items():
+            if sym in self._inst_map:
+                continue
+            added[sym] = (
+                raw_iid
+                if isinstance(raw_iid, InstrumentId)
+                else InstrumentId.from_str(str(raw_iid))
+            )
+        if not added:
+            return ()
+
+        saved_state = self.on_save()
+        was_live = self._barrier.is_live
+        old_tape = self._tape
+        old_bar_history = dict(self._bar_history)
+        old_all_symbols = self._tape.all_symbols
+        old_live_aux = {
+            (tf_i, old_all_symbols[sym_i]): dict(vals)
+            for (tf_i, sym_i), vals in self._live_aux_by_tf_sym.items()
+            if 0 <= sym_i < len(old_all_symbols)
+        }
+        old_last_ref_ts = {
+            (tf_i, old_all_symbols[sym_i]): ts
+            for (tf_i, sym_i), ts in self._last_ref_bar_ts.items()
+            if 0 <= sym_i < len(old_all_symbols)
+        }
+        old_subscribed = set(self._subscribe_bar_types)
+        old_tradable_symbols = self._tradable_symbols
+        old_tradable_set = set(old_tradable_symbols)
+        old_mode_b = self._mode_b
+        ref_only = tuple(s for s in self._inst_map if s not in old_tradable_set)
+        expanded_inst_map: dict[str, InstrumentId] = {**self._inst_map, **added}
+
+        new_plan = self._spec.inspect(
+            timeframe=self._plan.base_timeframe,
+            instruments=expanded_inst_map,
+            reference_only=ref_only,
         )
+        if (
+            new_plan.base_timeframe is None
+            or new_plan.instrument_map is None
+            or new_plan.tradable_symbols is None
+        ):
+            raise CompilationError("naughty_add_symbols produced an incomplete StrategyPlan.")
+
+        self._plan = new_plan
+        self._inst_map = dict(new_plan.instrument_map)
+        self._tradable_symbols = new_plan.tradable_symbols
+        self._tradable_inst_ids = tuple(self._inst_map[s] for s in self._tradable_symbols)
+        self._tradable_inst_id_strs = tuple(str(iid) for iid in self._tradable_inst_ids)
+        self._inst_id_to_tradable_idx = {
+            iid: idx for idx, iid in enumerate(self._tradable_inst_ids)
+        }
+        self._venues = tuple(dict.fromkeys(iid.venue for iid in self._tradable_inst_ids))
+
+        self._tape = _compile_tape(new_plan)
+        self._precomp = PrecomputedTapeState()
+        self._live_aux_by_tf_sym = {}
+        for (tf_i, sym), vals in old_live_aux.items():
+            new_sym_i = self._tape.sym_to_idx.get(sym)
+            if new_sym_i is not None:
+                self._live_aux_by_tf_sym[(tf_i, new_sym_i)] = vals
+        self._last_ref_bar_ts = {}
+        for (tf_i, sym), ts in old_last_ref_ts.items():
+            new_sym_i = self._tape.sym_to_idx.get(sym)
+            if new_sym_i is not None:
+                self._last_ref_bar_ts[(tf_i, new_sym_i)] = ts
+
+        self._bar_type_to_feed = {}
+        self._feed_to_bar_type = {}
+        all_new_bar_types: list[BarType] = []
+        added_bar_types: list[BarType] = []
+        added_set = set(added)
+        for tf_i, sub in enumerate(self._tape.sub_tapes):
+            for sym_i in sub.sym_indices:
+                sym = self._tape.all_symbols[sym_i]
+                bt = _make_external_bar_type(self._inst_map[sym], sub.timeframe)
+                self._bar_type_to_feed[bt] = (tf_i, sym_i)
+                self._feed_to_bar_type[(tf_i, sym_i)] = bt
+                all_new_bar_types.append(bt)
+                if sym in added_set:
+                    added_bar_types.append(bt)
+
+        kept_subscribed = [bt for bt in all_new_bar_types if bt in old_subscribed]
+        if subscribe:
+            kept_subscribed.extend(bt for bt in added_bar_types if bt not in old_subscribed)
+        self._subscribe_bar_types = kept_subscribed
+
+        by_tf: list[set[int]] = [set() for _ in self._tape.sub_tapes]
+        for bt in self._subscribe_bar_types:
+            feed = self._bar_type_to_feed.get(bt)
+            if feed is not None:
+                by_tf[feed[0]].add(feed[1])
+        if self._model_history_window > 0:
+            self._bar_history = {
+                sym: old_bar_history.get(sym, deque(maxlen=self._model_history_window))
+                for sym in self._tape.all_symbols
+            }
+        self._build_runtime_wiring(
+            is_live=was_live,
+            tf_sym_indices=tuple(tuple(sorted(s)) for s in by_tf),
+            base_timeframe=new_plan.base_timeframe,
+        )
+
+        self.on_load(saved_state)
+        if self._plan.mode is StrategyMode.MODE_B:
+            old_mode_b.transfer_inflight_tasks_to(
+                self._mode_b,
+                old_tradable_symbols=old_tradable_symbols,
+                new_tradable_sym_to_idx={s: i for i, s in enumerate(self._tradable_symbols)},
+            )
+        for tf_i, old_ohlcv in enumerate(old_tape.ohlcv):
+            if tf_i >= len(self._tape.ohlcv):
+                break
+            new_ohlcv = self._tape.ohlcv[tf_i]
+            n_cols = min(old_ohlcv.shape[1], new_ohlcv.shape[1])
+            for old_sym_i, sym in enumerate(old_tape.all_symbols):
+                new_sym_i = self._tape.sym_to_idx.get(sym)
+                if new_sym_i is not None:
+                    new_ohlcv[new_sym_i, :n_cols] = old_ohlcv[old_sym_i, :n_cols]
+
+        if self._is_started and subscribe:
+            for bt in added_bar_types:
+                if request_warmup and was_live and bt not in self._pre_hydrated_bar_types:
+                    with contextlib.suppress(RuntimeError, AttributeError):
+                        self._request_live_warmup_bars(bt)
+                with contextlib.suppress(RuntimeError, AttributeError):
+                    self.subscribe_bars(bt)
+
+        return tuple(added)
 
     def naughty_ingest_aux_series(
         self,
@@ -1267,6 +1432,7 @@ class NaughtyStrategy(NautilusStrategy):
         self.request_bars(bt, start=start_dt, limit=limit)
 
     def on_start(self) -> None:
+        self._is_started = True
         is_live = self._detect_live_clock()
         self._barrier.set_live_mode(is_live)
         if is_live:
@@ -1274,7 +1440,7 @@ class NaughtyStrategy(NautilusStrategy):
         try:
             self._valuation._strategy_id = self.strategy_id
             self._valuation.init_runtime_caches(cache=self.cache, portfolio=self.portfolio)
-        except (RuntimeError, AttributeError):
+        except RuntimeError, AttributeError:
             # Strategy invoked outside a registered Trader (e.g. direct on_start unit tests)
             self._valuation.venue_meta_list = None
         self._reconcile_open_state()
@@ -1304,6 +1470,7 @@ class NaughtyStrategy(NautilusStrategy):
             self.on_historical_bars((data,))
 
     def on_stop(self) -> None:
+        self._is_started = False
         precomp = self._precomp
         if precomp.fast_barrier_ready and precomp.cur_count > 0:
             self._flush_precomp_ts(precomp.cur_ts, allow_orders=False)
@@ -1311,12 +1478,8 @@ class NaughtyStrategy(NautilusStrategy):
         if pending is not None:
             self._dispatch_flush_batch(pending, allow_orders=False)
         sync_precomp_final_state_to_tape(precomp, self._tape)
-        self._mode_b.cancel_rebalance_timeout_timer()
-        req = (
-            self._flatten_request_checker()
-            if self._flatten_request_checker is not None
-            else None
-        )
+        self._mode_b.cancel_all_timers()
+        req = self._flatten_request_checker() if self._flatten_request_checker is not None else None
         if (
             self._cfg.flatten_on_stop and self._flatten_phase is _FlattenPhase.ACTIVE
         ) or req is not None:
@@ -1593,12 +1756,17 @@ class NaughtyStrategy(NautilusStrategy):
                 )
             case StrategyMode.MODE_B:
                 self._mode_b.on_order_filled(
-                    event.client_order_id, precomp=self._precomp, is_live=self._barrier.is_live
+                    event.client_order_id,
+                    precomp=self._precomp,
+                    is_live=self._barrier.is_live,
+                    ts_event=int(event.ts_event),
                 )
         if (obs := self._observer) is not None:
             obs.on_order_filled(event, strategy=self)
 
-    def _handle_terminal_nonfill_order(self, cid: ClientOrderId, inst_id: InstrumentId) -> None:
+    def _handle_terminal_nonfill_order(
+        self, cid: ClientOrderId, inst_id: InstrumentId, *, is_rejected: bool = False
+    ) -> None:
         match self._plan.mode:
             case StrategyMode.MODE_A:
                 self._mode_a.handle_terminal_nonfill(
@@ -1606,7 +1774,10 @@ class NaughtyStrategy(NautilusStrategy):
                 )
             case StrategyMode.MODE_B:
                 self._mode_b.on_order_terminal(
-                    cid, precomp=self._precomp, is_live=self._barrier.is_live
+                    cid,
+                    precomp=self._precomp,
+                    is_live=self._barrier.is_live,
+                    is_rejected=is_rejected,
                 )
 
     def on_order_accepted(self, event: OrderAccepted) -> None:
@@ -1629,11 +1800,15 @@ class NaughtyStrategy(NautilusStrategy):
             self._handle_risk_trip(trip)
 
     def on_order_rejected(self, event: OrderRejected) -> None:
-        self._handle_terminal_nonfill_order(event.client_order_id, event.instrument_id)
+        self._handle_terminal_nonfill_order(
+            event.client_order_id, event.instrument_id, is_rejected=True
+        )
         self._record_order_rejection(event)
 
     def on_order_denied(self, event: OrderDenied) -> None:
-        self._handle_terminal_nonfill_order(event.client_order_id, event.instrument_id)
+        self._handle_terminal_nonfill_order(
+            event.client_order_id, event.instrument_id, is_rejected=True
+        )
         self._record_order_rejection(event)
 
     def on_order_canceled(self, event: OrderCanceled) -> None:

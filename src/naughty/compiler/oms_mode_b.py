@@ -1,7 +1,7 @@
 """Mode B portfolio emergency-stop & two-phase sell-before-buy rebalancer executor."""
 
 from dataclasses import dataclass
-from enum import IntEnum
+from enum import IntEnum, StrEnum
 from math import isfinite as _isfinite
 from math import nan as _NAN
 from typing import Any, Protocol, assert_never
@@ -10,7 +10,7 @@ lazy from decimal import Decimal
 
 lazy import numpy as np
 lazy from nautilus_trader.common import TimeEvent
-lazy from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide
+lazy from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide, TimeInForce
 
 from naughty.compiler._primitives import (
     _QTY_EPS,
@@ -40,6 +40,9 @@ lazy from naughty.compiler.valuation import _PortfolioValuation
 lazy from naughty.portfolio import PortfolioContext, PortfolioModel
 lazy from naughty.strategy import (
     DriftMode,
+    Order,
+    OrderKind,
+    OrderSpec,
     PriceRuleKind,
     StalePositionPolicy,
     StopRef,
@@ -99,6 +102,164 @@ class _ModeBScratch:
         )
 
 
+class ExecTaskState(StrEnum):
+    """Explicit lifecycle state for an in-flight Mode B execution policy task."""
+
+    WORKING = "working"
+    CANCELING_FOR_REPRICE = "canceling_for_reprice"
+    CANCELING_FOR_FALLBACK = "canceling_for_fallback"
+    FALLBACK_MARKET = "fallback_market"
+    COMPLETED = "completed"
+
+
+class _ExecTimerAction(StrEnum):
+    """Exhaustive action returned by ``_ActiveExecTask.on_timer()``."""
+
+    NOOP = "noop"
+    DISPATCH_TWAP_SLICE = "dispatch_twap_slice"
+    CHASE_REPRICE = "chase_reprice"
+    FALLBACK_MARKET = "fallback_market"
+    CANCEL = "cancel"
+
+
+class _ExecTerminalAction(StrEnum):
+    """Exhaustive action returned by ``_ActiveExecTask.on_terminal()``."""
+
+    CLEAR = "clear"
+    HOLD_TWAP = "hold_twap"
+    CHASE_REPRICE = "chase_reprice"
+    FALLBACK_MARKET = "fallback_market"
+
+
+@dataclass(slots=True)
+class _ActiveExecTask:
+    """Explicit FSM for a single leg's post-only, limit-chase, or TWAP execution policy."""
+
+    kind: OrderKind
+    phase: RebalancePhase
+    leg_idx: int
+    side: OrderSide
+    reduce_only: bool
+    mark_px: float
+    is_live: bool
+    state: ExecTaskState = ExecTaskState.WORKING
+    alert_name: str | None = None
+    chases_done: int = 0
+    max_chases: int = 0
+    alert_interval_ns: int = 0
+    fallback_to_market: bool = False
+    remaining_slices: list[Any] | None = None
+
+    @classmethod
+    def from_policy(
+        cls,
+        policy: OrderSpec,
+        *,
+        phase: RebalancePhase,
+        leg_idx: int,
+        side: OrderSide,
+        mark_px: float,
+        is_live: bool,
+        twap_tail: list[Any] | None = None,
+    ) -> _ActiveExecTask | None:
+        reduce_only = phase is RebalancePhase.PHASE1_REDUCING
+        if twap_tail:
+            return cls(
+                kind=OrderKind.TWAP,
+                phase=phase,
+                leg_idx=leg_idx,
+                side=side,
+                reduce_only=reduce_only,
+                mark_px=mark_px,
+                is_live=is_live,
+                alert_interval_ns=int(policy.twap_interval_secs * 1_000_000_000),
+                remaining_slices=twap_tail,
+            )
+        if policy.kind is OrderKind.LIMIT_CHASE:
+            return cls(
+                kind=OrderKind.LIMIT_CHASE,
+                phase=phase,
+                leg_idx=leg_idx,
+                side=side,
+                reduce_only=reduce_only,
+                mark_px=mark_px,
+                is_live=is_live,
+                max_chases=policy.max_chases,
+                alert_interval_ns=int(policy.chase_interval_secs * 1_000_000_000),
+                fallback_to_market=policy.fallback_to_market,
+            )
+        if policy.kind is OrderKind.POST_ONLY and policy.fallback_after_secs is not None:
+            return cls(
+                kind=OrderKind.POST_ONLY,
+                phase=phase,
+                leg_idx=leg_idx,
+                side=side,
+                reduce_only=reduce_only,
+                mark_px=mark_px,
+                is_live=is_live,
+                alert_interval_ns=int(policy.fallback_after_secs * 1_000_000_000),
+                fallback_to_market=True,
+            )
+        return None
+
+    def next_alert_delay_ns(self, *, is_order_open: bool) -> int | None:
+        if self.state is not ExecTaskState.WORKING or self.alert_interval_ns <= 0:
+            return None
+        if self.kind is OrderKind.TWAP:
+            return self.alert_interval_ns if self.remaining_slices else None
+        return self.alert_interval_ns if is_order_open else None
+
+    def on_timer(self, *, is_order_open: bool) -> _ExecTimerAction:
+        if self.state is not ExecTaskState.WORKING:
+            return _ExecTimerAction.NOOP
+        if self.kind is OrderKind.TWAP:
+            if self.remaining_slices:
+                return _ExecTimerAction.DISPATCH_TWAP_SLICE
+            self.state = ExecTaskState.COMPLETED
+            return _ExecTimerAction.NOOP
+        if not is_order_open:
+            self.state = ExecTaskState.COMPLETED
+            return _ExecTimerAction.NOOP
+        if self.kind is OrderKind.POST_ONLY:
+            self.state = ExecTaskState.CANCELING_FOR_FALLBACK
+            return _ExecTimerAction.FALLBACK_MARKET
+        if self.kind is OrderKind.LIMIT_CHASE:
+            if self.chases_done < self.max_chases:
+                self.chases_done += 1
+                self.state = ExecTaskState.CANCELING_FOR_REPRICE
+                return _ExecTimerAction.CHASE_REPRICE
+            if self.fallback_to_market:
+                self.state = ExecTaskState.CANCELING_FOR_FALLBACK
+                return _ExecTimerAction.FALLBACK_MARKET
+            self.state = ExecTaskState.COMPLETED
+            return _ExecTimerAction.CANCEL
+        self.state = ExecTaskState.COMPLETED
+        return _ExecTimerAction.NOOP
+
+    def on_terminal(self, *, is_fill: bool, is_rejected: bool) -> _ExecTerminalAction:
+        if self.state is ExecTaskState.CANCELING_FOR_REPRICE:
+            if is_fill:
+                self.state = ExecTaskState.COMPLETED
+                return _ExecTerminalAction.CLEAR
+            self.state = ExecTaskState.WORKING
+            return _ExecTerminalAction.CHASE_REPRICE
+        if self.state is ExecTaskState.CANCELING_FOR_FALLBACK:
+            if is_fill:
+                self.state = ExecTaskState.COMPLETED
+                return _ExecTerminalAction.CLEAR
+            self.state = ExecTaskState.FALLBACK_MARKET
+            return _ExecTerminalAction.FALLBACK_MARKET
+        if self.state is not ExecTaskState.WORKING:
+            return _ExecTerminalAction.CLEAR
+        if self.kind is OrderKind.TWAP and self.remaining_slices:
+            return _ExecTerminalAction.HOLD_TWAP
+        if is_rejected and not is_fill and self.fallback_to_market:
+            self.state = ExecTaskState.FALLBACK_MARKET
+            return _ExecTerminalAction.FALLBACK_MARKET
+        self.state = ExecTaskState.COMPLETED
+        return _ExecTerminalAction.CLEAR
+
+
 class _ModeBExecutor:
     """Executes Mode B emergency stops, session flatten, and two-phase rebalancing."""
 
@@ -106,7 +267,10 @@ class _ModeBExecutor:
         "_build_ctx_cb",
         "_diagnostics",
         "_every_ns",
+        "_exec_tasks",
+        "_exec_timers",
         "_host",
+        "_last_precomp",
         "_max_stale_bars",
         "_plan",
         "_portfolio_model",
@@ -161,17 +325,527 @@ class _ModeBExecutor:
         self._stale_position: StalePositionPolicy = stale_position
         self._max_stale_bars: int | None = max_stale_bars
         self._stale_flatten_cids: dict[int, ClientOrderId] = {}
+        self._exec_tasks: dict[ClientOrderId, _ActiveExecTask] = {}
+        self._exec_timers: dict[str, ClientOrderId] = {}
+        self._last_precomp: PrecomputedTapeState | None = None
         self._scratch = _ModeBScratch.allocate(len(tradable_symbols))
         self.next_flatten_ns: int | None = None
 
     def reset(self) -> None:
+        self.cancel_all_timers()
         self._stale_flatten_cids.clear()
+        self._exec_tasks.clear()
+        self._exec_timers.clear()
+
+    def cancel_all_timers(self) -> None:
+        self.cancel_rebalance_timeout_timer()
+        for alert_name in list(self._exec_timers):
+            _cancel_timer_if_active(self._host.clock, alert_name)
+        self._exec_timers.clear()
+        for task in self._exec_tasks.values():
+            task.alert_name = None
+
+    def cancel_all_exec_tasks(self) -> None:
+        for alert_name in list(self._exec_timers):
+            _cancel_timer_if_active(self._host.clock, alert_name)
+        self._exec_timers.clear()
+        self._exec_tasks.clear()
 
     def _abort_active_rebalance(self) -> None:
+        self.cancel_rebalance_timeout_timer()
+        self.cancel_all_exec_tasks()
         if self._rebalancer.ctx.phase is not RebalancePhase.IDLE:
-            self.cancel_rebalance_timeout_timer()
             for stale_cid in self._rebalancer.reset_to_idle():
                 _safe_cancel_order(self._host, stale_cid)
+
+    def _order_policy(self) -> OrderSpec:
+        w_spec = self._spec.weights_spec
+        return w_spec.order if w_spec is not None else Order.market()
+
+    def _passive_limit_price(
+        self,
+        meta: Any,
+        iid: InstrumentId,
+        side: OrderSide,
+        mark_px: float,
+        offset_bps: float,
+    ) -> Any | None:
+        base_px = mark_px
+        quote = self._host.cache.quote_tick(iid)
+        if quote is not None:
+            q_px = (
+                float(quote.bid_price.as_double())
+                if side is OrderSide.BUY
+                else float(quote.ask_price.as_double())
+            )
+            if _isfinite(q_px) and q_px > 0.0:
+                base_px = q_px
+        if not (_isfinite(base_px) and base_px > 0.0):
+            return None
+        factor = (
+            (1.0 - offset_bps / 10_000.0)
+            if side is OrderSide.BUY
+            else (1.0 + offset_bps / 10_000.0)
+        )
+        raw_px = base_px * factor
+        if not (_isfinite(raw_px) and raw_px > 0.0):
+            return None
+        return meta.inst.make_price(raw_px)
+
+    def _plan_twap_slices(
+        self,
+        meta: Any,
+        total_qty: float | Decimal,
+        mark_px: float,
+        slices: int,
+    ) -> list[Any]:
+        total_f, total_obj = _quantize_qty_down(meta, total_qty)
+        if total_obj is None or not _meets_min_limits(meta, total_f, mark_px):
+            return []
+        if slices <= 1:
+            return [total_obj]
+        per_slice_raw = total_f / float(slices)
+        s_f, s_obj = _quantize_qty_down(meta, per_slice_raw)
+        if s_obj is None or not _meets_min_limits(meta, s_f, mark_px):
+            return [total_obj]
+        result: list[Any] = [s_obj] * (slices - 1)
+        rem = total_f - s_f * (slices - 1)
+        last_f, last_obj = _quantize_qty_down(meta, rem)
+        if last_obj is None or not _meets_min_limits(meta, last_f, mark_px):
+            return [total_obj]
+        result.append(last_obj)
+        return result
+
+    def _build_policy_order(
+        self,
+        *,
+        leg_idx: int,
+        side: OrderSide,
+        qty_obj: Any,
+        mark_px: float,
+        reduce_only: bool,
+        force_market: bool = False,
+        policy: OrderSpec | None = None,
+    ) -> Any:
+        iid = self._tradable_inst_ids[leg_idx]
+        spec = self._order_policy() if policy is None else policy
+        use_limit = not force_market and (
+            spec.kind in (OrderKind.POST_ONLY, OrderKind.LIMIT_CHASE)
+            or (spec.kind is OrderKind.TWAP and spec.post_only)
+        )
+        if use_limit:
+            meta = self._valuation.get_inst_meta(leg_idx, self._host.cache)
+            limit_px = (
+                self._passive_limit_price(meta, iid, side, mark_px, spec.offset_bps)
+                if meta is not None
+                else None
+            )
+            if limit_px is not None:
+                return self._host.order_factory.limit(
+                    instrument_id=iid,
+                    order_side=side,
+                    quantity=qty_obj,
+                    price=limit_px,
+                    time_in_force=TimeInForce.GTC,
+                    post_only=spec.post_only,
+                    reduce_only=reduce_only,
+                )
+        return self._host.order_factory.market(
+            instrument_id=iid,
+            order_side=side,
+            quantity=qty_obj,
+            reduce_only=reduce_only,
+        )
+
+    def transfer_inflight_tasks_to(
+        self,
+        target: _ModeBExecutor,
+        *,
+        old_tradable_symbols: tuple[str, ...],
+        new_tradable_sym_to_idx: dict[str, int],
+    ) -> None:
+        """Migrate in-flight execution tasks, timers, and stale-flatten IDs after hot-add."""
+        for cid, task in list(self._exec_tasks.items()):
+            if task.alert_name is not None:
+                _cancel_timer_if_active(self._host.clock, task.alert_name)
+                self._exec_timers.pop(task.alert_name, None)
+                task.alert_name = None
+            self._exec_tasks.pop(cid, None)
+            if not (0 <= task.leg_idx < len(old_tradable_symbols)):
+                continue
+            new_idx = new_tradable_sym_to_idx.get(old_tradable_symbols[task.leg_idx])
+            if new_idx is None:
+                continue
+            task.leg_idx = new_idx
+            target._exec_tasks[cid] = task
+            delay = task.next_alert_delay_ns(is_order_open=target._host.cache.is_order_open(cid))
+            if delay is not None:
+                target._schedule_exec_alert(cid, task, delay)
+        for old_idx, flat_cid in list(self._stale_flatten_cids.items()):
+            if 0 <= old_idx < len(old_tradable_symbols):
+                new_idx = new_tradable_sym_to_idx.get(old_tradable_symbols[old_idx])
+                if new_idx is not None:
+                    target._stale_flatten_cids[new_idx] = flat_cid
+        self._stale_flatten_cids.clear()
+        self._exec_timers.clear()
+
+    def _schedule_exec_alert(
+        self, cid: ClientOrderId, task: _ActiveExecTask, delay_ns: int
+    ) -> None:
+        if delay_ns <= 0:
+            return
+        if task.alert_name is not None:
+            _cancel_timer_if_active(self._host.clock, task.alert_name)
+            self._exec_timers.pop(task.alert_name, None)
+        alert_name = f"naughty_mb_exec_{cid}"
+        _cancel_timer_if_active(self._host.clock, alert_name)
+        self._exec_timers[alert_name] = cid
+        task.alert_name = alert_name
+        self._host.clock.set_time_alert_ns(
+            alert_name,
+            int(self._host.clock.timestamp_ns()) + delay_ns,
+            self._on_exec_alert,
+        )
+
+    def _clear_exec_task(self, cid: ClientOrderId) -> _ActiveExecTask | None:
+        task = self._exec_tasks.pop(cid, None)
+        if task is not None and task.alert_name is not None:
+            _cancel_timer_if_active(self._host.clock, task.alert_name)
+            self._exec_timers.pop(task.alert_name, None)
+            task.alert_name = None
+        return task
+
+    def _phase_pending_set(self, phase: RebalancePhase) -> set[ClientOrderId]:
+        ctx = self._rebalancer.ctx
+        return ctx.pending_p1_ids if phase is RebalancePhase.PHASE1_REDUCING else ctx.pending_p2_ids
+
+    def _effective_rebalance_timeout_ns(self) -> int:
+        if self._rebalance_timeout_ns <= 0:
+            return 0
+        policy = self._order_policy()
+        horizon_secs = 0.0
+        if policy.kind is OrderKind.TWAP and policy.twap_slices > 1:
+            horizon_secs = (policy.twap_slices - 1) * policy.twap_interval_secs
+        elif policy.kind is OrderKind.LIMIT_CHASE:
+            horizon_secs = (policy.max_chases + 1) * policy.chase_interval_secs
+        elif policy.kind is OrderKind.POST_ONLY and policy.fallback_after_secs is not None:
+            horizon_secs = policy.fallback_after_secs
+        return self._rebalance_timeout_ns + int(horizon_secs * 1_000_000_000)
+
+    def _fresh_mark_price(self, leg_idx: int, fallback: float) -> float:
+        precomp = self._last_precomp
+        px = (
+            self._valuation.latest_mark_price(
+                leg_idx, tape=self._tape, precomp=precomp, cache=self._host.cache
+            )
+            if precomp is not None
+            else fallback
+        )
+        return px if (_isfinite(px) and px > 0.0) else fallback
+
+    def _settle_phase_if_empty(
+        self,
+        phase: RebalancePhase,
+        *,
+        precomp: PrecomputedTapeState | None,
+        is_live: bool,
+    ) -> bool:
+        """Advance or close the active rebalance phase once its pending set drains."""
+        if self._phase_pending_set(phase):
+            return False
+        if phase is RebalancePhase.PHASE1_REDUCING and precomp is not None:
+            self.cancel_rebalance_timeout_timer()
+            self.execute_phase2_increases(precomp=precomp, is_live=is_live)
+        elif phase is RebalancePhase.PHASE2_INCREASING:
+            self._rebalancer.ctx.phase = RebalancePhase.IDLE
+            if precomp is not None:
+                self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
+        return True
+
+    def _plan_leg_order(
+        self,
+        *,
+        leg_idx: int,
+        meta: Any,
+        side: OrderSide,
+        qty_raw: float | Decimal,
+        mark_px: float,
+        reduce_only: bool,
+        policy: OrderSpec,
+        twap_tails: dict[ClientOrderId, list[Any]],
+        check_min_limits: bool = True,
+    ) -> Any | None:
+        """Build the initial order (and optional TWAP slice tail) for a single leg."""
+        if policy.kind is OrderKind.TWAP:
+            slices = self._plan_twap_slices(meta, qty_raw, mark_px, policy.twap_slices)
+            if not slices:
+                return None
+            ord_obj = self._build_policy_order(
+                leg_idx=leg_idx,
+                side=side,
+                qty_obj=slices[0],
+                mark_px=mark_px,
+                reduce_only=reduce_only,
+                policy=policy,
+            )
+            if len(slices) > 1:
+                twap_tails[ord_obj.client_order_id] = slices[1:]
+            return ord_obj
+
+        q_f, q_obj = _quantize_qty_down(meta, qty_raw)
+        if q_obj is None or q_f <= _QTY_EPS:
+            return None
+        if check_min_limits and not _meets_min_limits(meta, q_f, mark_px):
+            return None
+        return self._build_policy_order(
+            leg_idx=leg_idx,
+            side=side,
+            qty_obj=q_obj,
+            mark_px=mark_px,
+            reduce_only=reduce_only,
+            policy=policy,
+        )
+
+    def _submit_followup_order(
+        self,
+        old_cid: ClientOrderId,
+        task: _ActiveExecTask,
+        *,
+        qty_obj: Any,
+        force_market: bool,
+        cancel_old: bool,
+        discard_old_pending: bool = False,
+    ) -> None:
+        ctx = self._rebalancer.ctx
+        leg_ctx = ctx.legs[task.leg_idx]
+        if (
+            not self._host.naughty_can_open_positions()
+            or leg_ctx.stop_close_order_id is not None
+            or (
+                task.phase is RebalancePhase.PHASE2_INCREASING
+                and leg_ctx.state is not StopCooldownState.ACTIVE
+            )
+        ):
+            task.state = ExecTaskState.COMPLETED
+            if discard_old_pending:
+                self._phase_pending_set(task.phase).discard(old_cid)
+            self._settle_phase_if_empty(
+                task.phase, precomp=self._last_precomp, is_live=task.is_live
+            )
+            return
+        px = self._fresh_mark_price(task.leg_idx, task.mark_px)
+        new_ord = self._build_policy_order(
+            leg_idx=task.leg_idx,
+            side=task.side,
+            qty_obj=qty_obj,
+            mark_px=px,
+            reduce_only=task.reduce_only,
+            force_market=force_market,
+        )
+        check_mode_b_phase_order(
+            new_ord,
+            phase=task.phase,
+            leg_ctx=ctx.legs[task.leg_idx],
+            symbol=self._tradable_symbols[task.leg_idx],
+        )
+        new_cid = new_ord.client_order_id
+        pending_ids = self._phase_pending_set(task.phase)
+        pending_ids.add(new_cid)
+        if discard_old_pending:
+            pending_ids.discard(old_cid)
+        if task.state is ExecTaskState.WORKING and (
+            task.kind is OrderKind.LIMIT_CHASE or bool(task.remaining_slices)
+        ):
+            self._exec_tasks[new_cid] = task
+        ctx.dispatching_batch = True
+        try:
+            if cancel_old:
+                _safe_cancel_order(self._host, old_cid)
+            ctx.legs[task.leg_idx].rebalance_px = px
+            self._host.submit_order(new_ord)
+        finally:
+            ctx.dispatching_batch = False
+        if not self._settle_phase_if_empty(
+            task.phase, precomp=self._last_precomp, is_live=task.is_live
+        ):
+            delay = task.next_alert_delay_ns(is_order_open=self._host.cache.is_order_open(new_cid))
+            if delay is not None:
+                self._schedule_exec_alert(new_cid, task, delay)
+
+    def _replace_working_order(
+        self,
+        old_cid: ClientOrderId,
+        task: _ActiveExecTask,
+        *,
+        force_market: bool,
+        cancel_old: bool,
+    ) -> bool:
+        if self._rebalancer.ctx.phase is not task.phase:
+            return False
+        ord_old = self._host.cache.order(old_cid)
+        if ord_old is None:
+            return False
+        leaves_f = float(ord_old.leaves_qty.as_double())
+        if leaves_f <= _QTY_EPS:
+            return False
+        meta = self._valuation.get_inst_meta(task.leg_idx, self._host.cache)
+        if meta is None:
+            return False
+        rem_f, rem_obj = _quantize_qty_down(meta, leaves_f)
+        if rem_obj is None or rem_f <= _QTY_EPS:
+            return False
+        self._submit_followup_order(
+            old_cid,
+            task,
+            qty_obj=rem_obj,
+            force_market=force_market,
+            cancel_old=cancel_old,
+        )
+        return True
+
+    def _request_cancel_and_replace(
+        self,
+        cid: ClientOrderId,
+        task: _ActiveExecTask,
+        *,
+        force_market: bool,
+    ) -> None:
+        """Cancel a working order and submit its replacement only after cancel is confirmed."""
+        self._exec_tasks[cid] = task
+        _safe_cancel_order(self._host, cid)
+        if cid in self._exec_tasks and not self._host.cache.is_order_open(cid):
+            self._exec_tasks.pop(cid, None)
+            task.state = ExecTaskState.FALLBACK_MARKET if force_market else ExecTaskState.WORKING
+            self._replace_working_order(cid, task, force_market=force_market, cancel_old=False)
+
+    def _on_exec_alert(self, event: TimeEvent) -> None:
+        cid = self._exec_timers.pop(str(event.name), None)
+        if cid is None:
+            return
+        task = self._exec_tasks.pop(cid, None)
+        if task is None:
+            return
+        task.alert_name = None
+        if self._rebalancer.ctx.phase is not task.phase:
+            task.state = ExecTaskState.COMPLETED
+            return
+
+        action = task.on_timer(is_order_open=self._host.cache.is_order_open(cid))
+        match action:
+            case _ExecTimerAction.NOOP:
+                return
+            case _ExecTimerAction.DISPATCH_TWAP_SLICE:
+                assert task.remaining_slices
+                next_qty = task.remaining_slices.pop(0)
+                if not task.remaining_slices:
+                    task.state = ExecTaskState.COMPLETED
+                self._submit_followup_order(
+                    cid,
+                    task,
+                    qty_obj=next_qty,
+                    force_market=False,
+                    cancel_old=False,
+                    discard_old_pending=not self._host.cache.is_order_open(cid),
+                )
+            case _ExecTimerAction.CHASE_REPRICE:
+                self._request_cancel_and_replace(cid, task, force_market=False)
+            case _ExecTimerAction.FALLBACK_MARKET:
+                self._request_cancel_and_replace(cid, task, force_market=True)
+            case _ExecTimerAction.CANCEL:
+                _safe_cancel_order(self._host, cid)
+            case _ as unreachable:
+                assert_never(unreachable)
+
+    def _resolve_stop_ref_price(self, iid: InstrumentId, leg_ctx: Any, sl_spec: Any) -> float:
+        if (
+            sl_spec.ref is StopRef.REBALANCE_PX
+            and _isfinite(leg_ctx.rebalance_px)
+            and leg_ctx.rebalance_px > 0.0
+        ):
+            return float(leg_ctx.rebalance_px)
+        open_pos = self._host.cache.positions_open(
+            instrument_id=iid, strategy_id=self._host.strategy_id
+        )
+        fallback = _NAN if sl_spec.ref is StopRef.REBALANCE_PX else leg_ctx.rebalance_px
+        return float(open_pos[0].avg_px_open) if open_pos else float(fallback)
+
+    def _cancel_resting_stop(self, leg_idx: int) -> None:
+        old_cid = self._rebalancer.clear_resting_stop(leg_idx)
+        if old_cid is not None:
+            _safe_cancel_order(self._host, old_cid)
+
+    def _sync_resting_stops(self, ts_event: int, *, precomp: PrecomputedTapeState) -> None:
+        """Maintain venue-side reduce-only StopMarketOrders for Mode B legs when resting=True."""
+        sl_spec = self._spec.stop_loss_spec
+        if sl_spec is None or not sl_spec.resting or sl_spec.rule.kind is PriceRuleKind.AT:
+            return
+        if self._rebalancer.ctx.phase is not RebalancePhase.IDLE:
+            return
+        sl_slot = self._plan.stop_loss_slot
+        rebal_legs = self._rebalancer.ctx.legs
+        for idx, iid in enumerate(self._tradable_inst_ids):
+            leg_ctx = rebal_legs[idx]
+            if leg_ctx.stop_close_order_id is not None:
+                self._cancel_resting_stop(idx)
+                continue
+            net_pos = self._host.portfolio.net_position(iid)
+            net_qty = float(net_pos)
+            if abs(net_qty) <= _QTY_EPS:
+                self._cancel_resting_stop(idx)
+                continue
+            meta = self._valuation.get_inst_meta(idx, self._host.cache)
+            if meta is None:
+                continue
+            ref_px = self._resolve_stop_ref_price(iid, leg_ctx, sl_spec)
+
+            sl_px = _compute_sl_price(
+                sl_spec.rule.kind,
+                precomp.read_float(self._tape, sl_slot, idx),
+                OrderSide.BUY if net_qty > 0.0 else OrderSide.SELL,
+                ref_px,
+            )
+            if not (_isfinite(sl_px) and sl_px > 0.0):
+                continue
+            trig_price = meta.inst.make_price(sl_px)
+            abs_pos = abs(net_pos) if isinstance(net_pos, Decimal) else abs(net_qty)
+            qty_f, qty_obj = _quantize_qty_down(meta, abs_pos)
+            if trig_price is None or qty_obj is None or qty_f <= _QTY_EPS:
+                continue
+            trig_f = float(trig_price.as_double())
+            pos_sign = 1 if net_qty > 0.0 else -1
+            if (
+                leg_ctx.resting_stop_order_id is not None
+                and self._host.cache.is_order_open(leg_ctx.resting_stop_order_id)
+                and leg_ctx.resting_stop_side == pos_sign
+                and abs(leg_ctx.resting_stop_px - trig_f) <= 1e-12
+                and abs(leg_ctx.resting_stop_qty - qty_f) <= _QTY_EPS
+            ):
+                continue
+
+            self._cancel_resting_stop(idx)
+            stop_order = self._host.order_factory.stop_market(
+                instrument_id=iid,
+                order_side=OrderSide.SELL if pos_sign > 0 else OrderSide.BUY,
+                quantity=qty_obj,
+                trigger_price=trig_price,
+                time_in_force=TimeInForce.GTC,
+                reduce_only=True,
+            )
+            check_order_invariants(
+                stop_order,
+                expected_side=OrderSide.SELL if pos_sign > 0 else OrderSide.BUY,
+                expected_reduce_only=True,
+                context=self._tradable_symbols[idx],
+                detail="mode_b_resting_stop",
+            )
+            self._rebalancer.register_resting_stop(
+                leg_idx=idx,
+                order_id=stop_order.client_order_id,
+                trigger_px=trig_f,
+                qty=qty_f,
+                position_sign=pos_sign,
+            )
+            self._host.submit_order(stop_order)
 
     def cancel_rebalance_timeout_timer(self) -> None:
         _cancel_timer_if_active(self._host.clock, self._rebalancer.ctx.timeout_alert_name)
@@ -196,11 +870,35 @@ class _ModeBExecutor:
             self.execute_phase2_increases(precomp=precomp, is_live=is_live)
 
     def on_order_filled(
-        self, cid: ClientOrderId, *, precomp: PrecomputedTapeState, is_live: bool
+        self,
+        cid: ClientOrderId,
+        *,
+        precomp: PrecomputedTapeState,
+        is_live: bool,
+        ts_event: int | None = None,
     ) -> None:
+        self._last_precomp = precomp
+        stop_leg = self._rebalancer.leg_for_resting_stop(cid)
+        if stop_leg is not None:
+            ord_obj = self._host.cache.order(cid)
+            if ord_obj is None or float(ord_obj.leaves_qty.as_double()) <= _QTY_EPS:
+                leg_ctx = self._rebalancer.ctx.legs[stop_leg]
+                pos_sign = leg_ctx.resting_stop_side or 1
+                self._rebalancer.clear_resting_stop(stop_leg)
+                self._diagnostics["stop_hits"] += 1
+                eff_ts = int(self._host.clock.timestamp_ns()) if ts_event is None else ts_event
+                self._rebalancer.trigger_leg_stop(
+                    leg_idx=stop_leg,
+                    position_sign=pos_sign,
+                    ts_event=eff_ts,
+                    close_order_id=None,
+                )
+                check_mode_b_leg_invariant(leg_ctx, idx=stop_leg)
+            return
+
         ord_obj = self._host.cache.order(cid)
         if ord_obj is None or float(ord_obj.leaves_qty.as_double()) <= _QTY_EPS:
-            self.on_order_terminal(cid, precomp=precomp, is_live=is_live)
+            self.on_order_terminal(cid, precomp=precomp, is_live=is_live, is_fill=True)
 
     def _build_reduce_only_flatten(
         self, idx: int, net_pos: float | Decimal, *, detail: str | None = None
@@ -243,9 +941,15 @@ class _ModeBExecutor:
         return True
 
     def _dispatch_phase_orders(
-        self, phase: RebalancePhase, orders: list[tuple[int, float, Any]]
+        self,
+        phase: RebalancePhase,
+        orders: list[tuple[int, float, Any]],
+        *,
+        twap_tails: dict[ClientOrderId, list[Any]] | None = None,
+        is_live: bool = False,
     ) -> None:
         ctx = self._rebalancer.ctx
+        policy = self._order_policy()
         ctx.dispatching_batch = True
         for leg_i, px, ord_obj in orders:
             check_mode_b_phase_order(
@@ -254,21 +958,76 @@ class _ModeBExecutor:
                 leg_ctx=ctx.legs[leg_i],
                 symbol=self._tradable_symbols[leg_i],
             )
+            self._cancel_resting_stop(leg_i)
             ctx.legs[leg_i].rebalance_px = px
+            cid = ord_obj.client_order_id
+            task = _ActiveExecTask.from_policy(
+                policy,
+                phase=phase,
+                leg_idx=leg_i,
+                side=ord_obj.side,
+                mark_px=px,
+                is_live=is_live,
+                twap_tail=twap_tails.get(cid) if twap_tails is not None else None,
+            )
+            if task is not None:
+                self._exec_tasks[cid] = task
             self._host.submit_order(ord_obj)
         ctx.dispatching_batch = False
 
+        for _, _, ord_obj in orders:
+            cid = ord_obj.client_order_id
+            task = self._exec_tasks.get(cid)
+            if task is None:
+                continue
+            delay = task.next_alert_delay_ns(is_order_open=self._host.cache.is_order_open(cid))
+            if delay is not None:
+                self._schedule_exec_alert(cid, task, delay)
+            else:
+                self._clear_exec_task(cid)
+
     def on_order_terminal(
-        self, cid: ClientOrderId, *, precomp: PrecomputedTapeState, is_live: bool
+        self,
+        cid: ClientOrderId,
+        *,
+        precomp: PrecomputedTapeState,
+        is_live: bool,
+        is_fill: bool = False,
+        is_rejected: bool = False,
     ) -> None:
+        self._last_precomp = precomp
+        stop_leg = self._rebalancer.leg_for_resting_stop(cid)
+        if stop_leg is not None:
+            self._rebalancer.clear_resting_stop(stop_leg)
+            return
+
         for leg_i, flat_cid in self._stale_flatten_cids.items():
             if flat_cid == cid:
                 del self._stale_flatten_cids[leg_i]
                 break
+
+        task = self._exec_tasks.get(cid)
+        if task is not None:
+            match task.on_terminal(is_fill=is_fill, is_rejected=is_rejected):
+                case _ExecTerminalAction.HOLD_TWAP:
+                    return
+                case _ExecTerminalAction.CHASE_REPRICE:
+                    self._clear_exec_task(cid)
+                    self._replace_working_order(cid, task, force_market=False, cancel_old=False)
+                case _ExecTerminalAction.FALLBACK_MARKET:
+                    self._clear_exec_task(cid)
+                    self._replace_working_order(cid, task, force_market=True, cancel_old=False)
+                case _ExecTerminalAction.CLEAR:
+                    self._clear_exec_task(cid)
+                case _ as unreachable:
+                    assert_never(unreachable)
+
         if self._rebalancer.on_order_terminal(cid):
             self.cancel_rebalance_timeout_timer()
             self.execute_phase2_increases(precomp=precomp, is_live=is_live)
             return
+        if self._rebalancer.ctx.phase is RebalancePhase.IDLE:
+            self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
         check_mode_b_phase_invariant(self._rebalancer.ctx)
 
     def _iter_open_legs(self) -> Iterator[tuple[int, InstrumentId]]:
@@ -314,6 +1073,7 @@ class _ModeBExecutor:
             )
 
     def evaluate(self, ts_event: int, *, precomp: PrecomputedTapeState, is_live: bool) -> None:
+        self._last_precomp = precomp
         # 1. Emergency .stop_loss(...) on every base step
         if self._spec.stop_loss_spec is not None:
             self.check_emergency_stops(ts_event, precomp=precomp)
@@ -516,7 +1276,9 @@ class _ModeBExecutor:
             return
 
         can_open = self._host.naughty_can_open_positions()
+        policy = self._order_policy()
         p1_orders: list[tuple[int, float, Any]] = []
+        p1_twap_tails: dict[ClientOrderId, list[Any]] = {}
         p2_targets: list[tuple[int, float]] = []
 
         for idx in range(num_legs):
@@ -536,9 +1298,26 @@ class _ModeBExecutor:
             is_sign_flip = abs(cur_qty) > _QTY_EPS and (cur_qty * w_tgt < 0.0)
             if is_flat_tgt or is_sign_flip:
                 if abs(cur_qty) > _QTY_EPS:
-                    ord_p1 = self._build_reduce_only_flatten(
-                        idx, self._host.portfolio.net_position(iid)
-                    )
+                    net_pos_raw = self._host.portfolio.net_position(iid)
+                    if policy.kind is OrderKind.MARKET:
+                        ord_p1 = self._build_reduce_only_flatten(idx, net_pos_raw)
+                    else:
+                        abs_raw = (
+                            abs(net_pos_raw)
+                            if isinstance(net_pos_raw, Decimal)
+                            else abs(float(net_pos_raw))
+                        )
+                        ord_p1 = self._plan_leg_order(
+                            leg_idx=idx,
+                            meta=meta,
+                            side=OrderSide.SELL if cur_qty > 0.0 else OrderSide.BUY,
+                            qty_raw=abs_raw,
+                            mark_px=px,
+                            reduce_only=True,
+                            policy=policy,
+                            twap_tails=p1_twap_tails,
+                            check_min_limits=False,
+                        )
                     if ord_p1 is not None:
                         p1_orders.append((idx, px, ord_p1))
                 if is_sign_flip and can_open:
@@ -553,16 +1332,19 @@ class _ModeBExecutor:
                     if isinstance(exact_abs_pos, Decimal)
                     else abs(cur_qty) - tgt_abs_qty
                 )
-                trim_f, trim_obj = _quantize_qty_down(meta, trim_raw)
-                if trim_obj is None or not _meets_min_limits(meta, trim_f, px):
+                ord_p1 = self._plan_leg_order(
+                    leg_idx=idx,
+                    meta=meta,
+                    side=OrderSide.SELL if cur_qty > 0.0 else OrderSide.BUY,
+                    qty_raw=trim_raw,
+                    mark_px=px,
+                    reduce_only=True,
+                    policy=policy,
+                    twap_tails=p1_twap_tails,
+                )
+                if ord_p1 is None:
                     self._diagnostics["dust_skips"] += 1
                     continue
-                ord_p1 = self._host.order_factory.market(
-                    instrument_id=iid,
-                    order_side=OrderSide.SELL if cur_qty > 0.0 else OrderSide.BUY,
-                    quantity=trim_obj,
-                    reduce_only=True,
-                )
                 p1_orders.append((idx, px, ord_p1))
                 continue
 
@@ -570,6 +1352,7 @@ class _ModeBExecutor:
                 p2_targets.append((idx, w_tgt))
 
         if not p1_orders and not p2_targets:
+            self._sync_resting_stops(ts_event, precomp=precomp)
             return
 
         if p1_orders:
@@ -582,17 +1365,23 @@ class _ModeBExecutor:
                 alert_name=None,
             )
             self._diagnostics["rebalances"] += 1
-            self._dispatch_phase_orders(RebalancePhase.PHASE1_REDUCING, p1_orders)
+            self._dispatch_phase_orders(
+                RebalancePhase.PHASE1_REDUCING,
+                p1_orders,
+                twap_tails=p1_twap_tails,
+                is_live=is_live,
+            )
 
             if not self._rebalancer.ctx.pending_p1_ids:
                 self.execute_phase2_increases(precomp=precomp, is_live=is_live)
             else:
-                if self._rebalance_timeout_ns > 0:
+                timeout_ns = self._effective_rebalance_timeout_ns()
+                if timeout_ns > 0:
                     alert_name = f"naughty_rebal_timeout_{ts_event}"
                     _cancel_timer_if_active(self._host.clock, alert_name)
                     self._host.clock.set_time_alert_ns(
                         alert_name,
-                        int(self._host.clock.timestamp_ns()) + self._rebalance_timeout_ns,
+                        int(self._host.clock.timestamp_ns()) + timeout_ns,
                         self._timeout_cb,
                     )
                     self._rebalancer.ctx.timeout_alert_name = alert_name
@@ -624,6 +1413,7 @@ class _ModeBExecutor:
             <= 0.0
         ):
             ctx.phase = RebalancePhase.IDLE
+            self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
             check_mode_b_phase_invariant(ctx)
             return False
 
@@ -634,7 +1424,9 @@ class _ModeBExecutor:
             precomp=precomp,
         )
         pending_batch_notional = 0.0
+        policy = self._order_policy()
         p2_orders: list[tuple[int, float, Any]] = []
+        p2_twap_tails: dict[ClientOrderId, list[Any]] = {}
         for leg_i, w_tgt in targets:
             leg_ctx = ctx.legs[leg_i]
             if (
@@ -673,26 +1465,39 @@ class _ModeBExecutor:
                 continue
             pending_batch_notional += order_notional
 
-            side = OrderSide.BUY if delta_signed > 0.0 else OrderSide.SELL
-            ord_p2 = self._host.order_factory.market(
-                instrument_id=iid,
-                order_side=side,
-                quantity=inc_obj,
+            ord_p2 = self._plan_leg_order(
+                leg_idx=leg_i,
+                meta=meta,
+                side=OrderSide.BUY if delta_signed > 0.0 else OrderSide.SELL,
+                qty_raw=abs(delta_signed),
+                mark_px=px,
                 reduce_only=False,
+                policy=policy,
+                twap_tails=p2_twap_tails,
             )
+            if ord_p2 is None:
+                self._diagnostics["dust_skips"] += 1
+                continue
             p2_orders.append((leg_i, px, ord_p2))
 
         if not p2_orders:
             ctx.phase = RebalancePhase.IDLE
+            self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
             check_mode_b_phase_invariant(ctx)
             return False
 
         self._valuation.invalidate_step_equity()
         ctx.pending_p2_ids = {ord_obj.client_order_id for _, _, ord_obj in p2_orders}
-        self._dispatch_phase_orders(RebalancePhase.PHASE2_INCREASING, p2_orders)
+        self._dispatch_phase_orders(
+            RebalancePhase.PHASE2_INCREASING,
+            p2_orders,
+            twap_tails=p2_twap_tails,
+            is_live=is_live,
+        )
 
         if not ctx.pending_p2_ids:
             ctx.phase = RebalancePhase.IDLE
+            self._sync_resting_stops(int(self._host.clock.timestamp_ns()), precomp=precomp)
         check_mode_b_rebalancer_invariant(ctx)
         return True
 
@@ -710,6 +1515,12 @@ class _ModeBExecutor:
             leg_ctx = rebal_legs[idx]
             if leg_ctx.stop_close_order_id is not None:
                 continue
+            if (
+                sl_spec.resting
+                and leg_ctx.resting_stop_order_id is not None
+                and self._host.cache.is_order_open(leg_ctx.resting_stop_order_id)
+            ):
+                continue
             net_pos = self._host.portfolio.net_position(iid)
             net_qty = float(net_pos)
             if abs(net_qty) <= _QTY_EPS:
@@ -720,18 +1531,7 @@ class _ModeBExecutor:
             if not (_isfinite(close_px) and close_px > 0.0):
                 continue
 
-            if (
-                sl_spec.ref is StopRef.REBALANCE_PX
-                and _isfinite(leg_ctx.rebalance_px)
-                and leg_ctx.rebalance_px > 0.0
-            ):
-                ref_px = leg_ctx.rebalance_px
-            else:
-                open_pos = self._host.cache.positions_open(
-                    instrument_id=iid, strategy_id=self._host.strategy_id
-                )
-                fallback = _NAN if sl_spec.ref is StopRef.REBALANCE_PX else leg_ctx.rebalance_px
-                ref_px = float(open_pos[0].avg_px_open) if open_pos else fallback
+            ref_px = self._resolve_stop_ref_price(iid, leg_ctx, sl_spec)
 
             sl_px = _compute_sl_price(
                 sl_spec.rule.kind,
