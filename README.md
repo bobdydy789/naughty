@@ -13,7 +13,7 @@
   - `nt.ParquetTradFi(...)` / `nt.YahooTradFi(...)` / `nt.TradFi(...)` stream data-only (`tradeable=False`) reference series (`^VIX`, `^VXN`, `NQ=F`, `QQQ`) causally into `CompiledTape` so TradFi signals can trade Hyperliquid without ever routing orders to TradFi symbols.
 - **Point-in-Time (`nt.Universe`) Selection, Multi-Sleeve Composition & Parity Verification:** Two-stage survivorship-free `nt.Universe` (`min_age` monotonic seasoning, `where` + Stage-1 `.cs` `by` ranking, `top`/`bottom` latching, `buffer` hysteresis, `min_size` retry-on-underfill, `max_stale` immediate mid-cycle delisting flattens, and 0-ULP Stage-1 coarse dead-symbol pruning), tie-safe disjoint `.cs.long_short(..., weight_by=...)`, first-class O(1) greedy `Expr.cooldown(bars)`, `Expr.value_when(cond, reset=...)`, `nt.session_range(...)`, `nt.listing_age()` / `nt.stale_bars()` / `nt.active_age()`, duration `ffill_limit` & Mode-B `stale_position="flatten"|"hold"`, `masked_*` + `weekday_mask()`, per-operator `.cs.*(..., where=...)` + `.cs.neutralize(factor, ...)`, `.entry_conflict("oco")`, directional Mode-A `.stop_loss`/`.take_profit`/`.max_hold`, resting ratchet stops via `.stop_loss(at=..., dynamic=True)`, expanding-window `@nt.indicator(window=..., min_periods=...)`, mixed-timeframe Mode B `nt.CompositePortfolioModel` + `nt.SleeveSpec` + gap-flushing `nt.CausalBarRollup` + reactive `nt.EwmaVolTargetAllocator`, causal `nt.TieredFeeModel` (`"flat"`, `"tiered"`, `"empirical_spread"`), and 3-way batch/hydrated/checkpoint `nt.verify_parity(...)`.
 - **Native Nautilus Rust Indicators & Zero-Dep Quant Tearsheets:** Wraps Nautilus v2's compiled Rust `nautilus_trader.indicators` (`sma`, `ema`, `rma`, `wma`, `dema`, `hma`, `kama`, `bbands`, `sum_`, `atr`, `keltner`, `donchian`, `adx`) alongside guarded O(1) Welford + shifted-resync rolling stats (`std`, `zscore`, `ret_vol`, `rolling_beta`) and pure-NumPy/Polars quant metrics + multi-format tearsheets (`res.tearsheet()` in terminal Braille, Markdown, or interactive uPlot HTML with IBM Plex Mono and auto light/dark paper/blueprint themes—zero `pandas` or `plotly`).
-- **Python 3.15 Hygiene & Hardened OMS:** PEP 810 lazy imports (`import naughty` stays fast without eagerly importing `nautilus_trader` or `polars`), immutable frozen AST nodes & `frozendict`, exact `Decimal` quantity quantization preventing closing dust, runtime Mode A/B OMS invariants, atomic JSON + SQLite WAL ledger persistence (`naughty.live.StateDirLock`, `naughty.live.LiveLedger`, `nt.load_live_state`), and 100% clean `ruff` + `ty` static checking.
+- **Python 3.15 Hygiene, Live Safety & Hardened OMS:** PEP 810 lazy imports (`import naughty` stays fast without eagerly importing `nautilus_trader` or `polars`), immutable frozen AST nodes & `frozendict`, exact `Decimal` quantity quantization preventing closing dust, runtime Mode A/B OMS invariants, hard risk circuit breakers (`nt.RiskLimits`), emergency flatten (`naughty flatten` / `naughty stop --flatten`), shared-account equity isolation (`allocated_capital` / `isolate_positions`), strict checkpoint plan-fingerprint validation (`naughty.compiler.CheckpointCompatibilityError`), atomic JSON + SQLite WAL ledger persistence with live funding & capital-flow attribution (`naughty.live.StateDirLock`, `naughty.live.LiveLedger`, `nt.load_live_state`), and 100% clean `ruff` + `ty` static checking.
 
 ---
 
@@ -72,16 +72,17 @@ uv run naughty run dry strategies/ema_cross.py --symbol BTC
 uv run naughty run paper strategies/ema_cross.py --symbol BTC --timeframe 1m --max-seconds 60
 uv run naughty run paper strategies/ema_cross.py --symbol BTC --timeframe 1m --service --equity-snapshot-interval 60s
 
-# Inspect all managed runs (RUNNING, crashed STALE, STOPPED), tail logs, query ledger, and stop runs
+# Inspect all managed runs (RUNNING, crashed STALE, STOPPED), tail logs, query ledger, flatten, and stop runs
 uv run naughty ps
 uv run naughty list --status running,stale
 uv run naughty logs ema-cross-paper -n 100 -f
 uv run naughty logs ema-cross-paper --source journal -f
 uv run naughty report ema-cross-paper --duration 24h
-uv run naughty stop ema-cross-paper --clean
+uv run naughty flatten ema-cross-paper
+uv run naughty stop ema-cross-paper --flatten --clean
 
-# Live execution (requires HL_PRIVATE_KEY in environment + explicit --confirm-live)
-uv run naughty run live strategies/ema_cross.py --symbol BTC --timeframe 1m --confirm-live
+# Live execution (requires HL_PRIVATE_KEY in environment + explicit --confirm-live; optional risk breakers & isolation)
+uv run naughty run live strategies/ema_cross.py --symbol BTC --timeframe 1m --max-drawdown-pct 0.10 --flatten-on-stop --confirm-live
 ```
 
 ---
@@ -316,6 +317,14 @@ live_res = nt.paper(
     symbol="xyz:XYZ100",
     venue="hyperliquid",  # or "binance", "okx", nt.Binance(market="usdm"), NautilusVenue("bybit")
     universe_refresh_secs=300.0,  # hot-add newly listed contracts without restart
+    risk_limits=nt.RiskLimits(
+        max_drawdown_pct=0.10,
+        max_daily_loss_pct=0.05,
+        max_order_notional_usd=25_000.0,
+        on_trip="flatten_and_halt",
+    ),
+    flatten_on_stop=True,
+    # allocated_capital=50_000.0, isolate_positions=True,  # shared-account isolation
     state_dir="/tmp/hl_paper_state",
     max_seconds=8,
     stop_event=stop,
@@ -331,7 +340,7 @@ saved = nt.load_live_state("/tmp/hl_paper_state")
 # strat.stop_loss(pct=0.05, resting=True)
 ```
 
-`nt.paper(...)` connects NautilusTrader v2's native Rust `HyperliquidDataClient` to live Hyperliquid mainnet quotes, trades, mark/index prices, funding, native WS `HyperliquidAllDexsAssetCtxs`, and bars (automatically synthesizing sub-minute `< 1m` bars such as `5s` via `HyperliquidLiveTradeBarStream`), routes orders into Nautilus's `SandboxExecutionClient`, polls bulk `impactPxs` / extended 0xArchive barbell streams via `LiveAuxPollerProtocol`, streams live `liq_buy_usd`/`liq_sell_usd` over `OxArchiveLiveLiquidationStream` whenever an `OxArchive` adapter is attached and required by the strategy, supports external `stop_event` and `on_bar_step` lifecycle hooks, emits `sd_notify` `READY=1`/`WATCHDOG=1`/`STOPPING=1` heartbeats under `--service` (`Type=notify`, `WatchdogSec=60s` via `--watchdog-secs`) alongside a stale-feed liveness tripwire (`--stale-feed-timeout`, default `auto`, raising `nt.StaleFeedError` on silent WS stalls), and persists atomic `state.json` + `strategy_state.json` + size-rotated `events.jsonl` (10 MiB x 5 backups via `--events-max-mb`/`--events-backups`) + concurrent SQLite WAL `ledger.db` (queryable via `naughty report` / `naughty.live.LiveLedgerReader`, with bar-flush `equity_snapshots` throttled to `60s` by default via `--equity-snapshot-interval` / `equity_snapshot_interval_secs`—pass any duration or `0`/`off` for every bar—and automatic drawdown-preserving 7d-raw / 1h-bucket compaction) guarded by `naughty.live.StateDirLock` in `state_dir`.
+`nt.paper(...)` connects NautilusTrader v2's native Rust `HyperliquidDataClient` to live Hyperliquid mainnet quotes, trades, mark/index prices, funding, native WS `HyperliquidAllDexsAssetCtxs`, and bars (automatically synthesizing sub-minute `< 1m` bars such as `5s` via `HyperliquidLiveTradeBarStream`), routes orders into Nautilus's `SandboxExecutionClient`, polls bulk `impactPxs` / extended 0xArchive barbell streams via `LiveAuxPollerProtocol`, streams live `liq_buy_usd`/`liq_sell_usd` over `OxArchiveLiveLiquidationStream` whenever an `OxArchive` adapter is attached and required by the strategy, supports external `stop_event` and `on_bar_step` lifecycle hooks, enforces runtime risk circuit breakers (`nt.RiskLimits` with `"flatten_and_halt"`/`"halt"` and optional `stop_on_trip=True`, never blocking reduce-only exits), emergency flatten (`naughty flatten <target>` / `naughty stop --flatten` / `flatten_on_stop=True`), shared-account equity isolation (`allocated_capital`, `isolate_positions`), emits `sd_notify` `READY=1`/`WATCHDOG=1`/`STOPPING=1` heartbeats under `--service` (`Type=notify`, `WatchdogSec=60s` via `--watchdog-secs`) alongside a stale-feed liveness tripwire (`--stale-feed-timeout`, default `auto`, raising `nt.StaleFeedError` on silent WS stalls), and persists atomic `state.json` + plan-fingerprint-validated `strategy_state.json` (raising `naughty.compiler.CheckpointCompatibilityError` on strategy/timeframe/plan mismatch) + size-rotated `events.jsonl` (10 MiB x 5 backups via `--events-max-mb`/`--events-backups`) + concurrent SQLite WAL `ledger.db` (queryable via `naughty report` / `naughty.live.LiveLedgerReader`, tracking fills, trades, hourly funding attribution, and external capital flows, with bar-flush `equity_snapshots` throttled to `60s` by default via `--equity-snapshot-interval` / `equity_snapshot_interval_secs`—pass any duration or `0`/`off` for every bar—and automatic drawdown-preserving 7d-raw / 1h-bucket compaction) guarded by `naughty.live.StateDirLock` in `state_dir`.
 
 ### 6. Desired-Position WebSocket Feed into `trade-gw` (`nt.signal_feed`)
 
