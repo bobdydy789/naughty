@@ -369,6 +369,11 @@ def _format_summary_section(data: RunReportData, *, unicode: bool, color: bool) 
         ("Window", window_str),
         ("Uptime", _fmt_duration_compact(data.uptime_ns)),
         ("Capital", _fmt_usd(summ.capital)),
+        *(
+            (("Capital Flows", _fmt_usd(summ.net_capital_flows, signed=True)),)
+            if abs(summ.net_capital_flows) > 1e-9
+            else ()
+        ),
         ("Equity", _paint(_fmt_usd(summ.equity), _ANSI_BOLD, color=color)),
         ("Realized PnL", _color_pnl(realized_txt, summ.realized_pnl, color=color)),
         ("Unrealized PnL", _color_pnl(unreal_txt, summ.unrealized_pnl, color=color)),

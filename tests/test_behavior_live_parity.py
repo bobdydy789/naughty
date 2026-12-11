@@ -907,7 +907,7 @@ def test_ledger_wal_concurrency_window_baseline_and_csv_export(tmp_path: Path) -
     with LiveLedger(db_path) as writer:
         with sqlite3.connect(str(db_path)) as conn:
             assert str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
-            assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 1
+            assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 2
 
         start_ledger_session(writer, "wal-win", 80_000.0, t0, symbols=("BTC", "ETH"))
         errors: list[Exception] = []

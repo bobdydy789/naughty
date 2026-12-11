@@ -22,8 +22,15 @@ lazy from datetime import UTC, datetime
 from naughty.expr import NaughtyError
 from naughty.live.watchdog import DEFAULT_WATCHDOG_SECS, require_finite_secs
 lazy from naughty.adapters._http import atomic_write_file
+lazy from naughty.compiler.risk import RiskLimits, RiskOnTrip
 lazy from naughty.live.ledger import LEDGER_FILENAME, LiveLedgerReader
-lazy from naughty.live.state import EVENTS_FILENAME, _atomic_write_json
+lazy from naughty.live.state import (
+    EVENTS_FILENAME,
+    _atomic_write_json,
+    consume_flatten_request,
+    has_flatten_request,
+    write_flatten_request,
+)
 
 if sys.platform == "win32":  # pragma: no cover - Windows fallback
     import msvcrt as _msvcrt
@@ -179,6 +186,25 @@ class StopResult:
     unit_name: str | None
     cleaned: bool
     removed_unit_path: Path | None
+    flatten_requested: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class FlattenResult:
+    """Result of ``flatten_run(...)``."""
+
+    name: str
+    state_dir: Path
+    previous_status: RunStatus
+    status: RunStatus
+    stopped_via: str
+    flattened: bool
+    reason: str
+    pid: int | None
+    unit_name: str | None
+    cleaned: bool
+    removed_unit_path: Path | None
+    ledger_open_positions: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -609,6 +635,10 @@ def build_service_exec_start(
     signal_max_notional_usd: float | None = None,
     signal_symbol_map: Sequence[str] | None = None,
     signal_no_announce: bool = False,
+    risk_limits: RiskLimits | None = None,
+    flatten_on_stop: bool = False,
+    allocated_capital: float | None = None,
+    isolate_positions: bool = False,
     python_executable: str | None = None,
 ) -> str:
     """Build systemd ``ExecStart`` invoking ``<python> -m naughty run <mode> ...``.
@@ -648,6 +678,31 @@ def build_service_exec_start(
     )
     if no_settle_funding:
         cmd.append("--no-settle-funding")
+    if flatten_on_stop:
+        cmd.append("--flatten-on-stop")
+    _add_opts((("--allocated-capital", allocated_capital),))
+    if isolate_positions:
+        cmd.append("--isolate-positions")
+    if risk_limits is not None:
+        _add_opts(
+            (
+                ("--max-drawdown-pct", risk_limits.max_drawdown_pct),
+                ("--max-daily-loss-pct", risk_limits.max_daily_loss_pct),
+                ("--max-daily-loss-usd", risk_limits.max_daily_loss_usd),
+                ("--max-order-notional-usd", risk_limits.max_order_notional_usd),
+                ("--max-gross-leverage", risk_limits.max_gross_leverage),
+                ("--max-consecutive-rejections", risk_limits.max_consecutive_rejections),
+            )
+        )
+        on_trip_val = (
+            risk_limits.on_trip.value
+            if isinstance(risk_limits.on_trip, RiskOnTrip)
+            else str(risk_limits.on_trip)
+        )
+        if on_trip_val != RiskOnTrip.FLATTEN_AND_HALT.value:
+            cmd.extend(("--risk-on-trip", on_trip_val))
+        if risk_limits.stop_on_trip:
+            cmd.append("--stop-on-trip")
     if mode == "signal-feed":
         _add_opts(
             (
@@ -849,10 +904,16 @@ def stop_run(
     timeout: float = 15.0,
     force: bool = False,
     clean: bool = False,
+    flatten: bool = False,
+    flatten_reason: str = "cli_stop_flatten",
     systemd_dir: Path | None = None,
     command_runner: CommandRunner | None = None,
 ) -> StopResult:
     """Stop a systemd-backed or foreground PID-backed run, optionally removing its unit file.
+
+    When ``flatten=True`` and the run is active, writes ``<state_dir>/.flatten_request`` before
+    signaling shutdown so ``NaughtyStrategy.on_stop()`` cancels open orders and submits
+    ``reduce_only`` closes prior to exit.
 
     ``clean=True`` disables and deletes the ``.service`` file and runs ``daemon-reload`` while
     strictly preserving ``state_dir`` (``ledger.db``, ``events.jsonl``, ``run.json``) so
@@ -872,6 +933,12 @@ def stop_run(
     unit_name = inspection.unit_name
     unit_path = inspection.unit_path
     stopped_via = "already_stopped"
+
+    is_active = (unit_name is not None and inspection.unit_active) or inspection.lock_held
+    flatten_written = False
+    if flatten and is_active:
+        write_flatten_request(resolved_dir, reason=flatten_reason)
+        flatten_written = True
 
     signaled_pid: int | None = inspection.pid
     if unit_name is not None and inspection.unit_active:
@@ -908,6 +975,9 @@ def stop_run(
                         hint="Re-run with --force to send SIGKILL, or increase --timeout.",
                     )
 
+    if flatten_written and stopped_via in ("already_stopped", "sigkill"):
+        consume_flatten_request(resolved_dir)
+
     removed_unit: Path | None = None
     if clean and unit_name is not None:
         with contextlib.suppress(ServiceError):
@@ -929,6 +999,100 @@ def stop_run(
         unit_name=None if clean else unit_name,
         cleaned=clean,
         removed_unit_path=removed_unit,
+        flatten_requested=flatten_written,
+    )
+
+
+def _count_ledger_open_positions(state_dir: Path) -> int:
+    db_path = state_dir / LEDGER_FILENAME
+    if not db_path.is_file():
+        return 0
+    try:
+        with LiveLedgerReader(db_path) as reader:
+            return len(reader.positions())
+    except Exception:
+        return 0
+
+
+def flatten_run(
+    state_dir: str | Path,
+    *,
+    timeout: float = 15.0,
+    force: bool = False,
+    clean: bool = False,
+    reason: str = "cli_flatten",
+    systemd_dir: Path | None = None,
+    command_runner: CommandRunner | None = None,
+) -> FlattenResult:
+    """Trigger emergency flatten on a running managed session and stop it cleanly.
+
+    Writes ``<state_dir>/.flatten_request`` and stops the running process/service so
+    ``NaughtyStrategy.on_stop()`` cancels all open orders and submits ``reduce_only`` closes.
+    If the run is not currently active, does not leave a stale request file behind and reports
+    any open positions still recorded in ``ledger.db``.
+    """
+    if isinstance(timeout, bool) or not math.isfinite(float(timeout)) or float(timeout) <= 0.0:
+        raise ValueError(f"timeout must be a positive finite float, got {timeout!r}.")
+
+    runner = command_runner or default_command_runner
+    inspection = inspect_run_status(
+        state_dir,
+        systemd_dir=systemd_dir,
+        command_runner=runner,
+    )
+    resolved_dir = inspection.state_dir
+    is_active = (inspection.unit_name is not None and inspection.unit_active) or (
+        inspection.lock_held
+    )
+    if not is_active:
+        return FlattenResult(
+            name=inspection.name,
+            state_dir=resolved_dir,
+            previous_status=inspection.status,
+            status=inspection.status,
+            stopped_via="not_running",
+            flattened=False,
+            reason=reason,
+            pid=inspection.pid,
+            unit_name=inspection.unit_name,
+            cleaned=False,
+            removed_unit_path=None,
+            ledger_open_positions=_count_ledger_open_positions(resolved_dir),
+        )
+
+    stop_res = stop_run(
+        resolved_dir,
+        timeout=timeout,
+        force=force,
+        clean=clean,
+        flatten=True,
+        flatten_reason=reason,
+        systemd_dir=systemd_dir,
+        command_runner=runner,
+    )
+    still_pending = has_flatten_request(resolved_dir)
+    if still_pending:
+        consume_flatten_request(resolved_dir)
+    open_positions = _count_ledger_open_positions(resolved_dir)
+    flattened = bool(
+        stop_res.flatten_requested
+        and not still_pending
+        and stop_res.stopped_via not in ("already_stopped", "sigkill")
+        and open_positions == 0
+    )
+    return FlattenResult(
+        name=stop_res.name,
+        state_dir=stop_res.state_dir,
+        previous_status=stop_res.previous_status,
+        status=stop_res.status,
+        stopped_via=stop_res.stopped_via,
+        flattened=flattened,
+        reason=reason,
+        pid=stop_res.pid,
+        unit_name=stop_res.unit_name,
+        cleaned=stop_res.cleaned,
+        removed_unit_path=stop_res.removed_unit_path,
+        ledger_open_positions=open_positions,
     )
 
 
@@ -1303,6 +1467,7 @@ __all__ = [
     "RUN_MANIFEST_FILENAME",
     "CommandResult",
     "CommandRunner",
+    "FlattenResult",
     "LogSource",
     "ResolvedLogSource",
     "RunInspection",
@@ -1317,6 +1482,7 @@ __all__ = [
     "default_run_name",
     "default_runs_root",
     "default_systemd_user_dir",
+    "flatten_run",
     "follow_events_log",
     "inspect_run_status",
     "install_and_start_service",

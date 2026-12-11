@@ -98,34 +98,64 @@ class RebalancerContext:
             "legs": [leg.to_dict() for leg in self.legs],
         }
 
-    def load_from_dict(self, raw: Mapping[str, object]) -> None:
+    def load_from_dict(
+        self,
+        raw: Mapping[str, object],
+        *,
+        lane_map: tuple[int | None, ...] | None = None,
+    ) -> None:
         if isinstance(phase_str := raw.get("phase"), str):
             self.phase = RebalancePhase(phase_str)
         if (cycle_ts := _parse_opt_int(raw.get("cycle_ts_event"))) is not None:
             self.cycle_ts_event = cycle_ts
         self.pending_p1_ids = _parse_cid_set(raw.get("pending_p1_ids"))
         self.pending_p2_ids = _parse_cid_set(raw.get("pending_p2_ids"))
+        old_to_new: dict[int, int] | None = (
+            {
+                old_idx: new_idx
+                for new_idx, old_idx in enumerate(lane_map)
+                if old_idx is not None
+            }
+            if lane_map is not None
+            else None
+        )
         p2_tgts_raw = raw.get("pending_p2_targets")
-        self.pending_p2_targets = (
-            [
-                (leg_i, float(pair[1]))
-                for pair in p2_tgts_raw
+        parsed_p2: list[tuple[int, float]] = []
+        if isinstance(p2_tgts_raw, list):
+            for pair in p2_tgts_raw:
                 if (
                     isinstance(pair, list)
                     and len(pair) == 2
                     and (leg_i := _parse_opt_int(pair[0])) is not None
                     and isinstance(pair[1], int | float)
                     and not isinstance(pair[1], bool)
-                )
-            ]
-            if isinstance(p2_tgts_raw, list)
-            else []
-        )
+                ):
+                    if old_to_new is not None:
+                        mapped_i = old_to_new.get(leg_i)
+                        if mapped_i is not None:
+                            parsed_p2.append((mapped_i, float(pair[1])))
+                    elif 0 <= leg_i < len(self.legs):
+                        parsed_p2.append((leg_i, float(pair[1])))
+        self.pending_p2_targets = parsed_p2
+
         legs_raw = raw.get("legs")
-        if isinstance(legs_raw, list) and len(legs_raw) == len(self.legs):
-            for idx, item in enumerate(legs_raw):
-                if isinstance(item, Mapping):
-                    self.legs[idx] = LegStopContext.from_dict(item)
+        if isinstance(legs_raw, list):
+            if lane_map is not None:
+                for new_idx, old_idx in enumerate(lane_map):
+                    if new_idx >= len(self.legs):
+                        break
+                    if (
+                        old_idx is not None
+                        and 0 <= old_idx < len(legs_raw)
+                        and isinstance(item := legs_raw[old_idx], Mapping)
+                    ):
+                        self.legs[new_idx] = LegStopContext.from_dict(item)
+                    else:
+                        self.legs[new_idx] = LegStopContext()
+            elif len(legs_raw) == len(self.legs):
+                for idx, item in enumerate(legs_raw):
+                    if isinstance(item, Mapping):
+                        self.legs[idx] = LegStopContext.from_dict(item)
 
 
 class RebalancerFSM:

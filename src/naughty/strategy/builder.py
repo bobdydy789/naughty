@@ -67,7 +67,7 @@ from naughty.strategy.specs import (
     _validate_positive_risk_rule,
     _validate_strategy_name,
 )
-lazy from naughty.compiler import NaughtyStrategy, compile_strategy
+lazy from naughty.compiler import NaughtyStrategy, RiskLimits, compile_strategy
 lazy from naughty.portfolio import (
     PortfolioModel,
     model_exclude_symbols,
@@ -1222,6 +1222,10 @@ class Strategy:
         rebalance_timeout_ms: int = 5_000,
         strategy_id: str | None = None,
         reference_only: Sequence[str] = (),
+        risk_limits: RiskLimits | None = None,
+        flatten_on_stop: bool = False,
+        allocated_capital: float | None = None,
+        isolate_positions: bool = False,
         _plan: StrategyPlan | None = None,
     ) -> NaughtyStrategy:
         """Compile this ``Strategy`` into a native ``NaughtyStrategy``."""
@@ -1236,6 +1240,10 @@ class Strategy:
             rebalance_timeout_ms=rebalance_timeout_ms,
             strategy_id=strategy_id,
             reference_only=reference_only,
+            risk_limits=risk_limits,
+            flatten_on_stop=flatten_on_stop,
+            allocated_capital=allocated_capital,
+            isolate_positions=isolate_positions,
             _plan=_plan,
         )
 

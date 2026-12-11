@@ -56,6 +56,16 @@ class _ModeBHost(_OmsHostBase, Protocol):
         *,
         reduce_only: bool | None = ...,
     ) -> None: ...
+    def naughty_can_open_positions(self) -> bool: ...
+    def naughty_check_new_order(
+        self,
+        symbol: str,
+        *,
+        order_notional: float,
+        current_gross_notional: float,
+        equity: float,
+        is_reduce_only: bool = False,
+    ) -> bool: ...
 
 
 class LegDisposition(IntEnum):
@@ -364,6 +374,8 @@ class _ModeBExecutor:
             cache=self._host.cache,
             is_live=is_live,
             cache_ts_event=ts_event,
+            tape=self._tape,
+            precomp=precomp,
         )
         if equity <= 0.0:
             return
@@ -503,6 +515,7 @@ class _ModeBExecutor:
         if not bool(np.any(rebal_mask)):
             return
 
+        can_open = self._host.naughty_can_open_positions()
         p1_orders: list[tuple[int, float, Any]] = []
         p2_targets: list[tuple[int, float]] = []
 
@@ -528,7 +541,7 @@ class _ModeBExecutor:
                     )
                     if ord_p1 is not None:
                         p1_orders.append((idx, px, ord_p1))
-                if is_sign_flip:
+                if is_sign_flip and can_open:
                     p2_targets.append((idx, w_tgt))
                 continue
 
@@ -553,7 +566,8 @@ class _ModeBExecutor:
                 p1_orders.append((idx, px, ord_p1))
                 continue
 
-            p2_targets.append((idx, w_tgt))
+            if can_open:
+                p2_targets.append((idx, w_tgt))
 
         if not p1_orders and not p2_targets:
             return
@@ -597,11 +611,14 @@ class _ModeBExecutor:
 
         if (
             not targets
+            or not self._host.naughty_can_open_positions()
             or (
                 realized_eq := self._valuation.compute_portfolio_equity(
                     portfolio=self._host.portfolio,
                     cache=self._host.cache,
                     is_live=is_live,
+                    tape=self._tape,
+                    precomp=precomp,
                 )
             )
             <= 0.0
@@ -610,6 +627,13 @@ class _ModeBExecutor:
             check_mode_b_phase_invariant(ctx)
             return False
 
+        gross_now = self._valuation.current_gross_notional(
+            portfolio=self._host.portfolio,
+            cache=self._host.cache,
+            tape=self._tape,
+            precomp=precomp,
+        )
+        pending_batch_notional = 0.0
         p2_orders: list[tuple[int, float, Any]] = []
         for leg_i, w_tgt in targets:
             leg_ctx = ctx.legs[leg_i]
@@ -637,6 +661,17 @@ class _ModeBExecutor:
             if inc_obj is None or not _meets_min_limits(meta, inc_f, px):
                 self._diagnostics["dust_skips"] += 1
                 continue
+
+            order_notional = inc_f * unit_not
+            if not self._host.naughty_check_new_order(
+                self._tradable_symbols[leg_i],
+                order_notional=order_notional,
+                current_gross_notional=gross_now + pending_batch_notional,
+                equity=realized_eq,
+                is_reduce_only=False,
+            ):
+                continue
+            pending_batch_notional += order_notional
 
             side = OrderSide.BUY if delta_signed > 0.0 else OrderSide.SELL
             ord_p2 = self._host.order_factory.market(

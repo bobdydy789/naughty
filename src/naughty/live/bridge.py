@@ -293,6 +293,55 @@ class _EquityRetention:
     compaction_interval_ns: int = round(DEFAULT_EQUITY_COMPACTION_INTERVAL_SECS * 1_000_000_000)
 
 
+class _CapitalFlowPhase(StrEnum):
+    UNSEEDED = "unseeded"
+    TRACKING = "tracking"
+
+
+class _CapitalFlowTracker:
+    """Explicit ``UNSEEDED`` -> ``TRACKING`` detector for external live balance transfers."""
+
+    __slots__ = ("_cash", "_funding", "_phase", "_realized")
+
+    def __init__(self) -> None:
+        self._phase: _CapitalFlowPhase = _CapitalFlowPhase.UNSEEDED
+        self._cash: float = 0.0
+        self._realized: float = 0.0
+        self._funding: float = 0.0
+
+    def reset(self) -> None:
+        self._phase = _CapitalFlowPhase.UNSEEDED
+        self._cash = 0.0
+        self._realized = 0.0
+        self._funding = 0.0
+
+    def observe(
+        self, *, cash: float, realized_pnl: float, funding_pnl: float
+    ) -> tuple[float, float] | None:
+        """Return ``(inferred_flow, prev_cash)`` when an external deposit/withdrawal occurred."""
+        match self._phase:
+            case _CapitalFlowPhase.UNSEEDED:
+                self._cash = cash
+                self._realized = realized_pnl
+                self._funding = funding_pnl
+                self._phase = _CapitalFlowPhase.TRACKING
+                return None
+            case _CapitalFlowPhase.TRACKING:
+                prev_cash = self._cash
+                delta_cash = cash - prev_cash
+                tol = max(1.0, 1e-4 * max(abs(prev_cash), abs(cash)))
+                if abs(delta_cash) <= tol:
+                    # Exchange cash balance has not moved; do not infer a capital flow from
+                    # funding/realized-PnL attribution arriving ahead of the venue balance update.
+                    return None
+                expected_delta = (realized_pnl - self._realized) + (funding_pnl - self._funding)
+                inferred_flow = delta_cash - expected_delta
+                self._cash = cash
+                self._realized = realized_pnl
+                self._funding = funding_pnl
+                return (inferred_flow, prev_cash) if abs(inferred_flow) > tol else None
+
+
 class _LiveAuxBridgeActor(DataActor):
     """Lightweight Nautilus v2 ``DataActor`` bridging live HL/TradFi aux feeds into NaughtyStrategy.
 
@@ -334,6 +383,7 @@ class _LiveAuxBridgeActor(DataActor):
         self._last_mark_sync_mono: float = 0.0
         self._latest_marks: dict[str, float] = {}
         self._dirty_marks: dict[str, float] = {}
+        self._capital_flow = _CapitalFlowTracker()
         self._equity_retention = _EquityRetention()
         self._last_equity_snapshot_ts_ns: int | None = None
         self._last_compaction_ts_ns: int | None = None
@@ -453,6 +503,7 @@ class _LiveAuxBridgeActor(DataActor):
         self._last_mark_sync_mono = 0.0
         self._latest_marks.clear()
         self._dirty_marks.clear()
+        self._capital_flow.reset()
         snap_s = require_finite_secs(
             equity_snapshot_interval_secs,
             "equity_snapshot_interval_secs",
@@ -558,9 +609,18 @@ class _LiveAuxBridgeActor(DataActor):
             self._logger.log(event, **fields)
 
     def _current_open_quantities(self) -> dict[str, float] | None:
-        """Read current open positions from cache; return ``None`` on cache failure."""
+        """Read current strategy-owned open positions from cache; return ``None`` on failure."""
+        strat_id = (
+            getattr(self._compiled, "strategy_id", None) if self._compiled is not None else None
+        )
         try:
-            open_positions = self.cache.positions_open()
+            if strat_id is not None:
+                try:
+                    open_positions = self.cache.positions_open(strategy_id=strat_id)
+                except TypeError:
+                    open_positions = self.cache.positions_open()
+            else:
+                open_positions = self.cache.positions_open()
         except Exception as exc:
             self._logger.log("positions_cache_warning", error=str(exc))
             return None
@@ -571,6 +631,109 @@ class _LiveAuxBridgeActor(DataActor):
             and math.isfinite(sq := float(pos.signed_qty))
             and sq != 0.0
         }
+
+    def _audit_startup_account_state(self, ts_event: int) -> None:
+        """Eagerly seed live initial capital and warn on foreign shared-account positions."""
+        compiled = self._compiled
+        if compiled is None:
+            return
+        valuation = getattr(compiled, "_valuation", None)
+        if valuation is None:
+            return
+        try:
+            strat_id = getattr(compiled, "strategy_id", None)
+            foreign = valuation.detect_foreign_positions(
+                cache=compiled.cache, strategy_id=strat_id
+            )
+            if foreign:
+                self._logger.log(
+                    "shared_account_positions_warning",
+                    count=len(foreign),
+                    positions=foreign,
+                    isolated=bool(valuation.isolate_positions),
+                )
+        except Exception:
+            pass
+
+        if self._ledger is None or self._mode != "live":
+            return
+        try:
+            if valuation.allocated_capital is not None:
+                self._ledger.seed_initial_capital(valuation.allocated_capital, ts_event=ts_event)
+                return
+            init_eq = float(
+                valuation.compute_portfolio_equity(
+                    portfolio=compiled.portfolio,
+                    cache=compiled.cache,
+                    is_live=True,
+                    tape=getattr(compiled, "_tape", None),
+                    precomp=getattr(compiled, "_precomp", None),
+                )
+            )
+            if math.isfinite(init_eq) and init_eq > 0.0:
+                self._ledger.seed_initial_capital(init_eq, ts_event=ts_event)
+            cash = float(
+                valuation.compute_account_cash_balance(
+                    portfolio=compiled.portfolio,
+                    cache=compiled.cache,
+                )
+            )
+            if math.isfinite(cash) and cash > 0.0:
+                cur_rpnl, _, cur_fund, _ = self._ledger.current_pnl_totals()
+                self._capital_flow.observe(
+                    cash=cash, realized_pnl=cur_rpnl, funding_pnl=cur_fund
+                )
+        except Exception:
+            pass
+
+    def _detect_live_capital_flow(
+        self,
+        *,
+        compiled: Any,
+        valuation: Any,
+        ledger: LiveLedger,
+        eff_eq: float,
+        ts_event: int,
+    ) -> None:
+        if self._mode != "live" or getattr(valuation, "allocated_capital", None) is not None:
+            return
+        try:
+            cash = float(
+                valuation.compute_account_cash_balance(
+                    portfolio=compiled.portfolio,
+                    cache=compiled.cache,
+                )
+            )
+        except Exception:
+            return
+        if not math.isfinite(cash):
+            return
+        cur_rpnl, _, cur_fund, _ = ledger.current_pnl_totals()
+        detected = self._capital_flow.observe(
+            cash=cash, realized_pnl=cur_rpnl, funding_pnl=cur_fund
+        )
+        if detected is None:
+            return
+        inferred_flow, prev_cash = detected
+        try:
+            ledger.record_capital_flow(
+                ts_event=ts_event,
+                amount=inferred_flow,
+                source="detected_balance_delta",
+                note=f"cash {prev_cash:.2f} -> {cash:.2f}",
+            )
+        except Exception as exc:
+            self._logger.log("ledger_capital_flow_warning", error=str(exc))
+        self._logger.log(
+            "capital_flow_detected",
+            ts_event=ts_event,
+            amount=inferred_flow,
+            prev_cash=prev_cash,
+            new_cash=cash,
+        )
+        notify_fn = getattr(compiled, "naughty_notify_capital_flow", None)
+        if callable(notify_fn):
+            notify_fn(inferred_flow, equity_before=eff_eq - inferred_flow)
 
     def _maybe_compact_ledger(self, ts_event: int) -> None:
         ledger = self._ledger
@@ -643,6 +806,8 @@ class _LiveAuxBridgeActor(DataActor):
                     portfolio=compiled.portfolio,
                     cache=compiled.cache,
                     is_live=True,
+                    tape=getattr(compiled, "_tape", None),
+                    precomp=getattr(compiled, "_precomp", None),
                 )
             )
         except Exception:
@@ -654,13 +819,37 @@ class _LiveAuxBridgeActor(DataActor):
             if self._funding_ledger is not None
             else 0.0
         )
+        # Paper sandbox margin balance excludes perp funding, so add FundingLedgerFSM PnL.
+        # Live exchange margin balance ALREADY reflects settled funding (never double-count).
+        # Isolated allocated_capital valuation already incorporates strategy_funding_pnl.
+        add_funding = (
+            self._mode == "paper" and getattr(valuation, "allocated_capital", None) is None
+        )
+        eff_eq = acct_eq + funding_pnl if add_funding else acct_eq
+        self._detect_live_capital_flow(
+            compiled=compiled,
+            valuation=valuation,
+            ledger=ledger,
+            eff_eq=eff_eq,
+            ts_event=ts_event,
+        )
+        snapshot_ok = False
         try:
-            ledger.record_equity_snapshot(ts_event=ts_event, equity=acct_eq + funding_pnl)
+            ledger.record_equity_snapshot(
+                ts_event=ts_event,
+                equity=eff_eq,
+                funding_pnl=funding_pnl if self._funding_ledger is not None else None,
+            )
             self._last_equity_snapshot_ts_ns = ts_event
+            snapshot_ok = True
         except Exception as exc:
             self._logger.log("ledger_snapshot_warning", error=str(exc))
-            return
-        self._maybe_compact_ledger(ts_event)
+        eval_risk = getattr(compiled, "naughty_evaluate_risk_equity", None)
+        if callable(eval_risk):
+            with contextlib.suppress(Exception):
+                eval_risk(eff_eq, ts_event)
+        if snapshot_ok:
+            self._maybe_compact_ledger(ts_event)
 
     def _checkpoint_state(self, *, reason: str) -> None:
         if self._strategy_state_path is None or self._compiled is None:
@@ -911,6 +1100,7 @@ class _LiveAuxBridgeActor(DataActor):
             reference_symbols=list(self._reference_symbols),
             subscriptions=asdict(self._sub_plan),
         )
+        self._audit_startup_account_state(self._resolve_dispatch_ts_ns(None))
         inst_subs = [
             fn
             for enabled, fn in (
@@ -1361,6 +1551,13 @@ class _LiveAuxBridgeActor(DataActor):
         )
         if rec is not None:
             self._logger.log("funding_settlement", **rec.to_dict())
+            set_fund_fn = (
+                getattr(self._compiled, "naughty_set_funding_pnl", None)
+                if self._compiled is not None
+                else None
+            )
+            if callable(set_fund_fn):
+                set_fund_fn(self._funding_ledger.cumulative_funding)
             if self._ledger is not None:
                 try:
                     self._ledger.record_funding(rec)

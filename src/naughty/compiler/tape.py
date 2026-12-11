@@ -1557,8 +1557,25 @@ class CompiledTape:
         self.first_valid_ts_ns[...] = snap.first_valid_ts_ns
         self.valid_bars_seen[...] = snap.valid_bars_seen
 
-    def _load_1d_list(self, raw: object, target: np.ndarray, cast_fn: Callable[[Any], Any]) -> bool:
-        if not isinstance(raw, list) or len(raw) != target.shape[0]:
+    def _load_1d_list(
+        self,
+        raw: object,
+        target: np.ndarray,
+        cast_fn: Callable[[Any], Any],
+        *,
+        is_vec: bool = False,
+        lane_map: tuple[int | None, ...] | None = None,
+    ) -> bool:
+        if not isinstance(raw, list):
+            return False
+        if is_vec and lane_map is not None:
+            if len(lane_map) != target.shape[0]:
+                return False
+            for dst_idx, src_idx in enumerate(lane_map):
+                if src_idx is not None and 0 <= src_idx < len(raw):
+                    target[dst_idx] = cast_fn(raw[src_idx])
+            return True
+        if len(raw) != target.shape[0]:
             return False
         for idx, v in enumerate(raw):
             target[idx] = cast_fn(v)
@@ -1567,13 +1584,27 @@ class CompiledTape:
     def dump_hold_state(self) -> dict[str, list[bool]]:
         return {str(sid): ex.latches.tolist() for sid, ex in self.hold_execs.items()}
 
-    def load_hold_state(self, raw: Mapping[str, object]) -> None:
+    def load_hold_state(
+        self,
+        raw: Mapping[str, object],
+        *,
+        strict: bool = False,
+        lane_map: tuple[int | None, ...] | None = None,
+    ) -> None:
         for sid_str, vals in raw.items():
             sid = int(sid_str)
             ex = self.hold_execs.get(sid)
-            if ex is not None and self._load_1d_list(vals, ex.latches, bool):
-                for idx, v in enumerate(ex.latches.tolist()):
-                    _write_slot(self.bbuf, sid, idx, bool(v), ex.is_vec)
+            if ex is None:
+                if strict:
+                    raise ValueError(f"Unknown hold slot_id {sid} in checkpoint.")
+                continue
+            ok = self._load_1d_list(vals, ex.latches, bool, is_vec=ex.is_vec, lane_map=lane_map)
+            if not ok:
+                if strict:
+                    raise ValueError(f"Mismatched hold_latches shape for slot_id {sid}.")
+                continue
+            for idx, v in enumerate(ex.latches.tolist()):
+                _write_slot(self.bbuf, sid, idx, bool(v), ex.is_vec)
 
     def dump_cooldown_state(self) -> dict[str, dict[str, list[int] | list[bool]]]:
         return {
@@ -1585,26 +1616,44 @@ class CompiledTape:
             for sid, ex in self.cooldown_execs.items()
         }
 
-    def load_cooldown_state(self, raw: Mapping[str, object]) -> None:
+    def load_cooldown_state(
+        self,
+        raw: Mapping[str, object],
+        *,
+        strict: bool = False,
+        lane_map: tuple[int | None, ...] | None = None,
+    ) -> None:
         for sid_str, entry in raw.items():
             sid = int(sid_str)
             ex = self.cooldown_execs.get(sid)
-            if ex is None or not isinstance(entry, Mapping):
+            if ex is None:
+                if strict:
+                    raise ValueError(f"Unknown cooldown slot_id {sid} in checkpoint.")
+                continue
+            if not isinstance(entry, Mapping):
+                if strict:
+                    raise ValueError(f"Invalid cooldown_states entry for slot_id {sid}.")
                 continue
             lanes = ex.last_fired.shape[0]
-            self._load_1d_list(entry.get("step_counts"), ex.step_counts, int)
-            self._load_1d_list(entry.get("last_fired"), ex.last_fired, int)
+            ok_sc = self._load_1d_list(
+                entry.get("step_counts"), ex.step_counts, int, is_vec=ex.is_vec, lane_map=lane_map
+            )
+            ok_lf = self._load_1d_list(
+                entry.get("last_fired"), ex.last_fired, int, is_vec=ex.is_vec, lane_map=lane_map
+            )
+            if strict and not (ok_sc and ok_lf):
+                raise ValueError(f"Mismatched cooldown_states shape for slot_id {sid}.")
             out_raw = entry.get("outputs")
-            out_list = out_raw if isinstance(out_raw, list) and len(out_raw) == lanes else None
+            out_list = out_raw if isinstance(out_raw, list) else None
             for idx in range(lanes):
-                b_val = (
-                    bool(out_list[idx])
-                    if out_list is not None
-                    else (
+                src_idx = lane_map[idx] if (ex.is_vec and lane_map is not None) else idx
+                if out_list is not None and src_idx is not None and 0 <= src_idx < len(out_list):
+                    b_val = bool(out_list[src_idx])
+                else:
+                    b_val = (
                         int(ex.last_fired[idx]) >= 0
                         and int(ex.last_fired[idx]) == int(ex.step_counts[idx]) - 1
                     )
-                )
                 _write_slot(self.bbuf, sid, idx, b_val, ex.is_vec)
 
     def dump_value_when_state(self) -> dict[str, list[float | None]]:
@@ -1613,13 +1662,29 @@ class CompiledTape:
             for sid, ex in self.value_when_execs.items()
         }
 
-    def load_value_when_state(self, raw: Mapping[str, object]) -> None:
+    def load_value_when_state(
+        self,
+        raw: Mapping[str, object],
+        *,
+        strict: bool = False,
+        lane_map: tuple[int | None, ...] | None = None,
+    ) -> None:
         for sid_str, vals in raw.items():
             sid = int(sid_str)
             ex = self.value_when_execs.get(sid)
-            if ex is not None and self._load_1d_list(vals, ex.latches, _decode_opt_float):
-                for idx, v in enumerate(ex.latches.tolist()):
-                    _write_slot(self.fbuf, sid, idx, float(v), ex.is_vec)
+            if ex is None:
+                if strict:
+                    raise ValueError(f"Unknown value_when slot_id {sid} in checkpoint.")
+                continue
+            ok = self._load_1d_list(
+                vals, ex.latches, _decode_opt_float, is_vec=ex.is_vec, lane_map=lane_map
+            )
+            if not ok:
+                if strict:
+                    raise ValueError(f"Mismatched value_when_latches shape for slot_id {sid}.")
+                continue
+            for idx, v in enumerate(ex.latches.tolist()):
+                _write_slot(self.fbuf, sid, idx, float(v), ex.is_vec)
 
     def dump_session_range_state(self) -> dict[str, dict[str, list[int] | list[float | None]]]:
         return {
@@ -1631,15 +1696,47 @@ class CompiledTape:
             for sid, ex in self.session_range_execs.items()
         }
 
-    def load_session_range_state(self, raw: Mapping[str, object]) -> None:
+    def load_session_range_state(
+        self,
+        raw: Mapping[str, object],
+        *,
+        strict: bool = False,
+        lane_map: tuple[int | None, ...] | None = None,
+    ) -> None:
         for sid_str, entry in raw.items():
             sid = int(sid_str)
             ex = self.session_range_execs.get(sid)
-            if ex is None or not isinstance(entry, Mapping):
+            if ex is None:
+                if strict:
+                    raise ValueError(f"Unknown session_range slot_id {sid} in checkpoint.")
                 continue
-            self._load_1d_list(entry.get("last_session_ids"), ex.last_session_ids, int)
-            self._load_1d_list(entry.get("running_high"), ex.running_high, _decode_opt_float)
-            self._load_1d_list(entry.get("running_low"), ex.running_low, _decode_opt_float)
+            if not isinstance(entry, Mapping):
+                if strict:
+                    raise ValueError(f"Invalid session_range_states entry for slot_id {sid}.")
+                continue
+            ok_id = self._load_1d_list(
+                entry.get("last_session_ids"),
+                ex.last_session_ids,
+                int,
+                is_vec=ex.is_vec,
+                lane_map=lane_map,
+            )
+            ok_hi = self._load_1d_list(
+                entry.get("running_high"),
+                ex.running_high,
+                _decode_opt_float,
+                is_vec=ex.is_vec,
+                lane_map=lane_map,
+            )
+            ok_lo = self._load_1d_list(
+                entry.get("running_low"),
+                ex.running_low,
+                _decode_opt_float,
+                is_vec=ex.is_vec,
+                lane_map=lane_map,
+            )
+            if strict and not (ok_id and ok_hi and ok_lo):
+                raise ValueError(f"Mismatched session_range_states shape for slot_id {sid}.")
             ex.sync_outputs(self.fbuf)
 
     def dump_udf_state(self) -> dict[str, list[dict[str, Any]]]:
@@ -1648,15 +1745,36 @@ class CompiledTape:
             for sid, ex in self.udf_execs.items()
         }
 
-    def load_udf_state(self, raw: Mapping[str, object]) -> None:
+    def load_udf_state(
+        self,
+        raw: Mapping[str, object],
+        *,
+        strict: bool = False,
+        lane_map: tuple[int | None, ...] | None = None,
+    ) -> None:
         for sid_str, lane_states in raw.items():
             sid = int(sid_str)
             ex = self.udf_execs.get(sid)
-            if (
-                ex is None
-                or not isinstance(lane_states, list)
-                or len(lane_states) != len(ex.evaluators)
-            ):
+            if ex is None:
+                if strict:
+                    raise ValueError(f"Unknown udf slot_id {sid} in checkpoint.")
+                continue
+            if not isinstance(lane_states, list):
+                if strict:
+                    raise ValueError(f"Invalid udf_states entry for slot_id {sid}.")
+                continue
+            if ex.is_vec and lane_map is not None:
+                for dst_idx, src_idx in enumerate(lane_map):
+                    if src_idx is not None and 0 <= src_idx < len(lane_states):
+                        st = lane_states[src_idx]
+                        if isinstance(st, Mapping):
+                            ev = ex.evaluators[dst_idx]
+                            ev.load_state(st)
+                            _write_slot(self.fbuf, sid, dst_idx, ev.value, ex.is_vec)
+                continue
+            if len(lane_states) != len(ex.evaluators):
+                if strict:
+                    raise ValueError(f"Mismatched udf_states lane count for slot_id {sid}.")
                 continue
             for idx, (ev, st) in enumerate(zip(ex.evaluators, lane_states, strict=True)):
                 if isinstance(st, Mapping):
@@ -1672,13 +1790,26 @@ class CompiledTape:
             for sid, ex in self.universe_select_execs.items()
         }
 
-    def load_universe_select_state(self, raw: Mapping[str, object]) -> None:
+    def load_universe_select_state(
+        self,
+        raw: Mapping[str, object],
+        *,
+        strict: bool = False,
+        lane_map: tuple[int | None, ...] | None = None,
+    ) -> None:
+        del lane_map
         u = self.num_tradable
         b_idx = self.base_tf_idx
         for sid_str, entry in raw.items():
             sid = int(sid_str)
             ex = self.universe_select_execs.get(sid)
-            if ex is None or not isinstance(entry, Mapping):
+            if ex is None:
+                if strict:
+                    raise ValueError(f"Unknown universe_select slot_id {sid} in checkpoint.")
+                continue
+            if not isinstance(entry, Mapping):
+                if strict:
+                    raise ValueError(f"Invalid universe_select_states entry for slot_id {sid}.")
                 continue
             ex.state = UniverseCohortState.from_payload(
                 entry,
@@ -1710,7 +1841,13 @@ class CompiledTape:
             "universe_select_states": self.dump_universe_select_state(),
         }
 
-    def load_stateful_slots(self, raw: Mapping[str, object]) -> None:
+    def load_stateful_slots(
+        self,
+        raw: Mapping[str, object],
+        *,
+        strict: bool = False,
+        tradable_lane_map: tuple[int | None, ...] | None = None,
+    ) -> None:
         """Restore all present stateful slot maps from a persisted payload or snapshot."""
         for key, loader in (
             ("hold_latches", self.load_hold_state),
@@ -1722,7 +1859,7 @@ class CompiledTape:
         ):
             section = raw.get(key)
             if isinstance(section, Mapping):
-                loader(section)
+                loader(section, strict=strict, lane_map=tradable_lane_map)
 
 
 def _build_slot_executor(

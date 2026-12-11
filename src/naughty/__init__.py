@@ -15,6 +15,7 @@ lazy from naughty.adapters import (
     TradFi,
     YahooTradFi,
 )
+lazy from naughty.compiler import RiskLimits
 lazy from naughty.expr import (
     CompilationError,
     Expr,
@@ -138,7 +139,7 @@ sys.modules[__name__].__class__ = _NaughtyModule
 try:
     __version__: str = _pkg_version("naughty")
 except PackageNotFoundError:
-    __version__ = "0.11.2"
+    __version__ = "0.11.3"
 
 __all__ = [
     "BacktestResult",
@@ -165,6 +166,7 @@ __all__ = [
     "PortfolioModel",
     "PriceRule",
     "Range",
+    "RiskLimits",
     "SleeveSpec",
     "StaleFeedError",
     "Strategy",

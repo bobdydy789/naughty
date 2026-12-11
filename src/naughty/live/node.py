@@ -48,7 +48,7 @@ lazy from naughty.adapters.hyperliquid import Hyperliquid, canonical_hl_coin
 lazy from naughty.adapters.hyperliquid_ws import SUB_MINUTE_THRESHOLD_NS
 lazy from naughty.adapters.oxarchive import OxArchive
 lazy from naughty.adapters.tradfi import ParquetTradFi, YahooTradFi
-lazy from naughty.compiler import NaughtyStrategy
+lazy from naughty.compiler import NaughtyStrategy, RiskLimits
 lazy from naughty.compiler.strategy import StrategyLifecycleObserver
 lazy from naughty.expr import CompilationError, FfillLimitInput, parse_timeframe_ns
 lazy from naughty.funding import FundingLedgerFSM, floor_hour_ns
@@ -74,6 +74,7 @@ lazy from naughty.live.state import (
     StateDirLock,
     _atomic_write_json,
     _JsonlEventLogger,
+    consume_flatten_request,
     load_strategy_state,
     save_strategy_state,
 )
@@ -130,6 +131,10 @@ class _PaperKwargs(TypedDict, total=False, closed=True):
     cache_database_config: CacheDatabaseConfig | None
     data_engine_config: LiveDataEngineConfig | None
     exec_engine_config: LiveExecutionEngineConfig | None
+    risk_limits: RiskLimits | None
+    flatten_on_stop: bool
+    allocated_capital: float | None
+    isolate_positions: bool
     _manifest_target: str | None
 
 
@@ -171,6 +176,10 @@ class LiveResult:
     strategy_state_path: Path | None = None
     ledger_path: Path | None = None
     signal_feed_url: str | None = None
+    risk_tripped: bool = False
+    risk_trip_reason: str | None = None
+    risk_blocks: int = 0
+    flattened_on_stop: bool = False
 
     def summary(self) -> str:
         """Human-readable one-line summary of the live/paper session."""
@@ -620,6 +629,10 @@ def _run_node(
     cache_database_config: CacheDatabaseConfig | None = None,
     data_engine_config: LiveDataEngineConfig | None = None,
     exec_engine_config: LiveExecutionEngineConfig | None = None,
+    risk_limits: RiskLimits | None = None,
+    flatten_on_stop: bool = False,
+    allocated_capital: float | None = None,
+    isolate_positions: bool = False,
     _manifest_target: str | None = None,
     signal_feed: SignalFeedProtocol | None = None,
 ) -> LiveResult:
@@ -731,7 +744,7 @@ def _run_node(
     sub_plan = build_live_subscription_plan(
         plan.required_streams,
         min_resolution=plan.min_resolution,
-        settle_funding=settle_funding and mode == "paper",
+        settle_funding=settle_funding,
         has_tradfi_adapters=bool(tradfi_adapters),
         has_oxarchive_adapter=ox_adapter is not None,
         custom_aux_poll_streams=custom_poll_streams,
@@ -818,22 +831,38 @@ def _run_node(
             ffill_limit=ffill_limit,
             stale_position=stale_position,
             reference_only=ref_syms,
+            risk_limits=risk_limits,
+            flatten_on_stop=flatten_on_stop,
+            allocated_capital=allocated_capital,
+            isolate_positions=isolate_positions,
         )
 
         funding_ledger: FundingLedgerFSM | None = None
         if strategy_state_path is not None and strategy_state_path.is_file():
-            saved_strat_bytes, saved_ledger = load_strategy_state(strategy_state_path)
+            saved_strat_bytes, saved_ledger = load_strategy_state(
+                strategy_state_path,
+                expected_strategy_name=strategy.name,
+                expected_timeframe=timeframe,
+                expected_plan_hash=compiled.naughty_plan_fingerprint(),
+            )
             if saved_strat_bytes is not None:
                 compiled.on_load(saved_strat_bytes)
                 event_logger.log("state_restored", path=str(strategy_state_path))
             if saved_ledger is not None:
                 funding_ledger = saved_ledger
 
-        if funding_ledger is None and settle_funding and mode == "paper":
+        if funding_ledger is None and settle_funding:
             funding_ledger = FundingLedgerFSM(initial_watermark_ns=floor_hour_ns(time.time_ns()))
+        if funding_ledger is not None:
+            compiled.naughty_set_funding_pnl(funding_ledger.cumulative_funding)
 
         symbol_by_inst_id = {InstrumentId.from_str(inst_map[sym]): sym for sym in traded_syms}
         if ledger is not None:
+            init_cap = (
+                float(capital)
+                if mode == "paper"
+                else (float(allocated_capital) if allocated_capital is not None else 0.0)
+            )
             ledger.record_session_start(
                 run_name=eff_run_name,
                 mode=mode,
@@ -843,7 +872,7 @@ def _run_node(
                 environment=hl_adapter.environment,
                 symbols=traded_syms,
                 reference_symbols=ref_syms,
-                initial_capital=float(capital) if mode == "paper" else 0.0,
+                initial_capital=init_cap,
                 quote_currency="USDC",
             )
             compiled.naughty_set_observer(
@@ -851,6 +880,7 @@ def _run_node(
                     ledger,
                     symbol_by_inst_id=symbol_by_inst_id,
                     funding_ledger=funding_ledger,
+                    add_funding_to_equity=(mode == "paper"),
                 )
             )
 
@@ -946,7 +976,7 @@ def _run_node(
             builder.with_reconciliation_lookback_mins(int(reconciliation_lookback_mins))
         builder.with_timeout_connection_secs(int(timeout_connection_secs))
         builder.with_timeout_disconnection_secs(2)
-        builder.with_delay_post_stop_secs(1)
+        builder.with_delay_post_stop_secs(2 if (mode == "live" or flatten_on_stop) else 1)
         node = builder.build()
 
         handle = node.handle()
@@ -954,6 +984,12 @@ def _run_node(
         def _safe_stop() -> None:
             with contextlib.suppress(Exception):
                 handle.stop()
+
+        compiled.naughty_set_risk_callback(lambda ev, fields: event_logger.log(ev, **fields))
+        compiled.naughty_set_stop_callback(_safe_stop)
+        if state_root is not None:
+            _sr = state_root
+            compiled.naughty_set_flatten_request_checker(lambda: consume_flatten_request(_sr))
 
         bridge = _LiveAuxBridgeActor(DataActorConfig())
         effective_on_bar_step = on_bar_step
@@ -1042,6 +1078,7 @@ def _run_node(
                     event_logger.log("checkpoint_warning", reason="shutdown", error=str(exc))
             node.dispose()
 
+        rg = compiled.risk_guard
         result = LiveResult(
             mode=mode,
             strategy_name=strategy.name,
@@ -1068,6 +1105,14 @@ def _run_node(
             strategy_state_path=strategy_state_path,
             ledger_path=ledger_path,
             signal_feed_url=(signal_feed.url if signal_feed is not None else None),
+            risk_tripped=bool(rg is not None and rg.is_tripped),
+            risk_trip_reason=(
+                rg.trip_record.reason
+                if rg is not None and rg.trip_record is not None
+                else None
+            ),
+            risk_blocks=int(compiled.naughty_diagnostics().get("risk_blocks", 0)),
+            flattened_on_stop=bool(compiled.flattened_on_stop),
         )
 
         if state_path is not None:
@@ -1129,6 +1174,10 @@ def paper(
     cache_database_config: CacheDatabaseConfig | None = None,
     data_engine_config: LiveDataEngineConfig | None = None,
     exec_engine_config: LiveExecutionEngineConfig | None = None,
+    risk_limits: RiskLimits | None = None,
+    flatten_on_stop: bool = False,
+    allocated_capital: float | None = None,
+    isolate_positions: bool = False,
     _manifest_target: str | None = None,
     signal_feed: SignalFeedProtocol | None = None,
 ) -> LiveResult:
@@ -1179,6 +1228,10 @@ def paper(
         cache_database_config=cache_database_config,
         data_engine_config=data_engine_config,
         exec_engine_config=exec_engine_config,
+        risk_limits=risk_limits,
+        flatten_on_stop=flatten_on_stop,
+        allocated_capital=allocated_capital,
+        isolate_positions=isolate_positions,
         _manifest_target=_manifest_target,
         signal_feed=signal_feed,
     )
@@ -1266,6 +1319,10 @@ def live(
     cache_database_config: CacheDatabaseConfig | None = None,
     data_engine_config: LiveDataEngineConfig | None = None,
     exec_engine_config: LiveExecutionEngineConfig | None = None,
+    risk_limits: RiskLimits | None = None,
+    flatten_on_stop: bool = False,
+    allocated_capital: float | None = None,
+    isolate_positions: bool = False,
     _manifest_target: str | None = None,
 ) -> LiveResult:
     """Run ``strategy`` live with real capital on NautilusTrader v2 ``HyperliquidExecutionClient``.
@@ -1313,6 +1370,10 @@ def live(
         cache_database_config=cache_database_config,
         data_engine_config=data_engine_config,
         exec_engine_config=exec_engine_config,
+        risk_limits=risk_limits,
+        flatten_on_stop=flatten_on_stop,
+        allocated_capital=allocated_capital,
+        isolate_positions=isolate_positions,
         _manifest_target=_manifest_target,
     )
 

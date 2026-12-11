@@ -36,14 +36,25 @@ lazy from naughty.compiler.strategy import NaughtyStrategy
 lazy from naughty.funding import FundingLedgerFSM, FundingSettlementRecord
 
 LEDGER_FILENAME: Final[str] = "ledger.db"
-LEDGER_SCHEMA_VERSION: Final[int] = 1
+LEDGER_SCHEMA_VERSION: Final[int] = 2
 _BUSY_TIMEOUT_MS: Final[int] = 5_000
 DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS: Final[float] = 60.0
 DEFAULT_EQUITY_RAW_RETENTION_SECS: Final[int] = 7 * 86_400
 DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS: Final[int] = 3_600
 DEFAULT_EQUITY_COMPACTION_INTERVAL_SECS: Final[float] = 86_400.0
 
-_SCHEMA_SQL: Final[str] = """
+_MIGRATE_V1_TO_V2_SQL: Final[str] = """
+CREATE TABLE IF NOT EXISTS capital_flows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_event INTEGER NOT NULL,
+    amount REAL NOT NULL,
+    source TEXT NOT NULL DEFAULT 'manual',
+    note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_capital_flows_ts_event ON capital_flows(ts_event);
+"""
+
+_SCHEMA_SQL: Final[str] = f"""
 CREATE TABLE IF NOT EXISTS session_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     run_name TEXT NOT NULL,
@@ -145,6 +156,7 @@ CREATE TABLE IF NOT EXISTS equity_snapshots (
 CREATE INDEX IF NOT EXISTS idx_fills_ts_event ON fills(ts_event);
 CREATE INDEX IF NOT EXISTS idx_trades_ts_closed ON trades(ts_closed);
 CREATE INDEX IF NOT EXISTS idx_funding_ts_event ON funding_settlements(ts_event);
+{_MIGRATE_V1_TO_V2_SQL}
 """
 
 
@@ -268,6 +280,17 @@ class EquitySnapshotRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class CapitalFlowRecord:
+    """External deposit (positive) or withdrawal (negative) record stored in ``capital_flows``."""
+
+    id: int
+    ts_event: int
+    amount: float
+    source: str
+    note: str
+
+
+@dataclass(frozen=True, slots=True)
 class LedgerSummary:
     """Aggregated PnL, risk, and execution metrics over a full session or trailing window."""
 
@@ -293,6 +316,7 @@ class LedgerSummary:
     funding_count: int
     window_start_ns: int | None
     window_end_ns: int | None
+    net_capital_flows: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,6 +330,7 @@ class LedgerReport:
     fills: tuple[FillRecord, ...]
     funding_settlements: tuple[FundingRecord, ...]
     equity_snapshots: tuple[EquitySnapshotRecord, ...]
+    capital_flows: tuple[CapitalFlowRecord, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -360,6 +385,7 @@ def _compute_max_drawdown(
     snapshots: Sequence[EquitySnapshotRecord],
     *,
     initial_peak: float | None,
+    capital_flows: Sequence[CapitalFlowRecord] = (),
 ) -> float:
     if not snapshots:
         return 0.0
@@ -367,15 +393,47 @@ def _compute_max_drawdown(
     if initial_peak is not None and initial_peak > peak:
         peak = initial_peak
     max_dd = 0.0
+    flow_idx = 0
+    n_flows = len(capital_flows)
+    prev_ts = snapshots[0].ts_event
+    prev_eq = snapshots[0].equity
+    while flow_idx < n_flows and capital_flows[flow_idx].ts_event <= prev_ts:
+        flow_idx += 1
+
     for snap in snapshots:
         eq = snap.equity
+        if flow_idx < n_flows and snap.ts_event > prev_ts:
+            step_flow = 0.0
+            while flow_idx < n_flows and capital_flows[flow_idx].ts_event <= snap.ts_event:
+                step_flow += capital_flows[flow_idx].amount
+                flow_idx += 1
+            if step_flow != 0.0 and peak > 0.0:
+                if prev_eq > 0.0 and (prev_eq + step_flow) > 0.0:
+                    peak *= (prev_eq + step_flow) / prev_eq
+                else:
+                    peak = max(0.0, peak + step_flow)
         if eq > peak:
             peak = eq
         elif peak > 0.0:
             dd = (peak - eq) / peak
             if dd > max_dd:
                 max_dd = dd
+        prev_ts = snap.ts_event
+        prev_eq = eq
     return max_dd
+
+
+def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
+    """Upgrade a v1 ledger.db in place by adding the ``capital_flows`` table & index."""
+    for stmt in _MIGRATE_V1_TO_V2_SQL.split(";"):
+        cleaned = stmt.strip()
+        if cleaned:
+            conn.execute(cleaned)
+
+
+_SCHEMA_MIGRATIONS: Final[dict[int, tuple[int, Any]]] = {
+    1: (2, _migrate_v1_to_v2),
+}
 
 
 def _configure_writer_connection(conn: sqlite3.Connection) -> None:
@@ -389,11 +447,31 @@ def _configure_writer_connection(conn: sqlite3.Connection) -> None:
         conn.executescript(_SCHEMA_SQL)
         conn.execute(f"PRAGMA user_version={LEDGER_SCHEMA_VERSION}")
         conn.commit()
-    elif current_version != LEDGER_SCHEMA_VERSION:
+        return
+    if current_version == LEDGER_SCHEMA_VERSION:
+        return
+    if current_version < 0 or current_version > LEDGER_SCHEMA_VERSION:
         raise RuntimeError(
             f"Unsupported ledger.db schema version {current_version}; "
-            f"expected {LEDGER_SCHEMA_VERSION}."
+            f"supported versions are 1..{LEDGER_SCHEMA_VERSION}."
         )
+    while current_version < LEDGER_SCHEMA_VERSION:
+        step = _SCHEMA_MIGRATIONS.get(current_version)
+        if step is None:
+            raise RuntimeError(
+                f"No schema migration path from ledger.db version {current_version} "
+                f"to {LEDGER_SCHEMA_VERSION}."
+            )
+        next_version, migrate_fn = step
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            migrate_fn(conn)
+            conn.execute(f"PRAGMA user_version={next_version}")
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        current_version = next_version
 
 
 def _connect_readonly(path: Path) -> sqlite3.Connection:
@@ -845,6 +923,67 @@ class LiveLedger:
             )
             self._conn.commit()
 
+    def seed_initial_capital(
+        self,
+        capital: float,
+        *,
+        ts_event: int | None = None,
+    ) -> bool:
+        """Eagerly seed ``session_meta.initial_capital`` when currently unset (``<= 0.0``)."""
+        cap_f = float(capital)
+        if not math.isfinite(cap_f) or cap_f <= 0.0:
+            return False
+        ts_i = int(ts_event) if ts_event is not None else time.time_ns()
+        with self._lock:
+            if self._closed:
+                return False
+            cur = self._conn.execute(
+                """
+                UPDATE session_meta
+                SET initial_capital = ?,
+                    last_equity = COALESCE(last_equity, ?),
+                    updated_at_ns = MAX(updated_at_ns, ?)
+                WHERE id = 1 AND initial_capital <= 0.0
+                """,
+                (cap_f, cap_f, ts_i),
+            )
+            self._conn.commit()
+            return cur.rowcount == 1
+
+    def record_capital_flow(
+        self,
+        *,
+        ts_event: int,
+        amount: float,
+        source: str = "manual",
+        note: str = "",
+    ) -> int | None:
+        """Record an external deposit (``amount > 0``) or withdrawal (``amount < 0``)."""
+        amt_f = float(amount)
+        if not math.isfinite(amt_f) or amt_f == 0.0:
+            return None
+        ts_i = int(ts_event)
+        with self._lock:
+            if self._closed:
+                return None
+            cur = self._conn.execute(
+                """
+                INSERT INTO capital_flows (ts_event, amount, source, note)
+                VALUES (?, ?, ?, ?)
+                """,
+                (ts_i, amt_f, str(source), str(note)),
+            )
+            self._conn.execute(
+                """
+                UPDATE session_meta
+                SET updated_at_ns = MAX(updated_at_ns, ?)
+                WHERE id = 1
+                """,
+                (ts_i,),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid) if cur.lastrowid is not None else None
+
     def record_equity_snapshot(
         self,
         *,
@@ -1090,7 +1229,13 @@ class LiveLedger:
 class LiveLedgerObserver:
     """Forwards ``NaughtyStrategy`` fill and position lifecycle callbacks into ``LiveLedger``."""
 
-    __slots__ = ("_funding_ledger", "_ledger", "_symbol_by_inst_id", "_symbol_by_inst_id_str")
+    __slots__ = (
+        "_add_funding_to_equity",
+        "_funding_ledger",
+        "_ledger",
+        "_symbol_by_inst_id",
+        "_symbol_by_inst_id_str",
+    )
 
     def __init__(
         self,
@@ -1098,11 +1243,13 @@ class LiveLedgerObserver:
         *,
         symbol_by_inst_id: Mapping[InstrumentId, str],
         funding_ledger: FundingLedgerFSM | None = None,
+        add_funding_to_equity: bool = True,
     ) -> None:
         self._ledger = ledger
         self._symbol_by_inst_id = dict(symbol_by_inst_id)
         self._symbol_by_inst_id_str = {str(k): v for k, v in symbol_by_inst_id.items()}
         self._funding_ledger = funding_ledger
+        self._add_funding_to_equity = bool(add_funding_to_equity)
 
     def _resolve_symbol(self, instrument_id: InstrumentId) -> str:
         if (sym := self._symbol_by_inst_id.get(instrument_id)) is not None:
@@ -1136,6 +1283,8 @@ class LiveLedgerObserver:
                 portfolio=strategy.portfolio,
                 cache=strategy.cache,
                 is_live=True,
+                tape=strategy._tape,
+                precomp=strategy._precomp,
             )
             if math.isfinite(eq):
                 funding_pnl = (
@@ -1143,9 +1292,18 @@ class LiveLedgerObserver:
                     if self._funding_ledger is not None
                     else 0.0
                 )
+                eff_eq = (
+                    eq + funding_pnl
+                    if (
+                        self._add_funding_to_equity
+                        and strategy._valuation.allocated_capital is None
+                    )
+                    else eq
+                )
                 self._ledger.record_equity_snapshot(
                     ts_event=ts_event,
-                    equity=eq + funding_pnl,
+                    equity=eff_eq,
+                    funding_pnl=funding_pnl if self._funding_ledger is not None else None,
                 )
 
     def on_order_filled(self, event: OrderFilled, *, strategy: NaughtyStrategy) -> None:
@@ -1338,6 +1496,32 @@ class LiveLedgerReader:
         ).fetchall()
         return tuple(FundingRecord(*r[:-1], bool(r[-1])) for r in rows)
 
+    def schema_version(self) -> int:
+        row = self._conn.execute("PRAGMA user_version").fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def _has_table(self, name: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (name,),
+        ).fetchone()
+        return row is not None
+
+    def capital_flows(
+        self,
+        *,
+        start_ns: int | None = None,
+        end_ns: int | None = None,
+    ) -> tuple[CapitalFlowRecord, ...]:
+        if not self._has_table("capital_flows"):
+            return ()
+        where, params = _time_clause("ts_event", start_ns, end_ns)
+        rows = self._conn.execute(
+            f"SELECT * FROM capital_flows {where} ORDER BY ts_event ASC, id ASC",
+            params,
+        ).fetchall()
+        return tuple(CapitalFlowRecord(*r) for r in rows)
+
     def equity_snapshots(
         self,
         *,
@@ -1375,13 +1559,16 @@ class LiveLedgerReader:
             if meta.stopped_at_ns is not None:
                 candidates.append(meta.stopped_at_ns)
             candidates.append(meta.updated_at_ns)
-        for query in (
+        queries = [
             "SELECT MAX(ts_event) FROM equity_snapshots",
             "SELECT MAX(ts_closed) FROM trades",
             "SELECT MAX(ts_event) FROM fills",
             "SELECT MAX(ts_event) FROM funding_settlements",
             "SELECT MAX(ts_updated) FROM positions",
-        ):
+        ]
+        if self._has_table("capital_flows"):
+            queries.append("SELECT MAX(ts_event) FROM capital_flows")
+        for query in queries:
             row = self._conn.execute(query).fetchone()
             if row is not None and row[0] is not None:
                 candidates.append(int(row[0]))
@@ -1413,6 +1600,7 @@ class LiveLedgerReader:
         fills = self.fills(start_ns=window_start_ns, end_ns=window_end_ns)
         funding_recs = self.funding_settlements(start_ns=window_start_ns, end_ns=window_end_ns)
         snapshots = self.equity_snapshots(start_ns=window_start_ns, end_ns=window_end_ns)
+        flows = self.capital_flows(start_ns=window_start_ns, end_ns=window_end_ns)
 
         capital = meta.initial_capital if meta is not None else 0.0
         closed_realized = sum(t.net_pnl for t in trades)
@@ -1428,6 +1616,7 @@ class LiveLedgerReader:
         funding_pnl = sum(f.cashflow for f in funding_recs)
         fees = sum(f.commission for f in fills)
         net_pnl = realized_pnl + unrealized_pnl + funding_pnl
+        net_capital_flows = sum(cf.amount for cf in flows)
 
         if snapshots:
             equity = snapshots[-1].equity
@@ -1439,7 +1628,7 @@ class LiveLedgerReader:
         elif meta is not None and meta.last_equity is not None:
             equity = meta.last_equity
         else:
-            equity = capital + net_pnl
+            equity = capital + net_capital_flows + net_pnl
 
         fallback_capital = (
             capital
@@ -1472,7 +1661,9 @@ class LiveLedgerReader:
         else:
             profit_factor = 0.0
 
-        max_dd = _compute_max_drawdown(snapshots, initial_peak=dd_initial_peak)
+        max_dd = _compute_max_drawdown(
+            snapshots, initial_peak=dd_initial_peak, capital_flows=flows
+        )
 
         summary = LedgerSummary(
             capital=capital,
@@ -1497,6 +1688,7 @@ class LiveLedgerReader:
             funding_count=len(funding_recs),
             window_start_ns=window_start_ns,
             window_end_ns=window_end_ns,
+            net_capital_flows=net_capital_flows,
         )
         return LedgerReport(
             meta=meta,
@@ -1506,6 +1698,7 @@ class LiveLedgerReader:
             fills=fills,
             funding_settlements=funding_recs,
             equity_snapshots=snapshots,
+            capital_flows=flows,
         )
 
     def export_csv(
@@ -1580,6 +1773,7 @@ __all__ = [
     "DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS",
     "LEDGER_FILENAME",
     "LEDGER_SCHEMA_VERSION",
+    "CapitalFlowRecord",
     "EquitySnapshotRecord",
     "FillRecord",
     "FundingRecord",

@@ -1,12 +1,17 @@
 """Strategy state serialization, restoration, and live open-state reconciliation."""
 
-from typing import Any
+import dataclasses
+import hashlib
+import math
+from enum import Enum
+from typing import Any, Final
 lazy import json
 lazy from collections.abc import Callable, Mapping
 
 lazy import numpy as np
 lazy from nautilus_trader.model import ClientOrderId, InstrumentId, OrderSide, OrderType, StrategyId
 
+from naughty.expr import Expr, NaughtyError
 lazy from naughty.compiler._primitives import (
     _DIAGNOSTIC_KEYS,
     _QTY_EPS,
@@ -25,22 +30,246 @@ lazy from naughty.compiler.invariants import (
 lazy from naughty.compiler.lifecycle import LifecycleContext, LifecycleFSM, LifecycleState
 lazy from naughty.compiler.precompute import PrecomputedTapeState, sync_precomp_final_state_to_tape
 lazy from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM
+lazy from naughty.compiler.risk import RiskGuard
 lazy from naughty.compiler.tape import CompiledTape
+lazy from naughty.compiler.valuation import _PortfolioValuation
 lazy from naughty.portfolio import PortfolioModel
-lazy from naughty.strategy import StrategyMode
+lazy from naughty.strategy import StrategyMode, StrategyPlan
+lazy from naughty.strategy.plan import _ROOT_SLOT_SPECS
+
+STRATEGY_STATE_VERSION: Final[int] = 1
 
 
-def _load_2d_array(raw: object, target: np.ndarray, cast_fn: Callable[[Any], Any]) -> None:
-    if isinstance(raw, list) and len(raw) == target.shape[0]:
-        for r_i, row in enumerate(raw):
-            if isinstance(row, list) and len(row) == target.shape[1]:
-                for c_i, v in enumerate(row):
-                    target[r_i, c_i] = cast_fn(v)
+class CheckpointCompatibilityError(NaughtyError, ValueError):
+    """Raised when a persisted strategy checkpoint is incompatible with the compiled strategy."""
+
+
+def _canonicalize_for_hash(val: Any) -> Any:
+    """Convert an arbitrary AST/spec field value into a deterministic JSON-serializable form."""
+    if val is None or isinstance(val, bool | int | str):
+        return val
+    if isinstance(val, float):
+        if math.isnan(val):
+            return "__NaN__"
+        if math.isinf(val):
+            return "__Inf__" if val > 0 else "__-Inf__"
+        return 0.0 if val == 0.0 else val
+    if isinstance(val, Enum):
+        return [type(val).__qualname__, val.value]
+    if isinstance(val, Expr):
+        return _canonicalize_expr_shallow(val)
+    if isinstance(val, tuple | list):
+        return [_canonicalize_for_hash(v) for v in val]
+    if isinstance(val, frozenset | set):
+        encoded = [_canonicalize_for_hash(v) for v in val]
+        encoded.sort(key=lambda item: json.dumps(item, sort_keys=True, allow_nan=False))
+        return encoded
+    if isinstance(val, Mapping):
+        return {
+            str(k): _canonicalize_for_hash(v)
+            for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
+        }
+    if dataclasses.is_dataclass(val) and not isinstance(val, type):
+        return {
+            "__dc__": type(val).__qualname__,
+            **{
+                f.name: _canonicalize_for_hash(getattr(val, f.name))
+                for f in dataclasses.fields(val)
+                if f.compare
+            },
+        }
+    if callable(val):
+        mod = getattr(val, "__module__", "")
+        qual = getattr(val, "__qualname__", getattr(val, "__name__", type(val).__qualname__))
+        return f"fn:{mod}.{qual}"
+    return f"{type(val).__qualname__}:{val!r}"
+
+
+def _canonicalize_expr_shallow(expr: Expr[Any]) -> dict[str, Any]:
+    """Serialize one AST node's operator identity & non-Expr parameters deterministically.
+
+    Child ``Expr`` references are omitted because ``SlotSpec.child_slots`` already encodes
+    exact DAG wiring.
+    """
+    fields_out: dict[str, Any] = {}
+    if dataclasses.is_dataclass(expr):
+        for f in dataclasses.fields(expr):
+            if not f.compare:
+                continue
+            fval = getattr(expr, f.name)
+            if isinstance(fval, Expr):
+                continue
+            if isinstance(fval, tuple) and fval and all(isinstance(x, Expr) for x in fval):
+                fields_out[f.name] = f"<exprs:{len(fval)}>"
+                continue
+            fields_out[f.name] = _canonicalize_for_hash(fval)
+    return {
+        "op": f"{type(expr).__module__}.{type(expr).__qualname__}",
+        "params": fields_out,
+    }
+
+
+def _canonicalize_spec_value(val: Any) -> Any:
+    """Deterministically serialize Strategy rule metadata (non-Expr fields) for fingerprinting."""
+    if val is None or isinstance(val, bool | int | str):
+        return val
+    if isinstance(val, float):
+        if math.isnan(val):
+            return "__nan__"
+        if math.isinf(val):
+            return "__inf__" if val > 0 else "__-inf__"
+        return val
+    if isinstance(val, Expr):
+        return "__expr__"
+    if isinstance(val, Enum):
+        return val.value
+    if dataclasses.is_dataclass(val) and not isinstance(val, type):
+        return {
+            "__type__": type(val).__qualname__,
+            **{
+                f.name: _canonicalize_spec_value(getattr(val, f.name))
+                for f in dataclasses.fields(val)
+                if f.name != "portfolio_model"
+            },
+        }
+    if isinstance(val, Mapping):
+        return {
+            str(k): _canonicalize_spec_value(v)
+            for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
+        }
+    if isinstance(val, tuple | list):
+        return [_canonicalize_spec_value(v) for v in val]
+    if isinstance(val, set | frozenset):
+        items = [_canonicalize_spec_value(v) for v in val]
+        return sorted(items, key=lambda x: json.dumps(x, sort_keys=True))
+    return f"{type(val).__module__}.{type(val).__qualname__}"
+
+
+def compute_plan_fingerprint(
+    plan: StrategyPlan,
+    tape: CompiledTape,
+    *,
+    portfolio_model: PortfolioModel | None = None,
+    spec: Any = None,
+) -> str:
+    """Compute a deterministic SHA-256 fingerprint of the compiled AST/slot plan layout.
+
+    The fingerprint is invariant across process restarts (independent of ``PYTHONHASHSEED``)
+    and across dynamic universe symbol additions/removals, while changing whenever strategy
+    name, mode, timeframes, aux streams, slot indices/expressions, root slot bindings,
+    rule semantics (stop/order/sizing/rebalance/session specs), or portfolio model change.
+    """
+    slots_payload = [
+        [
+            slot.slot_id,
+            _canonicalize_expr_shallow(slot.expr),
+            list(slot.child_slots),
+            slot.symbol_scope,
+            slot.tf_scope,
+            slot.dtype.value,
+            bool(slot.is_per_symbol),
+            bool(slot.is_cs),
+            slot.uni_mask_slot,
+        ]
+        for slot in plan.slots
+    ]
+    roots_payload: dict[str, Any] = {
+        key: getattr(plan, f"{key}_slot") for _, key in _ROOT_SLOT_SPECS
+    }
+    roots_payload["leg_weight_slots"] = sorted(plan.leg_weight_slots.items())
+    roots_payload["watch_slots"] = sorted(plan.watch_slots.items())
+
+    model_sig: Any = None
+    if portfolio_model is not None:
+        m_cls = f"{type(portfolio_model).__module__}.{type(portfolio_model).__qualname__}"
+        sleeves_raw = getattr(portfolio_model, "sleeves", None)
+        if isinstance(sleeves_raw, tuple | list):
+            model_sig = {
+                "class": m_cls,
+                "sleeves": [
+                    (
+                        str(getattr(s, "name", "")),
+                        str(getattr(s, "timeframe", None)),
+                        f"{type(getattr(s, 'model', None)).__module__}."
+                        f"{type(getattr(s, 'model', None)).__qualname__}",
+                    )
+                    for s in sleeves_raw
+                ],
+            }
+        else:
+            model_sig = {"class": m_cls}
+
+    canonical = {
+        "strategy_name": plan.strategy_name,
+        "mode": plan.mode.value,
+        "base_timeframe": plan.base_timeframe,
+        "timeframes": [sub.timeframe for sub in tape.sub_tapes],
+        "aux_columns": sorted(tape.aux_name_to_col.items()),
+        "entry_conflict": plan.entry_conflict_policy.value,
+        "slots": slots_payload,
+        "roots": roots_payload,
+        "portfolio_model": model_sig,
+        "rule_spec": _canonicalize_spec_value(spec) if spec is not None else None,
+    }
+    blob = json.dumps(canonical, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return hashlib.sha256(blob).hexdigest()
+
+
+def _validate_2d_array(
+    raw: object,
+    *,
+    field_name: str,
+    expected_rows: int,
+    expected_cols: int,
+) -> list[list[Any]]:
+    if not isinstance(raw, list) or len(raw) != expected_rows:
+        got_rows = len(raw) if isinstance(raw, list) else type(raw).__name__
+        raise CheckpointCompatibilityError(
+            f"Checkpoint field {field_name!r} row dimension mismatch: "
+            f"expected {expected_rows}, got {got_rows}."
+        )
+    for r_i, row in enumerate(raw):
+        if not isinstance(row, list) or len(row) != expected_cols:
+            got_cols = len(row) if isinstance(row, list) else type(row).__name__
+            raise CheckpointCompatibilityError(
+                f"Checkpoint field {field_name!r} row {r_i} column dimension mismatch: "
+                f"expected {expected_cols}, got {got_cols}."
+            )
+    return raw
+
+
+def _load_2d_array(
+    raw: object,
+    target: np.ndarray,
+    cast_fn: Callable[[Any], Any],
+    *,
+    field_name: str = "array",
+    col_map: tuple[int | None, ...] | None = None,
+    saved_cols: int | None = None,
+) -> None:
+    exp_rows = int(target.shape[0])
+    exp_cols = int(saved_cols) if saved_cols is not None else int(target.shape[1])
+    rows = _validate_2d_array(
+        raw,
+        field_name=field_name,
+        expected_rows=exp_rows,
+        expected_cols=exp_cols,
+    )
+    if col_map is not None:
+        for r_i, row in enumerate(rows):
+            for dst_c, src_c in enumerate(col_map):
+                if src_c is not None:
+                    target[r_i, dst_c] = cast_fn(row[src_c])
+        return
+    for r_i, row in enumerate(rows):
+        for c_i, v in enumerate(row):
+            target[r_i, c_i] = cast_fn(v)
 
 
 def save_strategy_state(
     *,
     strategy_name: str,
+    plan: StrategyPlan,
     tape: CompiledTape,
     precomp: PrecomputedTapeState,
     barrier: BarrierFSM,
@@ -50,11 +279,22 @@ def save_strategy_state(
     mode_b_next_flatten_ns: int | None,
     diagnostics: dict[str, int],
     portfolio_model: PortfolioModel | None,
+    risk_guard: RiskGuard | None = None,
+    valuation: _PortfolioValuation | None = None,
+    spec: Any = None,
 ) -> dict[str, bytes]:
     sync_precomp_final_state_to_tape(precomp, tape)
+    plan_hash = compute_plan_fingerprint(
+        plan, tape, portfolio_model=portfolio_model, spec=spec
+    )
     payload: dict[str, Any] = {
-        "version": 1,
+        "version": STRATEGY_STATE_VERSION,
         "strategy_name": strategy_name,
+        "timeframe": plan.base_timeframe,
+        "timeframes": [sub.timeframe for sub in tape.sub_tapes],
+        "all_symbols": list(tape.all_symbols),
+        "tradable_symbols": list(tradable_symbols),
+        "plan_hash": plan_hash,
         "last_flushed_ts_event": barrier.ctx.last_flushed_ts_event,
         "prev_close": [
             [_encode_opt_float(float(v)) for v in row] for row in tape.prev_close.tolist()
@@ -77,12 +317,25 @@ def save_strategy_state(
     }
     if portfolio_model is not None:
         payload["portfolio_model"] = portfolio_model.save_state()
+    if risk_guard is not None:
+        payload["risk_guard"] = risk_guard.to_dict()
+    if valuation is not None:
+        payload["valuation"] = valuation.save_state()
     return {_STATE_BLOB_KEY: json.dumps(payload, allow_nan=False).encode()}
+
+
+def _build_symbol_remap(
+    saved_symbols: list[str],
+    current_symbols: tuple[str, ...],
+) -> tuple[int | None, ...]:
+    saved_idx = {sym: i for i, sym in enumerate(saved_symbols)}
+    return tuple(saved_idx.get(sym) for sym in current_symbols)
 
 
 def load_strategy_state(
     state: dict[str, bytes],
     *,
+    plan: StrategyPlan,
     tape: CompiledTape,
     barrier: BarrierFSM,
     tradable_symbols: tuple[str, ...],
@@ -91,34 +344,170 @@ def load_strategy_state(
     rebalancer: RebalancerFSM,
     diagnostics: dict[str, int],
     portfolio_model: PortfolioModel | None,
+    risk_guard: RiskGuard | None = None,
+    valuation: _PortfolioValuation | None = None,
+    spec: Any = None,
 ) -> tuple[bool, int, int | None]:
-    """Restore persisted strategy state.
+    """Validate and atomically restore persisted strategy state.
+
+    Verifies checkpoint ``version``, ``strategy_name``, ``timeframe``, ``timeframes``,
+    ``plan_hash``, and 2D array shapes BEFORE mutating any runtime state, raising
+    ``CheckpointCompatibilityError`` on strategy drift or corruption.
 
     Returns ``(loaded_ok, last_flushed_ts, mode_b_next_flatten_ns)``.
     """
     raw_bytes = state.get(_STATE_BLOB_KEY)
     if raw_bytes is None:
         return False, -1, None
-    payload = json.loads(raw_bytes.decode())
+    try:
+        payload = json.loads(raw_bytes.decode())
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CheckpointCompatibilityError(f"Corrupt strategy checkpoint JSON: {exc}") from exc
     if not isinstance(payload, Mapping):
-        return False, -1, None
+        raise CheckpointCompatibilityError(
+            f"Invalid strategy checkpoint root type: expected object, got {type(payload).__name__}."
+        )
 
+    # --- 1. Strict header & plan compatibility validation (before ANY mutation) ---
+    raw_ver = payload.get("version")
+    if (
+        isinstance(raw_ver, bool)
+        or not isinstance(raw_ver, int)
+        or raw_ver != STRATEGY_STATE_VERSION
+    ):
+        raise CheckpointCompatibilityError(
+            f"Unsupported strategy checkpoint version {raw_ver!r}; "
+            f"expected {STRATEGY_STATE_VERSION}."
+        )
+
+    saved_name = payload.get("strategy_name")
+    if not isinstance(saved_name, str) or saved_name != plan.strategy_name:
+        raise CheckpointCompatibilityError(
+            f"Checkpoint strategy_name mismatch: checkpoint has {saved_name!r}, "
+            f"current strategy is {plan.strategy_name!r}."
+        )
+
+    saved_tf = payload.get("timeframe")
+    if saved_tf is not None and saved_tf != plan.base_timeframe:
+        raise CheckpointCompatibilityError(
+            f"Checkpoint timeframe mismatch: checkpoint has {saved_tf!r}, "
+            f"current strategy uses {plan.base_timeframe!r}."
+        )
+
+    expected_tfs = [sub.timeframe for sub in tape.sub_tapes]
+    saved_tfs = payload.get("timeframes")
+    if saved_tfs is not None and saved_tfs != expected_tfs:
+        raise CheckpointCompatibilityError(
+            f"Checkpoint timeframes mismatch: checkpoint has {saved_tfs!r}, "
+            f"current strategy uses {expected_tfs!r}."
+        )
+
+    expected_hash = compute_plan_fingerprint(
+        plan, tape, portfolio_model=portfolio_model, spec=spec
+    )
+    saved_hash = payload.get("plan_hash")
+    if saved_hash is not None and saved_hash != expected_hash:
+        raise CheckpointCompatibilityError(
+            f"Checkpoint AST/slot plan_hash mismatch for strategy {plan.strategy_name!r}: "
+            f"checkpoint={saved_hash!r}, current={expected_hash!r}. "
+            "The strategy definition changed since this state_dir was written; "
+            "use a fresh state_dir or explicitly reset incompatible state."
+        )
+
+    # Determine optional symbol remapping for dynamic-universe additions/delistings
+    saved_all_raw = payload.get("all_symbols")
+    saved_all_syms: list[str] | None = (
+        [str(s) for s in saved_all_raw]
+        if isinstance(saved_all_raw, list) and all(isinstance(s, str) for s in saved_all_raw)
+        else None
+    )
+    saved_trad_raw = payload.get("tradable_symbols")
+    saved_trad_syms: list[str] | None = (
+        [str(s) for s in saved_trad_raw]
+        if isinstance(saved_trad_raw, list) and all(isinstance(s, str) for s in saved_trad_raw)
+        else None
+    )
+
+    col_map: tuple[int | None, ...] | None = None
+    saved_cols: int | None = None
+    if saved_all_syms is not None and tuple(saved_all_syms) != tape.all_symbols:
+        col_map = _build_symbol_remap(saved_all_syms, tape.all_symbols)
+        saved_cols = len(saved_all_syms)
+
+    tradable_lane_map: tuple[int | None, ...] | None = None
+    if saved_trad_syms is not None and tuple(saved_trad_syms) != tradable_symbols:
+        tradable_lane_map = _build_symbol_remap(saved_trad_syms, tradable_symbols)
+
+    array_specs: tuple[tuple[str, np.ndarray, Callable[[Any], Any]], ...] = (
+        ("prev_close", tape.prev_close, _decode_opt_float),
+        ("has_init_bar", tape.has_init_bar, bool),
+        ("step_active", tape.step_active, bool),
+        ("missing_streak", tape.missing_streak, int),
+        ("bar_is_ffilled", tape.bar_is_ffilled, bool),
+        ("stale_expired", tape.stale_expired, bool),
+        ("active_age", tape.active_age, int),
+        ("first_valid_ts_ns", tape.first_valid_ts_ns, int),
+        ("valid_bars_seen", tape.valid_bars_seen, int),
+    )
+    exp_rows = int(tape.prev_close.shape[0])
+    exp_cols = int(saved_cols) if saved_cols is not None else int(tape.prev_close.shape[1])
+    for field_name, _, _ in array_specs:
+        _validate_2d_array(
+            payload.get(field_name),
+            field_name=field_name,
+            expected_rows=exp_rows,
+            expected_cols=exp_cols,
+        )
+
+    # Validate stateful slot IDs before mutating any state
+    for key, exec_map in (
+        ("hold_latches", tape.hold_execs),
+        ("cooldown_states", tape.cooldown_execs),
+        ("value_when_latches", tape.value_when_execs),
+        ("session_range_states", tape.session_range_execs),
+        ("udf_states", tape.udf_execs),
+        ("universe_select_states", tape.universe_select_execs),
+    ):
+        section = payload.get(key)
+        if section is None:
+            continue
+        if not isinstance(section, Mapping):
+            raise CheckpointCompatibilityError(
+                f"Checkpoint section {key!r} must be an object, got {type(section).__name__}."
+            )
+        for sid_str in section:
+            try:
+                sid = int(sid_str)
+            except (TypeError, ValueError) as exc:
+                raise CheckpointCompatibilityError(
+                    f"Checkpoint section {key!r} has non-integer slot_id {sid_str!r}."
+                ) from exc
+            if sid not in exec_map:
+                raise CheckpointCompatibilityError(
+                    f"Checkpoint section {key!r} references slot_id {sid} which does not exist "
+                    f"in the compiled strategy tape (valid: {sorted(exec_map)})."
+                )
+
+    # --- 2. All validations passed -> apply state restore ---
     last_ts = int(payload.get("last_flushed_ts_event", -1))
     barrier.ctx.last_flushed_ts_event = last_ts
     if last_ts >= 0:
         barrier.ctx.phase = BarrierPhase.FLUSHED
 
-    _load_2d_array(payload.get("prev_close"), tape.prev_close, _decode_opt_float)
-    _load_2d_array(payload.get("has_init_bar"), tape.has_init_bar, bool)
-    _load_2d_array(payload.get("step_active"), tape.step_active, bool)
-    _load_2d_array(payload.get("missing_streak"), tape.missing_streak, int)
-    _load_2d_array(payload.get("bar_is_ffilled"), tape.bar_is_ffilled, bool)
-    _load_2d_array(payload.get("stale_expired"), tape.stale_expired, bool)
-    _load_2d_array(payload.get("active_age"), tape.active_age, int)
-    _load_2d_array(payload.get("first_valid_ts_ns"), tape.first_valid_ts_ns, int)
-    _load_2d_array(payload.get("valid_bars_seen"), tape.valid_bars_seen, int)
+    for field_name, target_arr, cast_fn in array_specs:
+        _load_2d_array(
+            payload.get(field_name),
+            target_arr,
+            cast_fn,
+            field_name=field_name,
+            col_map=col_map,
+            saved_cols=saved_cols,
+        )
 
-    tape.load_stateful_slots(payload)
+    try:
+        tape.load_stateful_slots(payload, strict=True, tradable_lane_map=tradable_lane_map)
+    except ValueError as exc:
+        raise CheckpointCompatibilityError(str(exc)) from exc
     sync_timeframe_bridges(tape)
 
     lc_map = payload.get("lifecycles")
@@ -133,7 +522,7 @@ def load_strategy_state(
 
     reb_raw = payload.get("rebalancer")
     if isinstance(reb_raw, Mapping):
-        rebalancer.ctx.load_from_dict(reb_raw)
+        rebalancer.ctx.load_from_dict(reb_raw, lane_map=tradable_lane_map)
         rebalancer.rebuild_stop_index()
 
     mode_b_next_flatten_ns = _parse_opt_int(payload.get("mode_b_next_flatten_ns"))
@@ -149,6 +538,16 @@ def load_strategy_state(
         pm_raw = payload.get("portfolio_model")
         if isinstance(pm_raw, Mapping):
             portfolio_model.load_state(pm_raw)
+
+    if risk_guard is not None:
+        rg_raw = payload.get("risk_guard")
+        if isinstance(rg_raw, Mapping):
+            risk_guard.load_from_dict(rg_raw)
+
+    if valuation is not None:
+        val_raw = payload.get("valuation")
+        if isinstance(val_raw, Mapping):
+            valuation.load_state(val_raw)
 
     return True, last_ts, mode_b_next_flatten_ns
 

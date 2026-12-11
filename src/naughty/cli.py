@@ -1,4 +1,4 @@
-"""CLI for ``naughty`` (init, backtest, sweep, validate, run, ps, logs, stop, report)."""
+"""CLI for ``naughty`` (init, backtest, sweep, validate, run, ps, logs, stop, flatten, report)."""
 
 import argparse
 import contextlib
@@ -32,6 +32,7 @@ lazy from nautilus_trader.execution import FeeModel
 
 lazy import naughty as nt
 lazy from naughty.adapters.hyperliquid import resolve_hl_instrument_id
+lazy from naughty.compiler.risk import RiskLimits
 lazy from naughty.expr import InvalidExprError, NaughtyError, parse_wall_duration_ns
 lazy from naughty.live.ledger import (
     DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
@@ -58,6 +59,7 @@ lazy from naughty.live.service import (
     build_service_exec_start,
     default_run_name,
     default_runs_root,
+    flatten_run,
     follow_events_log,
     inspect_run_status,
     install_and_start_service,
@@ -1817,6 +1819,38 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
         if args.warmup_bars is not None
         else None
     )
+    allocated_capital = (
+        _validate_positive_float(args.allocated_capital, "--allocated-capital")
+        if args.allocated_capital is not None
+        else None
+    )
+    isolate_positions = bool(args.isolate_positions)
+    flatten_on_stop = bool(args.flatten_on_stop)
+    risk_limits: RiskLimits | None = None
+    if any(
+        val is not None
+        for val in (
+            args.max_drawdown_pct,
+            args.max_daily_loss_pct,
+            args.max_daily_loss_usd,
+            args.max_order_notional_usd,
+            args.max_gross_leverage,
+            args.max_consecutive_rejections,
+        )
+    ):
+        try:
+            risk_limits = RiskLimits(
+                max_drawdown_pct=args.max_drawdown_pct,
+                max_daily_loss_pct=args.max_daily_loss_pct,
+                max_daily_loss_usd=args.max_daily_loss_usd,
+                max_order_notional_usd=args.max_order_notional_usd,
+                max_gross_leverage=args.max_gross_leverage,
+                max_consecutive_rejections=args.max_consecutive_rejections,
+                on_trip=args.risk_on_trip,
+                stop_on_trip=bool(args.stop_on_trip),
+            )
+        except InvalidExprError as exc:
+            raise CliError(str(exc), exit_code=2) from exc
     try:
         wd_val = require_finite_secs(args.watchdog_secs, "--watchdog-secs", allow_zero=True)
         ev_mb = require_finite_secs(args.events_max_mb, "--events-max-mb", allow_zero=True)
@@ -1931,6 +1965,10 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             account_address=getattr(args, "account_address", None),
             vault_address=getattr(args, "vault_address", None),
             confirm_live=bool(getattr(args, "confirm_live", False)),
+            risk_limits=risk_limits,
+            flatten_on_stop=flatten_on_stop,
+            allocated_capital=allocated_capital,
+            isolate_positions=isolate_positions,
             **signal_service_kwargs,
         )
         install_res = install_and_start_service(
@@ -1994,6 +2032,10 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
         "hydrate_warmup": bool(args.hydrate_warmup),
         "warmup_minutes": warmup_minutes,
         "warmup_bars": warmup_bars,
+        "risk_limits": risk_limits,
+        "flatten_on_stop": flatten_on_stop,
+        "allocated_capital": allocated_capital,
+        "isolate_positions": isolate_positions,
         "stale_feed_timeout": stale_feed_spec,
         "equity_snapshot_interval_secs": equity_snapshot_interval_secs,
         "events_max_bytes": events_max_bytes,
@@ -2072,6 +2114,7 @@ def _cmd_stop(args: argparse.Namespace) -> int:
         timeout=timeout,
         force=bool(args.force),
         clean=bool(args.clean),
+        flatten=bool(args.flatten),
         command_runner=_SERVICE_COMMAND_RUNNER,
     )
     if args.json:
@@ -2086,6 +2129,7 @@ def _cmd_stop(args: argparse.Namespace) -> int:
                 "unit_name": res.unit_name,
                 "cleaned": res.cleaned,
                 "removed_unit_path": str(res.removed_unit_path) if res.removed_unit_path else None,
+                "flatten_requested": res.flatten_requested,
             }
         )
         return 0
@@ -2097,11 +2141,72 @@ def _cmd_stop(args: argparse.Namespace) -> int:
         if res.stopped_via == "already_stopped"
         else _style("Stopped:", f"{_ANSI_BOLD}{_ANSI_GREEN}")
     )
-    print(f"{label} {res.name} (via {res.stopped_via})")
+    suffix = " [flatten requested]" if res.flatten_requested else ""
+    print(f"{label} {res.name} (via {res.stopped_via}){suffix}")
     if res.removed_unit_path is not None:
         print(f"  removed unit: {res.removed_unit_path}")
     print(f"  state_dir:    {res.state_dir} (preserved for `naughty report`)")
     return 0
+
+
+def _cmd_flatten(args: argparse.Namespace) -> int:
+    timeout = _validate_positive_float(args.timeout, "--timeout")
+    state_dir = _resolve_run_dir_cli(
+        args.target,
+        hint="Pass a run name from `naughty run --name/--service` or a valid --state-dir path.",
+    )
+    res = flatten_run(
+        state_dir,
+        timeout=timeout,
+        force=bool(args.force),
+        clean=bool(args.clean),
+        reason=str(args.reason),
+        command_runner=_SERVICE_COMMAND_RUNNER,
+    )
+    if args.json:
+        _print_json(
+            {
+                "name": res.name,
+                "state_dir": str(res.state_dir),
+                "previous_status": res.previous_status.value,
+                "status": res.status.value,
+                "stopped_via": res.stopped_via,
+                "flattened": res.flattened,
+                "reason": res.reason,
+                "pid": res.pid,
+                "unit_name": res.unit_name,
+                "cleaned": res.cleaned,
+                "removed_unit_path": str(res.removed_unit_path) if res.removed_unit_path else None,
+                "ledger_open_positions": res.ledger_open_positions,
+            }
+        )
+        return 1 if res.ledger_open_positions > 0 else 0
+    if not args.quiet:
+        if res.stopped_via == "not_running":
+            label = _style("Not running:", f"{_ANSI_BOLD}{_ANSI_YELLOW}")
+            print(
+                f"{label} {res.name} "
+                f"(status={res.status.value}, ledger_open_positions={res.ledger_open_positions})"
+            )
+            if res.ledger_open_positions > 0:
+                print(
+                    "  hint: Run is not active; close remaining exchange positions manually or "
+                    "restart with `--flatten-on-stop`.",
+                    file=sys.stderr,
+                )
+        elif res.flattened:
+            label = _style("Flattened & stopped:", f"{_ANSI_BOLD}{_ANSI_GREEN}")
+            print(f"{label} {res.name} (via {res.stopped_via}, reason={res.reason})")
+        else:
+            label = _style("Stopped (flatten unconfirmed):", f"{_ANSI_BOLD}{_ANSI_YELLOW}")
+            print(
+                f"{label} {res.name} "
+                f"(via {res.stopped_via}, ledger_open_positions={res.ledger_open_positions})"
+            )
+        if res.removed_unit_path is not None:
+            print(f"  removed unit: {res.removed_unit_path}")
+        print(f"  state_dir:    {res.state_dir} (preserved for `naughty report`)")
+    return 1 if res.ledger_open_positions > 0 else 0
 
 
 def _cmd_report(args: argparse.Namespace) -> int:
@@ -2548,6 +2653,62 @@ def _add_live_session_flags(
         "--no-settle-funding",
         action="store_true",
         help="Disable hourly perpetual funding ledger settlement.",
+    )
+    parser.add_argument(
+        "--flatten-on-stop",
+        action="store_true",
+        help="Cancel open orders and submit reduce-only market closes on graceful shutdown.",
+    )
+    parser.add_argument(
+        "--max-drawdown-pct",
+        type=float,
+        help="Hard max peak-to-trough drawdown circuit breaker in `(0, 1]` (e.g. `0.10` = 10%%).",
+    )
+    parser.add_argument(
+        "--max-daily-loss-pct",
+        type=float,
+        help="Hard max UTC daily loss circuit breaker in `(0, 1]` (e.g. `0.05` = 5%%).",
+    )
+    parser.add_argument(
+        "--max-daily-loss-usd",
+        type=float,
+        help="Hard max UTC daily dollar loss circuit breaker (`> 0`).",
+    )
+    parser.add_argument(
+        "--max-order-notional-usd",
+        type=float,
+        help="Hard per-order fat-finger notional cap in USD (`> 0`).",
+    )
+    parser.add_argument(
+        "--max-gross-leverage",
+        type=float,
+        help="Hard gross leverage cap (`gross_notional / equity`, `> 0`).",
+    )
+    parser.add_argument(
+        "--max-consecutive-rejections",
+        type=int,
+        help="Trip risk circuit breaker after N consecutive order rejections (`>= 1`).",
+    )
+    parser.add_argument(
+        "--risk-on-trip",
+        choices=("flatten_and_halt", "halt"),
+        default="flatten_and_halt",
+        help="Action when a risk breaker trips (default: `flatten_and_halt`).",
+    )
+    parser.add_argument(
+        "--stop-on-trip",
+        action="store_true",
+        help="Stop the node automatically after a risk circuit breaker trips.",
+    )
+    parser.add_argument(
+        "--allocated-capital",
+        type=float,
+        help="Dedicated strategy capital budget in USD for shared-account equity isolation.",
+    )
+    parser.add_argument(
+        "--isolate-positions",
+        action="store_true",
+        help="Restrict equity/gross valuation to this strategy's tradable instruments.",
     )
     parser.add_argument(
         "--watchdog-secs",
@@ -3227,6 +3388,53 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="clean",
         action="store_true",
         help="Disable and delete the systemd `.service` unit while preserving `state_dir` data.",
+    )
+    stop_p.add_argument(
+        "--flatten",
+        action="store_true",
+        help="Request emergency flatten (cancel open orders + reduce-only closes) before stopping.",
+    )
+
+    flatten_p = _add_subparser(
+        subparsers,
+        "flatten",
+        help_text="Emergency flatten a running session (cancel open orders + reduce-only closes).",
+        description=(
+            "Write a flatten request and stop a running managed session so "
+            "`NaughtyStrategy.on_stop()` cancels all open orders and submits `reduce_only` "
+            "market closes before disconnecting."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  `naughty flatten ema-cross-live`\n"
+            "  `naughty flatten /path/to/state_dir --timeout 20`\n"
+            "  `naughty flatten ema-cross-live --clean --json`\n"
+        ),
+        handler=_cmd_flatten,
+    )
+    flatten_p.add_argument("target", help="Run name (under runs root) or `state_dir` path.")
+    flatten_p.add_argument(
+        "--timeout",
+        type=float,
+        default=15.0,
+        help="Seconds to wait for graceful flatten + shutdown (default: `15.0`).",
+    )
+    flatten_p.add_argument(
+        "--force",
+        action="store_true",
+        help="Send `SIGKILL` if the process does not exit within `--timeout`.",
+    )
+    flatten_p.add_argument(
+        "--clean",
+        "--remove-service",
+        dest="clean",
+        action="store_true",
+        help="Disable and delete the systemd `.service` unit while preserving `state_dir` data.",
+    )
+    flatten_p.add_argument(
+        "--reason",
+        default="cli_flatten",
+        help="Audit reason recorded in `.flatten_request` and `events.jsonl`.",
     )
 
     report_p = _add_subparser(

@@ -118,6 +118,9 @@ _DIAGNOSTIC_KEYS: Final[tuple[str, ...]] = (
     "dust_skips",
     "conflict_skips",
     "late_bars",
+    "risk_blocks",
+    "risk_trips",
+    "emergency_flattens",
 )
 
 _STATE_BLOB_KEY: Final[str] = "naughty_state_v1"
