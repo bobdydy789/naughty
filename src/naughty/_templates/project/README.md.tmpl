@@ -30,8 +30,7 @@ uv run python strategies/ema_cross.py
 # Backtest with custom parameters
 uv run naughty backtest strategies/ema_cross.py --param fast=12 --param slow=26
 
-# Backtest on local Parquet / CSV data and export an interactive Plotly tearsheet
-# (install optional tearsheet extra first: uv add "naughty[tearsheet]")
+# Backtest on local Parquet / CSV data and export an interactive uPlot HTML (or .md) tearsheet
 uv run naughty backtest strategies/ema_cross.py \
   --data data/btc_1h.parquet \
   --timeframe 1h \
@@ -43,6 +42,12 @@ uv run naughty run dry strategies/ema_cross.py --symbol BTC --timeframe 1m
 
 # Paper trading: live Hyperliquid mainnet feeds + Nautilus Sandbox execution
 uv run naughty run paper strategies/ema_cross.py --symbol BTC --timeframe 1m --max-seconds 60
+
+# Inspect managed runs, tail logs, query ledger, and stop runs
+uv run naughty ps
+uv run naughty logs ema-cross-paper -f
+uv run naughty report ema-cross-paper
+uv run naughty stop ema-cross-paper --clean
 
 # Live trading: requires HL_PRIVATE_KEY in environment + explicit --confirm-live
 uv run naughty run live strategies/ema_cross.py --symbol BTC --timeframe 1m --confirm-live
@@ -62,3 +67,8 @@ After upgrading `naughty` to a newer version, refresh the bundled agent skill wi
 ```bash
 uv run naughty init --skill-only
 ```
+
+## Disclaimer
+
+This software is provided for research and development purposes only and is not financial advice. Algorithmic and leveraged trading carries significant risk of loss; the authors of `naughty` take no responsibility or liability for any financial loss incurred from running strategies in backtest, paper, signal-feed, or live mode.
+

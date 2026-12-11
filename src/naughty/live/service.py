@@ -1,4 +1,4 @@
-"""Systemd ``--user`` service installation, run manifests, status inspection, and stop handling."""
+"""Systemd ``--user`` service installation, run manifests, fleet inspection, logs, and stop."""
 
 import os
 import re
@@ -6,21 +6,34 @@ import sys
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Literal
+lazy import collections
 lazy import contextlib
 lazy import json
 lazy import math
 lazy import signal
 lazy import subprocess
+lazy import threading
 lazy import time
-lazy from collections.abc import Callable, Mapping, Sequence
+lazy from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 lazy from dataclasses import asdict, replace
 lazy from datetime import UTC, datetime
 
 from naughty.expr import NaughtyError
+from naughty.live.watchdog import DEFAULT_WATCHDOG_SECS, require_finite_secs
 lazy from naughty.adapters._http import atomic_write_file
+lazy from naughty.compiler.risk import RiskLimits, RiskOnTrip
 lazy from naughty.live.ledger import LEDGER_FILENAME, LiveLedgerReader
-lazy from naughty.live.state import _atomic_write_json
+lazy from naughty.live.state import (
+    EVENTS_FILENAME,
+    _atomic_write_json,
+    consume_flatten_request,
+    has_flatten_request,
+    read_strategy_halt_status,
+    write_flatten_request,
+    write_halt_request,
+    write_resume_request,
+)
 
 if sys.platform == "win32":  # pragma: no cover - Windows fallback
     import msvcrt as _msvcrt
@@ -41,7 +54,30 @@ _FORBIDDEN_UNIT_SECRETS: Final[tuple[str, ...]] = (
     "HL_PRIVATE_KEY",
     "HYPERLIQUID_PRIVATE_KEY",
     "NAUGHTY_SIGNAL_AUTH_TOKEN",
+    "BINANCE_API_SECRET",
+    "BINANCE_US_API_SECRET",
+    "BYBIT_API_SECRET",
+    "OKX_API_SECRET",
+    "OKX_API_PASSPHRASE",
+    "KRAKEN_API_SECRET",
+    "DERIBIT_API_SECRET",
+    "DYDX_PRIVATE_KEY",
+    "DYDX_MNEMONIC",
+    "COINBASE_API_SECRET",
+    "POLYMARKET_PRIVATE_KEY",
+    "KALSHI_PRIVATE_KEY",
+    "NAUGHTY_OPS_TOKEN",
+    "NAUGHTY_OPS_CONTROL_TOKEN",
+    "NAUGHTY_WEBHOOK_URL",
+    "NAUGHTY_TELEGRAM_BOT_TOKEN",
+    "NAUGHTY_DISCORD_WEBHOOK_URL",
 )
+_FORBIDDEN_UNIT_SECRET_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:\b[A-Z][A-Z0-9_]*(?:_PRIVATE_KEY|_API_SECRET|_API_PASSPHRASE|_SECRET_KEY|_AUTH_TOKEN|_BOT_TOKEN|_OPS_TOKEN|_CONTROL_TOKEN|_WEBHOOK_URL)\b"
+    r"|https?://(?:discord(?:app)?\.com/api/webhooks/|api\.telegram\.org/bot))"
+)
+type LogSource = Literal["auto", "events", "journal"]
+type ResolvedLogSource = Literal["events", "journal"]
 
 
 class ServiceError(NaughtyError, RuntimeError):
@@ -59,6 +95,16 @@ class RunStatus(StrEnum):
     STOPPED = "stopped"
     STALE = "stale"
     UNKNOWN = "unknown"
+
+
+_STATUS_SORT_ORDER: Final[frozendict[RunStatus, int]] = frozendict(
+    {
+        RunStatus.RUNNING: 0,
+        RunStatus.STALE: 1,
+        RunStatus.STOPPED: 2,
+        RunStatus.UNKNOWN: 3,
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +182,22 @@ class RunInspection:
     unit_path: Path | None
     unit_active: bool
     manifest: RunManifest | None
+    halted: bool = False
+    risk_tripped: bool = False
+    halt_reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HaltResult:
+    """Result of ``halt_run(...)`` or ``resume_run(...)``."""
+
+    name: str
+    state_dir: Path
+    status: RunStatus
+    action: Literal["halt", "resume"]
+    reason: str
+    request_written: bool
+    request_path: Path | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +226,25 @@ class StopResult:
     unit_name: str | None
     cleaned: bool
     removed_unit_path: Path | None
+    flatten_requested: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class FlattenResult:
+    """Result of ``flatten_run(...)``."""
+
+    name: str
+    state_dir: Path
+    previous_status: RunStatus
+    status: RunStatus
+    stopped_via: str
+    flattened: bool
+    reason: str
+    pid: int | None
+    unit_name: str | None
+    cleaned: bool
+    removed_unit_path: Path | None
+    ledger_open_positions: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -346,9 +427,10 @@ def default_command_runner(cmd: Sequence[str]) -> CommandResult:
             check=False,
         )
     except FileNotFoundError as exc:
+        tool = cmd[0] if cmd else "systemd"
         raise ServiceError(
-            f"Command not found: {cmd[0]!r}.",
-            hint="Ensure systemd (`systemctl --user`) is available on this Linux host.",
+            f"Command not found: {tool!r}.",
+            hint=f"Ensure systemd (`{tool} --user`) is available on this Linux host.",
         ) from exc
     return CommandResult(
         returncode=int(proc.returncode),
@@ -494,6 +576,7 @@ def inspect_run_status(
     else:
         status = RunStatus.UNKNOWN
 
+    halted, risk_tripped, halt_reason = read_strategy_halt_status(resolved_dir)
     return RunInspection(
         state_dir=resolved_dir,
         name=name,
@@ -504,7 +587,42 @@ def inspect_run_status(
         unit_path=unit_path,
         unit_active=unit_active,
         manifest=manifest,
+        halted=halted,
+        risk_tripped=risk_tripped,
+        halt_reason=halt_reason,
     )
+
+
+def list_runs(
+    *,
+    runs_root: str | Path | None = None,
+    systemd_dir: Path | None = None,
+    command_runner: CommandRunner | None = None,
+    statuses: Collection[RunStatus] | None = None,
+) -> tuple[RunInspection, ...]:
+    """Discover and inspect all runs under ``runs_root`` (default: ``default_runs_root()``).
+
+    Surfaces ``RUNNING`` and crashed ``STALE`` runs first, followed by ``STOPPED`` and
+    ``UNKNOWN``, sorted alphabetically by run name within each status.
+    """
+    root = Path(runs_root).expanduser().resolve() if runs_root is not None else default_runs_root()
+    if not root.is_dir():
+        return ()
+    allowed = frozenset(statuses) if statuses is not None else None
+    inspections: list[RunInspection] = []
+    for child in sorted(root.iterdir(), key=lambda p: p.name):
+        if child.name.startswith(".") or not child.is_dir():
+            continue
+        insp = inspect_run_status(
+            child,
+            systemd_dir=systemd_dir,
+            command_runner=command_runner,
+        )
+        if allowed is not None and insp.status not in allowed:
+            continue
+        inspections.append(insp)
+    inspections.sort(key=lambda r: (_STATUS_SORT_ORDER[r.status], r.name))
+    return tuple(inspections)
 
 
 # ---------------------------------------------------------------------------
@@ -535,6 +653,7 @@ def build_service_exec_start(
     state_dir: Path,
     name: str,
     timeframe: str | None = None,
+    venue: str | None = None,
     symbol: str | None = None,
     symbols: Sequence[str] | None = None,
     params: Sequence[str] | None = None,
@@ -544,7 +663,12 @@ def build_service_exec_start(
     warmup_minutes: int | None = None,
     warmup_bars: int | None = None,
     trader_id: str | None = None,
+    universe_refresh_secs: float | None = None,
     no_settle_funding: bool = False,
+    stale_feed_timeout: str | float | None = None,
+    equity_snapshot_interval: str | float | None = None,
+    events_max_mb: float | None = None,
+    events_backups: int | None = None,
     account_address: str | None = None,
     vault_address: str | None = None,
     confirm_live: bool = False,
@@ -557,6 +681,11 @@ def build_service_exec_start(
     signal_max_notional_usd: float | None = None,
     signal_symbol_map: Sequence[str] | None = None,
     signal_no_announce: bool = False,
+    risk_limits: RiskLimits | None = None,
+    flatten_on_stop: bool = False,
+    on_disconnect: str | None = None,
+    allocated_capital: float | None = None,
+    isolate_positions: bool = False,
     python_executable: str | None = None,
 ) -> str:
     """Build systemd ``ExecStart`` invoking ``<python> -m naughty run <mode> ...``.
@@ -572,7 +701,7 @@ def build_service_exec_start(
             if val is not None:
                 cmd.extend((flag, str(val)))
 
-    _add_opts((("--timeframe", timeframe), ("--symbol", symbol)))
+    _add_opts((("--timeframe", timeframe), ("--venue", venue), ("--symbol", symbol)))
     if symbols:
         cmd.extend([*("--symbols", sym) for sym in symbols])
     if params:
@@ -588,10 +717,40 @@ def build_service_exec_start(
             ("--warmup-minutes", warmup_minutes),
             ("--warmup-bars", warmup_bars),
             ("--trader-id", trader_id),
+            ("--universe-refresh-secs", universe_refresh_secs),
+            ("--stale-feed-timeout", stale_feed_timeout),
+            ("--equity-snapshot-interval", equity_snapshot_interval),
+            ("--events-max-mb", events_max_mb),
+            ("--events-backups", events_backups),
         )
     )
     if no_settle_funding:
         cmd.append("--no-settle-funding")
+    if flatten_on_stop:
+        cmd.append("--flatten-on-stop")
+    _add_opts((("--allocated-capital", allocated_capital),))
+    if isolate_positions:
+        cmd.append("--isolate-positions")
+    if risk_limits is not None:
+        _add_opts(
+            (
+                ("--max-drawdown-pct", risk_limits.max_drawdown_pct),
+                ("--max-daily-loss-pct", risk_limits.max_daily_loss_pct),
+                ("--max-daily-loss-usd", risk_limits.max_daily_loss_usd),
+                ("--max-order-notional-usd", risk_limits.max_order_notional_usd),
+                ("--max-gross-leverage", risk_limits.max_gross_leverage),
+                ("--max-consecutive-rejections", risk_limits.max_consecutive_rejections),
+            )
+        )
+        on_trip_val = (
+            risk_limits.on_trip.value
+            if isinstance(risk_limits.on_trip, RiskOnTrip)
+            else str(risk_limits.on_trip)
+        )
+        if on_trip_val != RiskOnTrip.FLATTEN_AND_HALT.value:
+            cmd.extend(("--risk-on-trip", on_trip_val))
+        if risk_limits.stop_on_trip:
+            cmd.append("--stop-on-trip")
     if mode == "signal-feed":
         _add_opts(
             (
@@ -612,6 +771,8 @@ def build_service_exec_start(
         _add_opts((("--account-address", account_address), ("--vault-address", vault_address)))
         if confirm_live:
             cmd.append("--confirm-live")
+    if on_disconnect and on_disconnect != "restart":
+        cmd.extend(("--on-disconnect", str(on_disconnect)))
     return " ".join(_quote_systemd_arg(tok) for tok in cmd)
 
 
@@ -623,8 +784,14 @@ def render_systemd_unit(
     exec_start: str,
     working_dir: Path,
     env_file: Path | None = None,
+    watchdog_sec: int | float | None = DEFAULT_WATCHDOG_SECS,
 ) -> str:
-    """Render a systemd ``--user`` unit file (never embedding private keys inline)."""
+    """Render a systemd ``--user`` unit file (never embedding private keys inline).
+
+    Defaults to ``Type=notify`` + ``WatchdogSec=60s``; ``watchdog_sec=None`` uses ``Type=simple``.
+    """
+    eff_watchdog = require_finite_secs(watchdog_sec, "watchdog_sec", allow_none=True)
+
     desc = _sanitize_systemd_description(f"naughty {mode} run: {name} ({strategy_name})")
     lines = [
         "[Unit]",
@@ -633,16 +800,19 @@ def render_systemd_unit(
         "Wants=network-online.target",
         "",
         "[Service]",
-        "Type=simple",
+        "Type=notify" if eff_watchdog is not None else "Type=simple",
         f"WorkingDirectory={_quote_systemd_arg(str(working_dir.resolve()), escape_dollar=False)}",
         "Environment=PYTHONUNBUFFERED=1",
     ]
     if env_file is not None:
         env_quoted = _quote_systemd_arg(str(env_file.resolve()), escape_dollar=False)
         lines.append(f"EnvironmentFile={env_quoted}")
+    lines.append(f"ExecStart={exec_start}")
+    if eff_watchdog is not None:
+        wd_fmt = f"{int(eff_watchdog)}s" if eff_watchdog.is_integer() else f"{eff_watchdog:g}s"
+        lines.extend(("TimeoutStartSec=180", f"WatchdogSec={wd_fmt}"))
     lines.extend(
         [
-            f"ExecStart={exec_start}",
             "Restart=on-failure",
             "RestartSec=5",
             "KillSignal=SIGTERM",
@@ -657,6 +827,10 @@ def render_systemd_unit(
     for forbidden in _FORBIDDEN_UNIT_SECRETS:
         if forbidden in content:
             raise ServiceError(f"Refusing to write secret {forbidden} inline in systemd unit file.")
+    if secret_match := _FORBIDDEN_UNIT_SECRET_RE.search(content):
+        raise ServiceError(
+            f"Refusing to write secret {secret_match.group(0)} inline in systemd unit file."
+        )
     return content
 
 
@@ -698,6 +872,7 @@ def install_and_start_service(
     exec_start: str,
     working_dir: Path | None = None,
     env_file: Path | None = None,
+    watchdog_sec: int | float | None = DEFAULT_WATCHDOG_SECS,
     systemd_dir: Path | None = None,
     command_runner: CommandRunner | None = None,
 ) -> ServiceInstallResult:
@@ -727,13 +902,13 @@ def install_and_start_service(
         exec_start=exec_start,
         working_dir=eff_workdir,
         env_file=resolved_env,
+        watchdog_sec=watchdog_sec,
     )
     _atomic_write_text(unit_path, unit_text)
 
     runner = command_runner or default_command_runner
     _run_systemctl(runner, ["daemon-reload"], action="daemon-reload")
-    _run_systemctl(runner, ["enable", "--now", unit_name], action=f"enable --now {unit_name}")
-
+    # Persist unit_name before `enable --now` so failed Type=notify starts stay cleanable.
     mark_manifest_started(
         state_dir=resolved_state,
         name=slug,
@@ -746,6 +921,7 @@ def install_and_start_service(
         unit_name=unit_name,
         _default_current_pid=False,
     )
+    _run_systemctl(runner, ["enable", "--now", unit_name], action=f"enable --now {unit_name}")
     manifest_path = resolved_state / RUN_MANIFEST_FILENAME
 
     return ServiceInstallResult(
@@ -782,10 +958,16 @@ def stop_run(
     timeout: float = 15.0,
     force: bool = False,
     clean: bool = False,
+    flatten: bool = False,
+    flatten_reason: str = "cli_stop_flatten",
     systemd_dir: Path | None = None,
     command_runner: CommandRunner | None = None,
 ) -> StopResult:
     """Stop a systemd-backed or foreground PID-backed run, optionally removing its unit file.
+
+    When ``flatten=True`` and the run is active, writes ``<state_dir>/.flatten_request`` before
+    signaling shutdown so ``NaughtyStrategy.on_stop()`` cancels open orders and submits
+    ``reduce_only`` closes prior to exit.
 
     ``clean=True`` disables and deletes the ``.service`` file and runs ``daemon-reload`` while
     strictly preserving ``state_dir`` (``ledger.db``, ``events.jsonl``, ``run.json``) so
@@ -805,6 +987,12 @@ def stop_run(
     unit_name = inspection.unit_name
     unit_path = inspection.unit_path
     stopped_via = "already_stopped"
+
+    is_active = (unit_name is not None and inspection.unit_active) or inspection.lock_held
+    flatten_written = False
+    if flatten and is_active:
+        write_flatten_request(resolved_dir, reason=flatten_reason)
+        flatten_written = True
 
     signaled_pid: int | None = inspection.pid
     if unit_name is not None and inspection.unit_active:
@@ -841,6 +1029,9 @@ def stop_run(
                         hint="Re-run with --force to send SIGKILL, or increase --timeout.",
                     )
 
+    if flatten_written and stopped_via in ("already_stopped", "sigkill"):
+        consume_flatten_request(resolved_dir)
+
     removed_unit: Path | None = None
     if clean and unit_name is not None:
         with contextlib.suppress(ServiceError):
@@ -862,35 +1053,578 @@ def stop_run(
         unit_name=None if clean else unit_name,
         cleaned=clean,
         removed_unit_path=removed_unit,
+        flatten_requested=flatten_written,
     )
+
+
+def _count_ledger_open_positions(state_dir: Path) -> int:
+    db_path = state_dir / LEDGER_FILENAME
+    if not db_path.is_file():
+        return 0
+    try:
+        with LiveLedgerReader(db_path) as reader:
+            return len(reader.positions())
+    except Exception:
+        return 0
+
+
+def _control_run(
+    state_dir: str | Path,
+    *,
+    action: Literal["halt", "resume"],
+    reason: str,
+    require_active: bool,
+    systemd_dir: Path | None = None,
+    command_runner: CommandRunner | None = None,
+) -> HaltResult:
+    inspection = inspect_run_status(
+        state_dir,
+        systemd_dir=systemd_dir,
+        command_runner=command_runner or default_command_runner,
+    )
+    resolved_dir = inspection.state_dir
+    is_active = (
+        inspection.unit_name is not None and inspection.unit_active
+    ) or inspection.lock_held
+    req_path: Path | None = None
+    if not require_active or is_active:
+        writer = write_halt_request if action == "halt" else write_resume_request
+        req_path = writer(resolved_dir, reason=reason)
+    return HaltResult(
+        name=inspection.name,
+        state_dir=resolved_dir,
+        status=inspection.status,
+        action=action,
+        reason=reason,
+        request_written=req_path is not None,
+        request_path=req_path,
+    )
+
+
+def halt_run(
+    state_dir: str | Path,
+    *,
+    reason: str = "cli_halt",
+    systemd_dir: Path | None = None,
+    command_runner: CommandRunner | None = None,
+) -> HaltResult:
+    """Signal a running managed session to enter reduce-only halt mode."""
+    return _control_run(
+        state_dir,
+        action="halt",
+        reason=reason,
+        require_active=True,
+        systemd_dir=systemd_dir,
+        command_runner=command_runner,
+    )
+
+
+def resume_run(
+    state_dir: str | Path,
+    *,
+    reason: str = "cli_resume",
+    systemd_dir: Path | None = None,
+    command_runner: CommandRunner | None = None,
+) -> HaltResult:
+    """Signal a halted managed session to clear halt state and resume new entries."""
+    return _control_run(
+        state_dir,
+        action="resume",
+        reason=reason,
+        require_active=False,
+        systemd_dir=systemd_dir,
+        command_runner=command_runner,
+    )
+
+
+def flatten_run(
+    state_dir: str | Path,
+    *,
+    timeout: float = 15.0,
+    force: bool = False,
+    clean: bool = False,
+    reason: str = "cli_flatten",
+    systemd_dir: Path | None = None,
+    command_runner: CommandRunner | None = None,
+) -> FlattenResult:
+    """Trigger emergency flatten on a running managed session and stop it cleanly.
+
+    Writes ``<state_dir>/.flatten_request`` and stops the running process/service so
+    ``NaughtyStrategy.on_stop()`` cancels all open orders and submits ``reduce_only`` closes.
+    If the run is not currently active, does not leave a stale request file behind and reports
+    any open positions still recorded in ``ledger.db``.
+    """
+    if isinstance(timeout, bool) or not math.isfinite(float(timeout)) or float(timeout) <= 0.0:
+        raise ValueError(f"timeout must be a positive finite float, got {timeout!r}.")
+
+    runner = command_runner or default_command_runner
+    inspection = inspect_run_status(
+        state_dir,
+        systemd_dir=systemd_dir,
+        command_runner=runner,
+    )
+    resolved_dir = inspection.state_dir
+    is_active = (inspection.unit_name is not None and inspection.unit_active) or (
+        inspection.lock_held
+    )
+    if not is_active:
+        return FlattenResult(
+            name=inspection.name,
+            state_dir=resolved_dir,
+            previous_status=inspection.status,
+            status=inspection.status,
+            stopped_via="not_running",
+            flattened=False,
+            reason=reason,
+            pid=inspection.pid,
+            unit_name=inspection.unit_name,
+            cleaned=False,
+            removed_unit_path=None,
+            ledger_open_positions=_count_ledger_open_positions(resolved_dir),
+        )
+
+    stop_res = stop_run(
+        resolved_dir,
+        timeout=timeout,
+        force=force,
+        clean=clean,
+        flatten=True,
+        flatten_reason=reason,
+        systemd_dir=systemd_dir,
+        command_runner=runner,
+    )
+    still_pending = has_flatten_request(resolved_dir)
+    if still_pending:
+        consume_flatten_request(resolved_dir)
+    open_positions = _count_ledger_open_positions(resolved_dir)
+    flattened = bool(
+        stop_res.flatten_requested
+        and not still_pending
+        and stop_res.stopped_via not in ("already_stopped", "sigkill")
+        and open_positions == 0
+    )
+    return FlattenResult(
+        name=stop_res.name,
+        state_dir=stop_res.state_dir,
+        previous_status=stop_res.previous_status,
+        status=stop_res.status,
+        stopped_via=stop_res.stopped_via,
+        flattened=flattened,
+        reason=reason,
+        pid=stop_res.pid,
+        unit_name=stop_res.unit_name,
+        cleaned=stop_res.cleaned,
+        removed_unit_path=stop_res.removed_unit_path,
+        ledger_open_positions=open_positions,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Run Logs (events.jsonl & journalctl --user)
+# ---------------------------------------------------------------------------
+
+
+def _parse_iso_ts_ns(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    dt_utc = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    delta = dt_utc - datetime(1970, 1, 1, tzinfo=UTC)
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
+
+
+def resolve_log_source(
+    inspection: RunInspection,
+    *,
+    source: LogSource = "auto",
+) -> tuple[ResolvedLogSource, Path | None, str | None]:
+    """Resolve log source for a run -> ``(resolved_source, events_path, unit_name)``."""
+    events_path = inspection.state_dir / EVENTS_FILENAME
+    has_events = events_path.is_file()
+    has_nonempty_events = False
+    if has_events:
+        with contextlib.suppress(OSError):
+            has_nonempty_events = events_path.stat().st_size > 0
+    unit_name = inspection.unit_name
+
+    if source == "events":
+        return "events", events_path, unit_name
+    if source == "journal":
+        return (
+            "journal",
+            events_path if has_events else None,
+            unit_name or unit_name_for_run(inspection.name),
+        )
+    if has_nonempty_events:
+        return "events", events_path, unit_name
+    if unit_name is not None:
+        return "journal", events_path if has_events else None, unit_name
+    if has_events:
+        return "events", events_path, None
+    raise ServiceError(
+        f"No logs found for run {inspection.name!r} in {inspection.state_dir}.",
+        hint=(
+            f"Expected {events_path} or a systemd unit. Pass `--source journal` to query "
+            f"`journalctl --user -u {unit_name_for_run(inspection.name)}`."
+        ),
+    )
+
+
+def _parse_event_json_line(raw_line: str) -> dict[str, Any] | None:
+    stripped = raw_line.strip()
+    if not stripped:
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    return dict(parsed) if isinstance(parsed, Mapping) else None
+
+
+def _event_record_matches(
+    record: Mapping[str, Any] | None,
+    *,
+    events: frozenset[str] | None,
+    since_ns: int | None,
+) -> bool:
+    if events is not None:
+        if record is None:
+            return False
+        if str(record.get("event", "")) not in events:
+            return False
+    if since_ns is not None:
+        if record is None:
+            return False
+        raw_ts = record.get("ts_utc")
+        ts_ns = _parse_iso_ts_ns(str(raw_ts)) if raw_ts is not None else None
+        if ts_ns is None or ts_ns < since_ns:
+            return False
+    return True
+
+
+def _iter_events_log_paths(events_path: Path, *, include_rotated: bool) -> list[Path]:
+    """Return existing event log files in oldest-to-newest order (``.<N>`` .. ``.1``, active)."""
+    if not include_rotated:
+        return [events_path]
+    prefix = f"{events_path.name}."
+    rotated: list[tuple[int, Path]] = []
+    with contextlib.suppress(OSError):
+        for entry in events_path.parent.iterdir():
+            name = entry.name
+            if not name.startswith(prefix):
+                continue
+            suffix = name[len(prefix) :]
+            if suffix.isdigit() and (idx := int(suffix)) >= 1 and entry.is_file():
+                rotated.append((idx, entry))
+    rotated.sort(key=lambda item: item[0], reverse=True)
+    return [*(p for _, p in rotated), events_path]
+
+
+def _iter_matching_events(
+    paths: Sequence[Path],
+    *,
+    events: frozenset[str] | None,
+    since_ns: int | None,
+) -> Iterator[tuple[str, dict[str, Any] | None]]:
+    for path in paths:
+        try:
+            fh = path.open("r", encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            continue
+        with fh:
+            for line in fh:
+                raw = line.rstrip("\r\n")
+                if not raw:
+                    continue
+                parsed = _parse_event_json_line(raw)
+                if _event_record_matches(parsed, events=events, since_ns=since_ns):
+                    yield raw, parsed
+
+
+def read_events_log(
+    events_path: Path,
+    *,
+    lines: int = 50,
+    events: Collection[str] | None = None,
+    since_ns: int | None = None,
+    include_rotated: bool = True,
+) -> tuple[list[tuple[str, dict[str, Any] | None]], int]:
+    """Read trailing matching lines from ``events.jsonl`` and rotated backups."""
+    if lines < 0:
+        raise ValueError(f"lines must be >= 0, got {lines!r}.")
+    if not events_path.is_file():
+        raise FileNotFoundError(f"Events log file not found: {events_path}")
+    allowed_events = frozenset(events) if events else None
+    window: collections.deque[tuple[str, dict[str, Any] | None]] = collections.deque(
+        maxlen=lines if lines > 0 else None
+    )
+    total_matched = 0
+    paths = _iter_events_log_paths(events_path, include_rotated=include_rotated)
+    for item in _iter_matching_events(paths, events=allowed_events, since_ns=since_ns):
+        total_matched += 1
+        window.append(item)
+    return list(window), total_matched
+
+
+def _read_complete_lines_from(path: Path, offset: int) -> tuple[list[str], int]:
+    try:
+        with path.open("rb") as fh:
+            fh.seek(offset)
+            chunk = fh.read()
+    except FileNotFoundError:
+        return [], offset
+    if not chunk:
+        return [], offset
+    last_nl = chunk.rfind(b"\n")
+    if last_nl == -1:
+        return [], offset
+    complete = chunk[: last_nl + 1]
+    decoded = [
+        part.decode("utf-8", errors="replace").rstrip("\r\n")
+        for part in complete.splitlines()
+        if part.strip()
+    ]
+    return decoded, offset + len(complete)
+
+
+def _read_new_complete_lines(
+    events_path: Path,
+    offset: int,
+    prev_file_id: tuple[int, int] | None,
+) -> tuple[list[str], int, tuple[int, int] | None]:
+    try:
+        st = events_path.stat()
+    except FileNotFoundError:
+        return [], offset, prev_file_id
+    file_id = (st.st_dev, st.st_ino)
+    rotated_tail: list[str] = []
+    if prev_file_id is not None and file_id != prev_file_id:
+        rotated_paths = _iter_events_log_paths(events_path, include_rotated=True)[:-1]
+        matched_idx: int | None = None
+        for idx, cand in enumerate(rotated_paths):
+            try:
+                cst = cand.stat()
+            except FileNotFoundError:
+                continue
+            if (cst.st_dev, cst.st_ino) == prev_file_id:
+                matched_idx = idx
+                if cst.st_size > offset:
+                    tail, _ = _read_complete_lines_from(cand, offset)
+                    rotated_tail.extend(tail)
+                break
+        if matched_idx is not None:
+            for newer in rotated_paths[matched_idx + 1 :]:
+                tail, _ = _read_complete_lines_from(newer, 0)
+                rotated_tail.extend(tail)
+        eff_offset = 0
+    else:
+        eff_offset = offset
+    if st.st_size < eff_offset:
+        eff_offset = 0
+    if st.st_size == eff_offset:
+        return rotated_tail, eff_offset, file_id
+    decoded, new_offset = _read_complete_lines_from(events_path, eff_offset)
+    if rotated_tail:
+        return [*rotated_tail, *decoded], new_offset, file_id
+    return decoded, new_offset, file_id
+
+
+def follow_events_log(
+    events_path: Path,
+    *,
+    on_record: Callable[[str, dict[str, Any] | None], None],
+    lines: int = 50,
+    events: Collection[str] | None = None,
+    since_ns: int | None = None,
+    poll_interval: float = 0.2,
+    stop_event: threading.Event | None = None,
+    include_rotated: bool = True,
+) -> int:
+    """Emit trailing lines from ``events.jsonl`` and follow newly appended lines until stopped."""
+    if lines < 0:
+        raise ValueError(f"lines must be >= 0, got {lines!r}.")
+    if not events_path.is_file():
+        raise FileNotFoundError(f"Events log file not found: {events_path}")
+    allowed_events = frozenset(events) if events else None
+    window: collections.deque[tuple[str, dict[str, Any] | None]] = collections.deque(
+        maxlen=lines if lines > 0 else None
+    )
+    if include_rotated:
+        rot_paths = _iter_events_log_paths(events_path, include_rotated=True)[:-1]
+        window.extend(_iter_matching_events(rot_paths, events=allowed_events, since_ns=since_ns))
+    initial_lines, offset, file_id = _read_new_complete_lines(events_path, 0, None)
+    for raw in initial_lines:
+        parsed = _parse_event_json_line(raw)
+        if _event_record_matches(parsed, events=allowed_events, since_ns=since_ns):
+            window.append((raw, parsed))
+
+    emitted = 0
+    for raw, parsed in window:
+        on_record(raw, parsed)
+        emitted += 1
+
+    sleep_secs = max(0.01, float(poll_interval))
+    while stop_event is None or not stop_event.is_set():
+        new_lines, offset, file_id = _read_new_complete_lines(events_path, offset, file_id)
+        for raw in new_lines:
+            parsed = _parse_event_json_line(raw)
+            if _event_record_matches(parsed, events=allowed_events, since_ns=since_ns):
+                on_record(raw, parsed)
+                emitted += 1
+        if stop_event is not None:
+            if stop_event.wait(sleep_secs):
+                break
+        else:
+            time.sleep(sleep_secs)
+    return emitted
+
+
+def build_journalctl_command(
+    unit_name: str,
+    *,
+    lines: int = 50,
+    follow: bool = False,
+    since: str | None = None,
+    output_json: bool = False,
+) -> list[str]:
+    """Build ``journalctl --user -u <unit_name> ...`` command list."""
+    if lines < 0:
+        raise ValueError(f"lines must be >= 0, got {lines!r}.")
+    cmd = ["journalctl", "--user", "-u", unit_name, "--no-pager"]
+    cmd.extend(["-n", str(lines) if lines > 0 else "all"])
+    if follow:
+        cmd.append("-f")
+    if since is not None:
+        cmd.extend(["--since", since])
+    if output_json:
+        cmd.extend(["-o", "json"])
+    return cmd
+
+
+def stream_journal_logs(
+    unit_name: str,
+    *,
+    lines: int = 50,
+    follow: bool = False,
+    since: str | None = None,
+    output_json: bool = False,
+    on_line: Callable[[str], None] | None = None,
+    command_runner: CommandRunner | None = None,
+) -> CommandResult:
+    """Read or stream ``journalctl --user`` logs for ``unit_name``."""
+    cmd = build_journalctl_command(
+        unit_name,
+        lines=lines,
+        follow=follow,
+        since=since,
+        output_json=output_json,
+    )
+    if command_runner is not None or not follow:
+        runner = command_runner or default_command_runner
+        res = runner(cmd)
+        if res.returncode != 0:
+            detail = res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}"
+            raise ServiceError(
+                f"journalctl --user failed for {unit_name}: {detail}",
+                hint="Verify systemd user journal is available (`journalctl --user -n 5`).",
+            )
+        if on_line is not None and res.stdout:
+            for raw_line in res.stdout.splitlines():
+                on_line(raw_line)
+        return res
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except FileNotFoundError as exc:
+        raise ServiceError(
+            "Command not found: 'journalctl'.",
+            hint="Ensure systemd (`journalctl --user`) is available on this Linux host.",
+        ) from exc
+
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+    stderr_text = ""
+    try:
+        for raw_line in proc.stdout:
+            if on_line is not None:
+                on_line(raw_line.rstrip("\r\n"))
+        rc = proc.wait()
+        stderr_text = proc.stderr.read()
+    except KeyboardInterrupt:
+        proc.terminate()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=2.0)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        raise
+    finally:
+        proc.stdout.close()
+        proc.stderr.close()
+        if proc.poll() is None:
+            proc.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=2.0)
+
+    if rc != 0:
+        detail = stderr_text.strip() or f"exit code {rc}"
+        raise ServiceError(
+            f"journalctl --user failed for {unit_name}: {detail}",
+            hint="Verify systemd user journal is available (`journalctl --user -n 5`).",
+        )
+    return CommandResult(returncode=0, stdout="", stderr=stderr_text)
 
 
 __all__ = [
     "RUN_MANIFEST_FILENAME",
     "CommandResult",
     "CommandRunner",
+    "FlattenResult",
+    "HaltResult",
+    "LogSource",
+    "ResolvedLogSource",
     "RunInspection",
     "RunManifest",
     "RunStatus",
     "ServiceError",
     "ServiceInstallResult",
     "StopResult",
+    "build_journalctl_command",
     "build_service_exec_start",
     "default_command_runner",
     "default_run_name",
     "default_runs_root",
     "default_systemd_user_dir",
+    "flatten_run",
+    "follow_events_log",
+    "halt_run",
     "inspect_run_status",
     "install_and_start_service",
     "is_pid_alive",
+    "list_runs",
     "load_run_manifest",
     "mark_manifest_started",
     "mark_manifest_stopped",
     "probe_state_lock",
+    "read_events_log",
     "render_systemd_unit",
+    "resolve_log_source",
     "resolve_run_dir",
+    "resume_run",
     "sanitize_run_name",
     "save_run_manifest",
     "stop_run",
+    "stream_journal_logs",
     "unit_name_for_run",
 ]

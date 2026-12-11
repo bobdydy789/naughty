@@ -15,9 +15,11 @@ from naughty.expr import (
     InvalidExprError,
     TimeframeExpr,
     parse_timeframe_ns,
+    require_bool_expr,
+    require_float_expr,
     validate_symbol,
 )
-from naughty.strategy.specs import EntryConflictPolicy
+from naughty.strategy.specs import EntryConflictPolicy, Universe
 lazy from naughty.strategy.specs import InstrumentsInput, PriceRule, StrategyMode
 lazy from naughty.streams import ResolutionLiteral
 
@@ -125,6 +127,86 @@ _ROOT_SLOT_SPECS: Final[tuple[tuple[str, str], ...]] = (
 )
 
 
+def _collect_by_timeframes(expr: Expr[Any] | None) -> tuple[str, ...]:
+    """Return sorted unique candidate ``TimeframeExpr`` timeframes inside ``Universe.by``."""
+    if expr is None or not expr.has_tf_node():
+        return ()
+    found: set[str] = set()
+    seen: set[int] = set()
+    stack: list[Expr[Any]] = [expr]
+    while stack:
+        node = stack.pop()
+        nid = id(node)
+        if nid in seen:
+            continue
+        seen.add(nid)
+        if isinstance(node, TimeframeExpr):
+            if node.has_unbound_leaves():
+                found.add(node.timeframe)
+        elif node.has_tf_node():
+            stack.extend(node.children())
+    return tuple(sorted(found, key=parse_timeframe_ns))
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class UniverseSelectExpr(Expr[bool]):
+    """Stage-1 point-in-time universe mask selector AST node (``Expr[bool]``).
+
+    Child expression order returned by ``children()`` is strictly deterministic:
+    ``(where, by)`` omitting any ``None`` entries:
+    - ``where`` and ``by`` both non-None -> ``child_slots == (where_slot, by_slot)``
+    - only ``where`` non-None -> ``child_slots == (where_slot,)``
+    - only ``by`` non-None -> ``child_slots == (by_slot,)``
+    - neither non-None -> ``child_slots == ()``
+    """
+
+    spec: Universe
+    where: Expr[bool] | None = None
+    by: Expr[float] | None = None
+    by_timeframes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.spec, Universe):
+            raise InvalidExprError(
+                f"UniverseSelectExpr.spec must be a Universe, got {self.spec!r}."
+            )
+        if self.where is not None:
+            require_bool_expr(self.where, "UniverseSelectExpr.where")
+        if self.by is not None:
+            require_float_expr(self.by, "UniverseSelectExpr.by")
+        if not isinstance(self.by_timeframes, tuple):
+            raise InvalidExprError(
+                f"UniverseSelectExpr.by_timeframes must be a tuple[str, ...], "
+                f"got {self.by_timeframes!r}."
+            )
+        canon_tfs = tuple(sorted(set(self.by_timeframes), key=parse_timeframe_ns))
+        if canon_tfs != self.by_timeframes:
+            object.__setattr__(self, "by_timeframes", canon_tfs)
+
+    @property
+    def dtype(self) -> ExprDType:
+        return ExprDType.BOOL
+
+    def has_unbound_leaves(self) -> bool:
+        return True
+
+    def children(self) -> tuple[Expr[Any], ...]:
+        """Return non-None Stage-1 child operands in deterministic order ``(where, by)``."""
+        return tuple(e for e in (self.where, self.by) if e is not None)
+
+    def resolve_child_slots(self, child_slots: tuple[int, ...]) -> tuple[int | None, int | None]:
+        """Unpack ``SlotSpec.child_slots`` into ``(where_slot_id, by_slot_id)``."""
+        idx = 0
+        where_sid: int | None = None
+        by_sid: int | None = None
+        if self.where is not None:
+            where_sid = child_slots[idx]
+            idx += 1
+        if self.by is not None:
+            by_sid = child_slots[idx]
+        return where_sid, by_sid
+
+
 @dataclass(frozen=True, slots=True)
 class SlotSpec:
     """Single deduplicated node in the topologically sorted flat-slot CSE tape."""
@@ -138,6 +220,7 @@ class SlotSpec:
     warmup_bars: int
     is_per_symbol: bool = False
     is_cs: bool = False
+    uni_mask_slot: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,10 +232,10 @@ class StrategyPlan:
     base_timeframe: str | None
     slots: tuple[SlotSpec, ...]
     timeframes: tuple[str, ...]
-    warmup_by_tf: dict[str, int]
+    warmup_by_tf: frozendict[str, int]
     referenced_symbols: frozenset[str]
     warnings: tuple[str, ...] = ()
-    instrument_map: dict[str, InstrumentId] | None = None
+    instrument_map: frozendict[str, InstrumentId] | None = None
     tradable_symbols: tuple[str, ...] | None = None
     reference_only_symbols: tuple[str, ...] = ()
     required_streams: frozenset[str] = frozenset()
@@ -160,6 +243,7 @@ class StrategyPlan:
     adapter_names: tuple[str, ...] = ()
     uses_portfolio_model: bool = False
     entry_conflict_policy: EntryConflictPolicy = EntryConflictPolicy.SKIP
+    universe_spec: Universe = field(default_factory=Universe)
     # Root slot indices into `slots`
     universe_where_slot: int | None = None
     long_enter_slot: int | None = None
@@ -172,7 +256,7 @@ class StrategyPlan:
     size_slot: int | None = None
     rank_by_slot: int | None = None
     weights_slot: int | None = None
-    leg_weight_slots: dict[str, int] = field(default_factory=dict)
+    leg_weight_slots: frozendict[str, int] = frozendict()
     stop_loss_slot: int | None = None
     stop_loss_long_slot: int | None = None
     stop_loss_short_slot: int | None = None
@@ -189,7 +273,7 @@ class StrategyPlan:
     scale_out_runner_target_slot: int | None = None
     scale_out_long_runner_target_slot: int | None = None
     scale_out_short_runner_target_slot: int | None = None
-    watch_slots: dict[str, int] = field(default_factory=dict)
+    watch_slots: frozendict[str, int] = frozendict()
 
     @property
     def traded_symbols(self) -> tuple[str, ...]:
@@ -246,10 +330,11 @@ class StrategyPlan:
                 else ("cs" if slot.is_cs else ("per_sym" if slot.is_per_symbol else "scalar"))
             )
             tf_part = f" tf={slot.tf_scope}" if slot.tf_scope is not None else ""
+            mask_part = f" uni_mask=#{slot.uni_mask_slot}" if slot.uni_mask_slot is not None else ""
             kids = ",".join(f"#{c}" for c in slot.child_slots)
             lines.append(
                 f"    [{slot.slot_id}] {type(slot.expr).__name__}({kids}) "
-                f"[{slot.dtype.value} {scope}{tf_part} warmup={slot.warmup_bars}]"
+                f"[{slot.dtype.value} {scope}{tf_part}{mask_part} warmup={slot.warmup_bars}]"
             )
         roots = [
             *(
@@ -269,7 +354,7 @@ class StrategyPlan:
 
 
 class _SlotBuilder:
-    """Topological DAG walker deduplicating AST nodes by ``(ExprKey, symbol_scope, tf_scope)``."""
+    """Purely monotonic DAG walker deduplicating AST nodes by scoped CSE & universe mask."""
 
     __slots__ = (
         "_base_ns",
@@ -285,7 +370,7 @@ class _SlotBuilder:
     def __init__(self, base_tf: str | None) -> None:
         self._base_tf = base_tf
         self._base_ns = parse_timeframe_ns(base_tf) if base_tf is not None else None
-        self._key_to_id: dict[tuple[ExprKey, str | None, str | None], int] = {}
+        self._key_to_id: dict[tuple[ExprKey, str | None, str | None, int | None], int] = {}
         self._slots: list[SlotSpec] = []
         self._tf_set: set[str] = {base_tf} if base_tf is not None else set()
         self.has_any_cs = False
@@ -307,20 +392,43 @@ class _SlotBuilder:
     def add_explicit_symbol(self, symbol: str) -> None:
         self._referenced_symbols.add(symbol)
 
-    def intern_root(self, expr: Expr[Any]) -> int:
-        return self._intern(expr, tf_scope=self._base_tf)
+    def for_mask(self, uni_mask_slot: int | None) -> _StageInterner:
+        """Return an immutable interning view bound to ``uni_mask_slot``."""
+        return _StageInterner(self, uni_mask_slot)
 
-    def intern_opt(self, expr: Expr[Any] | None) -> int | None:
-        return self.intern_root(expr) if expr is not None else None
+    def intern_root(self, expr: Expr[Any], *, uni_mask_slot: int | None = None) -> int:
+        return self._intern(expr, tf_scope=self._base_tf, uni_mask_slot=uni_mask_slot)
 
-    def intern_rule(self, rule: PriceRule | None) -> int | None:
-        return self.intern_root(rule.expr) if rule is not None else None
+    def intern_opt(self, expr: Expr[Any] | None, *, uni_mask_slot: int | None = None) -> int | None:
+        return self.intern_root(expr, uni_mask_slot=uni_mask_slot) if expr is not None else None
 
-    def _intern(self, expr: Expr[Any], tf_scope: str | None) -> int:
+    def intern_rule(
+        self, rule: PriceRule | None, *, uni_mask_slot: int | None = None
+    ) -> int | None:
+        return (
+            self.intern_root(rule.expr, uni_mask_slot=uni_mask_slot) if rule is not None else None
+        )
+
+    def _intern(
+        self,
+        expr: Expr[Any],
+        tf_scope: str | None,
+        uni_mask_slot: int | None,
+    ) -> int:
+        if expr.is_cs_node() and uni_mask_slot is not None and tf_scope != self._base_tf:
+            raise InvalidExprError(
+                f"Cross-sectional (.cs) operator cannot be nested inside .tf({tf_scope!r}) "
+                "when a universe mask is active because higher-timeframe sub-tapes step "
+                f"before the base-timeframe ({self._base_tf!r}) universe mask; "
+                f"write expr.tf({tf_scope!r}).cs.<op>(...) instead of "
+                f"(expr.cs.<op>(...)).tf({tf_scope!r})."
+            )
+
         is_per_sym = expr.has_unbound_leaves() or expr.has_cs_node()
         ref_syms = expr.referenced_symbols()
         sym_scope = next(iter(ref_syms)) if (not is_per_sym and len(ref_syms) == 1) else None
-        key = (ExprKey(expr), sym_scope, tf_scope)
+        effective_uni_mask = uni_mask_slot if expr.has_cs_node() else None
+        key = (ExprKey(expr), sym_scope, tf_scope, effective_uni_mask)
         existing = self._key_to_id.get(key)
         if existing is not None:
             return existing
@@ -333,11 +441,28 @@ class _SlotBuilder:
                     f"{self._base_tf!r}."
                 )
             self._tf_set.add(expr.timeframe)
-            operand_slot = self._intern(expr.operand, tf_scope=expr.timeframe)
-            child_slots: tuple[int, ...] = (operand_slot,)
+            child_slots: tuple[int, ...] = (
+                self._intern(expr.operand, tf_scope=expr.timeframe, uni_mask_slot=uni_mask_slot),
+            )
             warmup_bars = expr.intrinsic_warmup()
         else:
-            child_slots = tuple(self._intern(child, tf_scope=tf_scope) for child in expr.children())
+            if isinstance(expr, UniverseSelectExpr):
+                where_sid = (
+                    self._intern(expr.where, tf_scope=tf_scope, uni_mask_slot=None)
+                    if expr.where is not None
+                    else None
+                )
+                by_sid = (
+                    self._intern(expr.by, tf_scope=tf_scope, uni_mask_slot=where_sid)
+                    if expr.by is not None
+                    else None
+                )
+                child_slots = tuple(sid for sid in (where_sid, by_sid) if sid is not None)
+            else:
+                child_slots = tuple(
+                    self._intern(child, tf_scope=tf_scope, uni_mask_slot=uni_mask_slot)
+                    for child in expr.children()
+                )
             child_max = max((self._slots[cid].warmup_bars for cid in child_slots), default=0)
             warmup_bars = child_max + expr.intrinsic_warmup()
 
@@ -361,6 +486,7 @@ class _SlotBuilder:
             warmup_bars=warmup_bars,
             is_per_symbol=is_per_sym,
             is_cs=is_cs,
+            uni_mask_slot=effective_uni_mask,
         )
         self._slots.append(slot)
         self._key_to_id[key] = slot_id
@@ -378,8 +504,26 @@ class _SlotBuilder:
         return sorted_tfs, warmup
 
 
+@dataclass(frozen=True, slots=True)
+class _StageInterner:
+    """Lightweight immutable interning view binding an explicit ``uni_mask_slot``."""
+
+    builder: _SlotBuilder
+    uni_mask_slot: int | None = None
+
+    def root(self, expr: Expr[Any]) -> int:
+        return self.builder.intern_root(expr, uni_mask_slot=self.uni_mask_slot)
+
+    def opt(self, expr: Expr[Any] | None) -> int | None:
+        return self.builder.intern_opt(expr, uni_mask_slot=self.uni_mask_slot)
+
+    def rule(self, rule: PriceRule | None) -> int | None:
+        return self.builder.intern_rule(rule, uni_mask_slot=self.uni_mask_slot)
+
+
 __all__ = [
     "SlotSpec",
     "StrategyPlan",
+    "UniverseSelectExpr",
     "resolve_instrument_map",
 ]

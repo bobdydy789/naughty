@@ -174,6 +174,10 @@ class _SimOrderView:
             else Price.from_str(f"{self._rec.trigger_price:.2f}")
         )
 
+    @property
+    def is_closed(self) -> bool:
+        return not self._rec.is_open
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._rec, name)
 

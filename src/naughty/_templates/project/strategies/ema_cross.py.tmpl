@@ -129,7 +129,8 @@ def main() -> None:
     #         where=lambda p: p.fast < p.slow,
     #     )
     #     print(grid.to_polars())
-    # - Interactive Nautilus Plotly tearsheet (requires `naughty[tearsheet]`):
+    # - Quant tearsheet (terminal Braille, Markdown, or interactive uPlot HTML — zero extras):
+    #     print(res.tearsheet())
     #     res.tearsheet("ema_cross_tearsheet.html")
     # - Paper trade on real Hyperliquid mainnet feeds:
     #     nt.paper(strategy, timeframe="1m", symbol=SYMBOL, max_seconds=60)

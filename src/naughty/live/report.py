@@ -1,14 +1,15 @@
-"""Zero-dependency ANSI/Unicode table renderer and ``naughty report`` formatter."""
+"""Zero-dependency ANSI/Unicode table renderer, fleet status, logs, and ``naughty report``."""
 
 import os
 import re
 import sys
 from dataclasses import dataclass
 from typing import Any, Final, Literal, TextIO
+lazy import contextlib
 lazy import math
 lazy import time
 lazy import unicodedata
-lazy from collections.abc import Sequence
+lazy from collections.abc import Collection, Mapping, Sequence
 lazy from dataclasses import asdict
 lazy from datetime import UTC, datetime
 lazy from pathlib import Path
@@ -21,7 +22,14 @@ lazy from naughty.live.ledger import (
     PositionRecord,
     TradeRecord,
 )
-lazy from naughty.live.service import CommandRunner, RunInspection, inspect_run_status
+lazy from naughty.live.service import (
+    CommandRunner,
+    RunInspection,
+    default_runs_root,
+    inspect_run_status,
+    list_runs,
+)
+lazy from naughty.live.state import EVENTS_FILENAME
 
 type ReportSection = Literal["all", "summary", "positions", "trades"]
 type CellAlign = Literal["left", "right"]
@@ -361,6 +369,11 @@ def _format_summary_section(data: RunReportData, *, unicode: bool, color: bool) 
         ("Window", window_str),
         ("Uptime", _fmt_duration_compact(data.uptime_ns)),
         ("Capital", _fmt_usd(summ.capital)),
+        *(
+            (("Capital Flows", _fmt_usd(summ.net_capital_flows, signed=True)),)
+            if abs(summ.net_capital_flows) > 1e-9
+            else ()
+        ),
         ("Equity", _paint(_fmt_usd(summ.equity), _ANSI_BOLD, color=color)),
         ("Realized PnL", _color_pnl(realized_txt, summ.realized_pnl, color=color)),
         ("Unrealized PnL", _color_pnl(unreal_txt, summ.unrealized_pnl, color=color)),
@@ -540,12 +553,299 @@ def report_to_json_payload(
     return payload
 
 
+# ---------------------------------------------------------------------------
+# Fleet Inspection Table & Event Log Formatting
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class FleetRunEntry:
+    """Enriched fleet metadata for a single managed run directory."""
+
+    inspection: RunInspection
+    mode: str | None = None
+    strategy_name: str | None = None
+    timeframe: str | None = None
+    symbols: tuple[str, ...] = ()
+    started_at_ns: int | None = None
+    stopped_at_ns: int | None = None
+    uptime_ns: int | None = None
+    has_ledger: bool = False
+    has_events: bool = False
+
+
+def build_fleet_snapshot(
+    *,
+    runs_root: str | Path | None = None,
+    systemd_dir: Path | None = None,
+    command_runner: CommandRunner | None = None,
+    statuses: Collection[RunStatus] | None = None,
+    now_ns: int | None = None,
+) -> tuple[Path, tuple[FleetRunEntry, ...]]:
+    """Inspect all managed runs under ``runs_root`` and enrich metadata from manifests/ledgers."""
+    root = Path(runs_root).expanduser().resolve() if runs_root is not None else default_runs_root()
+    eff_now_ns = int(now_ns) if now_ns is not None else time.time_ns()
+    inspections = list_runs(
+        runs_root=root,
+        systemd_dir=systemd_dir,
+        command_runner=command_runner,
+        statuses=statuses,
+    )
+    entries: list[FleetRunEntry] = []
+    for insp in inspections:
+        db_path = insp.state_dir / LEDGER_FILENAME
+        has_ledger = db_path.is_file()
+        has_events = (insp.state_dir / EVENTS_FILENAME).is_file()
+        manifest = insp.manifest
+
+        mode: str | None = manifest.mode if manifest and manifest.mode else None
+        strategy_name: str | None = (
+            manifest.strategy_name if manifest and manifest.strategy_name else None
+        )
+        timeframe: str | None = manifest.timeframe if manifest and manifest.timeframe else None
+        symbols: tuple[str, ...] = manifest.symbols if manifest else ()
+        started_at_ns = _parse_iso_to_ns(manifest.started_at_utc) if manifest else None
+        stopped_at_ns = _parse_iso_to_ns(manifest.stopped_at_utc) if manifest else None
+
+        if manifest is None and has_ledger:
+            with contextlib.suppress(Exception), LiveLedgerReader(db_path) as rdr:
+                meta = rdr.meta()
+                if meta is not None:
+                    mode = meta.mode or mode
+                    strategy_name = meta.strategy_name or strategy_name
+                    timeframe = meta.timeframe or timeframe
+                    symbols = meta.symbols or symbols
+                    started_at_ns = meta.started_at_ns
+                    stopped_at_ns = meta.stopped_at_ns
+
+        uptime_ns: int | None
+        if started_at_ns is None:
+            uptime_ns = None
+        elif insp.status is RunStatus.RUNNING:
+            uptime_ns = max(0, eff_now_ns - started_at_ns)
+        elif stopped_at_ns is not None:
+            uptime_ns = max(0, stopped_at_ns - started_at_ns)
+        else:
+            uptime_ns = None
+
+        entries.append(
+            FleetRunEntry(
+                inspection=insp,
+                mode=mode,
+                strategy_name=strategy_name,
+                timeframe=timeframe,
+                symbols=symbols,
+                started_at_ns=started_at_ns,
+                stopped_at_ns=stopped_at_ns,
+                uptime_ns=uptime_ns,
+                has_ledger=has_ledger,
+                has_events=has_events,
+            )
+        )
+    return root, tuple(entries)
+
+
+def _fmt_symbols_compact(symbols: Sequence[str], *, max_shown: int = 3) -> str:
+    if not symbols:
+        return "-"
+    if len(symbols) <= max_shown:
+        return ",".join(symbols)
+    return f"{','.join(symbols[:max_shown])} (+{len(symbols) - max_shown})"
+
+
+def _fleet_status_counts(entries: Sequence[FleetRunEntry]) -> dict[str, int]:
+    counts = {
+        "total": len(entries),
+        "running": 0,
+        "stale": 0,
+        "stopped": 0,
+        "unknown": 0,
+    }
+    for entry in entries:
+        counts[entry.inspection.status.value] += 1
+    return counts
+
+
+def format_fleet_table(
+    runs_root: Path,
+    entries: Sequence[FleetRunEntry],
+    *,
+    unicode: bool | None = None,
+    color: bool | None = None,
+    stream: TextIO | None = None,
+    status_filter: Sequence[RunStatus] | None = None,
+) -> str:
+    """Format inspected fleet runs into an aligned ANSI/Unicode (or ASCII) summary table."""
+    eff_unicode = supports_unicode(stream) if unicode is None else unicode
+    eff_color = use_color(stream) if color is None else color
+
+    if not entries:
+        if status_filter:
+            filt_str = ", ".join(s.value for s in status_filter)
+            return _paint(
+                f"No runs matching status ({filt_str}) in {runs_root}.",
+                _ANSI_DIM,
+                color=eff_color,
+            )
+        return _paint(f"No runs found in {runs_root}.", _ANSI_DIM, color=eff_color)
+
+    counts = _fleet_status_counts(entries)
+    breakdown = ", ".join(
+        f"{counts[key]} {key}"
+        for key in ("running", "stale", "stopped", "unknown")
+        if counts[key] > 0
+    )
+    heading = _paint(
+        f"Managed Runs ({counts['total']} total: {breakdown}) — {runs_root}",
+        _ANSI_BOLD,
+        color=eff_color,
+    )
+    rows = [
+        (
+            _paint(entry.inspection.name, _ANSI_BOLD, color=eff_color),
+            _color_status(entry.inspection.status, color=eff_color),
+            entry.mode.upper() if entry.mode else "-",
+            entry.strategy_name or "-",
+            entry.timeframe or "-",
+            _fmt_symbols_compact(entry.symbols),
+            str(entry.inspection.pid) if entry.inspection.pid is not None else "-",
+            entry.inspection.unit_name or "-",
+            _fmt_duration_compact(entry.uptime_ns) if entry.uptime_ns is not None else "-",
+        )
+        for entry in entries
+    ]
+    table = render_table(
+        ("Name", "Status", "Mode", "Strategy", "TF", "Symbols", "PID", "Unit", "Uptime"),
+        rows,
+        alignments=("left", "left", "left", "left", "left", "left", "right", "left", "right"),
+        unicode=eff_unicode,
+        color=eff_color,
+    )
+    parts = [f"{heading}\n{table}"]
+    if counts["stale"] > 0:
+        noun = "run" if counts["stale"] == 1 else "runs"
+        parts.append(
+            _paint(
+                f"Warning: {counts['stale']} stale {noun} detected "
+                "(exited without clean shutdown). Inspect with `naughty logs <name>` or "
+                "clear with `naughty stop <name>`.",
+                _ANSI_YELLOW,
+                color=eff_color,
+            )
+        )
+    return "\n".join(parts)
+
+
+def fleet_to_json_payload(
+    runs_root: Path,
+    entries: Sequence[FleetRunEntry],
+) -> dict[str, Any]:
+    """Serialize fleet inspection entries into a JSON-ready dictionary."""
+    return {
+        "runs_root": str(runs_root),
+        "counts": _fleet_status_counts(entries),
+        "runs": [
+            {
+                "name": entry.inspection.name,
+                "status": entry.inspection.status.value,
+                "mode": entry.mode,
+                "strategy_name": entry.strategy_name,
+                "timeframe": entry.timeframe,
+                "symbols": list(entry.symbols),
+                "pid": entry.inspection.pid,
+                "lock_held": entry.inspection.lock_held,
+                "unit_name": entry.inspection.unit_name,
+                "unit_path": (
+                    str(entry.inspection.unit_path)
+                    if entry.inspection.unit_path is not None
+                    else None
+                ),
+                "unit_active": entry.inspection.unit_active,
+                "halted": entry.inspection.halted,
+                "risk_tripped": entry.inspection.risk_tripped,
+                "halt_reason": entry.inspection.halt_reason,
+                "state_dir": str(entry.inspection.state_dir),
+                "started_at_utc": (
+                    entry.inspection.manifest.started_at_utc
+                    if entry.inspection.manifest is not None
+                    else (
+                        datetime.fromtimestamp(entry.started_at_ns / 1e9, tz=UTC).isoformat()
+                        if entry.started_at_ns is not None
+                        else None
+                    )
+                ),
+                "stopped_at_utc": (
+                    entry.inspection.manifest.stopped_at_utc
+                    if entry.inspection.manifest is not None
+                    else (
+                        datetime.fromtimestamp(entry.stopped_at_ns / 1e9, tz=UTC).isoformat()
+                        if entry.stopped_at_ns is not None
+                        else None
+                    )
+                ),
+                "uptime_seconds": (
+                    entry.uptime_ns / 1_000_000_000.0 if entry.uptime_ns is not None else None
+                ),
+                "has_ledger": entry.has_ledger,
+                "has_events": entry.has_events,
+            }
+            for entry in entries
+        ],
+    }
+
+
+def _fmt_event_value(val: Any) -> str:
+    if isinstance(val, str):
+        return repr(val) if any(ch.isspace() for ch in val) or not val else val
+    return str(val)
+
+
+def format_event_line(
+    raw_line: str,
+    record: Mapping[str, Any] | None,
+    *,
+    color: bool = False,
+) -> str:
+    """Format a single ``events.jsonl`` record into a compact, readable terminal log line."""
+    if record is None:
+        return raw_line
+    raw_ts = record.get("ts_utc")
+    ts_str = "-"
+    if isinstance(raw_ts, str) and raw_ts.strip():
+        ts_ns = _parse_iso_to_ns(raw_ts)
+        ts_str = f"{_fmt_utc_ts(ts_ns)}Z" if ts_ns is not None else raw_ts.strip()
+    event_name = str(record.get("event", "event"))
+    lowered = event_name.lower()
+    if lowered.endswith(("_error", "_tripwire")) or lowered == "error":
+        ev_code = f"{_ANSI_BOLD}{_ANSI_RED}"
+    elif lowered.endswith("_warning") or lowered == "instrument_missing":
+        ev_code = f"{_ANSI_BOLD}{_ANSI_YELLOW}"
+    else:
+        ev_code = _ANSI_CYAN
+
+    ts_styled = _paint(ts_str, _ANSI_DIM, color=color)
+    ev_styled = _paint(f"{event_name:<22}", ev_code, color=color)
+    extras = [
+        f"{_paint(f'{k}=', _ANSI_DIM, color=color)}{_fmt_event_value(v)}"
+        for k, v in sorted(record.items())
+        if k not in {"ts_utc", "event"}
+    ]
+    if extras:
+        return f"{ts_styled}  {ev_styled} {' '.join(extras)}"
+    return f"{ts_styled}  {ev_styled}".rstrip()
+
+
 __all__ = [
     "CellAlign",
+    "FleetRunEntry",
     "ReportSection",
     "RunReportData",
+    "build_fleet_snapshot",
     "build_run_report",
     "display_width",
+    "fleet_to_json_payload",
+    "format_event_line",
+    "format_fleet_table",
     "format_run_report",
     "pad_cell",
     "render_table",

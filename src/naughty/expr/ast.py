@@ -914,10 +914,11 @@ class StreamField(_SymbolLeafExpr):
 
 
 class BarStateKind(StrEnum):
-    """Per-bar freshness / active-age leaf kinds evaluated directly from tape bar state."""
+    """Per-bar freshness, active-age, and listing-age leaf kinds evaluated from tape bar state."""
 
     STALE_BARS = "stale_bars"
     ACTIVE_AGE = "active_age"
+    LISTING_AGE = "listing_age"
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -942,6 +943,11 @@ def stale_bars(symbol: str | None = None) -> BarStateExpr:
 def active_age(symbol: str | None = None) -> BarStateExpr:
     """Contiguous count (``1.0, 2.0, ...``) of finite active bars; resets to ``0.0`` on gaps."""
     return BarStateExpr(BarStateKind.ACTIVE_AGE, symbol=symbol)
+
+
+def listing_age(symbol: str | None = None) -> BarStateExpr:
+    """Monotonic elapsed days since first finite bar (``NaN`` prior to first finite bar)."""
+    return BarStateExpr(BarStateKind.LISTING_AGE, symbol=symbol)
 
 
 def stream(name: str, symbol: str | None = None) -> BarField | StreamField:
@@ -1466,6 +1472,7 @@ __all__ = [
     "cooldown",
     "high",
     "hold",
+    "listing_age",
     "low",
     "not_",
     "open_",

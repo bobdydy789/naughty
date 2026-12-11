@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from math import isfinite as _isfinite
 from math import nan as _NAN
 from typing import Any
-lazy from collections.abc import Mapping
+lazy from collections.abc import Mapping, Sequence
 
 lazy import numpy as np
 lazy from numpy.lib.stride_tricks import sliding_window_view
@@ -25,7 +25,17 @@ lazy from naughty.compiler._primitives import (
     _make_streaming_evaluator,
     _resolve_field_col,
 )
-lazy from naughty.compiler.tape import CompiledTape, _write_slot
+lazy from naughty.compiler.tape import (
+    _DAY_NS_F,
+    BarStateSnapshot,
+    CompiledTape,
+    UniverseCohortState,
+    _compile_tape,
+    _compute_universe_candidate_mask,
+    _compute_universe_live_mask,
+    _unpack_cs_child_slots,
+    _write_slot,
+)
 lazy from naughty.cs import CsExpr, eval_cs_op_2d
 lazy from naughty.expr import (
     BarField,
@@ -46,10 +56,16 @@ lazy from naughty.expr import (
     TimeframeExpr,
     UnaryExpr,
     WhenExpr,
+    resolve_ffill_limit,
 )
 lazy from naughty.expr.ast import ValueWhenExpr
 lazy from naughty.expr.session import _NO_SESSION, SessionRangeFieldExpr, SessionRangeNode
-lazy from naughty.strategy import MissingBarPolicy, SlotSpec, StrategyPlan
+lazy from naughty.strategy import (
+    MissingBarPolicy,
+    SlotSpec,
+    StrategyPlan,
+    UniverseSelectExpr,
+)
 lazy from naughty.ta import (
     MultiOutputRoot,
     OutputFieldExpr,
@@ -86,16 +102,52 @@ class ModelBaseCol:
     aux_pairs: tuple[tuple[str, list[float]], ...]
 
 
+@dataclass(frozen=True, slots=True)
+class CooldownFinalState:
+    """Final precomputed cooldown executor state for ``on_save`` replay."""
+
+    step_counts: np.ndarray
+    last_fired: np.ndarray
+    outputs: list[bool]
+
+
+@dataclass(frozen=True, slots=True)
+class SessionRangeFinalState:
+    """Final precomputed session-range executor state for ``on_save`` replay."""
+
+    last_session_ids: np.ndarray
+    running_high: np.ndarray
+    running_low: np.ndarray
+
+
+@dataclass(frozen=True, slots=True)
+class UniverseSelectFinalState:
+    """Final precomputed universe-select executor state for ``on_save`` replay."""
+
+    cohort_state: UniverseCohortState
+    outputs: np.ndarray
+
+
+@dataclass(frozen=True, slots=True)
+class Stage1UniverseMaskResult:
+    """Causal Stage-1 universe membership mask over base-timeframe timestamps."""
+
+    base_ts_ns: np.ndarray
+    tradable_symbols: tuple[str, ...]
+    mask_2d: np.ndarray
+
+
 @dataclass(slots=True)
 class PrecompFinalSync:
     """Final stateful-slot values captured during precompute for ``on_save`` replay."""
 
-    bar_state: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+    bar_state: BarStateSnapshot
     hold: dict[int, np.ndarray]
-    cooldown: dict[int, tuple[np.ndarray, np.ndarray, list[bool]]]
+    cooldown: dict[int, CooldownFinalState]
     value_when: dict[int, np.ndarray]
-    session_range: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]]
+    session_range: dict[int, SessionRangeFinalState]
     udf: dict[int, list[dict[str, Any]]]
+    universe_select: dict[int, UniverseSelectFinalState]
 
 
 @dataclass(slots=True)
@@ -112,6 +164,7 @@ class PrecomputedTapeState:
     active_base: np.ndarray | None = None
     ffilled_base: np.ndarray | None = None
     stale_base: np.ndarray | None = None
+    missing_streak_base: np.ndarray | None = None
     fslots: dict[int, np.ndarray] = field(default_factory=dict)
     flists: dict[int, tuple[list[float], ...]] = field(default_factory=dict)
     blists: dict[int, tuple[list[bool], ...]] = field(default_factory=dict)
@@ -200,6 +253,12 @@ class PrecomputedTapeState:
             tape.stale_expired[base_idx],
         )
 
+    def base_missing_streak(self, tape: CompiledTape) -> np.ndarray:
+        """Return 1D ``missing_streak`` array for the current base timeframe step."""
+        if self.active and self.row >= 0 and self.missing_streak_base is not None:
+            return self.missing_streak_base[self.row]
+        return tape.missing_streak[tape.base_tf_idx]
+
 
 @dataclass(slots=True)
 class _FlushSchedule:
@@ -208,9 +267,59 @@ class _FlushSchedule:
     n_flush: int
     tf_bmasks: list[np.ndarray]
     expected_arr: np.ndarray
+    actual_arr: np.ndarray
     feed_pos_in_flush: dict[tuple[int, int], np.ndarray]
     incomplete_ts: frozenset[int]
     all_strictly_mono: bool
+    htf_all_aligned: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedTfFrame:
+    ts_grid: np.ndarray
+    ohlcv_3d: np.ndarray
+    active_2d: np.ndarray
+    ffilled_2d: np.ndarray
+    stale_2d: np.ndarray
+    missing_streak_2d: np.ndarray
+    stale_bars_2d: np.ndarray
+    active_age_2d: np.ndarray
+    listing_age_2d: np.ndarray
+    valid_bars_2d: np.ndarray
+    base_prev_close_2d: np.ndarray | None
+    final_prev_close: np.ndarray
+    final_has_init: np.ndarray
+    final_active: np.ndarray
+    final_streak: np.ndarray
+    final_ffilled: np.ndarray
+    final_stale: np.ndarray
+    final_active_age: np.ndarray
+    final_first_valid_ts: np.ndarray
+    final_valid_bars: np.ndarray
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedSessionRangeSlot:
+    values: np.ndarray
+    multi_vals: np.ndarray
+    final_state: SessionRangeFinalState
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedStatefulSlot:
+    values: np.ndarray
+    final_state: Any
+
+
+@dataclass(frozen=True, slots=True)
+class _SlotEvalResult:
+    slot_vals: dict[int, np.ndarray]
+    hold_final: dict[int, np.ndarray]
+    cooldown_final: dict[int, CooldownFinalState]
+    value_when_final: dict[int, np.ndarray]
+    session_range_final: dict[int, SessionRangeFinalState]
+    udf_final: dict[int, list[dict[str, Any]]]
+    universe_select_final: dict[int, UniverseSelectFinalState]
 
 
 @dataclass(slots=True)
@@ -220,14 +329,66 @@ class _TfFrameBundle:
     active_2d: list[np.ndarray]
     ffilled_2d: list[np.ndarray]
     stale_2d: list[np.ndarray]
+    missing_streak_2d: list[np.ndarray]
     stale_bars_2d: list[np.ndarray]
     active_age_2d: list[np.ndarray]
+    listing_age_2d: list[np.ndarray]
+    valid_bars_2d: list[np.ndarray]
+    first_valid_ts_1d: list[np.ndarray]
     base_prev_close_2d: np.ndarray | None
     final_prev_close: np.ndarray
     final_has_init: np.ndarray
+    final_active: np.ndarray
     final_streak: np.ndarray
+    final_ffilled: np.ndarray
     final_stale: np.ndarray
     final_active_age: np.ndarray
+    final_first_valid_ts: np.ndarray
+    final_valid_bars: np.ndarray
+
+
+def sorted_ts_union(parts: Sequence[np.ndarray]) -> np.ndarray:
+    """Compute sorted unique ``int64`` union, fast-pathing contiguous slices of the longest grid."""
+    if not parts:
+        return np.empty(0, dtype=np.int64)
+    first = parts[0]
+    if len(parts) == 1 or all(
+        a.shape == first.shape and bool(np.array_equal(a, first)) for a in parts[1:]
+    ):
+        return np.ascontiguousarray(first, dtype=np.int64)
+
+    longest_idx = 0
+    longest_len = int(first.shape[0])
+    for i in range(1, len(parts)):
+        sz = int(parts[i].shape[0])
+        if sz > longest_len:
+            longest_len = sz
+            longest_idx = i
+    base = parts[longest_idx]
+    if longest_len == 0:
+        return np.empty(0, dtype=np.int64)
+    if longest_len > 1 and not bool(np.all(base[1:] > base[:-1])):
+        return np.ascontiguousarray(np.unique(np.concatenate(parts)), dtype=np.int64)
+
+    extras: list[np.ndarray] = []
+    for i, arr in enumerate(parts):
+        if i == longest_idx or arr.size == 0:
+            continue
+        if arr.shape == base.shape and bool(np.array_equal(arr, base)):
+            continue
+        i0 = int(np.searchsorted(base, int(arr[0])))
+        i1 = i0 + int(arr.shape[0])
+        if (
+            i1 <= longest_len
+            and int(base[i1 - 1]) == int(arr[-1])
+            and bool(np.array_equal(base[i0:i1], arr))
+        ):
+            continue
+        extras.append(arr)
+
+    if not extras:
+        return np.ascontiguousarray(base, dtype=np.int64)
+    return np.ascontiguousarray(np.unique(np.concatenate([base, *extras])), dtype=np.int64)
 
 
 def _build_flush_schedule(
@@ -251,13 +412,7 @@ def _build_flush_schedule(
     if not ts_parts:
         return None
 
-    first_ts = ts_parts[0]
-    if len(ts_parts) == 1 or all(
-        a.shape == first_ts.shape and bool(np.array_equal(a, first_ts)) for a in ts_parts[1:]
-    ):
-        all_flush_ts = np.ascontiguousarray(first_ts, dtype=np.int64)
-    else:
-        all_flush_ts = np.ascontiguousarray(np.unique(np.concatenate(ts_parts)), dtype=np.int64)
+    all_flush_ts = sorted_ts_union(ts_parts)
     n_flush = int(all_flush_ts.shape[0])
     if n_flush == 0:
         return None
@@ -275,6 +430,7 @@ def _build_flush_schedule(
             expected_arr += bmask.astype(np.int64) * len(sub.sym_indices)
 
     actual_arr = np.zeros(n_flush, dtype=np.int64)
+    total_arr = np.zeros(n_flush, dtype=np.int64)
     feed_pos_in_flush: dict[tuple[int, int], np.ndarray] = {}
     for (tf_i, sym_i), entry in feed_data.items():
         fts = entry[0]
@@ -283,6 +439,7 @@ def _build_flush_schedule(
         else:
             pos = np.searchsorted(all_flush_ts, fts)
         feed_pos_in_flush[(tf_i, sym_i)] = pos
+        total_arr[pos] += 1
         if tf_i == base_tf_idx:
             actual_arr[pos] += 1
         else:
@@ -297,15 +454,18 @@ def _build_flush_schedule(
         entry[0].shape[0] <= 1 or bool(np.all(entry[0][1:] > entry[0][:-1]))
         for entry in feed_data.values()
     )
+    htf_all_aligned = bool(np.array_equal(total_arr, actual_arr))
     return _FlushSchedule(
         feed_data=feed_data,
         all_flush_ts=all_flush_ts,
         n_flush=n_flush,
         tf_bmasks=tf_bmasks,
         expected_arr=expected_arr,
+        actual_arr=actual_arr,
         feed_pos_in_flush=feed_pos_in_flush,
         incomplete_ts=incomplete_ts,
         all_strictly_mono=all_strictly_mono,
+        htf_all_aligned=htf_all_aligned,
     )
 
 
@@ -316,6 +476,10 @@ def _build_tf_ohlcv_frames(
     missing_bar: MissingBarPolicy,
     ffill_limit: int | None,
     cse_cache: dict[Any, Any] | None,
+    needed_bar_fields: frozenset[str] | None = None,
+    needed_bar_states: frozenset[BarStateKind] | None = None,
+    need_valid_bars: bool = True,
+    compute_finals: bool = True,
 ) -> _TfFrameBundle:
     sub_tapes = tape.sub_tapes
     base_tf_idx = tape.base_tf_idx
@@ -324,20 +488,38 @@ def _build_tf_ohlcv_frames(
     num_cols = tape.ohlcv.shape[2]
     aux_name_to_col = tape.aux_name_to_col
 
+    need_o = needed_bar_fields is None or "open" in needed_bar_fields
+    need_h = needed_bar_fields is None or "high" in needed_bar_fields
+    need_l = needed_bar_fields is None or "low" in needed_bar_fields
+    need_v = needed_bar_fields is None or "volume" in needed_bar_fields
+    need_stale_bars = needed_bar_states is None or BarStateKind.STALE_BARS in needed_bar_states
+    need_active_age = needed_bar_states is None or BarStateKind.ACTIVE_AGE in needed_bar_states
+    need_listing_age = needed_bar_states is None or BarStateKind.LISTING_AGE in needed_bar_states
+    empty_f2d = np.empty((0, 0), dtype=np.float64)
+    empty_i2d = np.empty((0, 0), dtype=np.int64)
+
     tf_ts_grids: list[np.ndarray] = []
     tf_ohlcv_3d: list[np.ndarray] = []
     tf_active_2d: list[np.ndarray] = []
     tf_ffilled_2d: list[np.ndarray] = []
     tf_stale_2d: list[np.ndarray] = []
+    tf_missing_streak_2d: list[np.ndarray] = []
     tf_stale_bars_2d: list[np.ndarray] = []
     tf_active_age_2d: list[np.ndarray] = []
+    tf_listing_age_2d: list[np.ndarray] = []
+    tf_valid_bars_2d: list[np.ndarray] = []
+    tf_first_valid_ts_1d: list[np.ndarray] = []
     base_prev_close_2d: np.ndarray | None = None
 
     final_prev_close = np.full((num_tfs, num_all_syms), _NAN, dtype=np.float64)
     final_has_init = np.zeros((num_tfs, num_all_syms), dtype=np.bool_)
+    final_active = np.zeros((num_tfs, num_all_syms), dtype=np.bool_)
     final_streak = np.zeros((num_tfs, num_all_syms), dtype=np.int64)
+    final_ffilled = np.zeros((num_tfs, num_all_syms), dtype=np.bool_)
     final_stale = np.zeros((num_tfs, num_all_syms), dtype=np.bool_)
     final_active_age = np.zeros((num_tfs, num_all_syms), dtype=np.int64)
+    final_first_valid_ts = np.full((num_tfs, num_all_syms), -1, dtype=np.int64)
+    final_valid_bars = np.zeros((num_tfs, num_all_syms), dtype=np.int64)
 
     is_skip = missing_bar == "skip"
     all_flush_ts = schedule.all_flush_ts
@@ -346,6 +528,20 @@ def _build_tf_ohlcv_frames(
 
     for sub in sub_tapes:
         tf_i = sub.tf_idx
+        is_base = tf_i == base_tf_idx
+        need_streak_2d = is_base or compute_finals
+        need_vb_tf = (is_base and need_valid_bars) or compute_finals
+        frame_flags = (
+            need_o,
+            need_h,
+            need_l,
+            need_v,
+            need_stale_bars,
+            need_active_age,
+            need_listing_age,
+            need_vb_tf,
+            compute_finals,
+        )
         frame_key = (
             "__frame__",
             sub.timeframe,
@@ -355,25 +551,14 @@ def _build_tf_ohlcv_frames(
             missing_bar,
             ffill_limit,
             flush_sig,
-            tf_i == base_tf_idx,
+            is_base,
+            frame_flags,
         )
-        cached_frame = cse_cache.get(frame_key) if cse_cache is not None else None
+        cached_frame: _CachedTfFrame | None = (
+            cse_cache.get(frame_key) if cse_cache is not None else None
+        )
         if cached_frame is not None:
-            (
-                tf_step_ts,
-                ohlcv_3d,
-                active_2d,
-                ffilled_2d,
-                stale_2d,
-                stale_bars_2d,
-                active_age_2d,
-                prev_c_2d,
-                f_pc,
-                f_hi,
-                f_st,
-                f_se,
-                f_age,
-            ) = cached_frame
+            frame = cached_frame
         else:
             has_any_bar = np.zeros(n_flush, dtype=np.bool_)
             first_init_pos = n_flush
@@ -396,167 +581,320 @@ def _build_tf_ohlcv_frames(
             else:
                 step_mask = has_any_bar
 
+            all_steps = bool(np.all(step_mask))
             tf_step_ts = (
                 all_flush_ts
-                if bool(np.all(step_mask))
+                if all_steps
                 else np.ascontiguousarray(all_flush_ts[step_mask], dtype=np.int64)
             )
             t_tf = int(tf_step_ts.shape[0])
-            ohlcv_3d = np.full((t_tf, num_all_syms, num_cols), _NAN, dtype=np.float64)
-            active_2d = np.zeros((t_tf, num_all_syms), dtype=np.bool_)
-            ffilled_2d = np.zeros((t_tf, num_all_syms), dtype=np.bool_)
-            stale_2d = np.zeros((t_tf, num_all_syms), dtype=np.bool_)
-            stale_bars_2d = np.full((t_tf, num_all_syms), _NAN, dtype=np.float64)
-            active_age_2d = np.zeros((t_tf, num_all_syms), dtype=np.float64)
-            prev_c_2d: np.ndarray | None = None
+
+            # Allocate in (col, sym, t) / (sym, t) order so per-symbol scatters are unit-stride
+            ohlcv_cst = np.full((num_cols, num_all_syms, t_tf), _NAN, dtype=np.float64)
+            active_st = np.zeros((num_all_syms, t_tf), dtype=np.bool_)
+            ffilled_st = np.zeros((num_all_syms, t_tf), dtype=np.bool_)
+            stale_st = np.zeros((num_all_syms, t_tf), dtype=np.bool_)
+            streak_st = (
+                np.zeros((num_all_syms, t_tf), dtype=np.int64) if need_streak_2d else empty_i2d
+            )
+            stale_bars_st = (
+                np.full((num_all_syms, t_tf), _NAN, dtype=np.float64)
+                if need_stale_bars
+                else empty_f2d
+            )
+            active_age_st = (
+                np.zeros((num_all_syms, t_tf), dtype=np.float64) if need_active_age else empty_f2d
+            )
+            listing_age_st = (
+                np.full((num_all_syms, t_tf), _NAN, dtype=np.float64)
+                if need_listing_age
+                else empty_f2d
+            )
+            valid_bars_st = (
+                np.zeros((num_all_syms, t_tf), dtype=np.int64) if need_vb_tf else empty_i2d
+            )
+            prev_c_st: np.ndarray | None = None
 
             f_pc = np.full(num_all_syms, _NAN, dtype=np.float64)
             f_hi = np.zeros(num_all_syms, dtype=np.bool_)
             f_st = np.zeros(num_all_syms, dtype=np.int64)
             f_se = np.zeros(num_all_syms, dtype=np.bool_)
             f_age = np.zeros(num_all_syms, dtype=np.int64)
+            f_fv = np.full(num_all_syms, -1, dtype=np.int64)
+            f_vb = np.zeros(num_all_syms, dtype=np.int64)
+
+            row_idx_arr = np.arange(t_tf, dtype=np.int64)
+            seq_1_arr = row_idx_arr + 1
+            seq_1_f64 = seq_1_arr.astype(np.float64) if need_active_age else empty_f2d
+            fin_step_buf = np.zeros(t_tf, dtype=np.bool_)
+            has_bar_buf = np.zeros(t_tf, dtype=np.bool_)
 
             for sym_i in sub.sym_indices:
                 entry = schedule.feed_data.get((tf_i, sym_i))
                 if entry is None:
                     continue
-                fts, fo, fh, fl, fc, fv, faux = entry
-                if fts.shape == tf_step_ts.shape and bool(np.array_equal(fts, tf_step_ts)):
-                    ohlcv_3d[:, sym_i, 0] = fo
-                    ohlcv_3d[:, sym_i, 1] = fh
-                    ohlcv_3d[:, sym_i, 2] = fl
-                    ohlcv_3d[:, sym_i, 3] = fc
-                    ohlcv_3d[:, sym_i, 4] = fv
+                fts, fo, fh, fl, fc, fv_arr, faux = entry
+                if fts.shape == tf_step_ts.shape and (
+                    (all_steps and fts is all_flush_ts) or bool(np.array_equal(fts, tf_step_ts))
+                ):
+                    if need_o:
+                        ohlcv_cst[0, sym_i] = fo
+                    if need_h:
+                        ohlcv_cst[1, sym_i] = fh
+                    if need_l:
+                        ohlcv_cst[2, sym_i] = fl
+                    ohlcv_cst[3, sym_i] = fc
+                    if need_v:
+                        ohlcv_cst[4, sym_i] = fv_arr
                     if aux_name_to_col and faux:
                         for sname, arr in faux.items():
                             col_i = aux_name_to_col.get(sname)
                             if col_i is not None:
-                                ohlcv_3d[:, sym_i, col_i] = arr
-                    active_2d[:, sym_i] = True
+                                ohlcv_cst[col_i, sym_i] = arr
+                    active_st[sym_i] = True
                     fin_mask = np.isfinite(fc)
                     if bool(np.all(fin_mask)):
-                        stale_bars_2d[:, sym_i] = 0.0
-                        active_age_2d[:, sym_i] = np.arange(1, t_tf + 1, dtype=np.float64)
+                        if need_stale_bars:
+                            stale_bars_st[sym_i] = 0.0
+                        if need_active_age:
+                            active_age_st[sym_i] = seq_1_f64
+                        if need_vb_tf:
+                            valid_bars_st[sym_i] = seq_1_arr
                         if t_tf > 0:
-                            f_pc[sym_i] = float(fc[-1])
-                            f_hi[sym_i] = True
-                            f_age[sym_i] = t_tf
+                            fv0 = int(tf_step_ts[0])
+                            f_fv[sym_i] = fv0
+                            if need_listing_age:
+                                listing_age_st[sym_i] = (tf_step_ts - np.int64(fv0)).astype(
+                                    np.float64
+                                ) / _DAY_NS_F
+                            if compute_finals:
+                                f_vb[sym_i] = t_tf
+                                f_pc[sym_i] = float(fc[-1])
+                                f_hi[sym_i] = True
+                                f_age[sym_i] = t_tf
                     else:
-                        stale_bars_2d[:, sym_i] = np.where(fin_mask, 0.0, _NAN)
-                        age = 0
-                        for t in range(t_tf):
-                            if bool(fin_mask[t]):
-                                age += 1
-                                active_age_2d[t, sym_i] = float(age)
-                            else:
-                                age = 0
-                        f_age[sym_i] = age
+                        if need_stale_bars:
+                            stale_bars_st[sym_i] = np.where(fin_mask, 0.0, _NAN)
+                        if need_vb_tf:
+                            valid_bars_st[sym_i] = np.cumsum(fin_mask, dtype=np.int64)
+                        if need_active_age or compute_finals:
+                            reset_idx = np.where(~fin_mask, row_idx_arr, -1)
+                            np.maximum.accumulate(reset_idx, out=reset_idx)
+                            age_i64 = row_idx_arr - reset_idx
+                            if need_active_age:
+                                active_age_st[sym_i] = age_i64.astype(np.float64)
+                            if compute_finals and t_tf > 0:
+                                f_age[sym_i] = int(age_i64[-1])
                         fin_c = np.flatnonzero(fin_mask)
                         if fin_c.size > 0:
-                            f_pc[sym_i] = float(fc[int(fin_c[-1])])
-                            f_hi[sym_i] = True
-                else:
-                    if tf_i == base_tf_idx and prev_c_2d is None:
-                        prev_c_2d = np.full((t_tf, num_all_syms), _NAN, dtype=np.float64)
-                    pos_tf = np.searchsorted(tf_step_ts, fts)
-                    present = np.full(t_tf, -1, dtype=np.int64)
-                    present[pos_tf] = np.arange(fts.shape[0], dtype=np.int64)
-                    mapped_aux = (
-                        [
-                            (col_i, faux[sname])
-                            for sname, col_i in aux_name_to_col.items()
-                            if sname in faux
-                        ]
-                        if (aux_name_to_col and faux)
-                        else []
-                    )
-                    p_close = _NAN
-                    has_init = False
-                    streak = 0
-                    age = 0
-                    for t in range(t_tf):
-                        ri = int(present[t])
-                        if ri >= 0:
-                            streak = 0
-                            cv = float(fc[ri])
-                            ohlcv_3d[t, sym_i, 0] = float(fo[ri])
-                            ohlcv_3d[t, sym_i, 1] = float(fh[ri])
-                            ohlcv_3d[t, sym_i, 2] = float(fl[ri])
-                            ohlcv_3d[t, sym_i, 3] = cv
-                            ohlcv_3d[t, sym_i, 4] = float(fv[ri])
-                            for col_i, arr in mapped_aux:
-                                ohlcv_3d[t, sym_i, col_i] = float(arr[ri])
-                            if _isfinite(cv):
-                                p_close = cv
-                                has_init = True
-                                age += 1
-                                stale_bars_2d[t, sym_i] = 0.0
-                                active_age_2d[t, sym_i] = float(age)
-                            else:
-                                age = 0
-                            active_2d[t, sym_i] = True
-                        elif has_init:
-                            streak += 1
-                            if is_skip:
-                                age = 0
-                            elif ffill_limit is not None and streak > ffill_limit:
-                                stale_2d[t, sym_i] = True
-                                age = 0
-                            else:
-                                ohlcv_3d[t, sym_i, :4] = p_close
-                                ohlcv_3d[t, sym_i, 4] = 0.0
-                                active_2d[t, sym_i] = True
-                                ffilled_2d[t, sym_i] = True
-                                age += 1
-                                stale_bars_2d[t, sym_i] = float(streak)
-                                active_age_2d[t, sym_i] = float(age)
-                        else:
-                            age = 0
-                        if prev_c_2d is not None:
-                            prev_c_2d[t, sym_i] = p_close
-                    f_pc[sym_i] = p_close
-                    f_hi[sym_i] = has_init
-                    f_st[sym_i] = streak
-                    f_age[sym_i] = age
-                    if t_tf > 0:
-                        f_se[sym_i] = bool(stale_2d[t_tf - 1, sym_i])
+                            t0 = int(fin_c[0])
+                            fv0 = int(tf_step_ts[t0])
+                            f_fv[sym_i] = fv0
+                            if need_listing_age:
+                                listing_age_st[sym_i, t0:] = (
+                                    tf_step_ts[t0:] - np.int64(fv0)
+                                ).astype(np.float64) / _DAY_NS_F
+                            if compute_finals:
+                                f_vb[sym_i] = int(fin_c.size)
+                                f_pc[sym_i] = float(fc[int(fin_c[-1])])
+                                f_hi[sym_i] = True
+                    continue
 
-            if prev_c_2d is not None:
-                for sym_i in sub.sym_indices:
-                    if bool(np.all(active_2d[:, sym_i])) and not bool(np.any(ffilled_2d[:, sym_i])):
-                        prev_c_2d[:, sym_i] = ohlcv_3d[:, sym_i, 3]
+                if is_base and compute_finals and prev_c_st is None:
+                    prev_c_st = np.full((num_all_syms, t_tf), _NAN, dtype=np.float64)
 
-            if cse_cache is not None:
-                cse_cache[frame_key] = (
-                    tf_step_ts,
-                    ohlcv_3d,
-                    active_2d,
-                    ffilled_2d,
-                    stale_2d,
-                    stale_bars_2d,
-                    active_age_2d,
-                    prev_c_2d,
-                    f_pc,
-                    f_hi,
-                    f_st,
-                    f_se,
-                    f_age,
+                pos_tf = (
+                    schedule.feed_pos_in_flush[(tf_i, sym_i)]
+                    if all_steps
+                    else np.searchsorted(tf_step_ts, fts)
                 )
+                if pos_tf.size > 1 and not bool(np.all(pos_tf[1:] > pos_tf[:-1])):
+                    keep = np.empty(pos_tf.size, dtype=np.bool_)
+                    keep[:-1] = pos_tf[:-1] != pos_tf[1:]
+                    keep[-1] = True
+                    pos_tf = pos_tf[keep]
+                    fo = fo[keep]
+                    fh = fh[keep]
+                    fl = fl[keep]
+                    fc = fc[keep]
+                    fv_arr = fv_arr[keep]
+                    faux = {k: v[keep] for k, v in faux.items()} if faux else faux
 
-        tf_ts_grids.append(tf_step_ts)
-        tf_ohlcv_3d.append(ohlcv_3d)
-        tf_active_2d.append(active_2d)
-        tf_ffilled_2d.append(ffilled_2d)
-        tf_stale_2d.append(stale_2d)
-        tf_stale_bars_2d.append(stale_bars_2d)
-        tf_active_age_2d.append(active_age_2d)
-        if tf_i == base_tf_idx:
-            base_prev_close_2d = prev_c_2d
-        final_prev_close[tf_i] = f_pc
-        final_has_init[tf_i] = f_hi
-        final_streak[tf_i] = f_st
-        final_stale[tf_i] = f_se
-        final_active_age[tf_i] = f_age
+                if need_o:
+                    ohlcv_cst[0, sym_i, pos_tf] = fo
+                if need_h:
+                    ohlcv_cst[1, sym_i, pos_tf] = fh
+                if need_l:
+                    ohlcv_cst[2, sym_i, pos_tf] = fl
+                ohlcv_cst[3, sym_i, pos_tf] = fc
+                if need_v:
+                    ohlcv_cst[4, sym_i, pos_tf] = fv_arr
+                if aux_name_to_col and faux:
+                    for sname, col_i in aux_name_to_col.items():
+                        if sname in faux:
+                            ohlcv_cst[col_i, sym_i, pos_tf] = faux[sname]
+                active_st[sym_i, pos_tf] = True
+
+                fin_bar_idx = np.flatnonzero(np.isfinite(fc))
+                if fin_bar_idx.size == 0:
+                    continue
+
+                valid_pos = pos_tf[fin_bar_idx]
+                t0 = int(valid_pos[0])
+                fv0 = int(tf_step_ts[t0])
+                f_fv[sym_i] = fv0
+                n_tail = t_tf - t0
+                tail_idx = row_idx_arr[:n_tail]
+
+                if need_stale_bars:
+                    stale_bars_st[sym_i, valid_pos] = 0.0
+                if need_vb_tf or need_active_age or compute_finals:
+                    fin_step_buf[t0:] = False
+                    fin_step_buf[valid_pos] = True
+                    if need_vb_tf:
+                        np.cumsum(fin_step_buf[t0:], dtype=np.int64, out=valid_bars_st[sym_i, t0:])
+                if need_listing_age:
+                    listing_age_st[sym_i, t0:] = (tf_step_ts[t0:] - np.int64(fv0)).astype(
+                        np.float64
+                    ) / _DAY_NS_F
+
+                fin_src_tail = np.full(n_tail, -1, dtype=np.int64)
+                fin_src_tail[valid_pos - t0] = fin_bar_idx
+                np.maximum.accumulate(fin_src_tail, out=fin_src_tail)
+                p_close_tail = fc[fin_src_tail]
+                if prev_c_st is not None:
+                    prev_c_st[sym_i, t0:] = p_close_tail
+
+                has_bar_tail = has_bar_buf[:n_tail]
+                has_bar_tail.fill(False)
+                has_bar_tail[pos_tf[pos_tf >= t0] - t0] = True
+                last_bar_tail = np.where(has_bar_tail, tail_idx, -1)
+                np.maximum.accumulate(last_bar_tail, out=last_bar_tail)
+                streak_tail = tail_idx - last_bar_tail
+                if need_streak_2d:
+                    streak_st[sym_i, t0:] = streak_tail
+
+                miss_tail = ~has_bar_tail
+                if is_skip:
+                    ff_tail = np.zeros(n_tail, dtype=np.bool_)
+                elif ffill_limit is not None:
+                    stale_tail = miss_tail & (streak_tail > ffill_limit)
+                    if bool(np.any(stale_tail)):
+                        stale_st[sym_i, t0:][stale_tail] = True
+                    ff_tail = miss_tail & (streak_tail <= ffill_limit)
+                else:
+                    ff_tail = miss_tail
+
+                if not is_skip and bool(np.any(ff_tail)):
+                    ff_rows = np.flatnonzero(ff_tail) + t0
+                    ff_px = p_close_tail[ff_tail]
+                    if need_o:
+                        ohlcv_cst[0, sym_i, ff_rows] = ff_px
+                    if need_h:
+                        ohlcv_cst[1, sym_i, ff_rows] = ff_px
+                    if need_l:
+                        ohlcv_cst[2, sym_i, ff_rows] = ff_px
+                    ohlcv_cst[3, sym_i, ff_rows] = ff_px
+                    if need_v:
+                        ohlcv_cst[4, sym_i, ff_rows] = 0.0
+                    active_st[sym_i, ff_rows] = True
+                    ffilled_st[sym_i, ff_rows] = True
+                    if need_stale_bars:
+                        stale_bars_st[sym_i, ff_rows] = streak_tail[ff_tail].astype(np.float64)
+
+                if need_active_age or compute_finals:
+                    age_inc_tail = fin_step_buf[t0:] | ff_tail
+                    reset_tail = np.where(~age_inc_tail, tail_idx, -1)
+                    np.maximum.accumulate(reset_tail, out=reset_tail)
+                    age_tail_i64 = tail_idx - reset_tail
+                    if need_active_age:
+                        active_age_st[sym_i, t0:] = age_tail_i64.astype(np.float64)
+                    if compute_finals:
+                        f_age[sym_i] = int(age_tail_i64[-1])
+
+                if compute_finals:
+                    f_pc[sym_i] = float(p_close_tail[-1])
+                    f_hi[sym_i] = True
+                    f_st[sym_i] = int(streak_tail[-1])
+                    f_vb[sym_i] = int(valid_pos.size)
+                    f_se[sym_i] = bool(stale_st[sym_i, t_tf - 1])
+
+            f_act = (
+                active_st[:, -1].copy()
+                if (compute_finals and t_tf > 0)
+                else np.zeros(num_all_syms, dtype=np.bool_)
+            )
+            f_ff = (
+                ffilled_st[:, -1].copy()
+                if (compute_finals and t_tf > 0)
+                else np.zeros(num_all_syms, dtype=np.bool_)
+            )
+
+            if prev_c_st is not None:
+                for sym_i in sub.sym_indices:
+                    if bool(np.all(active_st[sym_i])) and not bool(np.any(ffilled_st[sym_i])):
+                        c_row = ohlcv_cst[3, sym_i]
+                        fin_row = np.isfinite(c_row)
+                        if bool(np.all(fin_row)):
+                            prev_c_st[sym_i] = c_row
+                        else:
+                            fin_idx = np.flatnonzero(fin_row)
+                            if fin_idx.size > 0:
+                                t0_c = int(fin_idx[0])
+                                n_t = t_tf - t0_c
+                                src_idx = np.full(n_t, -1, dtype=np.int64)
+                                src_idx[fin_idx - t0_c] = fin_idx
+                                np.maximum.accumulate(src_idx, out=src_idx)
+                                prev_c_st[sym_i, t0_c:] = c_row[src_idx]
+
+            frame = _CachedTfFrame(
+                ts_grid=tf_step_ts,
+                ohlcv_3d=ohlcv_cst.transpose(2, 1, 0),
+                active_2d=active_st.T,
+                ffilled_2d=ffilled_st.T,
+                stale_2d=stale_st.T,
+                missing_streak_2d=streak_st.T if need_streak_2d else empty_i2d,
+                stale_bars_2d=stale_bars_st.T if need_stale_bars else empty_f2d,
+                active_age_2d=active_age_st.T if need_active_age else empty_f2d,
+                listing_age_2d=listing_age_st.T if need_listing_age else empty_f2d,
+                valid_bars_2d=valid_bars_st.T if need_vb_tf else empty_i2d,
+                base_prev_close_2d=prev_c_st.T if prev_c_st is not None else None,
+                final_prev_close=f_pc,
+                final_has_init=f_hi,
+                final_active=f_act,
+                final_streak=f_st,
+                final_ffilled=f_ff,
+                final_stale=f_se,
+                final_active_age=f_age,
+                final_first_valid_ts=f_fv,
+                final_valid_bars=f_vb,
+            )
+            if cse_cache is not None:
+                cse_cache[frame_key] = frame
+
+        tf_ts_grids.append(frame.ts_grid)
+        tf_ohlcv_3d.append(frame.ohlcv_3d)
+        tf_active_2d.append(frame.active_2d)
+        tf_ffilled_2d.append(frame.ffilled_2d)
+        tf_stale_2d.append(frame.stale_2d)
+        tf_missing_streak_2d.append(frame.missing_streak_2d)
+        tf_stale_bars_2d.append(frame.stale_bars_2d)
+        tf_active_age_2d.append(frame.active_age_2d)
+        tf_listing_age_2d.append(frame.listing_age_2d)
+        tf_valid_bars_2d.append(frame.valid_bars_2d)
+        tf_first_valid_ts_1d.append(frame.final_first_valid_ts)
+        if is_base:
+            base_prev_close_2d = frame.base_prev_close_2d
+        if compute_finals:
+            final_prev_close[tf_i] = frame.final_prev_close
+            final_has_init[tf_i] = frame.final_has_init
+            final_active[tf_i] = frame.final_active
+            final_streak[tf_i] = frame.final_streak
+            final_ffilled[tf_i] = frame.final_ffilled
+            final_stale[tf_i] = frame.final_stale
+            final_active_age[tf_i] = frame.final_active_age
+            final_first_valid_ts[tf_i] = frame.final_first_valid_ts
+            final_valid_bars[tf_i] = frame.final_valid_bars
 
     return _TfFrameBundle(
         ts_grids=tf_ts_grids,
@@ -564,14 +902,22 @@ def _build_tf_ohlcv_frames(
         active_2d=tf_active_2d,
         ffilled_2d=tf_ffilled_2d,
         stale_2d=tf_stale_2d,
+        missing_streak_2d=tf_missing_streak_2d,
         stale_bars_2d=tf_stale_bars_2d,
         active_age_2d=tf_active_age_2d,
+        listing_age_2d=tf_listing_age_2d,
+        valid_bars_2d=tf_valid_bars_2d,
+        first_valid_ts_1d=tf_first_valid_ts_1d,
         base_prev_close_2d=base_prev_close_2d,
         final_prev_close=final_prev_close,
         final_has_init=final_has_init,
+        final_active=final_active,
         final_streak=final_streak,
+        final_ffilled=final_ffilled,
         final_stale=final_stale,
         final_active_age=final_active_age,
+        final_first_valid_ts=final_first_valid_ts,
+        final_valid_bars=final_valid_bars,
     )
 
 
@@ -688,6 +1034,52 @@ def _eval_multi_output_batch(
     return m_arr
 
 
+def _partition_median_1d(arr_1d: np.ndarray, win: int) -> np.ndarray:
+    """Compute exact rolling median over a compacted 1D finite array via ``np.partition``."""
+    mid = win >> 1
+    sw = sliding_window_view(arr_1d, win)
+    if win & 1:
+        return np.partition(sw, mid, axis=1)[:, mid]
+    part = np.partition(sw, (mid - 1, mid), axis=1)
+    return 0.5 * (part[:, mid - 1] + part[:, mid])
+
+
+def _eval_rolling_median_vectorized(
+    v2d: np.ndarray,
+    l_act: np.ndarray,
+    all_act: bool,
+    win: int,
+    res_arr: np.ndarray,
+) -> None:
+    """Vectorized ``RollingOp.MEDIAN`` over active finite rows (0-ULP parity with streaming)."""
+    t_tf, lanes = v2d.shape
+    if t_tf < win or lanes == 0:
+        return
+    if all_act and _isfinite(float(v2d.sum())):
+        mid = win >> 1
+        odd_win = bool(win & 1)
+        n_win = t_tf - win + 1
+        if n_win * lanes * win <= 4_000_000:
+            sw = sliding_window_view(v2d, win, axis=0)
+            if odd_win:
+                res_arr[win - 1 :] = np.partition(sw, mid, axis=2)[:, :, mid]
+            else:
+                part = np.partition(sw, (mid - 1, mid), axis=2)
+                res_arr[win - 1 :] = 0.5 * (part[:, :, mid - 1] + part[:, :, mid])
+            return
+        for lane_i in range(lanes):
+            res_arr[win - 1 :, lane_i] = _partition_median_1d(v2d[:, lane_i], win)
+        return
+
+    for lane_i in range(lanes):
+        col_1d = v2d[:, lane_i]
+        mask = np.isfinite(col_1d) if all_act else (l_act[:, lane_i] & np.isfinite(col_1d))
+        valid_rows = np.flatnonzero(mask)
+        if valid_rows.size < win:
+            continue
+        res_arr[valid_rows[win - 1 :], lane_i] = _partition_median_1d(col_1d[valid_rows], win)
+
+
 def _try_eval_rolling_vectorized(
     expr: Any,
     v2d: np.ndarray,
@@ -724,9 +1116,14 @@ def _try_eval_rolling_vectorized(
         return False
     if isinstance(expr, RollingStatExpr):
         w_rs = expr.window
-        if w_rs > _MAX_VEC_WINDOW or expr.op is RollingOp.MEDIAN:
+        if w_rs > _MAX_VEC_WINDOW:
             return False
         if t_tf < w_rs:
+            return True
+        if expr.op is RollingOp.MEDIAN:
+            _eval_rolling_median_vectorized(
+                v2d, np.empty((0, 0), dtype=np.bool_), True, w_rs, res_arr
+            )
             return True
         sw = sliding_window_view(v2d, w_rs, axis=0)
         match expr.op:
@@ -766,13 +1163,16 @@ def _eval_streaming_batch(
     is_udf = isinstance(expr, UdfExpr)
     udf_lane_states: list[dict[str, Any]] = []
 
-    if (
-        all_act
-        and n_in == 1
-        and t_tf > 0
-        and _try_eval_rolling_vectorized(expr, in_arrs[0], t_tf, res_arr)
-    ):
-        return res_arr, udf_lane_states
+    if n_in == 1 and t_tf > 0:
+        if all_act and _try_eval_rolling_vectorized(expr, in_arrs[0], t_tf, res_arr):
+            return res_arr, udf_lane_states
+        if (
+            isinstance(expr, RollingStatExpr)
+            and expr.op is RollingOp.MEDIAN
+            and expr.window <= _MAX_VEC_WINDOW
+        ):
+            _eval_rolling_median_vectorized(in_arrs[0], l_act, all_act, expr.window, res_arr)
+            return res_arr, udf_lane_states
 
     for idx in range(lanes):
         ev: Any = _make_streaming_evaluator(expr)
@@ -831,7 +1231,7 @@ def _eval_cooldown_batch(
     all_act: bool,
     t_tf: int,
     lanes: int,
-) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray, list[bool]]]:
+) -> tuple[np.ndarray, CooldownFinalState]:
     cd_bars = expr.bars
     res_arr = np.zeros((t_tf, lanes), dtype=np.bool_)
     final_sc = np.zeros(lanes, dtype=np.int64)
@@ -852,7 +1252,7 @@ def _eval_cooldown_batch(
         final_sc[idx] = sc
         final_lf[idx] = lf
         final_out[idx] = out_l[-1] if t_tf > 0 else False
-    return res_arr, (final_sc, final_lf, final_out)
+    return res_arr, CooldownFinalState(step_counts=final_sc, last_fired=final_lf, outputs=final_out)
 
 
 def _eval_value_when_batch(
@@ -923,13 +1323,15 @@ def _eval_session_range_batch(
     all_act: bool,
     t_tf: int,
     lanes: int,
-) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+) -> tuple[np.ndarray, SessionRangeFinalState]:
     m_arr = np.full((4, t_tf, lanes), _NAN, dtype=np.float64)
     final_sids = np.full(lanes, _NO_SESSION, dtype=np.int64)
     final_high = np.full(lanes, _NAN, dtype=np.float64)
     final_low = np.full(lanes, _NAN, dtype=np.float64)
     if t_tf == 0:
-        return m_arr, (final_sids, final_high, final_low)
+        return m_arr, SessionRangeFinalState(
+            last_session_ids=final_sids, running_high=final_high, running_low=final_low
+        )
 
     base_in = sess_ids != _NO_SESSION
 
@@ -958,7 +1360,146 @@ def _eval_session_range_batch(
     else:
         for idx in range(lanes):
             _fill(base_in & l_act[:, idx], high_arr[:, idx], low_arr[:, idx], idx)
-    return m_arr, (final_sids, final_high, final_low)
+    return m_arr, SessionRangeFinalState(
+        last_session_ids=final_sids, running_high=final_high, running_low=final_low
+    )
+
+
+def _eval_universe_select_batch(
+    expr: UniverseSelectExpr,
+    *,
+    plan: StrategyPlan,
+    tape: CompiledTape,
+    frames: _TfFrameBundle,
+    tf_name_to_idx: dict[str, int],
+    ts_tf: np.ndarray,
+    t_tf: int,
+    num_tradable: int,
+    where_arr: np.ndarray | None,
+    by_arr: np.ndarray | None,
+) -> tuple[np.ndarray, UniverseSelectFinalState]:
+    """Evaluate ``UniverseSelectExpr`` across ``(t_tf, num_tradable)`` matching streaming 0-ULP."""
+    res_arr = np.zeros((t_tf, num_tradable), dtype=np.bool_)
+    empty_last = np.zeros(num_tradable, dtype=np.bool_)
+    if t_tf == 0 or num_tradable <= 0:
+        return res_arr, UniverseSelectFinalState(
+            cohort_state=UniverseCohortState(),
+            outputs=empty_last,
+        )
+
+    assert plan.base_timeframe is not None and plan.tradable_symbols is not None
+    base_tf = plan.base_timeframe
+    base_tf_idx = tape.base_tf_idx
+    u_spec = expr.spec
+    trad_syms = plan.tradable_symbols
+    excl_set = frozenset(u_spec.exclude)
+    excl_mask = np.asarray([s in excl_set for s in trad_syms], dtype=np.bool_)
+    max_sb = resolve_ffill_limit(u_spec.max_stale, base_tf)
+
+    active_base = frames.active_2d[base_tf_idx][:, :num_tradable]
+    ffilled_base = frames.ffilled_2d[base_tf_idx][:, :num_tradable]
+    stale_base = frames.stale_2d[base_tf_idx][:, :num_tradable]
+    streak_base = frames.missing_streak_2d[base_tf_idx][:, :num_tradable]
+    live_2d = _compute_universe_live_mask(active_base, stale_base, streak_base, max_sb)
+
+    override = tape.stage1_override_box[0]
+    if override is not None:
+        if override.sorted_ts.size > 0:
+            ov_idx = np.searchsorted(override.sorted_ts, ts_tf, side="right") - 1
+            valid_ov = ov_idx >= 0
+            if bool(np.any(valid_ov)):
+                res_arr[valid_ov] = (
+                    override.masks_2d[ov_idx[valid_ov], :num_tradable]
+                    & live_2d[valid_ov]
+                    & (~excl_mask[None, :])
+                )
+        return res_arr, UniverseSelectFinalState(
+            cohort_state=UniverseCohortState(),
+            outputs=res_arr[-1].copy(),
+        )
+
+    every_ns = (
+        None if u_spec.every is None or u_spec.every == "base" else u_spec.resolve_every_ns(base_tf)
+    )
+    anchor_ns = u_spec.resolve_anchor_ns(every_ns) if every_ns is not None else 0
+    by_htf_indices = tuple(tf_name_to_idx[tf] for tf in expr.by_timeframes if tf != base_tf)
+
+    htf_fresh_masks: list[np.ndarray] = []
+    for htf_i in by_htf_indices:
+        htf_ts = frames.ts_grids[htf_i]
+        htf_ok = np.zeros((t_tf, num_tradable), dtype=np.bool_)
+        if htf_ts.size > 0:
+            idx_map = np.searchsorted(htf_ts, ts_tf, side="right") - 1
+            valid_h = idx_map >= 0
+            if bool(np.any(valid_h)):
+                rows_h = idx_map[valid_h]
+                htf_ok[valid_h] = frames.active_2d[htf_i][rows_h, :num_tradable] & (
+                    ~frames.ffilled_2d[htf_i][rows_h, :num_tradable]
+                )
+        htf_fresh_masks.append(htf_ok)
+
+    age_spec = u_spec.min_age_spec
+    vbs_base = (
+        frames.valid_bars_2d[base_tf_idx][:, :num_tradable]
+        if age_spec is not None
+        else np.empty((0, 0), dtype=np.int64)
+    )
+    fv_1d = frames.first_valid_ts_1d[base_tf_idx][:num_tradable]
+    cand_2d = _compute_universe_candidate_mask(
+        active_base=active_base,
+        ffilled_base=ffilled_base,
+        stale_base=stale_base,
+        live_base=live_2d,
+        excluded_mask=excl_mask,
+        htf_fresh_masks=htf_fresh_masks,
+        min_age_spec=age_spec,
+        valid_bars_base=vbs_base,
+        first_valid_ts_base=fv_1d,
+        ts_ns=ts_tf,
+        where_vals=where_arr,
+        by_vals=by_arr,
+    )
+
+    eff_min = u_spec.min_size if u_spec.min_size is not None else 1
+    is_ranked = u_spec.is_ranked
+    is_top = u_spec.top is not None
+    k_val = u_spec.top if u_spec.top is not None else (u_spec.bottom or 0)
+    buf_val = u_spec.buffer
+
+    state = UniverseCohortState()
+    latched_mask_1d = np.zeros(num_tradable, dtype=np.bool_)
+    ts_list = ts_tf.tolist()
+
+    for t in range(t_tf):
+        ts_ev = ts_list[t]
+        bucket_id = (ts_ev - anchor_ns) // every_ns if every_ns is not None else None
+        if state.should_reconstitute(every_ns, bucket_id):
+            prev_cohort = state.cohort
+            eligible = np.flatnonzero(cand_2d[t]).tolist()
+            state.apply_reconstitution(
+                eligible,
+                eff_min_size=eff_min,
+                is_ranked=is_ranked,
+                by_vals=by_arr[t] if by_arr is not None else None,
+                tradable_symbols=trad_syms,
+                is_top=is_top,
+                k=k_val,
+                buffer=buf_val,
+                every_ns=every_ns,
+                bucket_id=bucket_id,
+            )
+            if state.cohort is not prev_cohort and state.cohort != prev_cohort:
+                latched_mask_1d.fill(False)
+                for idx_i in state.cohort:
+                    latched_mask_1d[idx_i] = True
+
+        if state.is_active:
+            res_arr[t] = latched_mask_1d & live_2d[t]
+
+    return res_arr, UniverseSelectFinalState(
+        cohort_state=state,
+        outputs=res_arr[-1].copy(),
+    )
 
 
 def _eval_all_slots(
@@ -970,14 +1511,7 @@ def _eval_all_slots(
     missing_bar: MissingBarPolicy,
     ffill_limit: int | None,
     cse_cache: dict[Any, Any] | None,
-) -> tuple[
-    dict[int, np.ndarray],
-    dict[int, np.ndarray],
-    dict[int, tuple[np.ndarray, np.ndarray, list[bool]]],
-    dict[int, np.ndarray],
-    dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]],
-    dict[int, list[dict[str, Any]]],
-]:
+) -> _SlotEvalResult:
     sub_tapes = tape.sub_tapes
     width = tape.width
     num_tradable = tape.num_tradable
@@ -989,21 +1523,23 @@ def _eval_all_slots(
     slot_tf: dict[int, int] = {}
     multi_slot_vals: dict[int, np.ndarray] = {}
     hold_final: dict[int, np.ndarray] = {}
-    cooldown_final: dict[int, tuple[np.ndarray, np.ndarray, list[bool]]] = {}
+    cooldown_final: dict[int, CooldownFinalState] = {}
     value_when_final: dict[int, np.ndarray] = {}
-    session_range_final: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    session_range_final: dict[int, SessionRangeFinalState] = {}
     udf_final: dict[int, list[dict[str, Any]]] = {}
+    universe_select_final: dict[int, UniverseSelectFinalState] = {}
 
     uni_where_slot = plan.universe_where_slot
-    uni_where_cse = (
-        plan.slots[uni_where_slot].expr.cse_key() if uni_where_slot is not None else None
-    )
+    uni_spec_cse = plan.universe_spec.cse_key()
+    override_sig = id(tape.raw_stage1_override) if tape.raw_stage1_override is not None else None
+    stage2_u_key: Any = (uni_spec_cse, override_sig) if override_sig is not None else uni_spec_cse
     cse_side_tables: tuple[tuple[type, dict[int, Any]], ...] = (
         (MultiOutputRoot, multi_slot_vals),
         (HoldExpr, hold_final),
         (CooldownExpr, cooldown_final),
         (ValueWhenExpr, value_when_final),
         (UdfExpr, udf_final),
+        (UniverseSelectExpr, universe_select_final),
     )
 
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
@@ -1032,11 +1568,12 @@ def _eval_all_slots(
                 continue
             if isinstance(expr, BarField | StreamField | BarStateExpr):
                 if isinstance(expr, BarStateExpr):
-                    src_2d = (
-                        frames.stale_bars_2d[tf_i]
-                        if expr.kind is BarStateKind.STALE_BARS
-                        else frames.active_age_2d[tf_i]
-                    )
+                    if expr.kind is BarStateKind.STALE_BARS:
+                        src_2d = frames.stale_bars_2d[tf_i]
+                    elif expr.kind is BarStateKind.LISTING_AGE:
+                        src_2d = frames.listing_age_2d[tf_i]
+                    else:
+                        src_2d = frames.active_age_2d[tf_i]
                 else:
                     src_2d = ohlcv_tf[:, :, _resolve_field_col(expr, aux_name_to_col)]
                 if expr.symbol is not None:
@@ -1053,7 +1590,20 @@ def _eval_all_slots(
             s_cache_key: Any = None
             side_tbl = next((tbl for cls, tbl in cse_side_tables if isinstance(expr, cls)), None)
             if cse_cache is not None:
-                u_key = uni_where_cse if expr.has_cs_node() else None
+                if isinstance(expr, UniverseSelectExpr):
+                    u_key: Any = stage2_u_key
+                elif expr.has_cs_node():
+                    if slot.uni_mask_slot == uni_where_slot and slot.uni_mask_slot is not None:
+                        u_key = stage2_u_key
+                    elif slot.uni_mask_slot is not None:
+                        u_key = (
+                            "__stage1_where__",
+                            plan.slots[slot.uni_mask_slot].expr.cse_key(),
+                        )
+                    else:
+                        u_key = None
+                else:
+                    u_key = None
                 tf_sig = (t_tf, int(ts_tf[0]), int(ts_tf[-1])) if t_tf > 0 else (0, 0, 0)
                 s_cache_key = (
                     "__slot__",
@@ -1072,10 +1622,13 @@ def _eval_all_slots(
                 )
                 hit = cse_cache.get(s_cache_key)
                 if hit is not None:
-                    if isinstance(expr, SessionRangeNode):
-                        slot_vals[sid], multi_slot_vals[sid], session_range_final[sid] = hit
-                    elif side_tbl is not None:
-                        slot_vals[sid], side_tbl[sid] = hit
+                    if isinstance(hit, _CachedSessionRangeSlot):
+                        slot_vals[sid] = hit.values
+                        multi_slot_vals[sid] = hit.multi_vals
+                        session_range_final[sid] = hit.final_state
+                    elif isinstance(hit, _CachedStatefulSlot) and side_tbl is not None:
+                        slot_vals[sid] = hit.values
+                        side_tbl[sid] = hit.final_state
                     else:
                         slot_vals[sid] = hit
                     continue
@@ -1083,7 +1636,8 @@ def _eval_all_slots(
             res_arr = _eval_single_slot(
                 slot,
                 plan=plan,
-                tf_key=tf_key,
+                tape=tape,
+                tf_name_to_idx=tf_name_to_idx,
                 tf_ns=sub_tapes[tf_i].tf_ns,
                 ts_tf=ts_tf,
                 t_tf=t_tf,
@@ -1097,33 +1651,37 @@ def _eval_all_slots(
                 value_when_final=value_when_final,
                 session_range_final=session_range_final,
                 udf_final=udf_final,
+                universe_select_final=universe_select_final,
                 sym_to_idx=sym_to_idx,
                 sym_idx=sym_idx,
                 lanes=lanes,
                 num_tradable=num_tradable,
                 width=width,
-                uni_where_slot=uni_where_slot,
             )
             slot_vals[sid] = res_arr
             if cse_cache is not None and s_cache_key is not None:
                 if isinstance(expr, SessionRangeNode):
-                    cse_cache[s_cache_key] = (
-                        res_arr,
-                        multi_slot_vals[sid],
-                        session_range_final[sid],
+                    cse_cache[s_cache_key] = _CachedSessionRangeSlot(
+                        values=res_arr,
+                        multi_vals=multi_slot_vals[sid],
+                        final_state=session_range_final[sid],
                     )
                 elif side_tbl is not None:
-                    cse_cache[s_cache_key] = (res_arr, side_tbl[sid])
+                    cse_cache[s_cache_key] = _CachedStatefulSlot(
+                        values=res_arr,
+                        final_state=side_tbl[sid],
+                    )
                 else:
                     cse_cache[s_cache_key] = res_arr
 
-    return (
-        slot_vals,
-        hold_final,
-        cooldown_final,
-        value_when_final,
-        session_range_final,
-        udf_final,
+    return _SlotEvalResult(
+        slot_vals=slot_vals,
+        hold_final=hold_final,
+        cooldown_final=cooldown_final,
+        value_when_final=value_when_final,
+        session_range_final=session_range_final,
+        udf_final=udf_final,
+        universe_select_final=universe_select_final,
     )
 
 
@@ -1131,7 +1689,8 @@ def _eval_single_slot(
     slot: SlotSpec,
     *,
     plan: StrategyPlan,
-    tf_key: str,
+    tape: CompiledTape,
+    tf_name_to_idx: dict[str, int],
     tf_ns: int,
     ts_tf: np.ndarray,
     t_tf: int,
@@ -1141,16 +1700,16 @@ def _eval_single_slot(
     slot_tf: dict[int, int],
     multi_slot_vals: dict[int, np.ndarray],
     hold_final: dict[int, np.ndarray],
-    cooldown_final: dict[int, tuple[np.ndarray, np.ndarray, list[bool]]],
+    cooldown_final: dict[int, CooldownFinalState],
     value_when_final: dict[int, np.ndarray],
-    session_range_final: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]],
+    session_range_final: dict[int, SessionRangeFinalState],
     udf_final: dict[int, list[dict[str, Any]]],
+    universe_select_final: dict[int, UniverseSelectFinalState],
     sym_to_idx: dict[str, int],
     sym_idx: int | None,
     lanes: int,
     num_tradable: int,
     width: int,
-    uni_where_slot: int | None,
 ) -> np.ndarray:
     sid = slot.slot_id
     expr = slot.expr
@@ -1205,21 +1764,49 @@ def _eval_single_slot(
         return res_arr
 
     if isinstance(expr, CsExpr):
-        src_arr = np.broadcast_to(slot_vals[slot.child_slots[0]], (t_tf, num_tradable))
+        src_sid, fac_sid, wb_sid, where_sid = _unpack_cs_child_slots(expr, slot.child_slots)
+        src_arr = np.broadcast_to(slot_vals[src_sid], (t_tf, num_tradable))
         mask_2d = active_tf[:, :num_tradable]
-        if tf_key == plan.base_timeframe and uni_where_slot is not None:
-            mask_2d = mask_2d & np.broadcast_to(slot_vals[uni_where_slot], (t_tf, num_tradable))
-        if expr.where is not None:
-            w_idx = 2 if expr.factor is not None else 1
-            mask_2d = mask_2d & np.broadcast_to(
-                slot_vals[slot.child_slots[w_idx]], (t_tf, num_tradable)
-            )
+        if slot.uni_mask_slot is not None:
+            mask_2d = mask_2d & np.broadcast_to(slot_vals[slot.uni_mask_slot], (t_tf, num_tradable))
+        if where_sid is not None:
+            mask_2d = mask_2d & np.broadcast_to(slot_vals[where_sid], (t_tf, num_tradable))
         fac_2d = (
-            np.broadcast_to(slot_vals[slot.child_slots[1]], (t_tf, num_tradable))
-            if expr.factor is not None
+            np.broadcast_to(slot_vals[fac_sid], (t_tf, num_tradable))
+            if fac_sid is not None
             else None
         )
-        return np.asarray(eval_cs_op_2d(expr, src_arr, mask_2d, factor_2d=fac_2d))
+        wb_2d = (
+            np.broadcast_to(slot_vals[wb_sid], (t_tf, num_tradable)) if wb_sid is not None else None
+        )
+        return np.asarray(
+            eval_cs_op_2d(expr, src_arr, mask_2d, factor_2d=fac_2d, weight_by_2d=wb_2d)
+        )
+
+    if isinstance(expr, UniverseSelectExpr):
+        where_sid, by_sid = expr.resolve_child_slots(slot.child_slots)
+        where_2d = (
+            np.broadcast_to(slot_vals[where_sid], (t_tf, num_tradable))
+            if where_sid is not None
+            else None
+        )
+        by_2d = (
+            np.broadcast_to(slot_vals[by_sid], (t_tf, num_tradable)) if by_sid is not None else None
+        )
+        res_arr, us_st = _eval_universe_select_batch(
+            expr,
+            plan=plan,
+            tape=tape,
+            frames=frames,
+            tf_name_to_idx=tf_name_to_idx,
+            ts_tf=ts_tf,
+            t_tf=t_tf,
+            num_tradable=num_tradable,
+            where_arr=where_2d,
+            by_arr=by_2d,
+        )
+        universe_select_final[sid] = us_st
+        return res_arr
 
     ref_indices = tuple(sorted(sym_to_idx[s] for s in expr.referenced_symbols()))
     l_act = _lane_active_2d(active_tf, t_tf, lanes, sym_idx, ref_indices, is_vec)
@@ -1324,6 +1911,78 @@ def _eval_single_slot(
     raise CompilationError(f"Unsupported AST node in backtest precompute: {type(expr).__name__}.")
 
 
+def evaluate_stage1_universe_mask(
+    *,
+    plan: StrategyPlan,
+    quantized_ohlcv_by_sym_tf: Mapping[tuple[str, str], QuantizedOhlcvTuple],
+    missing_bar: MissingBarPolicy,
+    ffill_limit: int | None,
+    cse_cache: dict[Any, Any] | None = None,
+) -> Stage1UniverseMaskResult | None:
+    """Evaluate a Stage-1 universe probe ``StrategyPlan`` and return its causal membership mask."""
+    u_slot = plan.universe_where_slot
+    if u_slot is None:
+        return None
+    tape = _compile_tape(plan)
+    schedule = _build_flush_schedule(tape, quantized_ohlcv_by_sym_tf)
+    if schedule is None:
+        return None
+
+    needed_bar_fields: set[str] = {"close"}
+    needed_bar_states: set[BarStateKind] = set()
+    for slot in plan.slots:
+        sexpr = slot.expr
+        if isinstance(sexpr, BarField):
+            needed_bar_fields.add(sexpr.field)
+        elif isinstance(sexpr, BarStateExpr):
+            needed_bar_states.add(sexpr.kind)
+
+    frames = _build_tf_ohlcv_frames(
+        tape,
+        schedule,
+        missing_bar=missing_bar,
+        ffill_limit=ffill_limit,
+        cse_cache=cse_cache,
+        needed_bar_fields=frozenset(needed_bar_fields),
+        needed_bar_states=frozenset(needed_bar_states),
+        need_valid_bars=plan.universe_spec.min_age_spec is not None,
+        compute_finals=False,
+    )
+    base_ts_grid = frames.ts_grids[tape.base_tf_idx]
+    if base_ts_grid.size == 0:
+        return None
+
+    flush_sig = (
+        schedule.n_flush,
+        int(schedule.all_flush_ts[0]),
+        int(schedule.all_flush_ts[-1]),
+    )
+    eval_res = _eval_all_slots(
+        plan,
+        tape,
+        frames,
+        flush_sig=flush_sig,
+        missing_bar=missing_bar,
+        ffill_limit=ffill_limit,
+        cse_cache=cse_cache,
+    )
+    raw_u_arr = eval_res.slot_vals.get(u_slot)
+    tradable_symbols = tape.all_symbols[: tape.num_tradable]
+    n_u = len(tradable_symbols)
+    if raw_u_arr is None or n_u == 0 or raw_u_arr.shape[0] == 0:
+        return None
+    mask_2d = (
+        np.broadcast_to(raw_u_arr, (raw_u_arr.shape[0], n_u))
+        if raw_u_arr.shape[1] == 1 and n_u > 1
+        else raw_u_arr[:, :n_u]
+    )
+    return Stage1UniverseMaskResult(
+        base_ts_ns=base_ts_grid,
+        tradable_symbols=tradable_symbols,
+        mask_2d=mask_2d,
+    )
+
+
 def precompute_backtest_tape(
     *,
     plan: StrategyPlan,
@@ -1361,14 +2020,7 @@ def precompute_backtest_tape(
         int(schedule.all_flush_ts[0]),
         int(schedule.all_flush_ts[-1]),
     )
-    (
-        slot_vals,
-        hold_final,
-        cooldown_final,
-        value_when_final,
-        session_range_final,
-        udf_final,
-    ) = _eval_all_slots(
+    eval_res = _eval_all_slots(
         plan,
         tape,
         frames,
@@ -1377,6 +2029,7 @@ def precompute_backtest_tape(
         ffill_limit=ffill_limit,
         cse_cache=cse_cache,
     )
+    slot_vals = eval_res.slot_vals
 
     num_tradable = tape.num_tradable
     fslots = {
@@ -1408,6 +2061,7 @@ def precompute_backtest_tape(
     base_active_2d = frames.active_2d[base_tf_idx]
     base_ffilled_2d = frames.ffilled_2d[base_tf_idx]
     base_stale_2d = frames.stale_2d[base_tf_idx]
+    base_missing_streak_2d = frames.missing_streak_2d[base_tf_idx]
 
     close_lists = tuple(base_ohlcv_3d[:, i, 3].tolist() for i in range(num_tradable))
     active_lists = tuple(base_active_2d[:, i].tolist() for i in range(num_tradable))
@@ -1458,6 +2112,11 @@ def precompute_backtest_tape(
     sa_long_en = _sa_col(plan.long_enter_slot)
     sa_short_en = _sa_col(plan.short_enter_slot)
 
+    pos_mask = schedule.actual_arr > 0
+    all_pos = bool(np.all(pos_mask))
+    fast_ts = schedule.all_flush_ts if all_pos else schedule.all_flush_ts[pos_mask]
+    fast_cnts = schedule.actual_arr if all_pos else schedule.actual_arr[pos_mask]
+
     base_ts_list = base_ts_grid.tolist()
     state = PrecomputedTapeState(
         active=True,
@@ -1468,6 +2127,7 @@ def precompute_backtest_tape(
         active_base=base_active_2d,
         ffilled_base=base_ffilled_2d,
         stale_base=base_stale_2d,
+        missing_streak_base=base_missing_streak_2d,
         fslots=fslots,
         flists=flists,
         blists=blists,
@@ -1481,23 +2141,28 @@ def precompute_backtest_tape(
         sa_long_en=sa_long_en,
         sa_short_en=sa_short_en,
         fast_barrier_ready=(
-            (not schedule.incomplete_ts) and schedule.all_strictly_mono and (not is_live)
+            schedule.all_strictly_mono and (not is_live) and all_pos and schedule.htf_all_aligned
         ),
-        all_ts=schedule.all_flush_ts.tolist(),
-        expected_counts=schedule.expected_arr.tolist(),
+        all_ts=fast_ts.tolist(),
+        expected_counts=fast_cnts.tolist(),
         final_sync=PrecompFinalSync(
-            bar_state=(
-                frames.final_prev_close,
-                frames.final_has_init,
-                frames.final_streak,
-                frames.final_stale,
-                frames.final_active_age,
+            bar_state=BarStateSnapshot(
+                prev_close=frames.final_prev_close,
+                has_init_bar=frames.final_has_init,
+                step_active=frames.final_active,
+                missing_streak=frames.final_streak,
+                bar_is_ffilled=frames.final_ffilled,
+                stale_expired=frames.final_stale,
+                active_age=frames.final_active_age,
+                first_valid_ts_ns=frames.final_first_valid_ts,
+                valid_bars_seen=frames.final_valid_bars,
             ),
-            hold=hold_final,
-            cooldown=cooldown_final,
-            value_when=value_when_final,
-            session_range=session_range_final,
-            udf=udf_final,
+            hold=eval_res.hold_final,
+            cooldown=eval_res.cooldown_final,
+            value_when=eval_res.value_when_final,
+            session_range=eval_res.session_range_final,
+            udf=eval_res.udf_final,
+            universe_select=eval_res.universe_select_final,
         ),
     )
     return state, schedule.incomplete_ts
@@ -1513,12 +2178,12 @@ def sync_precomp_final_state_to_tape(state: PrecomputedTapeState, tape: Compiled
         ex = tape.hold_execs.get(sid)
         if ex is not None:
             ex.latches[...] = latches
-    for sid, (sc, lf, out_b) in sync.cooldown.items():
+    for sid, cd_st in sync.cooldown.items():
         ex = tape.cooldown_execs.get(sid)
         if ex is not None:
-            ex.step_counts[...] = sc
-            ex.last_fired[...] = lf
-            for idx, b_val in enumerate(out_b):
+            ex.step_counts[...] = cd_st.step_counts
+            ex.last_fired[...] = cd_st.last_fired
+            for idx, b_val in enumerate(cd_st.outputs):
                 _write_slot(tape.bbuf, sid, idx, bool(b_val), ex.is_vec)
     for sid, latches in sync.value_when.items():
         ex = tape.value_when_execs.get(sid)
@@ -1526,12 +2191,12 @@ def sync_precomp_final_state_to_tape(state: PrecomputedTapeState, tape: Compiled
             ex.latches[...] = latches
             for idx, f_val in enumerate(latches.tolist()):
                 _write_slot(tape.fbuf, sid, idx, float(f_val), ex.is_vec)
-    for sid, (sids_arr, hi_arr, lo_arr) in sync.session_range.items():
+    for sid, sr_st in sync.session_range.items():
         ex = tape.session_range_execs.get(sid)
         if ex is not None:
-            ex.last_session_ids[...] = sids_arr
-            ex.running_high[...] = hi_arr
-            ex.running_low[...] = lo_arr
+            ex.last_session_ids[...] = sr_st.last_session_ids
+            ex.running_high[...] = sr_st.running_high
+            ex.running_low[...] = sr_st.running_low
             ex.sync_outputs(tape.fbuf)
     for sid, states in sync.udf.items():
         ex = tape.udf_execs.get(sid)
@@ -1539,4 +2204,10 @@ def sync_precomp_final_state_to_tape(state: PrecomputedTapeState, tape: Compiled
             for idx, (ev, st) in enumerate(zip(ex.evaluators, states, strict=True)):
                 ev.load_state(st)
                 _write_slot(tape.fbuf, sid, idx, ev.value, ex.is_vec)
+    for sid, us_final in sync.universe_select.items():
+        us_ex = tape.universe_select_execs.get(sid)
+        if us_ex is not None:
+            us_ex.state = us_final.cohort_state.copy()
+            tape.bbuf[sid, :] = False
+            tape.bbuf[sid, : tape.num_tradable] = us_final.outputs
     state.synced = True

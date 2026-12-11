@@ -1,4 +1,4 @@
-"""Command-line interface for ``naughty`` (init, backtest, run, stop, report)."""
+"""CLI for ``naughty`` (init, backtest, sweep, validate, run, ps, logs, stop, flatten, report)."""
 
 import argparse
 import contextlib
@@ -6,6 +6,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass
+lazy import ast
 lazy import hashlib
 lazy import importlib
 lazy import importlib.resources
@@ -13,46 +14,97 @@ lazy import importlib.util
 lazy import inspect
 lazy import json
 lazy import math
+lazy import operator
 lazy import shlex
 lazy import signal
 lazy import threading
+lazy import time
 lazy import traceback
 lazy from collections.abc import Callable, Generator, Mapping, Sequence
 lazy from dataclasses import asdict
+lazy from datetime import UTC, datetime
 lazy from importlib.resources.abc import Traversable
 lazy from pathlib import Path
-lazy from types import ModuleType
+lazy from types import ModuleType, SimpleNamespace
 lazy from typing import Any, Final, TextIO
 
 lazy from nautilus_trader.execution import FeeModel
 
+from naughty.live._defaults import (
+    DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
+    DEFAULT_EVENTS_BACKUP_COUNT,
+    DEFAULT_EVENTS_MAX_BYTES,
+    DEFAULT_OPS_HOST,
+    DEFAULT_OPS_POLL_SECS,
+    DEFAULT_OPS_PORT,
+    DEFAULT_SQL_MAX_ROWS,
+    DEFAULT_SQL_TIMEOUT_MS,
+    DEFAULT_WATCHDOG_SECS,
+)
 lazy import naughty as nt
+lazy from naughty.adapters.base import AdapterError
 lazy from naughty.adapters.hyperliquid import resolve_hl_instrument_id
+lazy from naughty.adapters.live_venue import resolve_live_venue
+lazy from naughty.compiler.risk import RiskLimits
 lazy from naughty.expr import InvalidExprError, NaughtyError, parse_wall_duration_ns
-lazy from naughty.live.ledger import LEDGER_FILENAME
+lazy from naughty.live.ledger import (
+    LEDGER_FILENAME,
+    LiveLedgerReader,
+    ledger_schema_prompt,
+)
+lazy from naughty.live.ops import (
+    OpsServer,
+    ops_config_from_env,
+)
 lazy from naughty.live.report import (
+    CellAlign,
     ReportSection,
+    build_fleet_snapshot,
     build_run_report,
+    fleet_to_json_payload,
+    format_event_line,
+    format_fleet_table,
     format_run_report,
+    render_table,
     report_to_json_payload,
+    supports_unicode,
 )
 lazy from naughty.live.service import (
     CommandRunner,
+    LogSource,
+    RunStatus,
     ServiceError,
     build_service_exec_start,
     default_run_name,
     default_runs_root,
+    flatten_run,
+    follow_events_log,
+    halt_run,
+    inspect_run_status,
     install_and_start_service,
+    read_events_log,
+    resolve_log_source,
     resolve_run_dir,
+    resume_run,
     sanitize_run_name,
     stop_run,
+    stream_journal_logs,
+    unit_name_for_run,
+)
+lazy from naughty.live.sinks import WebhookSink
+lazy from naughty.live.watchdog import (
+    require_finite_secs,
+    resolve_equity_snapshot_interval_secs,
+    resolve_stale_feed_timeout_secs,
 )
 lazy from naughty.runner.data import _DATA_FILE_SUFFIXES
 lazy from naughty.strategy import Strategy, StrategyTemplate
+lazy from naughty.validation.stats import _MINIMIZED_METRICS
 
 type _SubParsersAction = argparse._SubParsersAction[argparse.ArgumentParser]
 type _CommandHandler = Callable[[argparse.Namespace], int]
 type _Strategy = Strategy
+type _StrategyTemplate = StrategyTemplate[Any]
 type _FeeModel = FeeModel
 
 _DEFAULT_PROJECT_FOLDER: Final[str] = "naughty-project"
@@ -68,6 +120,7 @@ _LITERAL_PARAMS: Final[frozendict[str, Any]] = frozendict(
 )
 _SLUG_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
 _SERVICE_COMMAND_RUNNER: CommandRunner | None = None
+_LOGS_FOLLOW_STOP_EVENT: threading.Event | None = None
 
 _ANSI_RESET: Final[str] = "\033[0m"
 _ANSI_BOLD: Final[str] = "\033[1m"
@@ -177,6 +230,216 @@ def _validate_nonneg_int(value: int, flag_name: str) -> int:
             exit_code=2,
         )
     return value
+
+
+def _validate_finite_float(value: float, flag_name: str) -> float:
+    if not math.isfinite(value):
+        raise CliError(f"{flag_name} must be a finite number, got {value!r}.", exit_code=2)
+    return value
+
+
+def _validate_open_unit_float(value: float, flag_name: str) -> float:
+    if not math.isfinite(value) or not (0.0 < value < 1.0):
+        raise CliError(
+            f"{flag_name} must be strictly between 0 and 1, got {value!r}.",
+            exit_code=2,
+        )
+    return value
+
+
+def _validate_even_int(value: int, flag_name: str, *, minimum: int = 4) -> int:
+    if value < minimum or value % 2 != 0:
+        raise CliError(
+            f"{flag_name} must be an even integer >= {minimum}, got {value!r}.",
+            exit_code=2,
+        )
+    return value
+
+
+def _parse_multipliers_arg(raw: str) -> tuple[float, ...]:
+    tokens = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    if not tokens:
+        raise CliError(
+            f"Invalid --multipliers value {raw!r}: must contain at least one number.",
+            hint="Pass comma-separated non-negative floats (e.g. `--multipliers 1.0,1.5,2.0,3.0`).",
+            exit_code=2,
+        )
+    values: list[float] = []
+    for tok in tokens:
+        try:
+            val = float(tok)
+        except ValueError as exc:
+            raise CliError(
+                f"Invalid number {tok!r} in --multipliers {raw!r}.",
+                hint="Pass comma-separated non-negative floats (e.g. `1.0,1.5,2.0,3.0`).",
+                exit_code=2,
+            ) from exc
+        if not math.isfinite(val) or val < 0.0:
+            raise CliError(
+                f"--multipliers values must be finite numbers >= 0, got {tok!r}.",
+                exit_code=2,
+            )
+        values.append(val)
+    return tuple(values)
+
+
+def _compile_where_predicate(raw: str) -> Callable[[SimpleNamespace], bool]:
+    """Parse a safe boolean filter expression over sweep parameters (no arbitrary eval)."""
+    expr_text = raw.strip()
+    if not expr_text:
+        raise CliError("--where expression cannot be empty.", exit_code=2)
+    try:
+        tree = ast.parse(expr_text, mode="eval")
+    except SyntaxError as exc:
+        raise CliError(
+            f"Invalid --where expression {raw!r}: {exc.msg}",
+            hint="Use a boolean comparison like `--where 'fast < slow'`.",
+            exit_code=2,
+        ) from exc
+
+    unary_ops: dict[type[ast.unaryop], Callable[[Any], Any]] = {
+        ast.UAdd: operator.pos,
+        ast.USub: operator.neg,
+        ast.Not: operator.not_,
+    }
+    bin_ops: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
+        ast.Add: operator.add,
+        ast.Sub: operator.sub,
+        ast.Mult: operator.mul,
+        ast.Div: operator.truediv,
+        ast.FloorDiv: operator.floordiv,
+        ast.Mod: operator.mod,
+        ast.Pow: operator.pow,
+    }
+    cmp_ops: dict[type[ast.cmpop], Callable[[Any, Any], bool]] = {
+        ast.Lt: operator.lt,
+        ast.LtE: operator.le,
+        ast.Gt: operator.gt,
+        ast.GtE: operator.ge,
+        ast.Eq: operator.eq,
+        ast.NotEq: operator.ne,
+        ast.In: lambda a, b: a in b,
+        ast.NotIn: lambda a, b: a not in b,
+    }
+
+    def _validate_node(node: ast.AST) -> None:
+        match node:
+            case ast.Expression(body=body):
+                _validate_node(body)
+            case ast.Constant(value=bool() | int() | float() | str() | None):
+                return
+            case ast.Name(id=ident):
+                if ident.startswith("_"):
+                    raise CliError(
+                        f"Disallowed identifier {ident!r} in --where expression.", exit_code=2
+                    )
+            case ast.Attribute(value=ast.Name(id=base), attr=attr):
+                if base.startswith("_") or attr.startswith("_"):
+                    raise CliError(
+                        f"Disallowed attribute access {base}.{attr} in --where expression.",
+                        exit_code=2,
+                    )
+            case ast.UnaryOp(op=op, operand=operand) if type(op) in unary_ops:
+                _validate_node(operand)
+            case ast.BinOp(left=left, op=op, right=right) if type(op) in bin_ops:
+                _validate_node(left)
+                _validate_node(right)
+            case ast.BoolOp(op=ast.And() | ast.Or(), values=values):
+                for val in values:
+                    _validate_node(val)
+            case ast.Compare(left=left, ops=ops, comparators=comparators):
+                _validate_node(left)
+                for op in ops:
+                    if type(op) not in cmp_ops:
+                        raise CliError(
+                            f"Unsupported comparison operator in --where expression {raw!r}.",
+                            exit_code=2,
+                        )
+                for comp in comparators:
+                    _validate_node(comp)
+            case ast.Tuple(elts=elts) | ast.List(elts=elts) | ast.Set(elts=elts):
+                for elt in elts:
+                    _validate_node(elt)
+            case ast.IfExp(test=test, body=body, orelse=orelse):
+                _validate_node(test)
+                _validate_node(body)
+                _validate_node(orelse)
+            case _:
+                raise CliError(
+                    f"Unsupported syntax ({type(node).__name__}) in --where expression {raw!r}.",
+                    hint="Use comparisons, arithmetic, and `and`/`or`/`not` over parameter names.",
+                    exit_code=2,
+                )
+
+    _validate_node(tree)
+
+    def _eval_node(node: ast.AST, ns: SimpleNamespace) -> Any:
+        params = vars(ns)
+        match node:
+            case ast.Expression(body=body):
+                return _eval_node(body, ns)
+            case ast.Constant(value=val):
+                return val
+            case ast.Name(id=ident):
+                if ident in params:
+                    return params[ident]
+                if ident == "p":
+                    return ns
+                avail = ", ".join(sorted(params)) or "<none>"
+                raise CliError(
+                    f"Unknown parameter {ident!r} in --where {raw!r} (available: {avail}).",
+                    exit_code=2,
+                )
+            case ast.Attribute(value=ast.Name(id=base), attr=attr):
+                target = _eval_node(ast.Name(id=base), ns)
+                if not isinstance(target, SimpleNamespace) or attr not in vars(target):
+                    avail = ", ".join(sorted(params)) or "<none>"
+                    raise CliError(
+                        f"Unknown parameter {base}.{attr} in --where {raw!r} (available: {avail}).",
+                        exit_code=2,
+                    )
+                return vars(target)[attr]
+            case ast.UnaryOp(op=op, operand=operand):
+                return unary_ops[type(op)](_eval_node(operand, ns))
+            case ast.BinOp(left=left, op=op, right=right):
+                return bin_ops[type(op)](_eval_node(left, ns), _eval_node(right, ns))
+            case ast.BoolOp(op=ast.And(), values=values):
+                res: Any = True
+                for val in values:
+                    res = _eval_node(val, ns)
+                    if not res:
+                        return res
+                return res
+            case ast.BoolOp(op=ast.Or(), values=values):
+                res = False
+                for val in values:
+                    res = _eval_node(val, ns)
+                    if res:
+                        return res
+                return res
+            case ast.Compare(left=left, ops=ops, comparators=comparators):
+                lhs = _eval_node(left, ns)
+                for op, comp in zip(ops, comparators, strict=True):
+                    rhs = _eval_node(comp, ns)
+                    if not cmp_ops[type(op)](lhs, rhs):
+                        return False
+                    lhs = rhs
+                return True
+            case ast.Tuple(elts=elts):
+                return tuple(_eval_node(e, ns) for e in elts)
+            case ast.List(elts=elts):
+                return [_eval_node(e, ns) for e in elts]
+            case ast.Set(elts=elts):
+                return {_eval_node(e, ns) for e in elts}
+            case ast.IfExp(test=test, body=body, orelse=orelse):
+                return _eval_node(body, ns) if _eval_node(test, ns) else _eval_node(orelse, ns)
+            case _:  # pragma: no cover - validated statically above
+                raise CliError(f"Unsupported syntax in --where {raw!r}.", exit_code=2)
+
+    def _predicate(ns: SimpleNamespace) -> bool:
+        return bool(_eval_node(tree, ns))
+
+    return _predicate
 
 
 def _parse_cli_duration_ns(raw: str, flag_name: str = "--duration") -> int:
@@ -673,10 +936,25 @@ def _discover_fee_model(
     return raw_model
 
 
-def _load_strategy_target(target: str, params: Mapping[str, Any]) -> LoadedTarget:
-    path_or_mod, attr_name = _split_target_spec(target)
-    module = _import_target_module(path_or_mod)
-    resolved_attr, strat = _discover_strategy_in_module(module, attr_name, params)
+@dataclass(frozen=True, slots=True)
+class _LoadedTemplate:
+    """Resolved ``@nt.strategy`` template plus module-level defaults discovered by the CLI."""
+
+    template: _StrategyTemplate
+    module_name: str
+    attr_name: str
+    default_timeframe: str | None = None
+    default_symbol: str | None = None
+    default_symbols: tuple[str, ...] | None = None
+    default_data: Any = None
+    load_data_fn: Callable[[], Any] | None = None
+    fee_model: _FeeModel | None = None
+    has_adapters: bool = False
+
+
+def _extract_module_defaults(
+    module: ModuleType,
+) -> tuple[str | None, str | None, tuple[str, ...] | None, Any, Callable[[], Any] | None]:
     raw_syms = getattr(module, "SYMBOLS", None)
     default_syms = (
         tuple(raw_syms)
@@ -684,17 +962,128 @@ def _load_strategy_target(target: str, params: Mapping[str, Any]) -> LoadedTarge
         else None
     )
     raw_loader = getattr(module, "load_data", None)
+    return (
+        _str_attr(module, "TIMEFRAME"),
+        _str_attr(module, "SYMBOL"),
+        default_syms,
+        getattr(module, "DATA", None),
+        raw_loader if callable(raw_loader) else None,
+    )
+
+
+def _discover_template_in_module(
+    module: ModuleType,
+    attr_name: str | None,
+) -> tuple[str, _StrategyTemplate]:
+    if attr_name is not None:
+        if not hasattr(module, attr_name):
+            raise CliError(
+                f"Attribute {attr_name!r} not found in module {module.__name__!r}.",
+                hint="Check the attribute name after `:` in your target path.",
+                exit_code=2,
+            )
+        obj = getattr(module, attr_name)
+        if not isinstance(obj, StrategyTemplate):
+            raise CliError(
+                f"Target {attr_name!r} has type {type(obj).__name__!r}; "
+                "expected a `@nt.strategy` StrategyTemplate.",
+                hint=(
+                    "Decorate your strategy function with `@nt.strategy` "
+                    "or point to `path.py:<template>`."
+                ),
+                exit_code=2,
+            )
+        return attr_name, obj
+
+    pub = {k: v for k, v in vars(module).items() if not k.startswith("_")}
+    templates = [(k, v) for k, v in pub.items() if isinstance(v, StrategyTemplate)]
+    if len(templates) == 1:
+        return templates[0]
+    if len(templates) > 1:
+        names = ", ".join(n for n, _ in templates)
+        raise CliError(
+            f"Multiple @nt.strategy templates found ({names}).",
+            hint="Specify one explicitly as `path.py:<name>`.",
+            exit_code=2,
+        )
+    raise CliError(
+        "No `@nt.strategy` StrategyTemplate found in target module.",
+        hint=(
+            "Decorate a parameterized function with `@nt.strategy` or specify `path.py:<template>`."
+        ),
+        exit_code=2,
+    )
+
+
+def _sample_template_strategy(template: _StrategyTemplate) -> Strategy | None:
+    raw_callable: Any = template
+    try:
+        built: Any = raw_callable()
+        if isinstance(built, Strategy):
+            return built
+    except TypeError:
+        pass
+    for _, strat in template.expand_grid():
+        return strat
+    return None
+
+
+def _load_strategy_target(target: str, params: Mapping[str, Any]) -> LoadedTarget:
+    path_or_mod, attr_name = _split_target_spec(target)
+    module = _import_target_module(path_or_mod)
+    resolved_attr, strat = _discover_strategy_in_module(module, attr_name, params)
+    default_tf, default_sym, default_syms, default_data, load_data_fn = _extract_module_defaults(
+        module
+    )
     return LoadedTarget(
         strategy=strat,
         module_name=module.__name__,
         attr_name=resolved_attr,
-        default_timeframe=_str_attr(module, "TIMEFRAME"),
-        default_symbol=_str_attr(module, "SYMBOL"),
+        default_timeframe=default_tf,
+        default_symbol=default_sym,
         default_symbols=default_syms,
-        default_data=getattr(module, "DATA", None),
-        load_data_fn=raw_loader if callable(raw_loader) else None,
+        default_data=default_data,
+        load_data_fn=load_data_fn,
         fee_model=_discover_fee_model(module, strat, params),
     )
+
+
+def _load_template_target(target: str) -> _LoadedTemplate:
+    path_or_mod, attr_name = _split_target_spec(target)
+    module = _import_target_module(path_or_mod)
+    resolved_attr, template = _discover_template_in_module(module, attr_name)
+    default_tf, default_sym, default_syms, default_data, load_data_fn = _extract_module_defaults(
+        module
+    )
+    sample_strat = _sample_template_strategy(template)
+    fee_model = _discover_fee_model(module, sample_strat, {}) if sample_strat is not None else None
+    return _LoadedTemplate(
+        template=template,
+        module_name=module.__name__,
+        attr_name=resolved_attr,
+        default_timeframe=default_tf,
+        default_symbol=default_sym,
+        default_symbols=default_syms,
+        default_data=default_data,
+        load_data_fn=load_data_fn,
+        fee_model=fee_model,
+        has_adapters=bool(sample_strat.adapters) if sample_strat is not None else False,
+    )
+
+
+def _resolve_target_scope(
+    args: argparse.Namespace,
+    loaded: LoadedTarget | _LoadedTemplate,
+    *,
+    fallback_timeframe: str,
+) -> tuple[str, str | None, tuple[str, ...] | None]:
+    timeframe: str = args.timeframe or loaded.default_timeframe or fallback_timeframe
+    symbols = _parse_symbols_arg(args.symbols)
+    symbol: str | None = args.symbol
+    if symbol is None and symbols is None:
+        symbol = loaded.default_symbol
+        symbols = loaded.default_symbols
+    return timeframe, symbol, symbols
 
 
 def _load_command_target(
@@ -703,16 +1092,13 @@ def _load_command_target(
     fallback_timeframe: str,
 ) -> tuple[LoadedTarget, str, str | None, tuple[str, ...] | None]:
     loaded = _load_strategy_target(args.target, _parse_params(args.param))
-    timeframe: str = args.timeframe or loaded.default_timeframe or fallback_timeframe
-    symbols = _parse_symbols_arg(args.symbols)
-    symbol: str | None = args.symbol
-    if symbol is None and symbols is None:
-        symbol = loaded.default_symbol
-        symbols = loaded.default_symbols
+    timeframe, symbol, symbols = _resolve_target_scope(
+        args, loaded, fallback_timeframe=fallback_timeframe
+    )
     return loaded, timeframe, symbol, symbols
 
 
-def _resolve_cli_data(raw_data: str | None, loaded: LoadedTarget) -> Any:
+def _resolve_cli_data(raw_data: str | None, loaded: LoadedTarget | _LoadedTemplate) -> Any:
     if raw_data is not None:
         data_path = Path(raw_data).expanduser()
         if not data_path.exists():
@@ -736,7 +1122,10 @@ def _resolve_cli_data(raw_data: str | None, loaded: LoadedTarget) -> Any:
             return {p.stem: p for p in files}
         return data_path
 
-    if loaded.strategy.adapters:
+    has_adapters = (
+        bool(loaded.strategy.adapters) if isinstance(loaded, LoadedTarget) else loaded.has_adapters
+    )
+    if has_adapters:
         return None
     if loaded.default_data is not None:
         return loaded.default_data
@@ -753,7 +1142,7 @@ def _resolve_cli_data(raw_data: str | None, loaded: LoadedTarget) -> Any:
     )
 
 
-def _cmd_backtest(args: argparse.Namespace) -> int:
+def _validate_backtest_window(args: argparse.Namespace) -> float:
     capital = _validate_positive_float(args.capital, "--capital")
     if args.duration is not None:
         if args.start is not None and args.end is not None:
@@ -766,6 +1155,26 @@ def _cmd_backtest(args: argparse.Namespace) -> int:
                 exit_code=2,
             )
         _parse_cli_duration_ns(args.duration, "--duration")
+    return capital
+
+
+def _render_tearsheet_args(res: Any, args: argparse.Namespace) -> tuple[Path | None, str | None]:
+    if not args.tearsheet:
+        return None, None
+    if args.tearsheet == "-":
+        return (
+            None,
+            res.tearsheet(None, format=args.tearsheet_format, theme=args.theme),
+        )
+    return (
+        res.tearsheet(args.tearsheet, format=args.tearsheet_format, theme=args.theme),
+        None,
+    )
+
+
+def _cmd_backtest(args: argparse.Namespace) -> int:
+    capital = _validate_backtest_window(args)
+    n_trials = _validate_positive_int(args.n_trials, "--n-trials") if args.validate else 1
     loaded, timeframe, symbol, symbols = _load_command_target(args, fallback_timeframe="1h")
     res = nt.run(
         loaded.strategy,
@@ -780,28 +1189,462 @@ def _cmd_backtest(args: argparse.Namespace) -> int:
         venue=args.venue,
         fee_model=loaded.fee_model,
     )
-    tearsheet_path = res.tearsheet(args.tearsheet) if args.tearsheet else None
+    tearsheet_path, tearsheet_stdout = _render_tearsheet_args(res, args)
+    val_report = res.validate(n_trials=n_trials, seed=args.seed) if args.validate else None
 
     if args.json:
-        _print_json(
-            {
-                "strategy": res.strategy_name,
-                "timeframe": res.timeframe,
-                "initial_capital": res.initial_capital,
-                "final_equity": res.final_equity,
-                "metrics": dict(res.metrics),
-                "diagnostics": res.diagnose(),
-                "tearsheet": str(tearsheet_path) if tearsheet_path is not None else None,
-            }
-        )
+        payload: dict[str, Any] = {
+            "strategy": res.strategy_name,
+            "timeframe": res.timeframe,
+            "initial_capital": res.initial_capital,
+            "final_equity": res.final_equity,
+            "metrics": dict(res.metrics),
+            "diagnostics": res.diagnose(),
+            "tearsheet": str(tearsheet_path) if tearsheet_path is not None else None,
+        }
+        if val_report is not None:
+            payload["validation"] = val_report.to_dict()
+        _print_json(payload)
     elif not args.quiet:
-        print(res.summary())
+        if tearsheet_stdout is not None:
+            print(tearsheet_stdout)
+        elif args.chart:
+            print(res.tearsheet(None, format="terminal"))
+        else:
+            print(res.summary())
         if args.diagnose:
             print(_style("\nDiagnostics:", _ANSI_BOLD))
             for key, value in res.diagnose().items():
                 print(f"  {key}: {value}")
+        if val_report is not None:
+            print(f"\n{val_report.summary()}")
         if tearsheet_path is not None:
             print(f"Tearsheet written to {tearsheet_path}")
+    return 0
+
+
+_SWEEP_DISPLAY_METRICS: Final[tuple[tuple[str, str, Callable[[Any], str]], ...]] = (
+    ("total_return", "return", lambda v: f"{float(v) * 100.0:+.2f}%"),
+    ("sharpe", "sharpe", lambda v: f"{float(v):+.3f}"),
+    ("max_drawdown", "max_dd", lambda v: f"{float(v) * 100.0:.2f}%"),
+    ("win_rate", "win_rate", lambda v: f"{float(v) * 100.0:.1f}%"),
+    ("trade_count", "trades", lambda v: f"{int(v)}"),
+    ("final_equity", "final_eq", lambda v: f"{float(v):,.2f}"),
+)
+
+
+def _format_sweep_cell(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, float):
+        return f"{val:g}" if math.isfinite(val) else "nan"
+    return str(val)
+
+
+def _format_sweep_table(df: Any, *, param_cols: Sequence[str], sort_by: str, top: int) -> str:
+    shown = df if top == 0 else df.head(top)
+    metric_specs = list(_SWEEP_DISPLAY_METRICS)
+    displayed_keys = {k for k, _, _ in metric_specs}
+    if sort_by not in displayed_keys and sort_by not in param_cols and sort_by in df.columns:
+        metric_specs.insert(0, (sort_by, sort_by, _format_sweep_cell))
+
+    headers = ["#", *param_cols, *(label for _, label, _ in metric_specs)]
+    alignments: list[CellAlign] = ["right", *("right",) * (len(param_cols) + len(metric_specs))]
+    rows: list[list[str]] = []
+    for rank, row in enumerate(shown.iter_rows(named=True), start=1):
+        cells = [str(rank), *(_format_sweep_cell(row.get(col)) for col in param_cols)]
+        for col_key, _, fmt in metric_specs:
+            val = row.get(col_key)
+            cells.append("n/a" if val is None else fmt(val))
+        rows.append(cells)
+
+    return render_table(
+        headers,
+        rows,
+        alignments=alignments,
+        unicode=supports_unicode(sys.stdout),
+        color=_use_color(sys.stdout),
+    )
+
+
+def _cmd_sweep(args: argparse.Namespace) -> int:
+    capital = _validate_backtest_window(args)
+    max_workers = (
+        _validate_positive_int(args.max_workers, "--max-workers")
+        if args.max_workers is not None
+        else None
+    )
+    top = _validate_nonneg_int(args.top, "--top")
+    where_fn = _compile_where_predicate(args.where) if args.where is not None else None
+    pbo_partitions = (
+        _validate_even_int(args.pbo_partitions, "--pbo-partitions", minimum=4)
+        if args.validate
+        else 16
+    )
+    confidence = (
+        _validate_open_unit_float(args.confidence, "--confidence") if args.validate else 0.95
+    )
+
+    export_path: Path | None = None
+    if args.export is not None:
+        export_path = Path(args.export).expanduser()
+        if export_path.suffix.lower() not in {".csv", ".parquet"}:
+            raise CliError(
+                f"Unsupported --export format {export_path.suffix!r} for {export_path}.",
+                hint="Use a `.csv` or `.parquet` output file path.",
+                exit_code=2,
+            )
+
+    loaded = _load_template_target(args.target)
+    timeframe, symbol, symbols = _resolve_target_scope(args, loaded, fallback_timeframe="1h")
+    grid = nt.sweep(
+        loaded.template,
+        data=_resolve_cli_data(args.data, loaded),
+        timeframe=timeframe,
+        where=where_fn,
+        max_workers=max_workers,
+        symbol=symbol,
+        symbols=symbols,
+        start=args.start,
+        end=args.end,
+        duration=args.duration,
+        capital=capital,
+        venue=args.venue,
+        fee_model=loaded.fee_model,
+    )
+
+    sort_by: str = args.sort_by
+    should_max = False if args.ascending else (sort_by not in _MINIMIZED_METRICS)
+    df = grid.to_polars(sort_by=sort_by, descending=should_max)
+    param_cols = list(grid.results[0].params) if grid.results else []
+    best_res = grid.best(sort_by, maximize=should_max) if grid.results else None
+
+    if export_path is not None:
+        export_path.parent.mkdir(parents=True, exist_ok=True)
+        if export_path.suffix.lower() == ".csv":
+            df.write_csv(export_path)
+        else:
+            df.write_parquet(export_path)
+
+    tearsheet_path: Path | None = None
+    tearsheet_stdout: str | None = None
+    if best_res is not None:
+        tearsheet_path, tearsheet_stdout = _render_tearsheet_args(best_res, args)
+
+    val_dsr: Any = None
+    val_pbo: Any = None
+    val_plateau: Any = None
+    if args.validate and grid.results:
+        val_dsr = grid.dsr(sort_by, maximize=should_max, confidence=confidence)
+        val_plateau = grid.plateau(sort_by, maximize=should_max)
+        if len(grid) >= 2:
+            val_pbo = grid.pbo(
+                n_partitions=pbo_partitions,
+                metric=args.pbo_metric,
+                seed=args.seed,
+            )
+
+    if args.json:
+        payload: dict[str, Any] = {
+            "template": grid.template_name,
+            "timeframe": timeframe,
+            "count": len(grid),
+            "sort_by": sort_by,
+            "descending": should_max,
+            "best": (
+                {
+                    "params": dict(best_res.params),
+                    "final_equity": best_res.final_equity,
+                    "metrics": dict(best_res.metrics),
+                }
+                if best_res is not None
+                else None
+            ),
+            "results": df.to_dicts(),
+            "export": str(export_path) if export_path is not None else None,
+            "tearsheet": str(tearsheet_path) if tearsheet_path is not None else None,
+        }
+        if args.validate:
+            payload["validation"] = (
+                {
+                    "dsr": val_dsr.to_dict(),
+                    "pbo": val_pbo.to_dict() if val_pbo is not None else None,
+                    "plateau": val_plateau.to_dict(),
+                }
+                if grid.results
+                else None
+            )
+        _print_json(payload)
+    elif not args.quiet:
+        if not grid.results:
+            print(f"Sweep {grid.template_name!r} produced 0 results.")
+        else:
+            shown_count = len(grid) if top == 0 else min(top, len(grid))
+            title = _style(
+                f"Sweep: {grid.template_name} ({len(grid)} combinations, showing top "
+                f"{shown_count} by {sort_by})",
+                _ANSI_BOLD,
+            )
+            print(title)
+            print(_format_sweep_table(df, param_cols=param_cols, sort_by=sort_by, top=top))
+            if best_res is not None:
+                print(f"Best params: {best_res.params}")
+        if val_dsr is not None:
+            print(f"\n{val_dsr.summary()}")
+        if val_pbo is not None:
+            print(f"\n{val_pbo.summary()}")
+        elif args.validate and grid.results:
+            print("\nCSCV/PBO skipped: requires at least 2 sweep variants.")
+        if val_plateau is not None:
+            print(f"\n{val_plateau.summary()}")
+        if tearsheet_stdout is not None:
+            print(f"\n{tearsheet_stdout}")
+        if export_path is not None:
+            print(f"Sweep results written to {export_path}")
+        if tearsheet_path is not None:
+            print(f"Best tearsheet written to {tearsheet_path}")
+    return 0
+
+
+def _load_validation_target(
+    args: argparse.Namespace,
+) -> tuple[
+    LoadedTarget | _LoadedTemplate,
+    Strategy | _StrategyTemplate,
+    Callable[[], Strategy],
+]:
+    params = _parse_params(args.param)
+    if params and args.template:
+        raise CliError(
+            "Cannot combine --param with --template.",
+            hint=(
+                "Use --param to evaluate a single concrete strategy, "
+                "or --template for grid optimization."
+            ),
+            exit_code=2,
+        )
+    if params and args.where is not None:
+        raise CliError(
+            "Cannot combine --param with --where.",
+            hint="--where filters `@nt.strategy` template grids; omit --param when using --where.",
+            exit_code=2,
+        )
+
+    path_or_mod, attr_name = _split_target_spec(args.target)
+    module = _import_target_module(path_or_mod)
+    default_tf, default_sym, default_syms, default_data, load_data_fn = _extract_module_defaults(
+        module
+    )
+
+    explicit_template = (
+        not params
+        and attr_name is not None
+        and isinstance(getattr(module, attr_name, None), StrategyTemplate)
+    )
+    prefer_template = bool(args.template or explicit_template or args.where is not None)
+    if prefer_template:
+        resolved_attr, tmpl = _discover_template_in_module(module, attr_name)
+        sample_strat = _sample_template_strategy(tmpl)
+        fee_model = (
+            _discover_fee_model(module, sample_strat, {}) if sample_strat is not None else None
+        )
+        loaded_tmpl = _LoadedTemplate(
+            template=tmpl,
+            module_name=module.__name__,
+            attr_name=resolved_attr,
+            default_timeframe=default_tf,
+            default_symbol=default_sym,
+            default_symbols=default_syms,
+            default_data=default_data,
+            load_data_fn=load_data_fn,
+            fee_model=fee_model,
+            has_adapters=bool(sample_strat.adapters) if sample_strat is not None else False,
+        )
+        return (
+            loaded_tmpl,
+            tmpl,
+            lambda: _instantiate_strategy_obj(tmpl, resolved_attr, {}),
+        )
+
+    # Without --param or --template, if the module exposes only a StrategyTemplate (and no
+    # concrete Strategy), keep the template for Layer-2 grid optimization while instantiating
+    # defaults lazily for Layer-1 / --stress.
+    if not params and attr_name is None:
+        pub = {k: v for k, v in vars(module).items() if not k.startswith("_")}
+        has_concrete = any(
+            isinstance(getattr(module, name, None), Strategy)
+            for name in _CONVENTIONAL_STRATEGY_NAMES
+        ) or any(isinstance(v, Strategy) for v in pub.values())
+        templates = [(k, v) for k, v in pub.items() if isinstance(v, StrategyTemplate)]
+        if not has_concrete and len(templates) == 1:
+            resolved_attr, tmpl = templates[0]
+            sample_strat = _sample_template_strategy(tmpl)
+            fee_model = (
+                _discover_fee_model(module, sample_strat, {}) if sample_strat is not None else None
+            )
+            loaded_tmpl = _LoadedTemplate(
+                template=tmpl,
+                module_name=module.__name__,
+                attr_name=resolved_attr,
+                default_timeframe=default_tf,
+                default_symbol=default_sym,
+                default_symbols=default_syms,
+                default_data=default_data,
+                load_data_fn=load_data_fn,
+                fee_model=fee_model,
+                has_adapters=bool(sample_strat.adapters) if sample_strat is not None else False,
+            )
+            return (
+                loaded_tmpl,
+                tmpl,
+                lambda: _instantiate_strategy_obj(tmpl, resolved_attr, {}),
+            )
+
+    resolved_attr, strat = _discover_strategy_in_module(module, attr_name, params)
+    loaded_strat = LoadedTarget(
+        strategy=strat,
+        module_name=module.__name__,
+        attr_name=resolved_attr,
+        default_timeframe=default_tf,
+        default_symbol=default_sym,
+        default_symbols=default_syms,
+        default_data=default_data,
+        load_data_fn=load_data_fn,
+        fee_model=_discover_fee_model(module, strat, params),
+    )
+    return loaded_strat, strat, lambda: strat
+
+
+def _cmd_validate(args: argparse.Namespace) -> int:
+    capital = _validate_backtest_window(args)
+    run_mcpt = bool(args.mcpt or args.all)
+    run_wfa = bool(args.walk_forward or args.all)
+    run_stress = bool(args.stress or args.all)
+    run_report = bool(args.report or args.all or not (run_mcpt or run_wfa or run_stress))
+
+    max_workers = (
+        _validate_positive_int(args.max_workers, "--max-workers")
+        if args.max_workers is not None
+        else None
+    )
+    where_fn = _compile_where_predicate(args.where) if args.where is not None else None
+    confidence = _validate_open_unit_float(args.confidence, "--confidence")
+    n_trials = _validate_positive_int(args.n_trials, "--n-trials")
+    n_boot = _validate_positive_int(args.n_boot, "--n-boot")
+    n_sims = _validate_positive_int(args.n_sims, "--n-sims")
+    n_blocks = _validate_positive_int(args.n_blocks, "--n-blocks")
+    benchmark_sharpe = _validate_finite_float(args.benchmark_sharpe, "--benchmark-sharpe")
+    n_perms = _validate_positive_int(args.n_perms, "--n-perms")
+    start_index = _validate_nonneg_int(args.start_index, "--start-index")
+    if args.oos_start is not None and start_index > 0:
+        raise CliError(
+            "Cannot combine --oos-start with --start-index > 0.",
+            hint="Use --oos-start for out-of-sample MCPT or --start-index for leading warmup bars.",
+            exit_code=2,
+        )
+    n_splits = _validate_positive_int(args.n_splits, "--n-splits")
+    train_ratio = _validate_open_unit_float(args.train_ratio, "--train-ratio")
+    embargo_bars = _validate_nonneg_int(args.embargo_bars, "--embargo-bars")
+    warmup_bars = _validate_nonneg_int(args.warmup_bars, "--warmup-bars")
+    multipliers = _parse_multipliers_arg(args.multipliers)
+
+    loaded, eval_target, get_concrete = _load_validation_target(args)
+    timeframe, symbol, symbols = _resolve_target_scope(args, loaded, fallback_timeframe="1h")
+    data = _resolve_cli_data(args.data, loaded)
+
+    common_kw: dict[str, Any] = {
+        "data": data,
+        "timeframe": timeframe,
+        "symbol": symbol,
+        "symbols": symbols,
+        "start": args.start,
+        "end": args.end,
+        "duration": args.duration,
+        "capital": capital,
+        "venue": args.venue,
+    }
+
+    concrete_strat: Strategy | None = None
+    if run_report or run_stress:
+        concrete_strat = get_concrete()
+
+    checks: list[str] = []
+    sections: list[str] = []
+    payload: dict[str, Any] = {
+        "strategy": eval_target.name,
+        "timeframe": timeframe,
+        "checks": checks,
+    }
+
+    if run_report:
+        assert concrete_strat is not None
+        bt_res = nt.run(concrete_strat, **common_kw, fee_model=loaded.fee_model)
+        report = bt_res.validate(
+            n_trials=n_trials,
+            n_boot=n_boot,
+            n_sims=n_sims,
+            n_blocks=n_blocks,
+            confidence=confidence,
+            benchmark_sharpe=benchmark_sharpe,
+            seed=args.seed,
+        )
+        checks.append("report")
+        payload["report"] = report.to_dict()
+        sections.append(report.summary())
+
+    if run_mcpt:
+        mcpt_res = nt.mcpt(
+            eval_target,
+            **common_kw,
+            n_perms=n_perms,
+            metric=args.metric,
+            seed=args.seed,
+            where=where_fn,
+            start_index=start_index,
+            oos_start=args.oos_start,
+            permute_volume=not bool(args.no_permute_volume),
+            permute_aux=bool(args.permute_aux),
+            max_workers=max_workers,
+            fee_model=loaded.fee_model,
+        )
+        checks.append("mcpt")
+        payload["mcpt"] = mcpt_res.to_dict()
+        sections.append(mcpt_res.summary())
+
+    if run_wfa:
+        wf_res = nt.walk_forward(
+            eval_target,
+            **common_kw,
+            n_splits=n_splits,
+            train_ratio=train_ratio,
+            anchored=bool(args.anchored),
+            embargo_bars=embargo_bars,
+            warmup_bars=warmup_bars,
+            metric=args.metric,
+            where=where_fn,
+            max_workers=max_workers,
+            fee_model=loaded.fee_model,
+        )
+        checks.append("walk_forward")
+        payload["walk_forward"] = wf_res.to_dict()
+        sections.append(wf_res.summary())
+
+    if run_stress:
+        assert concrete_strat is not None
+        stress_res = nt.stress_test(
+            concrete_strat,
+            **common_kw,
+            multipliers=multipliers,
+            metric=args.metric,
+        )
+        checks.append("stress")
+        payload["stress"] = stress_res.to_dict()
+        sections.append(stress_res.summary())
+
+    if args.json:
+        _print_json(payload)
+    elif not args.quiet:
+        print("\n\n".join(sections))
     return 0
 
 
@@ -955,14 +1798,28 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             raise CliError(
                 "Refusing to start live trading without --confirm-live.",
                 hint=(
-                    "Live mode places real orders with real capital. Set HL_PRIVATE_KEY in your "
-                    "environment and pass `--confirm-live`, or use `naughty run paper` for "
-                    "simulated execution."
+                    "Live mode places real orders with real capital. Set your venue credentials "
+                    "in your environment (e.g. `HL_PRIVATE_KEY` or `BINANCE_API_KEY` / "
+                    "`BINANCE_API_SECRET`) and pass `--confirm-live`, or use `naughty run paper` "
+                    "for simulated execution."
                 ),
                 exit_code=2,
             )
     else:
         capital = _validate_positive_float(args.capital, "--capital")
+
+    venue_name: str | None = None
+    if args.venue is not None:
+        venue_name = str(args.venue).strip()
+        if not venue_name:
+            raise CliError("--venue must be a non-empty venue name.", exit_code=2)
+        try:
+            probe_venue = resolve_live_venue(venue_name)
+        except (AdapterError, TypeError, ValueError) as exc:
+            raise CliError(str(exc), exit_code=2) from exc
+        close_probe = getattr(probe_venue, "close", None)
+        if callable(close_probe):
+            close_probe()
 
     signal_symbol_map: dict[str, str] | None = None
     signal_max_notional_usd: float | None = None
@@ -995,12 +1852,81 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
         if args.warmup_bars is not None
         else None
     )
+    allocated_capital = (
+        _validate_positive_float(args.allocated_capital, "--allocated-capital")
+        if args.allocated_capital is not None
+        else None
+    )
+    isolate_positions = bool(args.isolate_positions)
+    flatten_on_stop = bool(args.flatten_on_stop)
+    risk_limits: RiskLimits | None = None
+    if any(
+        val is not None
+        for val in (
+            args.max_drawdown_pct,
+            args.max_daily_loss_pct,
+            args.max_daily_loss_usd,
+            args.max_order_notional_usd,
+            args.max_gross_leverage,
+            args.max_consecutive_rejections,
+        )
+    ):
+        try:
+            risk_limits = RiskLimits(
+                max_drawdown_pct=args.max_drawdown_pct,
+                max_daily_loss_pct=args.max_daily_loss_pct,
+                max_daily_loss_usd=args.max_daily_loss_usd,
+                max_order_notional_usd=args.max_order_notional_usd,
+                max_gross_leverage=args.max_gross_leverage,
+                max_consecutive_rejections=args.max_consecutive_rejections,
+                on_trip=args.risk_on_trip,
+                stop_on_trip=bool(args.stop_on_trip),
+            )
+        except InvalidExprError as exc:
+            raise CliError(str(exc), exit_code=2) from exc
+    try:
+        wd_val = require_finite_secs(args.watchdog_secs, "--watchdog-secs", allow_zero=True)
+        ev_mb = require_finite_secs(args.events_max_mb, "--events-max-mb", allow_zero=True)
+        equity_snapshot_interval_secs = resolve_equity_snapshot_interval_secs(
+            args.equity_snapshot_interval
+        )
+        universe_refresh_secs = (
+            require_finite_secs(
+                args.universe_refresh_secs, "--universe-refresh-secs", allow_zero=True
+            )
+            if args.universe_refresh_secs is not None
+            else None
+        )
+    except ValueError as exc:
+        raise CliError(str(exc), exit_code=2) from exc
+    watchdog_sec: float | None = wd_val if wd_val else None
+    events_max_bytes: int | None = max(1, round(ev_mb * 1024 * 1024)) if ev_mb else None
+    events_backup_count = _validate_nonneg_int(args.events_backups, "--events-backups")
+
+    stale_feed_spec = str(args.stale_feed_timeout).strip()
     loaded, timeframe, symbol, symbols = _load_command_target(args, fallback_timeframe="1m")
+    try:
+        resolve_stale_feed_timeout_secs(
+            stale_feed_spec,
+            timeframe=timeframe,
+            has_continuous_feed=False,
+        )
+    except ValueError as exc:
+        raise CliError(str(exc), exit_code=2) from exc
 
     if args.env_file is not None and not args.service:
         raise CliError(
             "--env-file can only be used together with --service.",
             hint="Pass --service to install a systemd user unit with EnvironmentFile=.",
+            exit_code=2,
+        )
+    if getattr(args, "webhook", None) is not None and args.service:
+        raise CliError(
+            "--webhook cannot be combined with --service (webhook URLs may contain secrets).",
+            hint=(
+                "Run `naughty ops serve --service --env-file ops.env` for fleet alerting, "
+                "or pass webhook credentials via --env-file."
+            ),
             exit_code=2,
         )
 
@@ -1056,12 +1982,14 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             if is_signal_feed
             else {}
         )
+        default_events_mb = DEFAULT_EVENTS_MAX_BYTES / (1024 * 1024)
         exec_start = build_service_exec_start(
             mode=args.mode,
             target=service_target,
             state_dir=resolved_state_dir,
             name=run_name,
             timeframe=timeframe,
+            venue=venue_name,
             symbol=symbol,
             symbols=symbols,
             params=args.param,
@@ -1071,10 +1999,26 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             warmup_minutes=warmup_minutes if args.warmup_minutes != 90 else None,
             warmup_bars=warmup_bars,
             trader_id=args.trader_id,
+            universe_refresh_secs=universe_refresh_secs,
             no_settle_funding=bool(args.no_settle_funding),
+            stale_feed_timeout=stale_feed_spec if stale_feed_spec.lower() != "auto" else None,
+            equity_snapshot_interval=(
+                str(args.equity_snapshot_interval).strip()
+                if equity_snapshot_interval_secs != DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS
+                else None
+            ),
+            events_max_mb=(ev_mb if ev_mb is not None and ev_mb != default_events_mb else None),
+            events_backups=(
+                events_backup_count if events_backup_count != DEFAULT_EVENTS_BACKUP_COUNT else None
+            ),
             account_address=getattr(args, "account_address", None),
             vault_address=getattr(args, "vault_address", None),
             confirm_live=bool(getattr(args, "confirm_live", False)),
+            risk_limits=risk_limits,
+            flatten_on_stop=flatten_on_stop,
+            on_disconnect=str(getattr(args, "on_disconnect", "restart")),
+            allocated_capital=allocated_capital,
+            isolate_positions=isolate_positions,
             **signal_service_kwargs,
         )
         install_res = install_and_start_service(
@@ -1087,6 +2031,7 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             state_dir=resolved_state_dir,
             exec_start=exec_start,
             env_file=env_file_path,
+            watchdog_sec=watchdog_sec,
             command_runner=_SERVICE_COMMAND_RUNNER,
         )
         if args.json:
@@ -1117,25 +2062,41 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             elif is_live:
                 note = _style("note:", f"{_ANSI_BOLD}{_ANSI_YELLOW}", stream=sys.stderr)
                 print(
-                    f"{note} Live credentials (HL_PRIVATE_KEY) are never written inline in "
-                    f"{install_res.unit_name}. Pass --env-file <path> or import them into your "
-                    "systemd user environment.",
+                    f"{note} Live credentials (e.g. HL_PRIVATE_KEY / BINANCE_API_SECRET) are never "
+                    f"written inline in {install_res.unit_name}. Pass --env-file <path> or import "
+                    "them into your systemd user environment.",
                     file=sys.stderr,
                 )
             print(f"  report:    naughty report {install_res.name}")
+            print(f"  logs:      naughty logs {install_res.name}")
             print(f"  stop:      naughty stop {install_res.name}")
         return 0
 
+    webhook_url = getattr(args, "webhook", None)
+    event_sink = WebhookSink(str(webhook_url)) if webhook_url else None
+
     common_kwargs: dict[str, Any] = {
         "timeframe": timeframe,
+        "venue": venue_name,
         "symbol": symbol,
         "symbols": symbols,
+        "universe_refresh_secs": universe_refresh_secs,
         "settle_funding": not bool(args.no_settle_funding),
         "state_dir": resolved_state_dir,
         "max_seconds": max_seconds,
         "hydrate_warmup": bool(args.hydrate_warmup),
         "warmup_minutes": warmup_minutes,
         "warmup_bars": warmup_bars,
+        "risk_limits": risk_limits,
+        "flatten_on_stop": flatten_on_stop,
+        "on_disconnect": str(getattr(args, "on_disconnect", "restart")),
+        "event_sink": event_sink,
+        "allocated_capital": allocated_capital,
+        "isolate_positions": isolate_positions,
+        "stale_feed_timeout": stale_feed_spec,
+        "equity_snapshot_interval_secs": equity_snapshot_interval_secs,
+        "events_max_bytes": events_max_bytes,
+        "events_backup_count": events_backup_count,
     }
     if resolved_state_dir is not None:
         common_kwargs["run_name"] = run_name
@@ -1210,6 +2171,7 @@ def _cmd_stop(args: argparse.Namespace) -> int:
         timeout=timeout,
         force=bool(args.force),
         clean=bool(args.clean),
+        flatten=bool(args.flatten),
         command_runner=_SERVICE_COMMAND_RUNNER,
     )
     if args.json:
@@ -1224,6 +2186,7 @@ def _cmd_stop(args: argparse.Namespace) -> int:
                 "unit_name": res.unit_name,
                 "cleaned": res.cleaned,
                 "removed_unit_path": str(res.removed_unit_path) if res.removed_unit_path else None,
+                "flatten_requested": res.flatten_requested,
             }
         )
         return 0
@@ -1235,11 +2198,187 @@ def _cmd_stop(args: argparse.Namespace) -> int:
         if res.stopped_via == "already_stopped"
         else _style("Stopped:", f"{_ANSI_BOLD}{_ANSI_GREEN}")
     )
-    print(f"{label} {res.name} (via {res.stopped_via})")
+    suffix = " [flatten requested]" if res.flatten_requested else ""
+    print(f"{label} {res.name} (via {res.stopped_via}){suffix}")
     if res.removed_unit_path is not None:
         print(f"  removed unit: {res.removed_unit_path}")
     print(f"  state_dir:    {res.state_dir} (preserved for `naughty report`)")
     return 0
+
+
+def _cmd_halt_or_resume(args: argparse.Namespace, *, action: str) -> int:
+    state_dir = _resolve_run_dir_cli(
+        args.target,
+        hint="Pass a run name from `naughty run --name/--service` or a valid --state-dir path.",
+    )
+    fn = halt_run if action == "halt" else resume_run
+    res = fn(state_dir, reason=str(args.reason), command_runner=_SERVICE_COMMAND_RUNNER)
+    if args.json:
+        _print_json(
+            {
+                "name": res.name,
+                "state_dir": str(res.state_dir),
+                "status": res.status.value,
+                "action": res.action,
+                "reason": res.reason,
+                "request_written": res.request_written,
+            }
+        )
+        return 0
+    if not args.quiet:
+        if not res.request_written:
+            print(
+                f"{_style('Not running:', f'{_ANSI_BOLD}{_ANSI_YELLOW}')} "
+                f"{res.name} (status={res.status.value})"
+            )
+        elif action == "halt":
+            print(
+                f"{_style('Halt requested:', f'{_ANSI_BOLD}{_ANSI_YELLOW}')} "
+                f"{res.name} (reduce-only mode; reason={res.reason})"
+            )
+        else:
+            print(
+                f"{_style('Resume requested:', f'{_ANSI_BOLD}{_ANSI_GREEN}')} "
+                f"{res.name} (reason={res.reason})"
+            )
+    return 0
+
+
+def _cmd_halt(args: argparse.Namespace) -> int:
+    return _cmd_halt_or_resume(args, action="halt")
+
+
+def _cmd_resume(args: argparse.Namespace) -> int:
+    return _cmd_halt_or_resume(args, action="resume")
+
+
+def _cmd_ops_serve(args: argparse.Namespace) -> int:
+    poll_secs = _validate_positive_float(args.poll_interval, "--poll-interval")
+    port = _validate_nonneg_int(args.port, "--port")
+    if port > 65_535:
+        raise CliError(f"--port must be in [0, 65535], got {port}.", exit_code=2)
+    cfg = ops_config_from_env(
+        runs_dir=args.runs_dir,
+        host=str(args.host),
+        port=port,
+        allow_control=bool(args.allow_control),
+        poll_interval_secs=poll_secs,
+    )
+    server = OpsServer(cfg)
+    server.serve_forever()
+    return 0
+
+
+def _cmd_ops_schema(args: argparse.Namespace) -> int:
+    prompt = ledger_schema_prompt()
+    if args.json:
+        _print_json({"prompt": prompt})
+        return 0
+    print(prompt)
+    return 0
+
+
+def _cmd_ops_sql(args: argparse.Namespace) -> int:
+    max_rows = _validate_positive_int(args.max_rows, "--max-rows")
+    timeout_ms = _validate_positive_int(args.timeout_ms, "--timeout-ms")
+    state_dir = _resolve_run_dir_cli(
+        args.target,
+        hint="Pass a run name or a state_dir containing ledger.db.",
+    )
+    db_path = state_dir / LEDGER_FILENAME
+    if not db_path.is_file():
+        raise CliError(
+            f"Ledger not found: {db_path}",
+            hint="Verify the run has started and created ledger.db.",
+            exit_code=1,
+        )
+    try:
+        with LiveLedgerReader(db_path) as rdr:
+            res = rdr.query_sql(args.sql, max_rows=max_rows, timeout_ms=timeout_ms)
+    except (ValueError, PermissionError, TimeoutError) as exc:
+        raise CliError(str(exc), exit_code=2) from exc
+    if args.json:
+        _print_json(
+            {
+                "columns": list(res.columns),
+                "rows": [list(r) for r in res.rows],
+                "row_count": len(res.rows),
+                "truncated": res.truncated,
+                "elapsed_ms": res.elapsed_ms,
+            }
+        )
+        return 0
+    if not res.columns:
+        return 0
+    print(
+        render_table(
+            list(res.columns),
+            [["" if v is None else str(v) for v in row] for row in res.rows],
+        )
+    )
+    if res.truncated:
+        print(f"(truncated at {len(res.rows)} rows; pass --max-rows to adjust)")
+    return 0
+
+
+def _cmd_flatten(args: argparse.Namespace) -> int:
+    timeout = _validate_positive_float(args.timeout, "--timeout")
+    state_dir = _resolve_run_dir_cli(
+        args.target,
+        hint="Pass a run name from `naughty run --name/--service` or a valid --state-dir path.",
+    )
+    res = flatten_run(
+        state_dir,
+        timeout=timeout,
+        force=bool(args.force),
+        clean=bool(args.clean),
+        reason=str(args.reason),
+        command_runner=_SERVICE_COMMAND_RUNNER,
+    )
+    if args.json:
+        _print_json(
+            {
+                "name": res.name,
+                "state_dir": str(res.state_dir),
+                "previous_status": res.previous_status.value,
+                "status": res.status.value,
+                "stopped_via": res.stopped_via,
+                "flattened": res.flattened,
+                "reason": res.reason,
+                "pid": res.pid,
+                "unit_name": res.unit_name,
+                "cleaned": res.cleaned,
+                "removed_unit_path": str(res.removed_unit_path) if res.removed_unit_path else None,
+                "ledger_open_positions": res.ledger_open_positions,
+            }
+        )
+        return 1 if res.ledger_open_positions > 0 else 0
+    if not args.quiet:
+        if res.stopped_via == "not_running":
+            label = _style("Not running:", f"{_ANSI_BOLD}{_ANSI_YELLOW}")
+            print(
+                f"{label} {res.name} "
+                f"(status={res.status.value}, ledger_open_positions={res.ledger_open_positions})"
+            )
+            if res.ledger_open_positions > 0:
+                print(
+                    "  hint: Run is not active; close remaining exchange positions manually or "
+                    "restart with `--flatten-on-stop`.",
+                    file=sys.stderr,
+                )
+        elif res.flattened:
+            label = _style("Flattened & stopped:", f"{_ANSI_BOLD}{_ANSI_GREEN}")
+            print(f"{label} {res.name} (via {res.stopped_via}, reason={res.reason})")
+        else:
+            label = _style("Stopped (flatten unconfirmed):", f"{_ANSI_BOLD}{_ANSI_YELLOW}")
+            print(
+                f"{label} {res.name} "
+                f"(via {res.stopped_via}, ledger_open_positions={res.ledger_open_positions})"
+            )
+        if res.removed_unit_path is not None:
+            print(f"  removed unit: {res.removed_unit_path}")
+        print(f"  state_dir:    {res.state_dir} (preserved for `naughty report`)")
+    return 1 if res.ledger_open_positions > 0 else 0
 
 
 def _cmd_report(args: argparse.Namespace) -> int:
@@ -1277,6 +2416,252 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_status_filter(raw_items: Sequence[str] | None) -> tuple[RunStatus, ...] | None:
+    if not raw_items:
+        return None
+    valid = {s.value: s for s in RunStatus}
+    chosen: list[RunStatus] = []
+    for entry in raw_items:
+        for tok in entry.split(","):
+            key = tok.strip().lower()
+            if not key:
+                continue
+            if key == "all":
+                return None
+            status = valid.get(key)
+            if status is None:
+                choices = ", ".join(sorted(valid))
+                raise CliError(
+                    f"Invalid --status value {tok!r} (expected one of: {choices}).",
+                    hint=f"Pass one or more of {choices} (e.g. `--status running,stale`).",
+                    exit_code=2,
+                )
+            if status not in chosen:
+                chosen.append(status)
+    return tuple(chosen) or None
+
+
+def _parse_event_filter(raw_items: Sequence[str] | None) -> tuple[str, ...] | None:
+    if not raw_items:
+        return None
+    events = tuple(
+        dict.fromkeys(ev for entry in raw_items for tok in entry.split(",") if (ev := tok.strip()))
+    )
+    return events or None
+
+
+def _parse_logs_since(raw: str | None) -> tuple[int | None, str | None]:
+    """Parse ``--since`` -> ``(events_since_ns, journalctl_since_arg)``."""
+    if raw is None:
+        return None, None
+    text = raw.strip()
+    if not text:
+        raise CliError("--since cannot be empty.", exit_code=2)
+    with contextlib.suppress(InvalidExprError):
+        dur_ns = parse_wall_duration_ns(text)
+        cutoff_ns = max(0, time.time_ns() - dur_ns)
+        dt_utc = datetime.fromtimestamp(cutoff_ns / 1_000_000_000.0, tz=UTC)
+        return cutoff_ns, dt_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
+    with contextlib.suppress(ValueError):
+        dt = datetime.fromisoformat(text)
+        dt_utc = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+        delta = dt_utc - datetime(1970, 1, 1, tzinfo=UTC)
+        cutoff_ns = (
+            delta.days * 86_400 + delta.seconds
+        ) * 1_000_000_000 + delta.microseconds * 1_000
+        return cutoff_ns, dt_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
+    return None, text
+
+
+def _cmd_ps(args: argparse.Namespace) -> int:
+    status_filter = _parse_status_filter(args.status)
+    runs_dir: Path | None = None
+    if args.runs_dir is not None:
+        candidate = Path(args.runs_dir).expanduser()
+        if candidate.exists() and not candidate.is_dir():
+            raise CliError(
+                f"--runs-dir path exists and is not a directory: {candidate}",
+                exit_code=2,
+            )
+        runs_dir = candidate
+
+    runs_root, entries = build_fleet_snapshot(
+        runs_root=runs_dir,
+        command_runner=_SERVICE_COMMAND_RUNNER,
+        statuses=status_filter,
+    )
+    if args.json:
+        _print_json(fleet_to_json_payload(runs_root, entries))
+        return 0
+    if args.quiet:
+        return 0
+    print(
+        format_fleet_table(
+            runs_root,
+            entries,
+            stream=sys.stdout,
+            status_filter=status_filter,
+        )
+    )
+    return 0
+
+
+def _cmd_logs(args: argparse.Namespace) -> int:
+    lines = _validate_nonneg_int(args.lines, "--lines")
+    event_filter = _parse_event_filter(args.event)
+    since_ns, journal_since = _parse_logs_since(args.since)
+    source_arg: LogSource = args.source
+
+    state_dir = _resolve_run_dir_cli(
+        args.target,
+        hint="Pass a run name from `naughty ps` or a valid --state-dir path.",
+    )
+    inspection = inspect_run_status(state_dir, command_runner=_SERVICE_COMMAND_RUNNER)
+    resolved_source, events_path, unit_name = resolve_log_source(inspection, source=source_arg)
+
+    if resolved_source == "journal":
+        if event_filter:
+            raise CliError(
+                "--event filtering is only supported for `events.jsonl` logs.",
+                hint="Pass `--source events` to filter structured JSONL events.",
+                exit_code=2,
+            )
+        if args.raw:
+            raise CliError(
+                "--raw is only supported for `events.jsonl` logs.",
+                hint="Pass `--source events --raw` or omit `--raw` for `journalctl --user` output.",
+                exit_code=2,
+            )
+        eff_unit = unit_name or unit_name_for_run(inspection.name)
+        if args.follow:
+
+            def _emit_journal(line: str) -> None:
+                if not args.quiet:
+                    print(line, flush=True)
+
+            stream_journal_logs(
+                eff_unit,
+                lines=lines,
+                follow=True,
+                since=journal_since,
+                output_json=bool(args.json),
+                on_line=_emit_journal,
+                command_runner=_SERVICE_COMMAND_RUNNER,
+            )
+            return 0
+
+        res = stream_journal_logs(
+            eff_unit,
+            lines=lines,
+            follow=False,
+            since=journal_since,
+            output_json=bool(args.json),
+            command_runner=_SERVICE_COMMAND_RUNNER,
+        )
+        if args.json:
+            entries: list[dict[str, Any]] = []
+            for ln in res.stdout.splitlines():
+                stripped = ln.strip()
+                if not stripped:
+                    continue
+                try:
+                    parsed = json.loads(stripped)
+                except json.JSONDecodeError:
+                    entries.append({"raw": ln})
+                else:
+                    entries.append(
+                        dict(parsed) if isinstance(parsed, Mapping) else {"value": parsed}
+                    )
+            _print_json(
+                {
+                    "name": inspection.name,
+                    "status": inspection.status.value,
+                    "state_dir": str(inspection.state_dir),
+                    "source": "journal",
+                    "unit_name": eff_unit,
+                    "entries": entries,
+                }
+            )
+            return 0
+        if args.quiet:
+            return 0
+        if res.stdout:
+            sys.stdout.write(res.stdout if res.stdout.endswith("\n") else f"{res.stdout}\n")
+        else:
+            print(_style(f"(no journal entries for {eff_unit})", _ANSI_DIM))
+        return 0
+
+    if args.since is not None and since_ns is None:
+        raise CliError(
+            f"Invalid --since value {args.since!r} for `events.jsonl` logs.",
+            hint="Use a wall-clock duration like '30m', '24h', '7d' or an ISO-8601 timestamp.",
+            exit_code=2,
+        )
+    if events_path is None or not events_path.is_file():
+        raise CliError(
+            f"Events log file not found: {events_path}",
+            hint=(
+                "Pass `--source journal` to inspect `journalctl --user` logs for a "
+                "service-backed run."
+            ),
+            exit_code=1,
+        )
+
+    color = _use_color(sys.stdout)
+    if args.follow:
+
+        def _emit_event(raw: str, parsed: dict[str, Any] | None) -> None:
+            if args.quiet:
+                return
+            if args.json:
+                payload = parsed if parsed is not None else {"raw": raw}
+                print(json.dumps(_sanitize_json_value(payload), allow_nan=False), flush=True)
+            elif args.raw:
+                print(raw, flush=True)
+            else:
+                print(format_event_line(raw, parsed, color=color), flush=True)
+
+        follow_events_log(
+            events_path,
+            on_record=_emit_event,
+            lines=lines,
+            events=event_filter,
+            since_ns=since_ns,
+            stop_event=_LOGS_FOLLOW_STOP_EVENT,
+        )
+        return 0
+
+    records, total_matched = read_events_log(
+        events_path,
+        lines=lines,
+        events=event_filter,
+        since_ns=since_ns,
+    )
+    if args.json:
+        _print_json(
+            {
+                "name": inspection.name,
+                "status": inspection.status.value,
+                "state_dir": str(inspection.state_dir),
+                "source": "events",
+                "path": str(events_path),
+                "total_matched": total_matched,
+                "events": [
+                    parsed if parsed is not None else {"raw": raw} for raw, parsed in records
+                ],
+            }
+        )
+        return 0
+    if args.quiet:
+        return 0
+    if not records:
+        print(_style(f"(no matching events in {events_path})", _ANSI_DIM))
+        return 0
+    for raw, parsed in records:
+        print(raw if args.raw else format_event_line(raw, parsed, color=color))
+    return 0
+
+
 def _add_subparser(
     subparsers: _SubParsersAction,
     name: str,
@@ -1286,9 +2671,12 @@ def _add_subparser(
     description: str | None = None,
     handler: _CommandHandler | None = None,
     with_target: bool = False,
+    with_param: bool = True,
+    aliases: Sequence[str] = (),
 ) -> argparse.ArgumentParser:
     parser = subparsers.add_parser(
         name,
+        aliases=aliases,
         help=help_text,
         description=description,
         epilog=epilog,
@@ -1306,12 +2694,13 @@ def _add_subparser(
             action="append",
             help="Comma-separated or repeatable list of traded symbols.",
         )
-        parser.add_argument(
-            "--param",
-            action="append",
-            metavar="KEY=VALUE",
-            help="Override a `@nt.strategy` parameter (repeatable).",
-        )
+        if with_param:
+            parser.add_argument(
+                "--param",
+                action="append",
+                metavar="KEY=VALUE",
+                help="Override a `@nt.strategy` parameter (repeatable).",
+            )
     if handler is not None:
         parser.add_argument("-q", "--quiet", action="store_true", help="Suppress human output.")
         parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
@@ -1323,6 +2712,57 @@ def _add_subparser(
         )
         parser.set_defaults(handler=handler)
     return parser
+
+
+def _add_backtest_common_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "-d",
+        "--data",
+        help="Path to OHLCV `.parquet`/`.csv` file or directory of per-symbol files.",
+    )
+    parser.add_argument("--start", help="Backtest start ISO date/timestamp.")
+    parser.add_argument("--end", help="Backtest end ISO date/timestamp.")
+    parser.add_argument(
+        "--duration",
+        help="Wall-clock backtest window duration (e.g. `24h`, `7d`, `1d12h`).",
+    )
+    parser.add_argument(
+        "--capital",
+        type=float,
+        default=100_000.0,
+        help="Starting capital in quote currency (default: `100000.0`).",
+    )
+    parser.add_argument(
+        "--venue",
+        help=(
+            "Venue preset (e.g. `HYPERLIQUID_PERP`, `HYPERLIQUID_HIP3`, `BINANCE_PERP`, `EQUITY`)."
+        ),
+    )
+
+
+def _add_tearsheet_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--tearsheet",
+        metavar="PATH",
+        help=(
+            "Write a quant tearsheet to `PATH` (infers uPlot `.html`, `.md`, or `.txt` from "
+            "extension; pass `-` to print to stdout)."
+        ),
+    )
+    parser.add_argument(
+        "--tearsheet-format",
+        choices=("auto", "html", "markdown", "terminal"),
+        default="auto",
+        help=(
+            "Tearsheet output format (default: `auto` from file extension, or `terminal` for `-`)."
+        ),
+    )
+    parser.add_argument(
+        "--theme",
+        choices=("auto", "dark", "light"),
+        default="auto",
+        help="HTML tearsheet color theme (default: `auto` following system preference).",
+    )
 
 
 def _add_live_session_flags(
@@ -1338,6 +2778,13 @@ def _add_live_session_flags(
             default=100_000.0,
             help="Sandbox starting capital (default: `100000.0`).",
         )
+    parser.add_argument(
+        "--venue",
+        help=(
+            "Live/paper venue override (e.g. `hyperliquid`, `binance`, `binance_spot`, "
+            "`binance_coinm`, `okx`, `bybit`, `kraken`, `dydx`, `deribit`)."
+        ),
+    )
     parser.add_argument(
         "--name",
         help=(
@@ -1382,10 +2829,168 @@ def _add_live_session_flags(
         "--trader-id", help=f"Custom Nautilus TraderId (default: `{default_trader_id}`)."
     )
     parser.add_argument(
+        "--universe-refresh-secs",
+        type=float,
+        metavar="SEC",
+        help=(
+            "Dynamic universe polling interval in seconds to hot-add new listings without "
+            "restart (`0` disables; default: `300` for dynamic universes)."
+        ),
+    )
+    parser.add_argument(
         "--no-settle-funding",
         action="store_true",
         help="Disable hourly perpetual funding ledger settlement.",
     )
+    parser.add_argument(
+        "--flatten-on-stop",
+        action="store_true",
+        help="Cancel open orders and submit reduce-only market closes on graceful shutdown.",
+    )
+    parser.add_argument(
+        "--on-disconnect",
+        choices=("restart", "flatten_and_halt"),
+        default="restart",
+        help=(
+            "Action when stale-feed tripwire fires: `restart` (default) or "
+            "`flatten_and_halt` (best-effort flatten + persist halted state)."
+        ),
+    )
+    parser.add_argument(
+        "--webhook",
+        metavar="URL",
+        help=(
+            "Optional webhook URL for foreground runs (cannot be combined with `--service`; "
+            "for fleet alerting use `naughty ops serve`)."
+        ),
+    )
+    parser.add_argument(
+        "--max-drawdown-pct",
+        type=float,
+        help="Hard max peak-to-trough drawdown circuit breaker in `(0, 1]` (e.g. `0.10` = 10%%).",
+    )
+    parser.add_argument(
+        "--max-daily-loss-pct",
+        type=float,
+        help="Hard max UTC daily loss circuit breaker in `(0, 1]` (e.g. `0.05` = 5%%).",
+    )
+    parser.add_argument(
+        "--max-daily-loss-usd",
+        type=float,
+        help="Hard max UTC daily dollar loss circuit breaker (`> 0`).",
+    )
+    parser.add_argument(
+        "--max-order-notional-usd",
+        type=float,
+        help="Hard per-order fat-finger notional cap in USD (`> 0`).",
+    )
+    parser.add_argument(
+        "--max-gross-leverage",
+        type=float,
+        help="Hard gross leverage cap (`gross_notional / equity`, `> 0`).",
+    )
+    parser.add_argument(
+        "--max-consecutive-rejections",
+        type=int,
+        help="Trip risk circuit breaker after N consecutive order rejections (`>= 1`).",
+    )
+    parser.add_argument(
+        "--risk-on-trip",
+        choices=("flatten_and_halt", "halt"),
+        default="flatten_and_halt",
+        help="Action when a risk breaker trips (default: `flatten_and_halt`).",
+    )
+    parser.add_argument(
+        "--stop-on-trip",
+        action="store_true",
+        help="Stop the node automatically after a risk circuit breaker trips.",
+    )
+    parser.add_argument(
+        "--allocated-capital",
+        type=float,
+        help="Dedicated strategy capital budget in USD for shared-account equity isolation.",
+    )
+    parser.add_argument(
+        "--isolate-positions",
+        action="store_true",
+        help="Restrict equity/gross valuation to this strategy's tradable instruments.",
+    )
+    parser.add_argument(
+        "--watchdog-secs",
+        type=float,
+        default=float(DEFAULT_WATCHDOG_SECS),
+        metavar="SEC",
+        help=(
+            f"Systemd `WatchdogSec=` timeout for `--service` units in seconds "
+            f"(default: `{DEFAULT_WATCHDOG_SECS}`; `0` disables watchdog and uses `Type=simple`)."
+        ),
+    )
+    parser.add_argument(
+        "--stale-feed-timeout",
+        default="auto",
+        metavar="SPEC",
+        help=(
+            "Stale market-data liveness tripwire timeout (seconds or duration like `3m`, "
+            "`auto` to scale from subscriptions/timeframe, or `off`/`0` to disable; "
+            "default: `auto`)."
+        ),
+    )
+    parser.add_argument(
+        "--equity-snapshot-interval",
+        default=f"{int(DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS)}s",
+        metavar="SPEC",
+        help=(
+            "Minimum interval between bar-flush `equity_snapshots` rows in `ledger.db` "
+            "(seconds or duration like `60s`/`5m`, or `0`/`off` for every bar; default: `60s`)."
+        ),
+    )
+    parser.add_argument(
+        "--events-max-mb",
+        type=float,
+        default=DEFAULT_EVENTS_MAX_BYTES / (1024 * 1024),
+        metavar="MB",
+        help="Rotate `events.jsonl` after this size in MiB (default: `10`; `0` disables rotation).",
+    )
+    parser.add_argument(
+        "--events-backups",
+        type=int,
+        default=DEFAULT_EVENTS_BACKUP_COUNT,
+        metavar="N",
+        help=(
+            "Rotated `events.jsonl.<N>` backups to retain "
+            f"(default: `{DEFAULT_EVENTS_BACKUP_COUNT}`)."
+        ),
+    )
+
+
+class _LazyVersionAction(argparse.Action):
+    """Resolve ``nt.__version__`` only when ``-V``/``--version`` is passed."""
+
+    def __init__(
+        self,
+        option_strings: Sequence[str],
+        dest: str = argparse.SUPPRESS,
+        default: str = argparse.SUPPRESS,
+        help: str = "show program's version number and exit",  # noqa: A002 - argparse.Action API
+    ) -> None:
+        super().__init__(
+            option_strings=option_strings,
+            dest=dest,
+            default=default,
+            nargs=0,
+            help=help,
+        )
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        del namespace, values, option_string
+        sys.stdout.write(f"{parser.prog} {nt.__version__}\n")
+        parser.exit()
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1398,15 +3003,19 @@ def _build_parser() -> argparse.ArgumentParser:
             "  `naughty init --skill-only`\n"
             "  `naughty backtest strategies/ema_cross.py`\n"
             "  `naughty backtest strategies/ema_cross.py --param fast=9 --param slow=21`\n"
-            "  `naughty backtest strategies/ema_cross.py --duration 7d`\n"
+            "  `naughty backtest strategies/ema_cross.py --validate`\n"
+            "  `naughty sweep strategies/ema_cross.py --where 'fast < slow' --validate`\n"
+            "  `naughty validate strategies/ema_cross.py --stress --walk-forward`\n"
             "  `naughty run dry strategies/ema_cross.py --symbol BTC`\n"
             "  `naughty run paper strategies/ema_cross.py --symbol BTC -t 1m --service`\n"
+            "  `naughty ps`\n"
+            "  `naughty logs ema-cross-paper -f`\n"
             "  `naughty report ema-cross-paper --duration 24h`\n"
             "  `naughty stop ema-cross-paper --clean`\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {nt.__version__}")
+    parser.add_argument("-V", "--version", action=_LazyVersionAction)
     parser.add_argument(
         "--debug",
         action="store_true",
@@ -1461,42 +3070,293 @@ def _build_parser() -> argparse.ArgumentParser:
             "  `naughty backtest strategies/ema_cross.py`\n"
             "  `naughty backtest strategies/ema_cross.py --param fast=9 --param slow=21`\n"
             "  `naughty backtest strategies/ema_cross.py --data data/btc_1h.parquet --symbol BTC`\n"
-            "  `naughty backtest strategies/ema_cross.py --duration 7d`\n"
+            "  `naughty backtest strategies/ema_cross.py --duration 7d --validate`\n"
             "  `naughty backtest strategies/ema_cross.py --diagnose --json`\n"
         ),
         handler=_cmd_backtest,
         with_target=True,
     )
+    _add_backtest_common_flags(bt_p)
+    _add_tearsheet_flags(bt_p)
     bt_p.add_argument(
-        "-d",
-        "--data",
-        help="Path to OHLCV `.parquet`/`.csv` file or directory of per-symbol files.",
-    )
-    bt_p.add_argument("--start", help="Backtest start ISO date/timestamp.")
-    bt_p.add_argument("--end", help="Backtest end ISO date/timestamp.")
-    bt_p.add_argument(
-        "--duration",
-        help="Wall-clock backtest window duration (e.g. `24h`, `7d`, `1d12h`).",
-    )
-    bt_p.add_argument(
-        "--capital",
-        type=float,
-        default=100_000.0,
-        help="Starting capital in quote currency (default: `100000.0`).",
-    )
-    bt_p.add_argument(
-        "--venue",
-        help=(
-            "Venue preset (e.g. `HYPERLIQUID_PERP`, `HYPERLIQUID_HIP3`, `BINANCE_PERP`, `EQUITY`)."
-        ),
-    )
-    bt_p.add_argument(
-        "--tearsheet",
-        metavar="PATH",
-        help="Write an interactive Nautilus HTML tearsheet to `PATH`.",
+        "--chart",
+        action="store_true",
+        help="Print a terminal Braille equity/drawdown chart and full quant tearsheet to stdout.",
     )
     bt_p.add_argument(
         "--diagnose", action="store_true", help="Print detailed execution and OMS diagnostics."
+    )
+    bt_p.add_argument(
+        "--validate",
+        action="store_true",
+        help="Run Layer-1 statistical validation (PSR, DSR, Bootstrap, Trade MC, Stability).",
+    )
+    bt_p.add_argument(
+        "--n-trials",
+        type=int,
+        default=1,
+        help="Trial count for DSR adjustment with `--validate` (default: `1`).",
+    )
+    bt_p.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for `--validate` bootstrap/Monte Carlo checks (default: `42`).",
+    )
+
+    sweep_p = _add_subparser(
+        subparsers,
+        "sweep",
+        help_text="Run a parallel parameter-grid sweep on a `@nt.strategy` template.",
+        description=(
+            "Expand a `@nt.strategy` template's parameter grid, execute parallel backtests via "
+            "`nt.sweep(...)`, rank results, and optionally run sweep-level DSR/PBO/Plateau checks."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  `naughty sweep strategies/ema_cross.py`\n"
+            "  `naughty sweep strategies/ema_cross.py --where 'fast < slow' --sort-by sharpe`\n"
+            "  `naughty sweep strategies/ema_cross.py --validate --export sweep.csv`\n"
+            "  `naughty sweep strategies/ema_cross.py:ema_cross --tearsheet best.html --json`\n"
+        ),
+        handler=_cmd_sweep,
+        with_target=True,
+        with_param=False,
+    )
+    _add_backtest_common_flags(sweep_p)
+    sweep_p.add_argument(
+        "--where",
+        metavar="EXPR",
+        help="Safe boolean filter expression over parameter names (e.g. `'fast < slow'`).",
+    )
+    sweep_p.add_argument(
+        "--max-workers",
+        type=int,
+        help="Maximum parallel worker processes (default: automatic).",
+    )
+    sweep_p.add_argument(
+        "--sort-by",
+        default="sharpe",
+        help="Metric column to rank sweep combinations by (default: `sharpe`).",
+    )
+    sweep_p.add_argument(
+        "--ascending",
+        action="store_true",
+        help="Sort ascending instead of maximizing `--sort-by`.",
+    )
+    sweep_p.add_argument(
+        "--top",
+        type=int,
+        default=20,
+        help="Maximum ranked rows to print (default: `20`; `0` = all).",
+    )
+    sweep_p.add_argument(
+        "--export",
+        metavar="PATH",
+        help="Export full ranked sweep table to `.csv` or `.parquet`.",
+    )
+    sweep_p.add_argument(
+        "--validate",
+        action="store_true",
+        help="Run sweep-level overfitting checks (`grid.dsr()`, `grid.pbo()`, `grid.plateau()`).",
+    )
+    sweep_p.add_argument(
+        "--pbo-partitions",
+        type=int,
+        default=16,
+        help="Even partition count >= 4 for CSCV/PBO with `--validate` (default: `16`).",
+    )
+    sweep_p.add_argument(
+        "--pbo-metric",
+        choices=("sharpe", "total_return"),
+        default="sharpe",
+        help="CSCV/PBO scoring metric with `--validate` (default: `sharpe`).",
+    )
+    sweep_p.add_argument(
+        "--confidence",
+        type=float,
+        default=0.95,
+        help="Confidence level in `(0, 1)` for DSR with `--validate` (default: `0.95`).",
+    )
+    sweep_p.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for CSCV/PBO combination sampling (default: `42`).",
+    )
+    _add_tearsheet_flags(sweep_p)
+
+    val_p = _add_subparser(
+        subparsers,
+        "validate",
+        help_text="Run Layer-1 & Layer-2 statistical validation (PSR/DSR/MCPT/WFA/Stress).",
+        description=(
+            "Run statistical validation from `naughty.validation` on a strategy or `@nt.strategy` "
+            "template. Defaults to the Layer-1 bundle (`PSR`, `DSR`, `Bootstrap`, `Trade MC`, "
+            "`Stability`) when no Layer-2 flag (`--mcpt`, `--walk-forward`, `--stress`) is given."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  `naughty validate strategies/ema_cross.py`\n"
+            "  `naughty validate strategies/ema_cross.py --n-trials 20 --json`\n"
+            "  `naughty validate strategies/ema_cross.py --mcpt --n-perms 100`\n"
+            "  `naughty validate strategies/ema_cross.py:ema_cross --walk-forward --n-splits 5`\n"
+            "  `naughty validate strategies/ema_cross.py --stress --multipliers 1,1.5,2,3`\n"
+            "  `naughty validate strategies/ema_cross.py --all --n-perms 50`\n"
+        ),
+        handler=_cmd_validate,
+        with_target=True,
+    )
+    _add_backtest_common_flags(val_p)
+    val_p.add_argument(
+        "--template",
+        action="store_true",
+        help="Target the module's `@nt.strategy` template for grid-optimizing MCPT / WFA.",
+    )
+    val_p.add_argument(
+        "--report",
+        action="store_true",
+        help=(
+            "Run Layer-1 bundle (PSR, DSR, Bootstrap, Trade MC, Stability); "
+            "default if no Layer-2 flag."
+        ),
+    )
+    val_p.add_argument(
+        "--mcpt",
+        action="store_true",
+        help="Run Timothy Masters' Monte Carlo Permutation Test (`nt.mcpt`).",
+    )
+    val_p.add_argument(
+        "--walk-forward",
+        action="store_true",
+        help="Run rolling or anchored Walk-Forward Analysis (`nt.walk_forward`).",
+    )
+    val_p.add_argument(
+        "--stress",
+        action="store_true",
+        help="Run fee & slippage multiplier stress test (`nt.stress_test`).",
+    )
+    val_p.add_argument(
+        "--all",
+        action="store_true",
+        help="Run Layer-1 report plus MCPT, Walk-Forward, and Cost Stress.",
+    )
+    val_p.add_argument(
+        "--metric",
+        default="sharpe",
+        help="Objective metric for MCPT, Walk-Forward, and Stress (default: `sharpe`).",
+    )
+    val_p.add_argument(
+        "--where",
+        metavar="EXPR",
+        help="Safe boolean filter expression for `@nt.strategy` grids in MCPT / WFA.",
+    )
+    val_p.add_argument(
+        "--max-workers",
+        type=int,
+        help="Maximum parallel workers for MCPT / Walk-Forward (default: automatic).",
+    )
+    val_p.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for Bootstrap, Trade MC, and MCPT (default: `42`).",
+    )
+    val_p.add_argument(
+        "--confidence",
+        type=float,
+        default=0.95,
+        help="Confidence level in `(0, 1)` for PSR, DSR, and Bootstrap (default: `0.95`).",
+    )
+    val_p.add_argument(
+        "--n-trials",
+        type=int,
+        default=1,
+        help="Trial count for DSR multiple-testing adjustment (default: `1`).",
+    )
+    val_p.add_argument(
+        "--n-boot",
+        type=int,
+        default=1000,
+        help="Number of block bootstrap resamples (default: `1000`).",
+    )
+    val_p.add_argument(
+        "--n-sims",
+        type=int,
+        default=1000,
+        help="Number of trade-order Monte Carlo shuffles (default: `1000`).",
+    )
+    val_p.add_argument(
+        "--n-blocks",
+        type=int,
+        default=6,
+        help="Number of sub-period LOBO stability blocks (default: `6`).",
+    )
+    val_p.add_argument(
+        "--benchmark-sharpe",
+        type=float,
+        default=0.0,
+        help="Annualized benchmark Sharpe ratio for PSR (default: `0.0`).",
+    )
+    val_p.add_argument(
+        "--n-perms",
+        type=int,
+        default=200,
+        help="Number of bar permutations for `--mcpt` (default: `200`).",
+    )
+    val_p.add_argument(
+        "--oos-start",
+        help="Optional ISO date/timestamp splitting in-sample vs permuted OOS bars for `--mcpt`.",
+    )
+    val_p.add_argument(
+        "--start-index",
+        type=int,
+        default=0,
+        help="Leading unpermuted bars for `--mcpt` (default: `0`).",
+    )
+    val_p.add_argument(
+        "--no-permute-volume",
+        action="store_true",
+        help="Keep bar volume unpermuted during `--mcpt`.",
+    )
+    val_p.add_argument(
+        "--permute-aux",
+        action="store_true",
+        help="Also permute auxiliary streams during `--mcpt`.",
+    )
+    val_p.add_argument(
+        "--n-splits",
+        type=int,
+        default=5,
+        help="Number of chronological folds for `--walk-forward` (default: `5`).",
+    )
+    val_p.add_argument(
+        "--train-ratio",
+        type=float,
+        default=0.7,
+        help="In-sample training fraction in `(0, 1)` for `--walk-forward` (default: `0.7`).",
+    )
+    val_p.add_argument(
+        "--anchored",
+        action="store_true",
+        help="Use expanding anchored training windows instead of rolling for `--walk-forward`.",
+    )
+    val_p.add_argument(
+        "--embargo-bars",
+        type=int,
+        default=0,
+        help="Embargo gap bars between train and test folds for `--walk-forward` (default: `0`).",
+    )
+    val_p.add_argument(
+        "--warmup-bars",
+        type=int,
+        default=0,
+        help="Indicator warmup bars prepended before each OOS test fold (default: `0`).",
+    )
+    val_p.add_argument(
+        "--multipliers",
+        default="1.0,1.5,2.0,3.0",
+        help="Comma-separated cost multipliers for `--stress` (default: `1.0,1.5,2.0,3.0`).",
     )
 
     run_p = _add_subparser(
@@ -1506,16 +3366,17 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "Validate or run a naughty strategy:\n"
             "  `dry`         - static inspect + compile check (zero network, zero orders)\n"
-            "  `paper`       - live Hyperliquid mainnet feeds + Nautilus Sandbox execution\n"
+            "  `paper`       - live exchange feeds (`--venue`) + Nautilus Sandbox execution\n"
             "  `signal-feed` - paper session broadcasting desired positions to `trade-gw` over WS\n"
-            "  `live`        - real Hyperliquid execution "
-            "(requires `HL_PRIVATE_KEY` + `--confirm-live`)"
+            "  `live`        - real exchange execution "
+            "(requires venue credentials + `--confirm-live`)"
         ),
         epilog=(
             "Examples:\n"
             "  `naughty run dry strategies/ema_cross.py --symbol BTC`\n"
             "  `naughty run dry strategies/ema_cross.py --verify-parity`\n"
             "  `naughty run paper strategies/ema_cross.py --symbol BTC -t 1m --max-seconds 60`\n"
+            "  `naughty run paper strategies/ema_cross.py --venue binance --symbol BTCUSDT`\n"
             "  `naughty run signal-feed strategies/ema_cross.py --symbol BTC -t 1m --port 8765`\n"
             "  `naughty run live strategies/ema_cross.py --symbol BTC -t 1m --confirm-live`\n"
         ),
@@ -1545,10 +3406,11 @@ def _build_parser() -> argparse.ArgumentParser:
     paper_p = _add_subparser(
         run_sub,
         "paper",
-        help_text="Paper trade against live Hyperliquid feeds + Nautilus Sandbox.",
+        help_text="Paper trade against live exchange feeds + Nautilus Sandbox.",
         epilog=(
             "Examples:\n"
             "  `naughty run paper strategies/ema_cross.py --symbol BTC -t 1m --max-seconds 60`\n"
+            "  `naughty run paper strategies/ema_cross.py --venue binance --symbol BTCUSDT`\n"
             "  `naughty run paper strategies/ema_cross.py --symbol BTC --state-dir state/paper`\n"
         ),
         handler=_cmd_run_session,
@@ -1561,7 +3423,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "signal-feed",
         help_text="Broadcast paper desired positions to `trade-gw` over a local WebSocket.",
         description=(
-            "Run a paper session against live Hyperliquid feeds + Nautilus Sandbox while "
+            "Run a paper session against live exchange feeds + Nautilus Sandbox while "
             "broadcasting `desired_position` intents to `trade-gw`. "
             "Set `NAUGHTY_SIGNAL_AUTH_TOKEN` (or `--env-file` with `--service`) for bearer auth."
         ),
@@ -1620,10 +3482,12 @@ def _build_parser() -> argparse.ArgumentParser:
     live_p = _add_subparser(
         run_sub,
         "live",
-        help_text="Trade live with real capital (requires `HL_PRIVATE_KEY` + `--confirm-live`).",
+        help_text="Trade live with real capital (requires venue credentials + `--confirm-live`).",
         epilog=(
             "Examples:\n"
             "  `naughty run live strategies/ema_cross.py --symbol BTC -t 1m --confirm-live`\n"
+            "  `naughty run live strategies/ema_cross.py --venue binance --symbol BTCUSDT "
+            "--confirm-live`\n"
             "  `naughty run live strategies/ema_cross.py --symbol BTC --state-dir state/live "
             "--confirm-live`\n"
         ),
@@ -1637,6 +3501,96 @@ def _build_parser() -> argparse.ArgumentParser:
         "--confirm-live",
         action="store_true",
         help="Required explicit confirmation to route real orders.",
+    )
+
+    ps_p = _add_subparser(
+        subparsers,
+        "ps",
+        aliases=("list",),
+        help_text="List managed runs under the runs root (surfacing RUNNING and STALE runs).",
+        description=(
+            "Inspect all run directories under `default_runs_root()` (or `--runs-dir`) via "
+            "`inspect_run_status`, surfacing active `RUNNING` and crashed `STALE` runs first."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  `naughty ps`\n"
+            "  `naughty list`\n"
+            "  `naughty ps --status running,stale`\n"
+            "  `naughty ps --runs-dir /path/to/runs --json`\n"
+        ),
+        handler=_cmd_ps,
+    )
+    ps_p.add_argument(
+        "--status",
+        action="append",
+        metavar="STATUS",
+        help=(
+            "Filter by status (`running`, `stale`, `stopped`, `unknown`, or `all`; "
+            "comma-separated or repeatable)."
+        ),
+    )
+    ps_p.add_argument(
+        "--runs-dir",
+        metavar="DIR",
+        help="Override runs root directory (default: `NAUGHTY_RUNS_DIR` or XDG data runs dir).",
+    )
+
+    logs_p = _add_subparser(
+        subparsers,
+        "logs",
+        help_text="Inspect or tail `events.jsonl` or `journalctl --user` logs for a run.",
+        description=(
+            "Read or follow structured `<state_dir>/events.jsonl` logs or systemd user journal "
+            "(`journalctl --user -u naughty-<name>.service`) for a managed run."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  `naughty logs ema-cross-paper`\n"
+            "  `naughty logs ema-cross-paper -n 100 -f`\n"
+            "  `naughty logs ema-cross-paper --event poll_warning --since 1h`\n"
+            "  `naughty logs ema-cross-paper --source journal -f`\n"
+            "  `naughty logs /path/to/state_dir --raw --lines 0`\n"
+        ),
+        handler=_cmd_logs,
+    )
+    logs_p.add_argument("target", help="Run name (under runs root) or `state_dir` path.")
+    logs_p.add_argument(
+        "-n",
+        "--lines",
+        type=int,
+        default=50,
+        help="Number of trailing log lines to display (default: `50`; `0` = all).",
+    )
+    logs_p.add_argument(
+        "-f",
+        "--follow",
+        action="store_true",
+        help="Follow new log lines continuously until interrupted.",
+    )
+    logs_p.add_argument(
+        "--source",
+        choices=("auto", "events", "journal"),
+        default="auto",
+        help=(
+            "Log source: `auto` (prefer non-empty `events.jsonl`, else systemd journal), "
+            "`events`, or `journal` (default: `auto`)."
+        ),
+    )
+    logs_p.add_argument(
+        "--event",
+        action="append",
+        metavar="NAME",
+        help="Filter `events.jsonl` records by event name (comma-separated or repeatable).",
+    )
+    logs_p.add_argument(
+        "--since",
+        help="Show logs since duration (e.g. `30m`, `24h`, `7d`) or ISO-8601 timestamp.",
+    )
+    logs_p.add_argument(
+        "--raw",
+        action="store_true",
+        help="Print raw JSONL lines from `events.jsonl` without formatting.",
     )
 
     stop_p = _add_subparser(
@@ -1673,6 +3627,160 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="clean",
         action="store_true",
         help="Disable and delete the systemd `.service` unit while preserving `state_dir` data.",
+    )
+    stop_p.add_argument(
+        "--flatten",
+        action="store_true",
+        help="Request emergency flatten (cancel open orders + reduce-only closes) before stopping.",
+    )
+
+    halt_p = _add_subparser(
+        subparsers,
+        "halt",
+        help_text="Put a running session into reduce-only halt mode (keeps stops/exits active).",
+        epilog="Examples:\n  `naughty halt ema-cross-live --reason manual_pause`\n",
+        handler=_cmd_halt,
+    )
+    halt_p.add_argument("target", help="Run name (under runs root) or `state_dir` path.")
+    halt_p.add_argument(
+        "--reason",
+        default="cli_halt",
+        help="Audit reason recorded in `.halt_request` and `events.jsonl`.",
+    )
+
+    resume_p = _add_subparser(
+        subparsers,
+        "resume",
+        help_text="Clear halt state on a managed session so new entries may resume.",
+        epilog="Examples:\n  `naughty resume ema-cross-live`\n",
+        handler=_cmd_resume,
+    )
+    resume_p.add_argument("target", help="Run name (under runs root) or `state_dir` path.")
+    resume_p.add_argument(
+        "--reason",
+        default="cli_resume",
+        help="Audit reason recorded in `.resume_request` and `events.jsonl`.",
+    )
+
+    ops_p = _add_subparser(
+        subparsers,
+        "ops",
+        help_text="Fleet operations HTTP daemon, LLM ledger schema, and read-only SQL queries.",
+        epilog=(
+            "Examples:\n"
+            "  `naughty ops serve --port 8790`\n"
+            "  `naughty ops schema`\n"
+            '  `naughty ops sql ema-cross-live "SELECT * FROM v_execution_tca"`\n'
+        ),
+    )
+    ops_p.set_defaults(help_parser=ops_p)
+    ops_sub = ops_p.add_subparsers(dest="ops_cmd", metavar="{serve,schema,sql}")
+
+    ops_serve_p = _add_subparser(
+        ops_sub,
+        "serve",
+        help_text="Run the fleet operations HTTP server, Prometheus `/metrics`, and alert watcher.",
+        epilog="Examples:\n  `naughty ops serve --host 127.0.0.1 --port 8790 --allow-control`\n",
+        handler=_cmd_ops_serve,
+    )
+    ops_serve_p.add_argument(
+        "--host",
+        default=DEFAULT_OPS_HOST,
+        help=f"Bind host (default: `{DEFAULT_OPS_HOST}`).",
+    )
+    ops_serve_p.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_OPS_PORT,
+        help=f"Bind port (default: `{DEFAULT_OPS_PORT}`).",
+    )
+    ops_serve_p.add_argument(
+        "--runs-dir",
+        metavar="DIR",
+        help="Override runs root directory (default: `NAUGHTY_RUNS_DIR` or XDG data runs dir).",
+    )
+    ops_serve_p.add_argument(
+        "--allow-control",
+        action="store_true",
+        help="Enable `/halt`, `/resume`, `/flatten` routes (requires `NAUGHTY_OPS_CONTROL_TOKEN`).",
+    )
+    ops_serve_p.add_argument(
+        "--poll-interval",
+        type=float,
+        default=DEFAULT_OPS_POLL_SECS,
+        help=f"Background watcher poll interval in seconds (default: `{DEFAULT_OPS_POLL_SECS}`).",
+    )
+
+    _add_subparser(
+        ops_sub,
+        "schema",
+        help_text="Print the LLM-ready SQLite ledger schema & TCA/PnL views prompt.",
+        epilog="Examples:\n  `naughty ops schema`\n",
+        handler=_cmd_ops_schema,
+    )
+
+    ops_sql_p = _add_subparser(
+        ops_sub,
+        "sql",
+        help_text="Execute a C-sandboxed read-only SQL query against a run's `ledger.db`.",
+        epilog='Examples:\n  `naughty ops sql ema-cross-live "SELECT * FROM v_daily_pnl"`\n',
+        handler=_cmd_ops_sql,
+    )
+    ops_sql_p.add_argument("target", help="Run name (under runs root) or `state_dir` path.")
+    ops_sql_p.add_argument("sql", help="Single read-only SQL SELECT/PRAGMA statement.")
+    ops_sql_p.add_argument(
+        "--max-rows",
+        type=int,
+        default=DEFAULT_SQL_MAX_ROWS,
+        help=f"Maximum rows to return (default: `{DEFAULT_SQL_MAX_ROWS}`).",
+    )
+    ops_sql_p.add_argument(
+        "--timeout-ms",
+        type=int,
+        default=DEFAULT_SQL_TIMEOUT_MS,
+        help=f"Query deadline in milliseconds (default: `{DEFAULT_SQL_TIMEOUT_MS}`).",
+    )
+
+    flatten_p = _add_subparser(
+        subparsers,
+        "flatten",
+        help_text="Emergency flatten a running session (cancel open orders + reduce-only closes).",
+        description=(
+            "Write a flatten request and stop a running managed session so "
+            "`NaughtyStrategy.on_stop()` cancels all open orders and submits `reduce_only` "
+            "market closes before disconnecting."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  `naughty flatten ema-cross-live`\n"
+            "  `naughty flatten /path/to/state_dir --timeout 20`\n"
+            "  `naughty flatten ema-cross-live --clean --json`\n"
+        ),
+        handler=_cmd_flatten,
+    )
+    flatten_p.add_argument("target", help="Run name (under runs root) or `state_dir` path.")
+    flatten_p.add_argument(
+        "--timeout",
+        type=float,
+        default=15.0,
+        help="Seconds to wait for graceful flatten + shutdown (default: `15.0`).",
+    )
+    flatten_p.add_argument(
+        "--force",
+        action="store_true",
+        help="Send `SIGKILL` if the process does not exit within `--timeout`.",
+    )
+    flatten_p.add_argument(
+        "--clean",
+        "--remove-service",
+        dest="clean",
+        action="store_true",
+        help="Disable and delete the systemd `.service` unit while preserving `state_dir` data.",
+    )
+    flatten_p.add_argument(
+        "--reason",
+        default="cli_flatten",
+        help="Audit reason recorded in `.flatten_request` and `events.jsonl`.",
     )
 
     report_p = _add_subparser(

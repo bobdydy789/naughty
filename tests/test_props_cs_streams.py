@@ -1241,10 +1241,11 @@ class BlockPyarrow(MetaPathFinder):
 sys.meta_path.insert(0, BlockPyarrow())
 from nautilus_trader.model import CustomData
 import naughty as nt
+from naughty.compiler import compile_strategy
 from naughty.streams import AUX_STREAM_DATA_TYPE, AuxStreamUpdate
 assert "pyarrow" not in sys.modules
 strat = nt.Strategy("no_pa").long(enter=nt.oi > 500.0).size(pct_equity=0.5)
-assert nt.compile_strategy(strat, instruments=["BTCUSDT.BINANCE"], timeframe="1h") is not None
+assert compile_strategy(strat, instruments=["BTCUSDT.BINANCE"], timeframe="1h") is not None
 upd = AuxStreamUpdate(symbol="BTC", ts_event=555, values={"oi": 900.0}, timeframe="1m")
 assert AuxStreamUpdate.arrow_schema_py() is None
 cd = CustomData(AUX_STREAM_DATA_TYPE, upd)

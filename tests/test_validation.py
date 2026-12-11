@@ -189,7 +189,7 @@ def df_30() -> pl.DataFrame:
 def test_psr_exact_normal_and_non_normal_penalty() -> None:
     rng = np.random.default_rng(101)
     r = 0.0015 + 0.01 * rng.standard_normal(500)
-    res = nt.probabilistic_sharpe_ratio(r, periods_per_year=252.0, benchmark_sharpe=0.0)
+    res = nt.validation.probabilistic_sharpe_ratio(r, periods_per_year=252.0, benchmark_sharpe=0.0)
     assert 0.5 < res.psr <= 1.0
     assert res.z_score > 0.0
     assert math.isfinite(res.min_trl_bars)
@@ -197,7 +197,9 @@ def test_psr_exact_normal_and_non_normal_penalty() -> None:
     assert "Probabilistic Sharpe Ratio" in res.summary()
 
     # Exact parity when benchmark equals observed Sharpe -> PSR == 0.5 and MinTRL == inf.
-    at_bench = nt.probabilistic_sharpe_ratio(r, periods_per_year=252.0, benchmark_sharpe=res.sharpe)
+    at_bench = nt.validation.probabilistic_sharpe_ratio(
+        r, periods_per_year=252.0, benchmark_sharpe=res.sharpe
+    )
     assert at_bench.psr == pytest.approx(0.5, abs=1e-12)
     assert math.isinf(at_bench.min_trl_bars)
     assert at_bench.to_dict()["min_trl_bars"] is None
@@ -206,13 +208,13 @@ def test_psr_exact_normal_and_non_normal_penalty() -> None:
     r_crash = r.copy()
     r_crash[50] = -0.18
     r_crash += float(np.mean(r)) - float(np.mean(r_crash))
-    res_crash = nt.probabilistic_sharpe_ratio(r_crash, periods_per_year=252.0)
+    res_crash = nt.validation.probabilistic_sharpe_ratio(r_crash, periods_per_year=252.0)
     assert res_crash.skewness < -2.0
     assert res_crash.excess_kurtosis > 10.0
     assert res_crash.psr < res.psr
 
     # Exact ddof=0 moments on symmetric two-point distribution & low-confidence MinTRL == 1.
-    psr_2pt = nt.probabilistic_sharpe_ratio(
+    psr_2pt = nt.validation.probabilistic_sharpe_ratio(
         np.array([0.01, -0.01, 0.01, -0.01]), periods_per_year=252.0
     )
     assert (psr_2pt.skewness, psr_2pt.kurtosis, psr_2pt.excess_kurtosis) == pytest.approx(
@@ -220,7 +222,7 @@ def test_psr_exact_normal_and_non_normal_penalty() -> None:
     )
     pos = np.array([0.01, 0.02, 0.015, 0.018, 0.012, 0.016])
     for conf in (0.25, 0.5):
-        assert nt.probabilistic_sharpe_ratio(
+        assert nt.validation.probabilistic_sharpe_ratio(
             pos, periods_per_year=252.0, confidence=conf
         ).min_trl_bars == pytest.approx(1.0)
 
@@ -229,10 +231,10 @@ def test_dsr_monotonic_in_trials_and_effective_trials() -> None:
     rng = np.random.default_rng(202)
     r = 0.001 + 0.01 * rng.standard_normal(400)
 
-    psr0 = nt.probabilistic_sharpe_ratio(r, periods_per_year=252.0)
-    dsr1 = nt.deflated_sharpe_ratio(r, periods_per_year=252.0, n_trials=1)
-    dsr10 = nt.deflated_sharpe_ratio(r, periods_per_year=252.0, n_trials=10)
-    dsr200 = nt.deflated_sharpe_ratio(r, periods_per_year=252.0, n_trials=200)
+    psr0 = nt.validation.probabilistic_sharpe_ratio(r, periods_per_year=252.0)
+    dsr1 = nt.validation.deflated_sharpe_ratio(r, periods_per_year=252.0, n_trials=1)
+    dsr10 = nt.validation.deflated_sharpe_ratio(r, periods_per_year=252.0, n_trials=10)
+    dsr200 = nt.validation.deflated_sharpe_ratio(r, periods_per_year=252.0, n_trials=200)
 
     assert dsr1.dsr == pytest.approx(psr0.psr, abs=1e-12)
     assert dsr1.expected_max_sharpe == 0.0
@@ -241,7 +243,7 @@ def test_dsr_monotonic_in_trials_and_effective_trials() -> None:
     assert "Deflated Sharpe Ratio" in dsr200.summary()
 
     for eff_n in (1.01, 1.05, 1.15, 1.25):
-        dsr_small = nt.deflated_sharpe_ratio(
+        dsr_small = nt.validation.deflated_sharpe_ratio(
             r, periods_per_year=252.0, n_trials=4, n_effective_trials=eff_n
         )
         assert dsr_small.expected_max_sharpe >= 0.0
@@ -249,33 +251,37 @@ def test_dsr_monotonic_in_trials_and_effective_trials() -> None:
         assert dsr_small.excess_kurtosis == pytest.approx(dsr_small.kurtosis - 3.0)
 
     # Effective trials: clones -> 1.0, anti-correlated -> 2.0, independent -> ~N.
-    assert nt.estimate_effective_trials(np.column_stack([r, r, r, r])) == pytest.approx(
+    assert nt.validation.estimate_effective_trials(np.column_stack([r, r, r, r])) == pytest.approx(
         1.0, abs=1e-6
     )
-    assert nt.estimate_effective_trials(np.column_stack([r, -r])) == pytest.approx(2.0, abs=1e-6)
-    assert 5.5 < nt.estimate_effective_trials(rng.standard_normal((2000, 6))) <= 6.0
+    assert nt.validation.estimate_effective_trials(np.column_stack([r, -r])) == pytest.approx(
+        2.0, abs=1e-6
+    )
+    assert 5.5 < nt.validation.estimate_effective_trials(rng.standard_normal((2000, 6))) <= 6.0
 
 
 def test_block_bootstrap_stationary_and_circular_and_left_tail() -> None:
     rng = np.random.default_rng(303)
     good = 0.0015 + 0.008 * rng.standard_normal(400)
     kw: dict[str, Any] = {"periods_per_year": 252.0, "n_boot": 300, "method": "stationary"}
-    b_stat_1 = nt.block_bootstrap(good, seed=7, **kw)
-    b_stat_2 = nt.block_bootstrap(good, seed=np.random.default_rng(7), **kw)
+    b_stat_1 = nt.validation.block_bootstrap(good, seed=7, **kw)
+    b_stat_2 = nt.validation.block_bootstrap(good, seed=np.random.default_rng(7), **kw)
     assert b_stat_1 == b_stat_2
     assert b_stat_1.sharpe_ci[0] <= b_stat_1.sharpe_median <= b_stat_1.sharpe_ci[1]
     assert b_stat_1.max_drawdown_ci[0] <= b_stat_1.max_drawdown_q90 <= b_stat_1.max_drawdown_q95
     assert b_stat_1.left_tail_ok is True
     assert "Block Bootstrap" in b_stat_1.summary()
 
-    b_circ = nt.block_bootstrap(good, periods_per_year=252.0, n_boot=300, method="circular", seed=7)
+    b_circ = nt.validation.block_bootstrap(
+        good, periods_per_year=252.0, n_boot=300, method="circular", seed=7
+    )
     assert b_circ.method == "circular"
     assert b_circ.sharpe_ci[0] <= b_circ.sharpe_median <= b_circ.sharpe_ci[1]
 
     # Left-skewed steamroller series -> left_tail_ok False.
     steamroller = np.full(200, 0.002, dtype=np.float64)
     steamroller[3::8] = -0.045
-    b_bad = nt.block_bootstrap(steamroller, periods_per_year=252.0, n_boot=250, seed=9)
+    b_bad = nt.validation.block_bootstrap(steamroller, periods_per_year=252.0, n_boot=250, seed=9)
     assert b_bad.return_skew < -1.5
     assert b_bad.lower_tail_ratio > 1.5
     assert b_bad.boot_gm_q10_bps < 0.0
@@ -283,12 +289,12 @@ def test_block_bootstrap_stationary_and_circular_and_left_tail() -> None:
 
     # Small sample block_len clamp & high-frequency finite CAGR clipping.
     for small_n in (1, 2, 3):
-        b_small = nt.block_bootstrap(
+        b_small = nt.validation.block_bootstrap(
             np.full(small_n, 0.01), periods_per_year=252.0, n_boot=20, seed=1
         )
         assert b_small.block_len == small_n
     short_hf = np.full(10, 0.02) + 0.005 * rng.standard_normal(10)
-    b_hf = nt.block_bootstrap(short_hf, periods_per_year=525_960.0, n_boot=100, seed=3)
+    b_hf = nt.validation.block_bootstrap(short_hf, periods_per_year=525_960.0, n_boot=100, seed=3)
     assert all(math.isfinite(x) for x in (b_hf.cagr_median, *b_hf.cagr_ci))
 
 
@@ -297,8 +303,8 @@ def test_trade_mc_and_stability_report() -> None:
     sides = ["BUY"] * 10 + ["SELL"] * 10
 
     mc_kw: dict[str, Any] = {"initial_capital": 10_000.0, "n_sims": 400, "ruin_drawdown": 0.15}
-    mc = nt.trade_monte_carlo(pnls, seed=5, **mc_kw)
-    assert mc == nt.trade_monte_carlo(pnls, seed=np.random.default_rng(5), **mc_kw)
+    mc = nt.validation.trade_monte_carlo(pnls, seed=5, **mc_kw)
+    assert mc == nt.validation.trade_monte_carlo(pnls, seed=np.random.default_rng(5), **mc_kw)
     assert mc.n_trades == 20
     assert mc.observed_max_drawdown == pytest.approx(1900.0 / 10_000.0, rel=1e-6)
     assert 0.0 <= mc.max_drawdown_median <= mc.max_drawdown_q95 <= mc.max_drawdown_q99
@@ -307,7 +313,7 @@ def test_trade_mc_and_stability_report() -> None:
 
     rets = np.full(120, 0.001, dtype=np.float64)
     rets[:20] = 0.02
-    stab = nt.stability_report(
+    stab = nt.validation.stability_report(
         rets, periods_per_year=252.0, trade_pnls=pnls, trade_sides=sides, n_blocks=6, top_pct=0.05
     )
     assert (stab.n_blocks, stab.positive_blocks, stab.long_trades, stab.short_trades) == (
@@ -326,7 +332,9 @@ def test_trade_mc_and_stability_report() -> None:
     # Overflowing best block (inf) must not produce NaN via inf - inf in LOBO mean.
     inf_rets = np.concatenate((np.full(40, 25.0), np.full(80, 0.01)))
     assert math.isfinite(
-        nt.stability_report(inf_rets, periods_per_year=252.0, n_blocks=3).lobo_mean_return
+        nt.validation.stability_report(
+            inf_rets, periods_per_year=252.0, n_blocks=3
+        ).lobo_mean_return
     )
 
 
@@ -337,7 +345,7 @@ def test_cscv_pbo_distinguishes_real_alpha_from_overfit() -> None:
     # Dominant alpha variant 0 consistently beats noise in every partition -> PBO near 0.
     mat_alpha = 0.01 * rng.standard_normal((t_len, 12))
     mat_alpha[:, 0] = 0.006 + 0.005 * rng.standard_normal(t_len)
-    pbo_alpha = nt.cscv_pbo(mat_alpha, periods_per_year=252.0, n_partitions=8, seed=1)
+    pbo_alpha = nt.validation.cscv_pbo(mat_alpha, periods_per_year=252.0, n_partitions=8, seed=1)
     assert pbo_alpha.pbo < 0.05
     assert pbo_alpha.prob_oos_loss < 0.05
     assert pbo_alpha.n_combinations == math.comb(8, 4)
@@ -346,12 +354,14 @@ def test_cscv_pbo_distinguishes_real_alpha_from_overfit() -> None:
     # Centered zero-edge noise variants -> PBO near 1.0.
     mat_overfit = 0.01 * rng.standard_normal((t_len, 20))
     mat_overfit -= np.mean(mat_overfit, axis=0, keepdims=True)
-    pbo_overfit = nt.cscv_pbo(mat_overfit, periods_per_year=252.0, n_partitions=8, seed=2)
+    pbo_overfit = nt.validation.cscv_pbo(
+        mat_overfit, periods_per_year=252.0, n_partitions=8, seed=2
+    )
     assert pbo_overfit.pbo > 0.75
     assert pbo_overfit.prob_oos_loss > 0.75
 
     # Total-return metric path with Generator seed + non-divisible tail + exact C(16, 8).
-    pbo_ret = nt.cscv_pbo(
+    pbo_ret = nt.validation.cscv_pbo(
         mat_alpha,
         periods_per_year=252.0,
         n_partitions=8,
@@ -362,7 +372,7 @@ def test_cscv_pbo_distinguishes_real_alpha_from_overfit() -> None:
 
     mat_tail = np.zeros((47, 2), dtype=np.float64)
     mat_tail[32:, 0] = 0.05
-    pbo_tail = nt.cscv_pbo(
+    pbo_tail = nt.validation.cscv_pbo(
         mat_tail,
         periods_per_year=252.0,
         n_partitions=16,
@@ -371,7 +381,7 @@ def test_cscv_pbo_distinguishes_real_alpha_from_overfit() -> None:
     )
     assert pbo_tail.mean_is_score > 0.0
     assert pbo_tail.mean_oos_score > 0.0
-    assert nt.cscv_pbo(
+    assert nt.validation.cscv_pbo(
         0.01 * rng.standard_normal((64, 3)), periods_per_year=252.0
     ).n_combinations == math.comb(16, 8)
 
@@ -386,7 +396,7 @@ def test_cscv_pbo_distinguishes_real_alpha_from_overfit() -> None:
 def test_cscv_pbo_degenerate_matrices(
     mat: np.ndarray, n_parts: int, check_zero_scores: bool
 ) -> None:
-    pbo = nt.cscv_pbo(mat, periods_per_year=252.0, n_partitions=n_parts, seed=1)
+    pbo = nt.validation.cscv_pbo(mat, periods_per_year=252.0, n_partitions=n_parts, seed=1)
     assert pbo.pbo == pytest.approx(0.5, abs=1e-12)
     if check_zero_scores:
         assert pbo.mean_is_score == pytest.approx(0.0, abs=1e-12)
@@ -437,7 +447,7 @@ def test_parameter_plateau_detects_spike_vs_smooth(
     neighbors: int,
     is_spike: bool,
 ) -> None:
-    res = nt.parameter_plateau(grid, scores, **kw)
+    res = nt.validation.parameter_plateau(grid, scores, **kw)
     assert res.best_params == best
     assert res.neighbor_count == neighbors
     assert res.is_spike is is_spike
@@ -449,17 +459,17 @@ def test_parameter_plateau_detects_spike_vs_smooth(
 @pytest.mark.parametrize(
     "fn",
     [
-        lambda: nt.probabilistic_sharpe_ratio([0.01, 0.02], periods_per_year=-1.0),
-        lambda: nt.cscv_pbo(np.zeros((20, 1)), periods_per_year=252.0),
-        lambda: nt.cscv_pbo(np.zeros((20, 4)), periods_per_year=252.0, n_partitions=5),
+        lambda: nt.validation.probabilistic_sharpe_ratio([0.01, 0.02], periods_per_year=-1.0),
+        lambda: nt.validation.cscv_pbo(np.zeros((20, 1)), periods_per_year=252.0),
+        lambda: nt.validation.cscv_pbo(np.zeros((20, 4)), periods_per_year=252.0, n_partitions=5),
         lambda: nt.permute_bars(cast("Any", "not_valid")),
-        lambda: nt.deflated_sharpe_ratio(
+        lambda: nt.validation.deflated_sharpe_ratio(
             [0.01, -0.01, 0.02], periods_per_year=252.0, n_effective_trials=cast("Any", True)
         ),
-        lambda: nt.deflated_sharpe_ratio(
+        lambda: nt.validation.deflated_sharpe_ratio(
             [0.01, -0.01, 0.02], periods_per_year=252.0, n_effective_trials=cast("Any", "bad")
         ),
-        lambda: nt.parameter_plateau([{"x": [1, 2]}, {"x": [3, 4]}], [1.0, 2.0]),
+        lambda: nt.validation.parameter_plateau([{"x": [1, 2]}, {"x": [3, 4]}], [1.0, 2.0]),
     ],
 )
 def test_validation_error_guards(fn: Callable[[], object]) -> None:
@@ -471,9 +481,11 @@ def test_block_bootstrap_kelly_bounds() -> None:
     rets = [0.01, -0.005, 0.008, 0.002] * 10
     for bad_kf in (0.0, -0.5, 0.049, 2.01, float("nan"), float("inf"), cast("Any", True)):
         with pytest.raises(InvalidExprError):
-            nt.block_bootstrap(rets, periods_per_year=252.0, n_boot=10, kelly_frac=bad_kf)
+            nt.validation.block_bootstrap(
+                rets, periods_per_year=252.0, n_boot=10, kelly_frac=bad_kf
+            )
     for kf in (0.05, 2.0):
-        assert nt.block_bootstrap(
+        assert nt.validation.block_bootstrap(
             rets, periods_per_year=252.0, n_boot=10, kelly_frac=kf
         ).kelly_frac == pytest.approx(kf)
 
@@ -705,7 +717,7 @@ def test_sweep_aligned_return_matrix_and_metric_guards() -> None:
     mat, _ = sw._aligned_return_matrix()
     assert mat.shape == (40, 2)
     assert np.allclose(mat[:, 0], mat[:, 1])
-    assert nt.estimate_effective_trials(mat) == pytest.approx(1.0, abs=1e-6)
+    assert nt.validation.estimate_effective_trials(mat) == pytest.approx(1.0, abs=1e-6)
     assert sw.best("max_drawdown_pct").params == {"k": 2}
     with pytest.raises(InvalidExprError):
         sw.plateau("not_a_metric")
@@ -966,14 +978,17 @@ def test_validation_dataclass_eq_repr_to_dict_and_field_order() -> None:
     report = res1.validate(n_trials=4, n_boot=50, n_sims=50, n_blocks=4, seed=11)
     mat = 0.01 * np.random.default_rng(19).standard_normal((80, 4))
     pbo1, pbo2 = (
-        nt.cscv_pbo(mat, periods_per_year=252.0, n_partitions=8, seed=1) for _ in range(2)
+        nt.validation.cscv_pbo(mat, periods_per_year=252.0, n_partitions=8, seed=1)
+        for _ in range(2)
     )
-    pbo_diff = nt.cscv_pbo(mat * 2.0 + 0.01, periods_per_year=252.0, n_partitions=8, seed=1)
+    pbo_diff = nt.validation.cscv_pbo(
+        mat * 2.0 + 0.01, periods_per_year=252.0, n_partitions=8, seed=1
+    )
     assert (pbo1 == pbo2) is True
     assert (pbo1 == pbo_diff) is False
 
-    plat = nt.parameter_plateau([{"a": 1}, {"a": 2}], [1.0, 2.0])
-    plat_nan = nt.parameter_plateau([{"a": 1}, {"a": 2}], [float("nan"), float("nan")])
+    plat = nt.validation.parameter_plateau([{"a": 1}, {"a": 2}], [1.0, 2.0])
+    plat_nan = nt.validation.parameter_plateau([{"a": 1}, {"a": 2}], [float("nan"), float("nan")])
     m1, m2 = (_mcpt(_EMA, df, n_perms=3, seed=5) for _ in range(2))
     assert (m1 == m2) is True
 

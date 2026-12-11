@@ -45,17 +45,25 @@ class _PortfolioValuation:
     """Manages cached instrument/venue metadata, open-position tracking, and MTM equity."""
 
     __slots__ = (
+        "_allocated_capital",
         "_inst_map",
+        "_isolate_positions",
+        "_strategy_id",
+        "_tradable_inst_id_set",
         "_tradable_inst_ids",
         "_tradable_symbols",
+        "_universe_where_slot",
         "_venues",
         "flat_bar_streak",
         "flat_cash_total",
         "flat_cash_valid",
         "inst_meta_by_idx",
+        "net_capital_flows",
         "open_inst_ids",
         "step_equity_ts",
         "step_equity_val",
+        "strategy_funding_pnl",
+        "strategy_realized_pnl",
         "venue_meta_list",
     )
 
@@ -66,11 +74,22 @@ class _PortfolioValuation:
         tradable_symbols: tuple[str, ...],
         tradable_inst_ids: tuple[InstrumentId, ...],
         venues: tuple[Venue, ...],
+        universe_where_slot: int | None = None,
+        allocated_capital: float | None = None,
+        isolate_positions: bool = False,
+        strategy_id: Any = None,
     ) -> None:
         self._inst_map = inst_map
         self._tradable_symbols = tradable_symbols
         self._tradable_inst_ids = tradable_inst_ids
+        self._tradable_inst_id_set: frozenset[InstrumentId] = frozenset(tradable_inst_ids)
         self._venues = venues
+        self._universe_where_slot = universe_where_slot
+        self._allocated_capital: float | None = (
+            float(allocated_capital) if allocated_capital is not None else None
+        )
+        self._isolate_positions: bool = bool(isolate_positions or allocated_capital is not None)
+        self._strategy_id: Any = strategy_id
         self.inst_meta_by_idx: list[_InstMeta | None] = [None] * len(tradable_symbols)
         self.venue_meta_list: list[_VenueEquityMeta] | None = None
         self.open_inst_ids: set[InstrumentId] = set()
@@ -79,6 +98,17 @@ class _PortfolioValuation:
         self.flat_cash_total: float = 0.0
         self.step_equity_ts: int = -1
         self.step_equity_val: float = _NAN
+        self.strategy_realized_pnl: float = 0.0
+        self.strategy_funding_pnl: float = 0.0
+        self.net_capital_flows: float = 0.0
+
+    @property
+    def allocated_capital(self) -> float | None:
+        return self._allocated_capital
+
+    @property
+    def isolate_positions(self) -> bool:
+        return self._isolate_positions
 
     def reset(self) -> None:
         self.inst_meta_by_idx[:] = [None] * len(self.inst_meta_by_idx)
@@ -87,6 +117,39 @@ class _PortfolioValuation:
         self.invalidate_equity()
         self.flat_cash_total = 0.0
         self.step_equity_val = _NAN
+        self.strategy_realized_pnl = 0.0
+        self.strategy_funding_pnl = 0.0
+        self.net_capital_flows = 0.0
+
+    def record_strategy_realized_pnl(self, delta: float) -> None:
+        if _isfinite(delta) and delta != 0.0:
+            self.strategy_realized_pnl += float(delta)
+            self.invalidate_equity()
+
+    def set_strategy_funding_pnl(self, cumulative_funding: float) -> None:
+        if _isfinite(cumulative_funding):
+            self.strategy_funding_pnl = float(cumulative_funding)
+            self.invalidate_equity()
+
+    def record_capital_flow(self, amount: float) -> None:
+        if _isfinite(amount) and amount != 0.0:
+            self.net_capital_flows += float(amount)
+            self.invalidate_equity()
+
+    def save_state(self) -> dict[str, Any]:
+        return {
+            "allocated_capital": self._allocated_capital,
+            "strategy_realized_pnl": self.strategy_realized_pnl,
+            "strategy_funding_pnl": self.strategy_funding_pnl,
+            "net_capital_flows": self.net_capital_flows,
+        }
+
+    def load_state(self, data: Mapping[str, Any]) -> None:
+        for attr in ("strategy_realized_pnl", "strategy_funding_pnl", "net_capital_flows"):
+            raw = data.get(attr)
+            if isinstance(raw, int | float) and not isinstance(raw, bool) and _isfinite(float(raw)):
+                setattr(self, attr, float(raw))
+        self.invalidate_equity()
 
     def invalidate_step_equity(self) -> None:
         self.step_equity_ts = -1
@@ -203,6 +266,115 @@ class _PortfolioValuation:
         adj_money = adj_map.get(quote_ccy) if adj_map else None
         return cash + (float(adj_money.as_double()) if adj_money is not None else 0.0)
 
+    def compute_account_cash_balance(self, *, portfolio: Any, cache: Any) -> float:
+        """Sum total settled quote cash balance across all configured strategy venues."""
+        vmetas = self.venue_meta_list
+        total_cash = 0.0
+        if vmetas is not None:
+            for vm in vmetas:
+                account = portfolio.account(vm.venue)
+                if account is None:
+                    continue
+                bal = account.balance_total(vm.quote_ccy)
+                if bal is not None:
+                    val = float(bal.as_double())
+                    if _isfinite(val):
+                        total_cash += val
+            return total_cash
+        for venue in self._venues:
+            account = portfolio.account(venue)
+            if account is None:
+                continue
+            quote_ccy = self.quote_currency_for_venue(venue, account, cache)
+            bal = account.balance_total(quote_ccy)
+            if bal is not None:
+                val = float(bal.as_double())
+                if _isfinite(val):
+                    total_cash += val
+        return total_cash
+
+    def detect_foreign_positions(
+        self,
+        *,
+        cache: Any,
+        strategy_id: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Return open positions on the account that do not belong to this strategy."""
+        eff_sid = strategy_id if strategy_id is not None else self._strategy_id
+        try:
+            open_positions = cache.positions_open()
+        except Exception:
+            return []
+        foreign: list[dict[str, Any]] = []
+        for pos in open_positions:
+            iid = getattr(pos, "instrument_id", None)
+            pos_sid = getattr(pos, "strategy_id", None)
+            sq = float(getattr(pos, "signed_qty", 0.0))
+            if not _isfinite(sq) or abs(sq) <= _QTY_EPS:
+                continue
+            not_tradable = iid not in self._tradable_inst_id_set
+            other_strategy = eff_sid is not None and pos_sid is not None and pos_sid != eff_sid
+            if not_tradable or other_strategy:
+                foreign.append(
+                    {
+                        "position_id": str(getattr(pos, "id", "")),
+                        "instrument_id": str(iid),
+                        "strategy_id": str(pos_sid) if pos_sid is not None else None,
+                        "signed_qty": sq,
+                    }
+                )
+        return foreign
+
+    def compute_strategy_unrealized_pnl(
+        self,
+        *,
+        portfolio: Any,
+        cache: Any,
+        tape: CompiledTape | None = None,
+        precomp: PrecomputedTapeState | None = None,
+    ) -> float:
+        """Compute unrealized PnL strictly over this strategy's tradable instruments."""
+        upnl_fn = getattr(portfolio, "unrealized_pnl", None)
+        total_upnl = 0.0
+        for idx, iid in enumerate(self._tradable_inst_ids):
+            sq = float(portfolio.net_position(iid))
+            if not _isfinite(sq) or abs(sq) <= _QTY_EPS:
+                continue
+            if callable(upnl_fn):
+                try:
+                    money = upnl_fn(iid)
+                    if money is not None:
+                        val = float(money.as_double())
+                        if _isfinite(val):
+                            total_upnl += val
+                            continue
+                except Exception:
+                    pass
+            try:
+                open_pos = (
+                    cache.positions_open(instrument_id=iid, strategy_id=self._strategy_id)
+                    if self._strategy_id is not None
+                    else cache.positions_open(instrument_id=iid)
+                )
+            except Exception:
+                open_pos = ()
+            if not open_pos:
+                continue
+            avg_open = float(getattr(open_pos[0], "avg_px_open", _NAN))
+            px = (
+                self.latest_mark_price(idx, tape=tape, precomp=precomp, cache=cache)
+                if tape is not None and precomp is not None
+                else _NAN
+            )
+            if not (_isfinite(px) and px > 0.0):
+                cached = cache.price(iid, PriceType.LAST)
+                px = float(cached.as_double()) if cached is not None else _NAN
+            if _isfinite(avg_open) and _isfinite(px) and px > 0.0:
+                meta = self.get_inst_meta(idx, cache)
+                mult = meta.multiplier if meta is not None else 1.0
+                total_upnl += sq * mult * (px - avg_open)
+        return total_upnl
+
     def compute_portfolio_equity(
         self,
         *,
@@ -211,7 +383,36 @@ class _PortfolioValuation:
         is_live: bool,
         cache_ts_event: int = -1,
         allow_flat_cache: bool = False,
+        tape: CompiledTape | None = None,
+        precomp: PrecomputedTapeState | None = None,
     ) -> float:
+        if self._allocated_capital is not None:
+            strat_upnl = self.compute_strategy_unrealized_pnl(
+                portfolio=portfolio, cache=cache, tape=tape, precomp=precomp
+            )
+            total_eq = (
+                self._allocated_capital
+                + self.strategy_realized_pnl
+                + strat_upnl
+                + self.strategy_funding_pnl
+                + self.net_capital_flows
+            )
+            if cache_ts_event >= 0:
+                self.step_equity_ts = cache_ts_event
+                self.step_equity_val = total_eq
+            return total_eq
+
+        if self._isolate_positions and is_live:
+            cash = self.compute_account_cash_balance(portfolio=portfolio, cache=cache)
+            strat_upnl = self.compute_strategy_unrealized_pnl(
+                portfolio=portfolio, cache=cache, tape=tape, precomp=precomp
+            )
+            total_eq = cash + strat_upnl
+            if cache_ts_event >= 0:
+                self.step_equity_ts = cache_ts_event
+                self.step_equity_val = total_eq
+            return total_eq
+
         vmetas = self.venue_meta_list
         if vmetas is not None:
             has_open = bool(self.open_inst_ids)
@@ -255,9 +456,46 @@ class _PortfolioValuation:
             self.step_equity_val = total_eq
         return total_eq
 
-    def current_gross_notional(self, *, portfolio: Any) -> float:
+    def current_gross_notional(
+        self,
+        *,
+        portfolio: Any,
+        cache: Any = None,
+        tape: CompiledTape | None = None,
+        precomp: PrecomputedTapeState | None = None,
+    ) -> float:
         if self.venue_meta_list is not None and not self.open_inst_ids:
             return 0.0
+        if self._isolate_positions and cache is not None:
+            gross = 0.0
+            for idx, iid in enumerate(self._tradable_inst_ids):
+                sq = abs(float(portfolio.net_position(iid)))
+                if not _isfinite(sq) or sq <= _QTY_EPS:
+                    continue
+                px = (
+                    self.latest_mark_price(idx, tape=tape, precomp=precomp, cache=cache)
+                    if tape is not None and precomp is not None
+                    else _NAN
+                )
+                if not (_isfinite(px) and px > 0.0):
+                    cached = cache.price(iid, PriceType.LAST)
+                    px = float(cached.as_double()) if cached is not None else _NAN
+                if not (_isfinite(px) and px > 0.0):
+                    try:
+                        open_pos = cache.positions_open(instrument_id=iid)
+                        if open_pos:
+                            px = float(getattr(open_pos[0], "avg_px_open", _NAN))
+                    except Exception:
+                        px = _NAN
+                if _isfinite(px) and px > 0.0:
+                    meta = self.get_inst_meta(idx, cache)
+                    unit_not = (
+                        (meta.multiplier / px if meta.is_inverse else px * meta.multiplier)
+                        if meta is not None
+                        else px
+                    )
+                    gross += sq * unit_not
+            return gross
         gross = 0.0
         for venue in self._venues:
             exp_map = portfolio.net_exposures(venue)
@@ -298,9 +536,15 @@ class _PortfolioValuation:
         active_map: dict[str, bool] = {}
         bars_map: dict[str, BarSnapshot] = {}
 
+        uni_slot = self._universe_where_slot
         for idx, sym in enumerate(self._tradable_symbols):
             is_act = bool(base_active[idx])
-            active_map[sym] = is_act
+            in_uni = (
+                precomp.read_bool(tape, uni_slot, idx)
+                if (is_act and uni_slot is not None)
+                else True
+            )
+            active_map[sym] = is_act and bool(in_uni)
             pos_map[sym] = float(signed_qtys[idx]) if signed_qtys is not None else 0.0
             act_w_map[sym] = float(actual_weights[idx]) if actual_weights is not None else 0.0
             if not is_act:

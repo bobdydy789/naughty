@@ -32,14 +32,163 @@ lazy from nautilus_trader.model import (
     PositionOpened,
 )
 
+from naughty.live._defaults import (
+    DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
+    DEFAULT_SQL_MAX_ROWS,
+    DEFAULT_SQL_TIMEOUT_MS,
+)
 lazy from naughty.compiler.strategy import NaughtyStrategy
 lazy from naughty.funding import FundingLedgerFSM, FundingSettlementRecord
+lazy from naughty.live.sinks import SEVERITY_RANK, EventSeverity, LiveEvent, parse_severity
 
 LEDGER_FILENAME: Final[str] = "ledger.db"
-LEDGER_SCHEMA_VERSION: Final[int] = 1
+LEDGER_SCHEMA_VERSION: Final[int] = 3
 _BUSY_TIMEOUT_MS: Final[int] = 5_000
+DEFAULT_EQUITY_RAW_RETENTION_SECS: Final[int] = 7 * 86_400
+DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS: Final[int] = 3_600
+DEFAULT_EQUITY_COMPACTION_INTERVAL_SECS: Final[float] = 86_400.0
 
-_SCHEMA_SQL: Final[str] = """
+_MIGRATE_V1_TO_V2_SQL: Final[str] = """
+CREATE TABLE IF NOT EXISTS capital_flows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_event INTEGER NOT NULL,
+    amount REAL NOT NULL,
+    source TEXT NOT NULL DEFAULT 'manual',
+    note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_capital_flows_ts_event ON capital_flows(ts_event);
+"""
+
+_V3_EVENTS_AND_VIEWS_SQL: Final[str] = """
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_event INTEGER NOT NULL,
+    severity TEXT NOT NULL,
+    event TEXT NOT NULL,
+    symbol TEXT,
+    message TEXT NOT NULL DEFAULT '',
+    data_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_events_ts_event ON events(ts_event);
+CREATE INDEX IF NOT EXISTS idx_events_severity_id ON events(severity, id);
+
+CREATE VIEW IF NOT EXISTS v_execution_tca AS
+SELECT
+    symbol,
+    COUNT(*) AS fill_count,
+    SUM(notional) AS total_notional,
+    SUM(commission) AS total_commission,
+    AVG(CASE WHEN UPPER(liquidity_side) = 'MAKER' THEN 1.0 ELSE 0.0 END) AS maker_ratio,
+    AVG(
+        CASE
+            WHEN decision_px IS NOT NULL AND decision_px > 0.0 THEN
+                CASE
+                    WHEN UPPER(side) = 'BUY' THEN ((price - decision_px) / decision_px) * 10000.0
+                    WHEN UPPER(side) = 'SELL' THEN ((decision_px - price) / decision_px) * 10000.0
+                    ELSE NULL
+                END
+            ELSE NULL
+        END
+    ) AS avg_slippage_bps,
+    AVG(
+        CASE
+            WHEN ts_submitted IS NOT NULL AND ts_event >= ts_submitted
+            THEN (ts_event - ts_submitted) / 1000000.0
+            ELSE NULL
+        END
+    ) AS avg_latency_ms,
+    SUM(CASE WHEN reduce_only = 1 THEN 1 ELSE 0 END) AS reduce_only_fills
+FROM fills
+GROUP BY symbol;
+
+CREATE VIEW IF NOT EXISTS v_daily_pnl AS
+WITH daily_trades AS (
+    SELECT
+        date(ts_closed / 1000000000, 'unixepoch') AS day_utc,
+        COUNT(*) AS trade_count,
+        SUM(gross_pnl) AS gross_pnl,
+        SUM(commission) AS commission,
+        SUM(net_pnl) AS trade_net_pnl
+    FROM trades
+    GROUP BY day_utc
+),
+daily_funding AS (
+    SELECT
+        date(ts_event / 1000000000, 'unixepoch') AS day_utc,
+        SUM(cashflow) AS funding_pnl
+    FROM funding_settlements
+    GROUP BY day_utc
+),
+all_days AS (
+    SELECT day_utc FROM daily_trades
+    UNION
+    SELECT day_utc FROM daily_funding
+)
+SELECT
+    d.day_utc,
+    COALESCE(t.trade_count, 0) AS trade_count,
+    COALESCE(t.gross_pnl, 0.0) AS gross_pnl,
+    COALESCE(t.commission, 0.0) AS commission,
+    COALESCE(t.trade_net_pnl, 0.0) AS trade_net_pnl,
+    COALESCE(f.funding_pnl, 0.0) AS funding_pnl,
+    COALESCE(t.trade_net_pnl, 0.0) + COALESCE(f.funding_pnl, 0.0) AS total_pnl
+FROM all_days d
+LEFT JOIN daily_trades t ON t.day_utc = d.day_utc
+LEFT JOIN daily_funding f ON f.day_utc = d.day_utc
+ORDER BY d.day_utc ASC;
+
+CREATE VIEW IF NOT EXISTS v_symbol_pnl AS
+WITH sym_trades AS (
+    SELECT
+        symbol,
+        COUNT(*) AS trade_count,
+        SUM(CASE WHEN net_pnl > 0.0 THEN 1 ELSE 0 END) AS win_count,
+        SUM(gross_pnl) AS gross_pnl,
+        SUM(commission) AS commission,
+        SUM(net_pnl) AS trade_net_pnl
+    FROM trades
+    GROUP BY symbol
+),
+sym_funding AS (
+    SELECT
+        symbol,
+        SUM(cashflow) AS funding_pnl
+    FROM funding_settlements
+    GROUP BY symbol
+),
+all_syms AS (
+    SELECT symbol FROM sym_trades
+    UNION
+    SELECT symbol FROM sym_funding
+)
+SELECT
+    s.symbol,
+    COALESCE(t.trade_count, 0) AS trade_count,
+    COALESCE(t.win_count, 0) AS win_count,
+    CASE
+        WHEN COALESCE(t.trade_count, 0) > 0
+        THEN CAST(COALESCE(t.win_count, 0) AS REAL) / t.trade_count
+        ELSE 0.0
+    END AS win_rate,
+    COALESCE(t.gross_pnl, 0.0) AS gross_pnl,
+    COALESCE(t.commission, 0.0) AS commission,
+    COALESCE(t.trade_net_pnl, 0.0) AS trade_net_pnl,
+    COALESCE(f.funding_pnl, 0.0) AS funding_pnl,
+    COALESCE(t.trade_net_pnl, 0.0) + COALESCE(f.funding_pnl, 0.0) AS total_pnl
+FROM all_syms s
+LEFT JOIN sym_trades t ON t.symbol = s.symbol
+LEFT JOIN sym_funding f ON f.symbol = s.symbol
+ORDER BY total_pnl DESC;
+"""
+
+_FILLS_V3_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
+    ("decision_px", "REAL"),
+    ("ts_submitted", "INTEGER"),
+    ("reduce_only", "INTEGER"),
+    ("order_context", "TEXT"),
+)
+
+_SCHEMA_SQL: Final[str] = f"""
 CREATE TABLE IF NOT EXISTS session_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     run_name TEXT NOT NULL,
@@ -94,7 +243,11 @@ CREATE TABLE IF NOT EXISTS fills (
     notional REAL NOT NULL,
     commission REAL NOT NULL,
     commission_currency TEXT NOT NULL,
-    ts_event INTEGER NOT NULL
+    ts_event INTEGER NOT NULL,
+    decision_px REAL,
+    ts_submitted INTEGER,
+    reduce_only INTEGER,
+    order_context TEXT
 );
 
 CREATE TABLE IF NOT EXISTS trades (
@@ -141,6 +294,8 @@ CREATE TABLE IF NOT EXISTS equity_snapshots (
 CREATE INDEX IF NOT EXISTS idx_fills_ts_event ON fills(ts_event);
 CREATE INDEX IF NOT EXISTS idx_trades_ts_closed ON trades(ts_closed);
 CREATE INDEX IF NOT EXISTS idx_funding_ts_event ON funding_settlements(ts_event);
+{_MIGRATE_V1_TO_V2_SQL}
+{_V3_EVENTS_AND_VIEWS_SQL}
 """
 
 
@@ -212,6 +367,43 @@ class FillRecord:
     commission: float
     commission_currency: str
     ts_event: int
+    decision_px: float | None = None
+    ts_submitted: int | None = None
+    reduce_only: bool | None = None
+    order_context: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class EventRecord:
+    """Operational/risk/order/session event stored in ``events``."""
+
+    id: int
+    ts_event: int
+    severity: str
+    event: str
+    symbol: str | None
+    message: str
+    data_json: str
+
+
+@dataclass(frozen=True, slots=True)
+class SqlQueryResult:
+    """Result returned by ``LiveLedgerReader.query_sql(...)``."""
+
+    columns: tuple[str, ...]
+    rows: tuple[tuple[Any, ...], ...]
+    row_count: int
+    truncated: bool
+    elapsed_ms: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "columns": list(self.columns),
+            "rows": [list(r) for r in self.rows],
+            "row_count": self.row_count,
+            "truncated": self.truncated,
+            "elapsed_ms": round(self.elapsed_ms, 3),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,6 +456,17 @@ class EquitySnapshotRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class CapitalFlowRecord:
+    """External deposit (positive) or withdrawal (negative) record stored in ``capital_flows``."""
+
+    id: int
+    ts_event: int
+    amount: float
+    source: str
+    note: str
+
+
+@dataclass(frozen=True, slots=True)
 class LedgerSummary:
     """Aggregated PnL, risk, and execution metrics over a full session or trailing window."""
 
@@ -289,6 +492,7 @@ class LedgerSummary:
     funding_count: int
     window_start_ns: int | None
     window_end_ns: int | None
+    net_capital_flows: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,6 +506,7 @@ class LedgerReport:
     fills: tuple[FillRecord, ...]
     funding_settlements: tuple[FundingRecord, ...]
     equity_snapshots: tuple[EquitySnapshotRecord, ...]
+    capital_flows: tuple[CapitalFlowRecord, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -356,6 +561,7 @@ def _compute_max_drawdown(
     snapshots: Sequence[EquitySnapshotRecord],
     *,
     initial_peak: float | None,
+    capital_flows: Sequence[CapitalFlowRecord] = (),
 ) -> float:
     if not snapshots:
         return 0.0
@@ -363,15 +569,62 @@ def _compute_max_drawdown(
     if initial_peak is not None and initial_peak > peak:
         peak = initial_peak
     max_dd = 0.0
+    flow_idx = 0
+    n_flows = len(capital_flows)
+    prev_ts = snapshots[0].ts_event
+    prev_eq = snapshots[0].equity
+    while flow_idx < n_flows and capital_flows[flow_idx].ts_event <= prev_ts:
+        flow_idx += 1
+
     for snap in snapshots:
         eq = snap.equity
+        if flow_idx < n_flows and snap.ts_event > prev_ts:
+            step_flow = 0.0
+            while flow_idx < n_flows and capital_flows[flow_idx].ts_event <= snap.ts_event:
+                step_flow += capital_flows[flow_idx].amount
+                flow_idx += 1
+            if step_flow != 0.0 and peak > 0.0:
+                if prev_eq > 0.0 and (prev_eq + step_flow) > 0.0:
+                    peak *= (prev_eq + step_flow) / prev_eq
+                else:
+                    peak = max(0.0, peak + step_flow)
         if eq > peak:
             peak = eq
         elif peak > 0.0:
             dd = (peak - eq) / peak
             if dd > max_dd:
                 max_dd = dd
+        prev_ts = snap.ts_event
+        prev_eq = eq
     return max_dd
+
+
+def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
+    """Upgrade a v1 ledger.db in place by adding the ``capital_flows`` table & index."""
+    for stmt in _MIGRATE_V1_TO_V2_SQL.split(";"):
+        cleaned = stmt.strip()
+        if cleaned:
+            conn.execute(cleaned)
+
+
+def _migrate_v2_to_v3(conn: sqlite3.Connection) -> None:
+    """Upgrade a v2 ledger.db in place with fills TCA columns, ``events`` table, and views."""
+    existing_cols = {
+        str(row["name"]) for row in conn.execute("PRAGMA table_info(fills)").fetchall()
+    }
+    for col_name, col_type in _FILLS_V3_COLUMNS:
+        if col_name not in existing_cols:
+            conn.execute(f"ALTER TABLE fills ADD COLUMN {col_name} {col_type}")
+    for stmt in _V3_EVENTS_AND_VIEWS_SQL.split(";"):
+        cleaned = stmt.strip()
+        if cleaned:
+            conn.execute(cleaned)
+
+
+_SCHEMA_MIGRATIONS: Final[dict[int, tuple[int, Any]]] = {
+    1: (2, _migrate_v1_to_v2),
+    2: (3, _migrate_v2_to_v3),
+}
 
 
 def _configure_writer_connection(conn: sqlite3.Connection) -> None:
@@ -385,11 +638,31 @@ def _configure_writer_connection(conn: sqlite3.Connection) -> None:
         conn.executescript(_SCHEMA_SQL)
         conn.execute(f"PRAGMA user_version={LEDGER_SCHEMA_VERSION}")
         conn.commit()
-    elif current_version != LEDGER_SCHEMA_VERSION:
+        return
+    if current_version == LEDGER_SCHEMA_VERSION:
+        return
+    if current_version < 0 or current_version > LEDGER_SCHEMA_VERSION:
         raise RuntimeError(
             f"Unsupported ledger.db schema version {current_version}; "
-            f"expected {LEDGER_SCHEMA_VERSION}."
+            f"supported versions are 1..{LEDGER_SCHEMA_VERSION}."
         )
+    while current_version < LEDGER_SCHEMA_VERSION:
+        step = _SCHEMA_MIGRATIONS.get(current_version)
+        if step is None:
+            raise RuntimeError(
+                f"No schema migration path from ledger.db version {current_version} "
+                f"to {LEDGER_SCHEMA_VERSION}."
+            )
+        next_version, migrate_fn = step
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            migrate_fn(conn)
+            conn.execute(f"PRAGMA user_version={next_version}")
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        current_version = next_version
 
 
 def _connect_readonly(path: Path) -> sqlite3.Connection:
@@ -588,10 +861,24 @@ class LiveLedger:
         commission_currency: str,
         ts_event: int,
         multiplier: float = 1.0,
+        decision_px: float | None = None,
+        ts_submitted: int | None = None,
+        reduce_only: bool | None = None,
+        order_context: str | None = None,
     ) -> bool:
         """Persist one fill idempotently (keyed by ``event_id``). Returns True if newly inserted."""
         notional = abs(float(qty)) * float(multiplier) * float(price)
         comm_f = _as_double(commission, 0.0)
+        dec_px_f = (
+            float(decision_px)
+            if decision_px is not None
+            and math.isfinite(float(decision_px))
+            and float(decision_px) > 0.0
+            else None
+        )
+        ts_sub_i = int(ts_submitted) if ts_submitted is not None else None
+        ro_i = (1 if reduce_only else 0) if reduce_only is not None else None
+        ctx_s = str(order_context) if order_context else None
         with self._lock:
             if self._closed:
                 return False
@@ -600,9 +887,10 @@ class LiveLedger:
                 INSERT OR IGNORE INTO fills (
                     event_id, trade_id, client_order_id, venue_order_id, position_id,
                     instrument_id, symbol, side, order_type, liquidity_side,
-                    qty, price, notional, commission, commission_currency, ts_event
+                    qty, price, notional, commission, commission_currency, ts_event,
+                    decision_px, ts_submitted, reduce_only, order_context
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event_id,
@@ -621,6 +909,10 @@ class LiveLedger:
                     comm_f,
                     commission_currency,
                     int(ts_event),
+                    dec_px_f,
+                    ts_sub_i,
+                    ro_i,
+                    ctx_s,
                 ),
             )
             inserted = cur.rowcount == 1
@@ -630,6 +922,30 @@ class LiveLedger:
                 )
             self._conn.commit()
             return inserted
+
+    def record_event(self, event: LiveEvent) -> int | None:
+        """Persist one operational/risk/order/session ``LiveEvent`` and return its row id."""
+        data_json = json.dumps(dict(event.fields), sort_keys=True, default=str)
+        with self._lock:
+            if self._closed:
+                return None
+            cur = self._conn.execute(
+                """
+                INSERT INTO events (ts_event, severity, event, symbol, message, data_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(event.ts_event),
+                    event.severity.value,
+                    event.event,
+                    event.symbol,
+                    event.message,
+                    data_json,
+                ),
+            )
+            row_id = int(cur.lastrowid) if cur.lastrowid is not None else None
+            self._conn.commit()
+            return row_id
 
     def upsert_position(
         self,
@@ -841,6 +1157,67 @@ class LiveLedger:
             )
             self._conn.commit()
 
+    def seed_initial_capital(
+        self,
+        capital: float,
+        *,
+        ts_event: int | None = None,
+    ) -> bool:
+        """Eagerly seed ``session_meta.initial_capital`` when currently unset (``<= 0.0``)."""
+        cap_f = float(capital)
+        if not math.isfinite(cap_f) or cap_f <= 0.0:
+            return False
+        ts_i = int(ts_event) if ts_event is not None else time.time_ns()
+        with self._lock:
+            if self._closed:
+                return False
+            cur = self._conn.execute(
+                """
+                UPDATE session_meta
+                SET initial_capital = ?,
+                    last_equity = COALESCE(last_equity, ?),
+                    updated_at_ns = MAX(updated_at_ns, ?)
+                WHERE id = 1 AND initial_capital <= 0.0
+                """,
+                (cap_f, cap_f, ts_i),
+            )
+            self._conn.commit()
+            return cur.rowcount == 1
+
+    def record_capital_flow(
+        self,
+        *,
+        ts_event: int,
+        amount: float,
+        source: str = "manual",
+        note: str = "",
+    ) -> int | None:
+        """Record an external deposit (``amount > 0``) or withdrawal (``amount < 0``)."""
+        amt_f = float(amount)
+        if not math.isfinite(amt_f) or amt_f == 0.0:
+            return None
+        ts_i = int(ts_event)
+        with self._lock:
+            if self._closed:
+                return None
+            cur = self._conn.execute(
+                """
+                INSERT INTO capital_flows (ts_event, amount, source, note)
+                VALUES (?, ?, ?, ?)
+                """,
+                (ts_i, amt_f, str(source), str(note)),
+            )
+            self._conn.execute(
+                """
+                UPDATE session_meta
+                SET updated_at_ns = MAX(updated_at_ns, ?)
+                WHERE id = 1
+                """,
+                (ts_i,),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid) if cur.lastrowid is not None else None
+
     def record_equity_snapshot(
         self,
         *,
@@ -937,6 +1314,146 @@ class LiveLedger:
         with self._lock:
             return (0.0, 0.0, 0.0, 0) if self._closed else self._query_pnl_totals_locked()
 
+    def compact_equity_snapshots(
+        self,
+        *,
+        now_ns: int | None = None,
+        raw_retention_ns: int = DEFAULT_EQUITY_RAW_RETENTION_SECS * 1_000_000_000,
+        bucket_ns: int = DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS * 1_000_000_000,
+        max_age_ns: int | None = None,
+        wal_checkpoint: bool = True,
+    ) -> int:
+        """Downsample older ``equity_snapshots`` while preserving recent raw fidelity & drawdowns.
+
+        Rows within ``raw_retention_ns`` (default: 7 days) of ``now_ns`` (or the latest recorded
+        snapshot) are preserved at full resolution. Older rows are bucketed into fixed
+        ``bucket_ns`` (default: 1 hour) windows, retaining each bucket's closing snapshot plus
+        its intra-bucket minimum and maximum equity snapshots (collapsing to 1 row/bucket when
+        equity is flat, at most 3 rows/bucket when equity moves) so multi-month ``ledger.db``
+        files stay compact without distorting cross-bucket peaks, troughs, or max drawdown.
+
+        Optional ``max_age_ns`` permanently prunes rows strictly older than
+        ``anchor_ns - max_age_ns``. Runs a non-blocking ``PRAGMA wal_checkpoint(PASSIVE)`` when
+        ``wal_checkpoint=True`` and at least one row was deleted.
+        """
+        if isinstance(raw_retention_ns, bool) or int(raw_retention_ns) < 0:
+            raise ValueError(
+                f"raw_retention_ns must be a non-negative integer, got {raw_retention_ns!r}."
+            )
+        if isinstance(bucket_ns, bool) or int(bucket_ns) <= 0:
+            raise ValueError(f"bucket_ns must be a positive integer, got {bucket_ns!r}.")
+        if max_age_ns is not None and (isinstance(max_age_ns, bool) or int(max_age_ns) <= 0):
+            raise ValueError(f"max_age_ns must be a positive integer or None, got {max_age_ns!r}.")
+
+        raw_ret = int(raw_retention_ns)
+        bucket = int(bucket_ns)
+        max_age = int(max_age_ns) if max_age_ns is not None else None
+
+        with self._lock:
+            if self._closed:
+                return 0
+            if now_ns is not None:
+                anchor_ns = int(now_ns)
+            else:
+                row = self._conn.execute("SELECT MAX(ts_event) FROM equity_snapshots").fetchone()
+                if row is None or row[0] is None:
+                    return 0
+                anchor_ns = int(row[0])
+
+            deleted = 0
+            if max_age is not None:
+                age_cutoff = anchor_ns - max_age
+                before = self._conn.total_changes
+                self._conn.execute(
+                    "DELETE FROM equity_snapshots WHERE ts_event < ?",
+                    (age_cutoff,),
+                )
+                deleted += self._conn.total_changes - before
+
+            cutoff_ns = anchor_ns - raw_ret
+            before = self._conn.total_changes
+            self._conn.execute(
+                """
+                WITH older AS (
+                    SELECT ts_event, equity, (ts_event / ?) AS bucket_id
+                    FROM equity_snapshots
+                    WHERE ts_event < ?
+                ),
+                with_peak AS (
+                    SELECT
+                        ts_event,
+                        equity,
+                        bucket_id,
+                        MAX(equity) OVER (
+                            PARTITION BY bucket_id ORDER BY ts_event ASC
+                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                        ) AS run_peak
+                    FROM older
+                ),
+                ranked AS (
+                    SELECT
+                        ts_event,
+                        equity,
+                        bucket_id,
+                        run_peak,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY bucket_id ORDER BY ts_event DESC
+                        ) AS rn_last,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY bucket_id ORDER BY equity ASC, ts_event ASC
+                        ) AS rn_min,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY bucket_id ORDER BY equity DESC, ts_event ASC
+                        ) AS rn_max,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY bucket_id
+                            ORDER BY CASE
+                                WHEN run_peak > 0.0 THEN (run_peak - equity) / run_peak
+                                ELSE 0.0
+                            END DESC,
+                            ts_event ASC
+                        ) AS rn_dd,
+                        MIN(equity) OVER (PARTITION BY bucket_id) AS min_eq,
+                        MAX(equity) OVER (PARTITION BY bucket_id) AS max_eq
+                    FROM with_peak
+                ),
+                dd_trough AS (
+                    SELECT bucket_id, ts_event AS trough_ts, run_peak AS peak_eq
+                    FROM ranked
+                    WHERE rn_dd = 1 AND run_peak > equity
+                ),
+                dd_peak AS (
+                    SELECT r.bucket_id, MIN(r.ts_event) AS peak_ts
+                    FROM ranked r
+                    JOIN dd_trough d
+                      ON r.bucket_id = d.bucket_id
+                     AND r.ts_event < d.trough_ts
+                     AND r.equity = d.peak_eq
+                    GROUP BY r.bucket_id
+                ),
+                keep AS (
+                    SELECT ts_event
+                    FROM ranked
+                    WHERE rn_last = 1
+                       OR (min_eq < max_eq AND (rn_min = 1 OR rn_max = 1))
+                       OR (rn_dd = 1 AND run_peak > equity)
+                    UNION
+                    SELECT peak_ts AS ts_event FROM dd_peak
+                )
+                DELETE FROM equity_snapshots
+                WHERE ts_event < ?
+                  AND ts_event NOT IN (SELECT ts_event FROM keep)
+                """,
+                (bucket, cutoff_ns, cutoff_ns),
+            )
+            deleted += self._conn.total_changes - before
+            if deleted > 0:
+                self._conn.commit()
+                if wal_checkpoint:
+                    with contextlib.suppress(sqlite3.Error):
+                        self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            return deleted
+
 
 # ---------------------------------------------------------------------------
 # Strategy Lifecycle Observer (attached to NaughtyStrategy in paper/live only)
@@ -946,7 +1463,13 @@ class LiveLedger:
 class LiveLedgerObserver:
     """Forwards ``NaughtyStrategy`` fill and position lifecycle callbacks into ``LiveLedger``."""
 
-    __slots__ = ("_funding_ledger", "_ledger", "_symbol_by_inst_id", "_symbol_by_inst_id_str")
+    __slots__ = (
+        "_add_funding_to_equity",
+        "_funding_ledger",
+        "_ledger",
+        "_symbol_by_inst_id",
+        "_symbol_by_inst_id_str",
+    )
 
     def __init__(
         self,
@@ -954,11 +1477,13 @@ class LiveLedgerObserver:
         *,
         symbol_by_inst_id: Mapping[InstrumentId, str],
         funding_ledger: FundingLedgerFSM | None = None,
+        add_funding_to_equity: bool = True,
     ) -> None:
         self._ledger = ledger
         self._symbol_by_inst_id = dict(symbol_by_inst_id)
         self._symbol_by_inst_id_str = {str(k): v for k, v in symbol_by_inst_id.items()}
         self._funding_ledger = funding_ledger
+        self._add_funding_to_equity = bool(add_funding_to_equity)
 
     def _resolve_symbol(self, instrument_id: InstrumentId) -> str:
         if (sym := self._symbol_by_inst_id.get(instrument_id)) is not None:
@@ -992,6 +1517,8 @@ class LiveLedgerObserver:
                 portfolio=strategy.portfolio,
                 cache=strategy.cache,
                 is_live=True,
+                tape=strategy._tape,
+                precomp=strategy._precomp,
             )
             if math.isfinite(eq):
                 funding_pnl = (
@@ -999,9 +1526,18 @@ class LiveLedgerObserver:
                     if self._funding_ledger is not None
                     else 0.0
                 )
+                eff_eq = (
+                    eq + funding_pnl
+                    if (
+                        self._add_funding_to_equity
+                        and strategy._valuation.allocated_capital is None
+                    )
+                    else eq
+                )
                 self._ledger.record_equity_snapshot(
                     ts_event=ts_event,
-                    equity=eq + funding_pnl,
+                    equity=eff_eq,
+                    funding_pnl=funding_pnl if self._funding_ledger is not None else None,
                 )
 
     def on_order_filled(self, event: OrderFilled, *, strategy: NaughtyStrategy) -> None:
@@ -1012,6 +1548,17 @@ class LiveLedgerObserver:
         comm_val = _as_double(comm, 0.0)
         comm_ccy = str(comm.currency) if comm is not None else str(event.currency)
         pos_id = str(event.position_id) if event.position_id is not None else None
+        tca_fn = getattr(strategy, "naughty_pop_order_tca", None)
+        tca = tca_fn(event.client_order_id) if callable(tca_fn) else None
+        decision_px = tca.get("decision_px") if isinstance(tca, Mapping) else None
+        ts_submitted = tca.get("ts_submitted") if isinstance(tca, Mapping) else None
+        reduce_only = tca.get("reduce_only") if isinstance(tca, Mapping) else None
+        order_context = tca.get("order_context") if isinstance(tca, Mapping) else None
+        if reduce_only is None:
+            with contextlib.suppress(RuntimeError, AttributeError):
+                ord_obj = strategy.cache.order(event.client_order_id)
+                if ord_obj is not None:
+                    reduce_only = bool(getattr(ord_obj, "is_reduce_only", False))
         self._ledger.record_fill(
             event_id=str(event.event_id),
             trade_id=str(event.trade_id),
@@ -1029,6 +1576,10 @@ class LiveLedgerObserver:
             commission_currency=comm_ccy,
             ts_event=int(event.ts_event),
             multiplier=mult,
+            decision_px=decision_px,
+            ts_submitted=ts_submitted,
+            reduce_only=reduce_only,
+            order_context=order_context,
         )
 
     def _upsert_position_event(
@@ -1179,7 +1730,189 @@ class LiveLedgerReader:
             sql += " LIMIT ?"
             params.append(int(limit))
         rows = self._conn.execute(sql, params).fetchall()
-        return tuple(FillRecord(*r) for r in rows)
+        if not rows:
+            return ()
+        col_names = frozenset(rows[0].keys())
+        has_v3 = "decision_px" in col_names
+        out: list[FillRecord] = []
+        for r in rows:
+            raw_ro = r["reduce_only"] if has_v3 else None
+            out.append(
+                FillRecord(
+                    id=int(r["id"]),
+                    event_id=str(r["event_id"]),
+                    trade_id=str(r["trade_id"]),
+                    client_order_id=str(r["client_order_id"]),
+                    venue_order_id=str(r["venue_order_id"]),
+                    position_id=str(r["position_id"]) if r["position_id"] is not None else None,
+                    instrument_id=str(r["instrument_id"]),
+                    symbol=str(r["symbol"]),
+                    side=str(r["side"]),
+                    order_type=str(r["order_type"]),
+                    liquidity_side=str(r["liquidity_side"]),
+                    qty=float(r["qty"]),
+                    price=float(r["price"]),
+                    notional=float(r["notional"]),
+                    commission=float(r["commission"]),
+                    commission_currency=str(r["commission_currency"]),
+                    ts_event=int(r["ts_event"]),
+                    decision_px=(
+                        float(r["decision_px"]) if has_v3 and r["decision_px"] is not None else None
+                    ),
+                    ts_submitted=(
+                        int(r["ts_submitted"]) if has_v3 and r["ts_submitted"] is not None else None
+                    ),
+                    reduce_only=(bool(raw_ro) if raw_ro is not None else None),
+                    order_context=(
+                        str(r["order_context"])
+                        if has_v3 and r["order_context"] is not None
+                        else None
+                    ),
+                )
+            )
+        return tuple(out)
+
+    def max_event_id(self) -> int:
+        if not self._has_table("events"):
+            return 0
+        row = self._conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def events(
+        self,
+        *,
+        after_id: int | None = None,
+        min_severity: EventSeverity | str | None = None,
+        event_names: Sequence[str] | None = None,
+        start_ns: int | None = None,
+        end_ns: int | None = None,
+        limit: int | None = None,
+        newest_first: bool = False,
+    ) -> tuple[EventRecord, ...]:
+        if not self._has_table("events"):
+            return ()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if after_id is not None:
+            clauses.append("id > ?")
+            params.append(int(after_id))
+        if min_severity is not None:
+            min_rank = SEVERITY_RANK[parse_severity(min_severity)]
+            allowed_sevs = [s.value for s, rank in SEVERITY_RANK.items() if rank >= min_rank]
+            placeholders = ",".join("?" for _ in allowed_sevs)
+            clauses.append(f"severity IN ({placeholders})")
+            params.extend(allowed_sevs)
+        if event_names:
+            placeholders = ",".join("?" for _ in event_names)
+            clauses.append(f"event IN ({placeholders})")
+            params.extend(str(name) for name in event_names)
+        if start_ns is not None:
+            clauses.append("ts_event >= ?")
+            params.append(int(start_ns))
+        if end_ns is not None:
+            clauses.append("ts_event <= ?")
+            params.append(int(end_ns))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        order = "DESC" if newest_first else "ASC"
+        sql = (
+            f"SELECT id, ts_event, severity, event, symbol, message, data_json "
+            f"FROM events {where} ORDER BY id {order}"
+        )
+        if limit is not None and limit > 0:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        rows = self._conn.execute(sql, params).fetchall()
+        return tuple(
+            EventRecord(
+                id=int(r["id"]),
+                ts_event=int(r["ts_event"]),
+                severity=str(r["severity"]),
+                event=str(r["event"]),
+                symbol=str(r["symbol"]) if r["symbol"] is not None else None,
+                message=str(r["message"]),
+                data_json=str(r["data_json"]),
+            )
+            for r in rows
+        )
+
+    def query_sql(
+        self,
+        sql: str,
+        *,
+        max_rows: int = DEFAULT_SQL_MAX_ROWS,
+        timeout_ms: int = DEFAULT_SQL_TIMEOUT_MS,
+    ) -> SqlQueryResult:
+        """Execute a single read-only SQL query under C-level SQLite authorizer & timeout."""
+        if not isinstance(sql, str) or not sql.strip():
+            raise ValueError("SQL query must be a non-empty string.")
+        if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
+            raise ValueError(f"max_rows must be an int >= 1, got {max_rows!r}.")
+        if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms < 1:
+            raise ValueError(f"timeout_ms must be an int >= 1, got {timeout_ms!r}.")
+
+        t0 = time.monotonic()
+        deadline = t0 + (timeout_ms / 1000.0)
+        timed_out = False
+
+        def _authorizer(
+            action_code: int,
+            arg1: str | None,
+            arg2: str | None,
+            _db_name: str | None,
+            _trigger_name: str | None,
+        ) -> int:
+            if action_code in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ):
+                return sqlite3.SQLITE_OK
+            if action_code == sqlite3.SQLITE_FUNCTION:
+                fn_name = (arg2 or "").lower()
+                if fn_name in _SQL_DENIED_FUNCTIONS:
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+            if action_code == sqlite3.SQLITE_PRAGMA:
+                pragma_name = (arg1 or "").lower()
+                if pragma_name in _SQL_ALLOWED_PRAGMAS:
+                    return sqlite3.SQLITE_OK
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_DENY
+
+        def _progress() -> int:
+            nonlocal timed_out
+            if time.monotonic() >= deadline:
+                timed_out = True
+                return 1
+            return 0
+
+        conn = _connect_readonly(self.path)
+        try:
+            if hasattr(conn, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_LENGTH"):
+                conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_048_576)
+            conn.set_authorizer(_authorizer)
+            conn.set_progress_handler(_progress, 1_000)
+            try:
+                cur = conn.execute(sql.strip())
+                raw_rows = cur.fetchmany(max_rows + 1)
+            except sqlite3.OperationalError as exc:
+                if timed_out or "interrupted" in str(exc).lower():
+                    raise TimeoutError(f"SQL query exceeded timeout_ms={timeout_ms}.") from exc
+                raise ValueError(f"SQL query rejected: {exc}") from exc
+            except sqlite3.DatabaseError as exc:
+                raise ValueError(f"SQL query rejected: {exc}") from exc
+            columns = tuple(desc[0] for desc in (cur.description or ()))
+            truncated = len(raw_rows) > max_rows
+            clipped = raw_rows[:max_rows]
+            rows_out = tuple(tuple(r) for r in clipped)
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            return SqlQueryResult(
+                columns=columns,
+                rows=rows_out,
+                row_count=len(rows_out),
+                truncated=truncated,
+                elapsed_ms=elapsed_ms,
+            )
+        finally:
+            with contextlib.suppress(Exception):
+                conn.set_progress_handler(None, 0)
+            conn.close()
 
     def funding_settlements(
         self,
@@ -1193,6 +1926,33 @@ class LiveLedgerReader:
             params,
         ).fetchall()
         return tuple(FundingRecord(*r[:-1], bool(r[-1])) for r in rows)
+
+    @property
+    def schema_version(self) -> int:
+        row = self._conn.execute("PRAGMA user_version").fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def _has_table(self, name: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (name,),
+        ).fetchone()
+        return row is not None
+
+    def capital_flows(
+        self,
+        *,
+        start_ns: int | None = None,
+        end_ns: int | None = None,
+    ) -> tuple[CapitalFlowRecord, ...]:
+        if not self._has_table("capital_flows"):
+            return ()
+        where, params = _time_clause("ts_event", start_ns, end_ns)
+        rows = self._conn.execute(
+            f"SELECT * FROM capital_flows {where} ORDER BY ts_event ASC, id ASC",
+            params,
+        ).fetchall()
+        return tuple(CapitalFlowRecord(*r) for r in rows)
 
     def equity_snapshots(
         self,
@@ -1231,13 +1991,16 @@ class LiveLedgerReader:
             if meta.stopped_at_ns is not None:
                 candidates.append(meta.stopped_at_ns)
             candidates.append(meta.updated_at_ns)
-        for query in (
+        queries = [
             "SELECT MAX(ts_event) FROM equity_snapshots",
             "SELECT MAX(ts_closed) FROM trades",
             "SELECT MAX(ts_event) FROM fills",
             "SELECT MAX(ts_event) FROM funding_settlements",
             "SELECT MAX(ts_updated) FROM positions",
-        ):
+        ]
+        if self._has_table("capital_flows"):
+            queries.append("SELECT MAX(ts_event) FROM capital_flows")
+        for query in queries:
             row = self._conn.execute(query).fetchone()
             if row is not None and row[0] is not None:
                 candidates.append(int(row[0]))
@@ -1269,6 +2032,7 @@ class LiveLedgerReader:
         fills = self.fills(start_ns=window_start_ns, end_ns=window_end_ns)
         funding_recs = self.funding_settlements(start_ns=window_start_ns, end_ns=window_end_ns)
         snapshots = self.equity_snapshots(start_ns=window_start_ns, end_ns=window_end_ns)
+        flows = self.capital_flows(start_ns=window_start_ns, end_ns=window_end_ns)
 
         capital = meta.initial_capital if meta is not None else 0.0
         closed_realized = sum(t.net_pnl for t in trades)
@@ -1284,6 +2048,7 @@ class LiveLedgerReader:
         funding_pnl = sum(f.cashflow for f in funding_recs)
         fees = sum(f.commission for f in fills)
         net_pnl = realized_pnl + unrealized_pnl + funding_pnl
+        net_capital_flows = sum(cf.amount for cf in flows)
 
         if snapshots:
             equity = snapshots[-1].equity
@@ -1295,7 +2060,7 @@ class LiveLedgerReader:
         elif meta is not None and meta.last_equity is not None:
             equity = meta.last_equity
         else:
-            equity = capital + net_pnl
+            equity = capital + net_capital_flows + net_pnl
 
         fallback_capital = (
             capital
@@ -1328,7 +2093,7 @@ class LiveLedgerReader:
         else:
             profit_factor = 0.0
 
-        max_dd = _compute_max_drawdown(snapshots, initial_peak=dd_initial_peak)
+        max_dd = _compute_max_drawdown(snapshots, initial_peak=dd_initial_peak, capital_flows=flows)
 
         summary = LedgerSummary(
             capital=capital,
@@ -1353,6 +2118,7 @@ class LiveLedgerReader:
             funding_count=len(funding_recs),
             window_start_ns=window_start_ns,
             window_end_ns=window_end_ns,
+            net_capital_flows=net_capital_flows,
         )
         return LedgerReport(
             meta=meta,
@@ -1362,6 +2128,7 @@ class LiveLedgerReader:
             fills=fills,
             funding_settlements=funding_recs,
             equity_snapshots=snapshots,
+            capital_flows=flows,
         )
 
     def export_csv(
@@ -1429,10 +2196,55 @@ class LiveLedgerReader:
         return written
 
 
+_SQL_DENIED_FUNCTIONS: Final[frozenset[str]] = frozenset(
+    {
+        "zeroblob",
+        "randomblob",
+        "load_extension",
+        "sqlite_compileoption_used",
+        "sqlite_compileoption_get",
+    }
+)
+_SQL_ALLOWED_PRAGMAS: Final[frozenset[str]] = frozenset({"table_info", "table_xinfo"})
+
+
+def ledger_schema_prompt() -> str:
+    """Return exact SQLite DDL + unit conventions ready for LLM system prompts."""
+    return (
+        f"Naughty Live Ledger SQLite Schema (v{LEDGER_SCHEMA_VERSION})\n"
+        "========================================\n"
+        "Unit & Accounting Conventions:\n"
+        "- All timestamps (ts_event, ts_opened, ts_closed, ts_updated, ts_submitted, "
+        "started_at_ns, updated_at_ns, stopped_at_ns) are UTC epoch NANOSECONDS "
+        "(divide by 1000000000 for Unix seconds, e.g. date(ts_event / 1000000000, 'unixepoch')).\n"
+        "- trades.realized_pnl and trades.net_pnl ALREADY deduct fill commissions "
+        "(gross_pnl = realized_pnl + commission). Do NOT subtract commission again.\n"
+        "- funding_settlements.cashflow is positive when received, negative when paid.\n"
+        "- v_daily_pnl and v_symbol_pnl combine trades.net_pnl + funding_settlements.cashflow "
+        "into total_pnl.\n"
+        "- v_execution_tca.avg_slippage_bps is signed implementation shortfall vs decision_px "
+        "(positive = adverse cost; for resting stops, decision_px is the stop trigger price).\n"
+        "- events contains operational/risk/order/session events "
+        "(severity: info|warning|error|critical).\n"
+        "- Read-only sandbox: single SELECT or PRAGMA table_info/table_xinfo statements only "
+        "(recursive CTEs and write/attach operations are blocked).\n\n"
+        "DDL:\n"
+        f"{_SCHEMA_SQL.strip()}\n"
+    )
+
+
 __all__ = [
+    "DEFAULT_EQUITY_COMPACTION_INTERVAL_SECS",
+    "DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS",
+    "DEFAULT_EQUITY_RAW_RETENTION_SECS",
+    "DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS",
+    "DEFAULT_SQL_MAX_ROWS",
+    "DEFAULT_SQL_TIMEOUT_MS",
     "LEDGER_FILENAME",
     "LEDGER_SCHEMA_VERSION",
+    "CapitalFlowRecord",
     "EquitySnapshotRecord",
+    "EventRecord",
     "FillRecord",
     "FundingRecord",
     "LedgerReport",
@@ -1442,5 +2254,7 @@ __all__ = [
     "LiveLedgerReader",
     "PositionRecord",
     "SessionMetaRecord",
+    "SqlQueryResult",
     "TradeRecord",
+    "ledger_schema_prompt",
 ]

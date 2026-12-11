@@ -45,7 +45,7 @@ class _LadderMixin:
             if not _isfinite(level) or level <= 0.0:
                 continue
             price = self._ladder_limit_price(level, meta.inst, precomp)
-            quantity, _ = self._compute_qty(
+            quantity, _, _ = self._compute_qty(
                 idx=0,
                 meta=meta,
                 entry_ref_px=level,

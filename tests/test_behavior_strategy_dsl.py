@@ -1,7 +1,5 @@
 """Black-box behavioral tests for Strategy DSL, @strategy templates, validation, and compilation."""
 
-from __future__ import annotations
-
 import pickle
 from typing import Annotated, Any, cast
 
@@ -27,6 +25,7 @@ from naughty.strategy import (
     resolve_instrument_map,
     strategy,
 )
+from naughty.strategy.specs import _UNSET
 from naughty.streams import AdapterCapabilities, funding
 from naughty.ta import atr, ema, sma
 
@@ -512,3 +511,25 @@ def test_cse_slot_deduplication_scope_isolation_and_dynamic_expr_sizing() -> Non
     compiled = strat.compile(instruments=["BTCUSDT.BINANCE", "ETHUSDT.BINANCE"], timeframe="1h")
     assert isinstance(compiled, NaughtyStrategy)
     assert compiled.naughty_plan.size_slot == plan.size_slot
+
+
+def test_strategy_plan_mappings_are_immutable_frozendicts_and_unset_is_sentinel() -> None:
+    """StrategyPlan mappings are immutable frozendicts and specs._UNSET is a PEP 661 sentinel."""
+    assert isinstance(_UNSET, sentinel)
+    assert not isinstance(_UNSET, str)
+
+    plan = (
+        Strategy("frozen_plan")
+        .weights({"BTCUSDT": sma(close.on("BTCUSDT"), 5) * 0.0 + 0.5})
+        .watch(sig=sma(close, 5))
+        .inspect(timeframe="1h", instruments=["BTCUSDT.BINANCE"])
+    )
+    for mapping in (
+        plan.warmup_by_tf,
+        plan.instrument_map,
+        plan.leg_weight_slots,
+        plan.watch_slots,
+    ):
+        assert isinstance(mapping, frozendict)
+        with pytest.raises(TypeError):
+            cast("Any", mapping)["_mutate"] = 1

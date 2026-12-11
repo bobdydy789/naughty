@@ -1,11 +1,12 @@
 """Mode A discrete-trade OMS execution, dynamic targets, scale-out, and fill protection."""
 
 from dataclasses import dataclass
+from enum import StrEnum
 from math import fmax as _fmax
 from math import fmin as _fmin
 from math import isfinite as _isfinite
 from math import nan as _NAN
-from typing import Any, Final, Protocol, TypeGuard
+from typing import Any, Final, Protocol, TypeGuard, assert_never
 lazy from decimal import Decimal
 
 lazy from nautilus_trader.core import UUID4
@@ -91,6 +92,17 @@ class _StrategyOmsHost(_OmsHostBase, Protocol):
         price: Price | None = ...,
         trigger_price: Price | None = ...,
     ) -> None: ...
+    def naughty_can_open_positions(self) -> bool: ...
+    def naughty_risk_max_gross(self) -> float | None: ...
+    def naughty_check_new_order(
+        self,
+        symbol: str,
+        *,
+        order_notional: float,
+        current_gross_notional: float,
+        equity: float,
+        is_reduce_only: bool = False,
+    ) -> bool: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +131,53 @@ class _SideRiskBindings:
     so_be_slot: int | None
     so_runner_rule: PriceRule | None
     so_runner_slot: int | None
+
+
+class ProtectionSlot(StrEnum):
+    """Typed resting protection order slots on ``LifecycleContext``."""
+
+    STOP_LOSS = "sl_order_id"
+    TAKE_PROFIT = "tp_order_id"
+    TRAILING_STOP = "trail_order_id"
+
+
+_PROTECTION_DIAG_KEY: Final[frozendict[ProtectionSlot, str]] = frozendict(
+    {
+        ProtectionSlot.STOP_LOSS: "stop_hits",
+        ProtectionSlot.TAKE_PROFIT: "tp_hits",
+        ProtectionSlot.TRAILING_STOP: "trail_hits",
+    }
+)
+
+
+def _opposite_side(side: OrderSide) -> OrderSide:
+    return OrderSide.SELL if side is OrderSide.BUY else OrderSide.BUY
+
+
+def _get_protection_id(ctx: LifecycleContext, slot: ProtectionSlot) -> ClientOrderId | None:
+    match slot:
+        case ProtectionSlot.STOP_LOSS:
+            return ctx.sl_order_id
+        case ProtectionSlot.TAKE_PROFIT:
+            return ctx.tp_order_id
+        case ProtectionSlot.TRAILING_STOP:
+            return ctx.trail_order_id
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+def _set_protection_id(
+    ctx: LifecycleContext, slot: ProtectionSlot, cid: ClientOrderId | None
+) -> None:
+    match slot:
+        case ProtectionSlot.STOP_LOSS:
+            ctx.sl_order_id = cid
+        case ProtectionSlot.TAKE_PROFIT:
+            ctx.tp_order_id = cid
+        case ProtectionSlot.TRAILING_STOP:
+            ctx.trail_order_id = cid
+        case _ as unreachable:
+            assert_never(unreachable)
 
 
 _CLOSE_DIAG_KEY: Final[frozendict[LifecycleActionKind, str]] = frozendict(
@@ -281,7 +340,7 @@ class _ModeAExecutor(_LadderMixin):
         idx: int,
         iid: InstrumentId,
         net_pos: float | Decimal,
-        qty_override: float | Decimal,
+        qty_override: float | Decimal | None = None,
         *,
         detail: str,
     ) -> Any | None:
@@ -301,6 +360,17 @@ class _ModeAExecutor(_LadderMixin):
             detail=detail,
         )
         return order
+
+    def _close_with_diag(
+        self,
+        idx: int,
+        diag_key: str,
+        *,
+        precomp: PrecomputedTapeState,
+        is_live: bool,
+    ) -> None:
+        self._diagnostics[diag_key] += 1
+        self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
 
     def _submit_stray_flatten(
         self,
@@ -422,76 +492,55 @@ class _ModeAExecutor(_LadderMixin):
             return LimitOrder(**common, price=price, post_only=post_only)
         return StopMarketOrder(**common, trigger_price=price, trigger_type=TriggerType.DEFAULT)
 
+    def _net_abs_decimal(self, iid: InstrumentId) -> Decimal | None:
+        return _to_qty_decimal(abs(self._host.portfolio.net_position(iid)))
+
     def _submit_protection_order(
-        self, idx: int, ctx: LifecycleContext, attr: str, order: Any, qty_f: float
+        self, idx: int, slot: ProtectionSlot, order: Any, qty_f: float
     ) -> None:
+        ctx = self._lifecycles[idx].ctx
         cid = order.client_order_id
-        expected_side = (
-            (OrderSide.SELL if ctx.side is OrderSide.BUY else OrderSide.BUY)
-            if ctx.side is not None
-            else None
-        )
+        expected_side = _opposite_side(ctx.side) if ctx.side is not None else None
         check_order_invariants(
             order,
             expected_side=expected_side,
             expected_reduce_only=True,
             context=self._tradable_symbols[idx],
-            detail=attr,
+            detail=slot.value,
         )
-        setattr(ctx, attr, cid)
+        _set_protection_id(ctx, slot, cid)
         ctx.protected_qty = qty_f
         check_mode_a_lifecycle_invariant(ctx, symbol=self._tradable_symbols[idx])
         self._order_to_tradable_idx[cid] = idx
         self._host.submit_order(order)
 
-    def _submit_stop_loss_order(
-        self,
-        idx: int,
-        ctx: LifecycleContext,
-        iid: InstrumentId,
-        exit_side: OrderSide,
-        qty_obj: Quantity,
-        qty_f: float,
-        trigger_price: Price,
+    def _submit_sl_or_tp(
+        self, idx: int, slot: ProtectionSlot, qty_obj: Quantity, qty_f: float, price: Price
     ) -> None:
-        self._submit_protection_order(
-            idx,
-            ctx,
-            "sl_order_id",
-            self._host.order_factory.stop_market(
+        ctx = self._lifecycles[idx].ctx
+        assert ctx.side is not None
+        iid = self._tradable_inst_ids[idx]
+        exit_side = _opposite_side(ctx.side)
+        factory = self._host.order_factory
+        order = (
+            factory.stop_market(
                 instrument_id=iid,
                 order_side=exit_side,
                 quantity=qty_obj,
-                trigger_price=trigger_price,
+                trigger_price=price,
                 reduce_only=True,
-            ),
-            qty_f,
-        )
-
-    def _submit_take_profit_order(
-        self,
-        idx: int,
-        ctx: LifecycleContext,
-        iid: InstrumentId,
-        exit_side: OrderSide,
-        qty_obj: Quantity,
-        qty_f: float,
-        price: Price,
-    ) -> None:
-        self._submit_protection_order(
-            idx,
-            ctx,
-            "tp_order_id",
-            self._host.order_factory.limit(
+            )
+            if slot is ProtectionSlot.STOP_LOSS
+            else factory.limit(
                 instrument_id=iid,
                 order_side=exit_side,
                 quantity=qty_obj,
                 price=price,
                 post_only=False,
                 reduce_only=True,
-            ),
-            qty_f,
+            )
         )
+        self._submit_protection_order(idx, slot, order, qty_f)
 
     @staticmethod
     def _make_positive_price(inst: Any, px_f: float) -> Price | None:
@@ -522,6 +571,10 @@ class _ModeAExecutor(_LadderMixin):
 
     def safe_cancel_order(self, cid: ClientOrderId | None) -> None:
         _safe_cancel_order(self._host, cid)
+
+    def _cancel_orders(self, *cids: ClientOrderId | None) -> None:
+        for cid in cids:
+            _safe_cancel_order(self._host, cid)
 
     def safe_modify_order(
         self,
@@ -567,15 +620,14 @@ class _ModeAExecutor(_LadderMixin):
     ) -> None:
         if track_canceling_entry_idx is not None and self._is_open(ctx.entry_order_id):
             self._canceling_partial_entries[ctx.entry_order_id] = track_canceling_entry_idx
-        for cid in (
+        self._cancel_orders(
             ctx.entry_order_id,
             ctx.oco_entry_order_id,
             ctx.sl_order_id,
             ctx.tp_order_id,
             ctx.trail_order_id,
             ctx.scale_out_order_id,
-        ):
-            self.safe_cancel_order(cid)
+        )
 
     def is_order_fully_filled(self, cid: ClientOrderId) -> bool:
         ord_obj = self._host.cache.order(cid)
@@ -593,10 +645,15 @@ class _ModeAExecutor(_LadderMixin):
         prev_state = lfsm.ctx.state
         rev = lfsm.on_position_flat()
         self._check_lifecycle(lfsm, prev_state)
-        if rev is not None:
-            self.submit_entry(
-                idx=idx, side=rev, ts_event=ts_event, precomp=precomp, is_live=is_live
-            )
+        if rev is not None and self._host.naughty_can_open_positions():
+            _, _, _, base_stale = precomp.base_step_arrays(self._tape)
+            uni_slot = self._plan.universe_where_slot
+            if not bool(base_stale[idx]) and (
+                uni_slot is None or self._read_bool(precomp, uni_slot, idx)
+            ):
+                self.submit_entry(
+                    idx=idx, side=rev, ts_event=ts_event, precomp=precomp, is_live=is_live
+                )
 
     # --- Step Evaluation ---
 
@@ -614,8 +671,11 @@ class _ModeAExecutor(_LadderMixin):
         if conflict:
             self._diagnostics["conflict_skips"] += 1
         match decision.action:
-            case LifecycleActionKind.NONE:
-                if lfsm.ctx.state is LifecycleState.ENTRY_WORKING:
+            case LifecycleActionKind.NONE | LifecycleActionKind.CANCEL_EXPIRED_ENTRY:
+                if (
+                    decision.action is LifecycleActionKind.NONE
+                    and lfsm.ctx.state is LifecycleState.ENTRY_WORKING
+                ):
                     ctx = lfsm.ctx
                     self._refresh_entry_limit(
                         idx, ctx.side, ctx.entry_order_id, ctx.frozen_risk, precomp, is_live=is_live
@@ -633,14 +693,12 @@ class _ModeAExecutor(_LadderMixin):
                     self.check_dynamic_targets_and_scale_out(
                         idx, ts_event, precomp=precomp, is_live=is_live
                     )
-            case LifecycleActionKind.CANCEL_EXPIRED_ENTRY:
-                if self._has_dynamic_risk and lfsm.ctx.state is LifecycleState.OPEN_PROTECTED:
-                    self.check_dynamic_targets_and_scale_out(
-                        idx, ts_event, precomp=precomp, is_live=is_live
-                    )
-                if lfsm.ctx.state in (LifecycleState.ENTRY_WORKING, LifecycleState.OPEN_PROTECTED):
-                    self.safe_cancel_order(lfsm.ctx.entry_order_id)
-                    self.safe_cancel_order(lfsm.ctx.oco_entry_order_id)
+                if (
+                    decision.action is LifecycleActionKind.CANCEL_EXPIRED_ENTRY
+                    and lfsm.ctx.state
+                    in (LifecycleState.ENTRY_WORKING, LifecycleState.OPEN_PROTECTED)
+                ):
+                    self._cancel_orders(lfsm.ctx.entry_order_id, lfsm.ctx.oco_entry_order_id)
             case (
                 LifecycleActionKind.CLOSE_SIGNAL
                 | LifecycleActionKind.REVERSE_POSITION
@@ -694,7 +752,7 @@ class _ModeAExecutor(_LadderMixin):
             if frozen.sl_kind is not None
             else _NAN
         )
-        qty, _ = self._compute_qty(
+        qty, _, _ = self._compute_qty(
             idx=idx,
             meta=meta,
             entry_ref_px=reference,
@@ -705,6 +763,37 @@ class _ModeAExecutor(_LadderMixin):
         )
         if qty is not None:
             self.safe_modify_order(cid, quantity=qty, price=price_obj)
+
+    def _handle_universe_drop(
+        self,
+        idx: int,
+        ctx: LifecycleContext,
+        *,
+        uni_slot: int | None,
+        is_stale: bool,
+        precomp: PrecomputedTapeState,
+        is_live: bool,
+    ) -> tuple[bool, bool]:
+        """Handle universe exclusion / staleness for active lifecycles -> ``(out_of_uni, skip)``."""
+        state = ctx.state
+        if state in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT):
+            return False, False
+        out_of_uni = is_stale or (
+            uni_slot is not None and not self._read_bool(precomp, uni_slot, idx)
+        )
+        if not out_of_uni:
+            return False, False
+        if state is LifecycleState.ENTRY_WORKING:
+            self._cancel_orders(ctx.entry_order_id, ctx.oco_entry_order_id)
+            return True, True
+        if state is LifecycleState.OPEN_PROTECTED:
+            if self._is_open(ctx.entry_order_id):
+                self._canceling_partial_entries[ctx.entry_order_id] = idx
+                self.safe_cancel_order(ctx.entry_order_id)
+            if is_stale or self._spec.universe_spec.on_drop == "exit":
+                self._close_with_diag(idx, "universe_drop_exits", precomp=precomp, is_live=is_live)
+                return True, True
+        return True, False
 
     def _resolve_flat_entry_side(
         self, ctx: LifecycleContext, long_en: bool, short_en: bool
@@ -731,23 +820,17 @@ class _ModeAExecutor(_LadderMixin):
             self._evaluate_long_limit_ladder(precomp)
             return
         plan = self._plan
+        uni_slot = plan.universe_where_slot
         use_precomp = precomp.active and precomp.row >= 0
         prow = precomp.row
         lifecycles = self._lifecycles
         act_lists = precomp.active_lists if use_precomp else ()
-        base_active = None if use_precomp else self._tape.step_active[self._tape.base_tf_idx]
+        _, base_active, _, base_stale = precomp.base_step_arrays(self._tape)
         eligible_flat_indices: list[int] = []
+        can_open = self._host.naughty_can_open_positions()
 
         # Pass 1: Process open, working, and lockout symbols first (same-bar exit > enter)
         for idx, lfsm in enumerate(lifecycles):
-            if use_precomp:
-                if not act_lists[idx][prow]:
-                    continue
-            else:
-                assert base_active is not None
-                if not base_active[idx]:
-                    continue
-
             if self._stray_flatten_retry_idxs and idx in self._stray_flatten_retry_idxs:
                 iid = self._tradable_inst_ids[idx]
                 net_pos = self._host.portfolio.net_position(iid)
@@ -757,7 +840,23 @@ class _ModeAExecutor(_LadderMixin):
                     self._stray_flatten_retry_idxs.discard(idx)
                 continue
 
-            state = lfsm.ctx.state
+            ctx = lfsm.ctx
+            out_of_uni, skip_step = self._handle_universe_drop(
+                idx,
+                ctx,
+                uni_slot=uni_slot,
+                is_stale=bool(base_stale[idx]),
+                precomp=precomp,
+                is_live=is_live,
+            )
+            if skip_step:
+                continue
+
+            is_active = act_lists[idx][prow] if use_precomp else bool(base_active[idx])
+            if not is_active:
+                continue
+
+            state = ctx.state
             if state is LifecycleState.FLAT_READY:
                 eligible_flat_indices.append(idx)
                 continue
@@ -769,11 +868,18 @@ class _ModeAExecutor(_LadderMixin):
                 short_enter=self._read_bool(precomp, plan.short_enter_slot, idx),
                 short_exit=self._read_bool(precomp, plan.short_exit_slot, idx),
             )
-            if lfsm.ctx.state is not state:
+            if ctx.state is not state:
                 self._check_lifecycle(lfsm, state)
             if state is LifecycleState.FLAT_LOCKOUT:
                 eligible_flat_indices.append(idx)
                 continue
+            if (out_of_uni or not can_open) and (
+                decision.action is LifecycleActionKind.REVERSE_POSITION
+            ):
+                decision = LifecycleStepDecision(
+                    action=LifecycleActionKind.CLOSE_SIGNAL,
+                    target_side=None,
+                )
             self._dispatch_step_decision(
                 idx=idx,
                 lfsm=lfsm,
@@ -785,14 +891,13 @@ class _ModeAExecutor(_LadderMixin):
             )
 
         # Pass 2: Rank & size new entries among symbols that began the step flat
-        if not eligible_flat_indices:
+        if not eligible_flat_indices or not self._host.naughty_can_open_positions():
             return
 
         size_spec = self._spec.size_spec
         assert size_spec is not None
         candidates: list[tuple[float, str, int, OrderSide | None]] = []
         id_strs = self._tradable_inst_id_strs
-        uni_slot = plan.universe_where_slot
         rank_slot = plan.rank_by_slot
         for idx in eligible_flat_indices:
             if self._has_pending_stray_flatten(idx):
@@ -826,16 +931,34 @@ class _ModeAExecutor(_LadderMixin):
         max_slots = size_spec.max_slots
         occupied = sum(1 for lf in lifecycles if lf.occupies_slot) if max_slots is not None else 0
         pre_occupied = occupied
+        pending_step_notional = 0.0
+        step_submitted_idxs: set[int] = set()
         for _, _, idx, side in candidates:
             if max_slots is not None and occupied >= max_slots:
                 break
             was_occupied = lifecycles[idx].occupies_slot
             if side is None:
-                self.submit_oco_entry(idx=idx, ts_event=ts_event, precomp=precomp, is_live=is_live)
-            else:
-                self.submit_entry(
-                    idx=idx, side=side, ts_event=ts_event, precomp=precomp, is_live=is_live
+                added_not = self.submit_oco_entry(
+                    idx=idx,
+                    ts_event=ts_event,
+                    precomp=precomp,
+                    is_live=is_live,
+                    extra_pending_notional=pending_step_notional,
+                    skip_resting_idxs=step_submitted_idxs,
                 )
+            else:
+                added_not = self.submit_entry(
+                    idx=idx,
+                    side=side,
+                    ts_event=ts_event,
+                    precomp=precomp,
+                    is_live=is_live,
+                    extra_pending_notional=pending_step_notional,
+                    skip_resting_idxs=step_submitted_idxs,
+                )
+            if added_not > 0.0:
+                pending_step_notional += added_not
+                step_submitted_idxs.add(idx)
             if max_slots is not None and not was_occupied and lifecycles[idx].occupies_slot:
                 occupied += 1
         if max_slots is not None and occupied > pre_occupied:
@@ -915,6 +1038,7 @@ class _ModeAExecutor(_LadderMixin):
         if not _isfinite(close_px) or close_px <= 0.0:
             return
         is_long = ctx.side is OrderSide.BUY
+        exit_side = _opposite_side(ctx.side)
         risk = self._long_risk if is_long else self._short_risk
 
         # 1. Evaluate dynamic stop-loss & take-profit close triggers first (adverse side first;
@@ -924,8 +1048,7 @@ class _ModeAExecutor(_LadderMixin):
         if risk.sl_dynamic:
             hit_sl, sl_px, sl_raw = self._eval_dynamic_stop(risk, idx, ctx, close_px, inst, precomp)
             if hit_sl:
-                self._diagnostics["stop_hits"] += 1
-                self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
+                self._close_with_diag(idx, "stop_hits", precomp=precomp, is_live=is_live)
                 return
 
         tp_px_f = _NAN
@@ -935,8 +1058,7 @@ class _ModeAExecutor(_LadderMixin):
                 risk.tp_rule, risk.tp_slot, idx, ctx.side, ctx.avg_entry_px, close_px, precomp
             )
             if hit_tp:
-                self._diagnostics["tp_hits"] += 1
-                self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
+                self._close_with_diag(idx, "tp_hits", precomp=precomp, is_live=is_live)
                 return
 
         # 2. Apply resting order updates for dynamic stop-loss and take-profit
@@ -945,14 +1067,11 @@ class _ModeAExecutor(_LadderMixin):
             if self._is_open(ctx.sl_order_id):
                 self.safe_modify_order(ctx.sl_order_id, trigger_price=sl_px)
             elif ctx.sl_order_id is None:
-                net_abs_dec = _to_qty_decimal(abs(self._host.portfolio.net_position(iid)))
+                net_abs_dec = self._net_abs_decimal(iid)
                 if net_abs_dec is not None and float(net_abs_dec) > _QTY_EPS:
                     qty_f, qty_obj = _quantize_qty_down(meta, net_abs_dec)
                     if qty_obj is not None:
-                        exit_side = OrderSide.SELL if is_long else OrderSide.BUY
-                        self._submit_stop_loss_order(
-                            idx, ctx, iid, exit_side, qty_obj, qty_f, sl_px
-                        )
+                        self._submit_sl_or_tp(idx, ProtectionSlot.STOP_LOSS, qty_obj, qty_f, sl_px)
 
         if (tp_px_obj := self._make_positive_price(inst, tp_px_f)) is not None:
             ctx.frozen_risk.tp_val = tp_raw
@@ -964,11 +1083,10 @@ class _ModeAExecutor(_LadderMixin):
         if so is None:
             return
 
-        net_abs_dec = _to_qty_decimal(abs(self._host.portfolio.net_position(iid)))
+        net_abs_dec = self._net_abs_decimal(iid)
         if net_abs_dec is None or float(net_abs_dec) <= _QTY_EPS:
             return
         net_qty = float(net_abs_dec)
-        exit_side = OrderSide.SELL if is_long else OrderSide.BUY
 
         # Leg 1 partial scale-out
         if (
@@ -993,8 +1111,7 @@ class _ModeAExecutor(_LadderMixin):
                     else (0.0, None)
                 )
                 if trim_obj is None or rem_obj is None or rem_f <= 0.0:
-                    self._diagnostics["tp_hits"] += 1
-                    self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
+                    self._close_with_diag(idx, "tp_hits", precomp=precomp, is_live=is_live)
                     return
                 trim_ord = self._host.order_factory.market(
                     instrument_id=iid,
@@ -1038,7 +1155,7 @@ class _ModeAExecutor(_LadderMixin):
         ):
             be_px = self._effective_be_price(ctx)
             if _isfinite(be_px):
-                cur_rem_dec = _to_qty_decimal(abs(self._host.portfolio.net_position(iid)))
+                cur_rem_dec = self._net_abs_decimal(iid)
                 if cur_rem_dec is not None:
                     cur_rem_dec = self._clamp_to_protected_qty(ctx, cur_rem_dec)
                 ctx.be_price = be_px
@@ -1054,8 +1171,12 @@ class _ModeAExecutor(_LadderMixin):
                         if cur_rem_obj is not None:
                             ctx.protected_qty = cur_rem_f
                     elif cur_rem_obj is not None:
-                        self._submit_stop_loss_order(
-                            idx, ctx, iid, exit_side, cur_rem_obj, cur_rem_f, inst.make_price(be_px)
+                        self._submit_sl_or_tp(
+                            idx,
+                            ProtectionSlot.STOP_LOSS,
+                            cur_rem_obj,
+                            cur_rem_f,
+                            inst.make_price(be_px),
                         )
 
         # Leg 2 runner target
@@ -1070,8 +1191,7 @@ class _ModeAExecutor(_LadderMixin):
                 precomp,
             )
             if hit_runner:
-                self._diagnostics["tp_hits"] += 1
-                self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
+                self._close_with_diag(idx, "tp_hits", precomp=precomp, is_live=is_live)
 
     def _eval_dynamic_stop(
         self,
@@ -1113,19 +1233,17 @@ class _ModeAExecutor(_LadderMixin):
     ) -> None:
         lfsm = self._lifecycles[idx]
         iid = self._tradable_inst_ids[idx]
-        meta = self._valuation.get_inst_meta(idx, self._host.cache)
-        if meta is None:
+        if self._valuation.get_inst_meta(idx, self._host.cache) is None:
             return
 
         self.cancel_lifecycle_orders(lfsm.ctx, track_canceling_entry_idx=idx)
 
         net_pos = self._host.portfolio.net_position(iid)
-        net_qty = float(net_pos)
-        if abs(net_qty) <= _QTY_EPS:
+        if abs(float(net_pos)) <= _QTY_EPS:
             self.handle_position_flat(idx, int(self._host.clock.timestamp_ns()), precomp, is_live)
             return
 
-        close_order = _build_reduce_only_market(self._host.order_factory, meta, iid, net_pos)
+        close_order = self._build_checked_reduce_only_market(idx, iid, net_pos, detail="close")
         if close_order is None:
             return
         self._valuation.invalidate_step_equity()
@@ -1133,13 +1251,6 @@ class _ModeAExecutor(_LadderMixin):
         self._order_to_tradable_idx[close_cid] = idx
         prev_state = lfsm.ctx.state
         lfsm.begin_exit(exit_order_id=close_cid, reverse_to=reverse_to)
-        check_order_invariants(
-            close_order,
-            expected_side=OrderSide.SELL if net_qty > 0.0 else OrderSide.BUY,
-            expected_reduce_only=True,
-            context=lfsm.symbol,
-            detail="close",
-        )
         self._check_lifecycle(lfsm, prev_state)
         self._host.submit_order(close_order)
 
@@ -1164,6 +1275,54 @@ class _ModeAExecutor(_LadderMixin):
             ),
         )
 
+    def _resting_entry_notional(
+        self,
+        precomp: PrecomputedTapeState,
+        *,
+        skip_idxs: set[int] | None = None,
+    ) -> float:
+        """Estimate gross notional of working non-reduce-only entry orders from prior bars."""
+        cache = self._host.cache
+        total = 0.0
+        for sym_i, lfsm in enumerate(self._lifecycles):
+            if skip_idxs and sym_i in skip_idxs:
+                continue
+            lctx = lfsm.ctx
+            if lctx.state is not LifecycleState.ENTRY_WORKING:
+                continue
+            meta = self._valuation.get_inst_meta(sym_i, cache)
+            if meta is None:
+                continue
+            sym_notional = 0.0
+            for cid in (lctx.entry_order_id, lctx.oco_entry_order_id):
+                if cid is None:
+                    continue
+                order = cache.order(cid)
+                if order is None or order.is_closed or bool(order.is_reduce_only):
+                    continue
+                raw_qty = getattr(order, "leaves_qty", None)
+                if raw_qty is None:
+                    raw_qty = getattr(order, "quantity", 0.0)
+                qty_f = abs(float(raw_qty))
+                if not _isfinite(qty_f) or qty_f <= _QTY_EPS:
+                    continue
+                px_obj = getattr(order, "price", None) or getattr(order, "trigger_price", None)
+                ref_px = (
+                    float(px_obj.as_double() if hasattr(px_obj, "as_double") else px_obj)
+                    if px_obj is not None
+                    else self._valuation.latest_mark_price(
+                        sym_i, tape=self._tape, precomp=precomp, cache=cache
+                    )
+                )
+                if not _isfinite(ref_px) or ref_px <= 0.0:
+                    continue
+                unit_not = _unit_notional(meta, ref_px)
+                if _isfinite(unit_not) and unit_not > 0.0:
+                    # OCO siblings are mutually exclusive; count the larger leg notional.
+                    sym_notional = max(sym_notional, qty_f * unit_not)
+            total += sym_notional
+        return total
+
     def _compute_qty(
         self,
         *,
@@ -1174,37 +1333,62 @@ class _ModeAExecutor(_LadderMixin):
         precomp: PrecomputedTapeState,
         is_live: bool,
         record_dust_skip: bool = True,
-    ) -> tuple[Quantity | None, bool]:
+        extra_pending_notional: float = 0.0,
+        skip_resting_idxs: set[int] | None = None,
+    ) -> tuple[Quantity | None, bool, float]:
         size_spec = self._spec.size_spec
         assert size_spec is not None
         equity = self._valuation.compute_portfolio_equity(
             portfolio=self._host.portfolio,
             cache=self._host.cache,
             is_live=is_live,
+            tape=self._tape,
+            precomp=precomp,
         )
         if equity <= 0.0 or not _isfinite(entry_ref_px) or entry_ref_px <= 0.0:
-            return None, False
+            return None, False, 0.0
 
         unit_not = _unit_notional(meta, entry_ref_px)
         if not _isfinite(unit_not) or unit_not <= 0.0:
-            return None, False
+            return None, False, 0.0
 
-        gross_now = self._valuation.current_gross_notional(portfolio=self._host.portfolio)
-        rem_gross = max(0.0, equity * size_spec.max_gross - gross_now)
+        gross_now = (
+            self._valuation.current_gross_notional(
+                portfolio=self._host.portfolio,
+                cache=self._host.cache,
+                tape=self._tape,
+                precomp=precomp,
+            )
+            + self._resting_entry_notional(precomp, skip_idxs=skip_resting_idxs)
+            + extra_pending_notional
+        )
+        eff_max_gross = size_spec.max_gross
+        risk_max_gross = self._host.naughty_risk_max_gross()
+        if risk_max_gross is not None:
+            eff_max_gross = min(eff_max_gross, risk_max_gross)
+        rem_gross = max(0.0, equity * eff_max_gross - gross_now)
         if rem_gross <= 0.0:
-            return None, False
+            if risk_max_gross is not None and gross_now >= equity * risk_max_gross:
+                self._host.naughty_check_new_order(
+                    self._tradable_symbols[idx],
+                    order_notional=unit_not,
+                    current_gross_notional=gross_now,
+                    equity=equity,
+                    is_reduce_only=False,
+                )
+            return None, False, 0.0
 
         match size_spec.kind:
             case SizeKind.PCT_EQUITY:
                 pct = self._read_float(precomp, self._plan.size_slot, idx)
                 if not _isfinite(pct) or pct <= 0.0:
-                    return None, False
+                    return None, False, 0.0
                 raw_qty = min(equity * pct, rem_gross) / unit_not
 
             case SizeKind.QTY:
                 fixed_qty = self._read_float(precomp, self._plan.size_slot, idx)
                 if not _isfinite(fixed_qty) or fixed_qty <= 0.0:
-                    return None, False
+                    return None, False, 0.0
                 raw_qty = min(fixed_qty, rem_gross / unit_not)
 
             case SizeKind.EQUAL_WEIGHT:
@@ -1213,39 +1397,50 @@ class _ModeAExecutor(_LadderMixin):
                     if size_spec.max_slots is not None
                     else len(self._tradable_symbols)
                 )
-                slot_notional = equity * (size_spec.max_gross / float(max(1, slots_denom)))
+                slot_notional = equity * (eff_max_gross / float(max(1, slots_denom)))
                 raw_qty = min(slot_notional, rem_gross) / unit_not
 
             case SizeKind.RISK_PCT:
                 risk_pct = self._read_float(precomp, self._plan.size_slot, idx)
                 if not _isfinite(risk_pct) or risk_pct <= 0.0 or not _isfinite(sl_px):
-                    return None, False
+                    return None, False, 0.0
                 stop_dist = abs(entry_ref_px - sl_px)
                 if stop_dist <= 0.0:
-                    return None, False
+                    return None, False, 0.0
                 loss_per_unit = (
                     meta.multiplier * stop_dist / (entry_ref_px * sl_px)
                     if meta.is_inverse
                     else stop_dist * meta.multiplier
                 )
                 if loss_per_unit <= 0.0:
-                    return None, False
+                    return None, False, 0.0
                 raw_qty = min((equity * risk_pct) / loss_per_unit, rem_gross / unit_not)
 
         qty_f, qty_obj = _quantize_qty_down(meta, raw_qty)
         if qty_obj is None or not _meets_min_limits(meta, qty_f, entry_ref_px):
             if record_dust_skip:
                 self._diagnostics["dust_skips"] += 1
-            return None, True
+            return None, True, 0.0
+
+        order_notional = qty_f * unit_not
+        if not self._host.naughty_check_new_order(
+            self._tradable_symbols[idx],
+            order_notional=order_notional,
+            current_gross_notional=gross_now,
+            equity=equity,
+            is_reduce_only=False,
+        ):
+            return None, False, 0.0
+
         check_mode_a_entry_notional(
             qty_f=qty_f,
             unit_notional=unit_not,
             rem_gross=rem_gross,
             equity=equity,
-            max_gross=size_spec.max_gross,
+            max_gross=eff_max_gross,
             symbol=self._tradable_symbols[idx],
         )
-        return qty_obj, False
+        return qty_obj, False, order_notional
 
     def _resolve_entry_context(
         self, idx: int, *, precomp: PrecomputedTapeState
@@ -1272,10 +1467,12 @@ class _ModeAExecutor(_LadderMixin):
         precomp: PrecomputedTapeState,
         is_live: bool,
         record_dust_skip: bool = True,
-    ) -> tuple[_PreparedEntryLeg | None, bool]:
+        extra_pending_notional: float = 0.0,
+        skip_resting_idxs: set[int] | None = None,
+    ) -> tuple[_PreparedEntryLeg | None, bool, float]:
         rule = self._spec.long_rule if side is OrderSide.BUY else self._spec.short_rule
         if rule is None:
-            return None, False
+            return None, False, 0.0
         inst = meta.inst
         order_spec = rule.order
         entry_px_obj: Price | None = None
@@ -1296,7 +1493,7 @@ class _ModeAExecutor(_LadderMixin):
                 close_px,
             )
             if not _isfinite(raw_ord_px) or raw_ord_px <= 0.0:
-                return None, False
+                return None, False, 0.0
             entry_px_obj = inst.make_price(raw_ord_px)
             entry_ref_px = float(entry_px_obj.as_double())
 
@@ -1313,20 +1510,20 @@ class _ModeAExecutor(_LadderMixin):
             # A dynamic stop with no level yet enters unprotected; any other bad level skips.
             sl_dynamic = (self._long_risk if side is OrderSide.BUY else self._short_risk).sl_dynamic
             if not (sl_dynamic and not _isfinite(frozen.sl_val)):
-                return None, False
+                return None, False, 0.0
         tp_f = (
             _compute_tp_price(frozen.tp_kind, frozen.tp_val, side, entry_ref_px)
             if frozen.tp_kind is not None
             else _NAN
         )
         if frozen.tp_kind is not None and not _isfinite(tp_f):
-            return None, False
+            return None, False, 0.0
         if frozen.trail_kind is not None and (
             not _isfinite(frozen.trail_val) or frozen.trail_val <= 0.0
         ):
-            return None, False
+            return None, False, 0.0
 
-        qty_obj, was_dust = self._compute_qty(
+        qty_obj, was_dust, order_notional = self._compute_qty(
             idx=idx,
             meta=meta,
             entry_ref_px=entry_ref_px,
@@ -1334,9 +1531,11 @@ class _ModeAExecutor(_LadderMixin):
             precomp=precomp,
             is_live=is_live,
             record_dust_skip=record_dust_skip,
+            extra_pending_notional=extra_pending_notional,
+            skip_resting_idxs=skip_resting_idxs,
         )
         if qty_obj is None:
-            return None, was_dust
+            return None, was_dust, 0.0
 
         deadline_ns: int | None = None
         tif = TimeInForce.GTC
@@ -1359,6 +1558,7 @@ class _ModeAExecutor(_LadderMixin):
                 tp_f=tp_f,
             ),
             False,
+            order_notional,
         )
 
     def _submit_prepared_single_entry(
@@ -1433,25 +1633,30 @@ class _ModeAExecutor(_LadderMixin):
         ts_event: int,
         precomp: PrecomputedTapeState,
         is_live: bool,
-    ) -> None:
+        extra_pending_notional: float = 0.0,
+        skip_resting_idxs: set[int] | None = None,
+    ) -> float:
         lfsm = self._lifecycles[idx]
-        if self._has_pending_stray_flatten(idx):
-            return
+        if self._has_pending_stray_flatten(idx) or not self._host.naughty_can_open_positions():
+            return 0.0
         if lfsm.ctx.state not in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT):
-            return
+            return 0.0
         if lfsm.ctx.state is LifecycleState.FLAT_LOCKOUT and lfsm.ctx.lockout_side is not None:
-            other_side = OrderSide.SELL if lfsm.ctx.lockout_side is OrderSide.BUY else OrderSide.BUY
-            self.submit_entry(
-                idx=idx, side=other_side, ts_event=ts_event, precomp=precomp, is_live=is_live
+            return self.submit_entry(
+                idx=idx,
+                side=_opposite_side(lfsm.ctx.lockout_side),
+                ts_event=ts_event,
+                precomp=precomp,
+                is_live=is_live,
+                extra_pending_notional=extra_pending_notional,
             )
-            return
 
         prep = self._resolve_entry_context(idx, precomp=precomp)
         if prep is None:
-            return
+            return 0.0
         iid, meta, close_px, now_ns = prep
 
-        (buy_leg, buy_dust), (sell_leg, sell_dust) = (
+        (buy_leg, buy_dust, buy_not), (sell_leg, sell_dust, sell_not) = (
             self._prepare_entry_leg(
                 idx=idx,
                 side=side,
@@ -1461,18 +1666,21 @@ class _ModeAExecutor(_LadderMixin):
                 precomp=precomp,
                 is_live=is_live,
                 record_dust_skip=False,
+                extra_pending_notional=extra_pending_notional,
+                skip_resting_idxs=skip_resting_idxs,
             )
             for side in (OrderSide.BUY, OrderSide.SELL)
         )
         if buy_leg is None or sell_leg is None:
-            sole = sell_leg if buy_leg is None else buy_leg
+            sole, sole_not = (sell_leg, sell_not) if buy_leg is None else (buy_leg, buy_not)
             if sole is not None:
                 self._submit_prepared_single_entry(
                     idx=idx, lfsm=lfsm, iid=iid, inst=meta.inst, leg=sole, ts_event=ts_event
                 )
-            elif buy_dust or sell_dust:
+                return sole_not
+            if buy_dust or sell_dust:
                 self._diagnostics["dust_skips"] += 1
-            return
+            return 0.0
 
         self._valuation.invalidate_step_equity()
         factory = self._host.order_factory
@@ -1520,6 +1728,7 @@ class _ModeAExecutor(_LadderMixin):
         check_oco_entry_pair(orders, symbol=lfsm.symbol)
         self._check_lifecycle(lfsm, prev_state)
         self._host.submit_order_list(orders)
+        return max(buy_not, sell_not)
 
     def submit_entry(
         self,
@@ -1529,21 +1738,23 @@ class _ModeAExecutor(_LadderMixin):
         ts_event: int,
         precomp: PrecomputedTapeState,
         is_live: bool,
-    ) -> None:
+        extra_pending_notional: float = 0.0,
+        skip_resting_idxs: set[int] | None = None,
+    ) -> float:
         lfsm = self._lifecycles[idx]
-        if self._has_pending_stray_flatten(idx):
-            return
+        if self._has_pending_stray_flatten(idx) or not self._host.naughty_can_open_positions():
+            return 0.0
         if lfsm.ctx.state not in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT):
-            return
+            return 0.0
         if lfsm.ctx.state is LifecycleState.FLAT_LOCKOUT and lfsm.ctx.lockout_side is side:
-            return
+            return 0.0
 
         prep = self._resolve_entry_context(idx, precomp=precomp)
         if prep is None:
-            return
+            return 0.0
         iid, meta, close_px, now_ns = prep
 
-        leg, _ = self._prepare_entry_leg(
+        leg, _, order_notional = self._prepare_entry_leg(
             idx=idx,
             side=side,
             meta=meta,
@@ -1551,12 +1762,15 @@ class _ModeAExecutor(_LadderMixin):
             now_ns=now_ns,
             precomp=precomp,
             is_live=is_live,
+            extra_pending_notional=extra_pending_notional,
+            skip_resting_idxs=skip_resting_idxs,
         )
         if leg is None:
-            return
+            return 0.0
         self._submit_prepared_single_entry(
             idx=idx, lfsm=lfsm, iid=iid, inst=meta.inst, leg=leg, ts_event=ts_event
         )
+        return order_notional
 
     @staticmethod
     def _resolve_trailing_stop_params(
@@ -1615,81 +1829,46 @@ class _ModeAExecutor(_LadderMixin):
             symbol=lfsm.symbol,
         )
 
-        if tp_px_obj is not None and sl_px_obj is not None:
-            if is_limit_entry:
-                contingent_orders: list[Any] = list(
-                    factory.bracket(
-                        instrument_id=iid,
-                        order_side=leg.side,
-                        quantity=leg.qty_obj,
-                        entry_order_type=OrderType.LIMIT,
-                        entry_price=quant_px,
-                        entry_trigger_price=None,
-                        expire_time=leg.deadline_ns,
-                        time_in_force=leg.tif,
-                        entry_post_only=leg.order_spec.post_only,
-                        entry_client_order_id=entry_cid,
-                        tp_price=tp_px_obj,
-                        tp_post_only=False,
-                        tp_client_order_id=tp_cid,
-                        tp_reduce_only=True,
-                        sl_trigger_price=sl_px_obj,
-                        sl_client_order_id=sl_cid,
-                        sl_reduce_only=True,
-                    )
+        if tp_px_obj is not None and sl_px_obj is not None and is_limit_entry:
+            contingent_orders: list[Any] = list(
+                factory.bracket(
+                    instrument_id=iid,
+                    order_side=leg.side,
+                    quantity=leg.qty_obj,
+                    entry_order_type=OrderType.LIMIT,
+                    entry_price=quant_px,
+                    entry_trigger_price=None,
+                    expire_time=leg.deadline_ns,
+                    time_in_force=leg.tif,
+                    entry_post_only=leg.order_spec.post_only,
+                    entry_client_order_id=entry_cid,
+                    tp_price=tp_px_obj,
+                    tp_post_only=False,
+                    tp_client_order_id=tp_cid,
+                    tp_reduce_only=True,
+                    sl_trigger_price=sl_px_obj,
+                    sl_client_order_id=sl_cid,
+                    sl_reduce_only=True,
                 )
-            else:
-                # Nautilus v2 OrderFactory.bracket rejects OrderType.STOP_MARKET;
-                # construct the equivalent OTO + OUO bracket list directly.
-                assert sl_cid is not None and tp_cid is not None
-                ol_id = factory.generate_order_list_id()
-                now_ns = int(self._host.clock.timestamp_ns())
-                exit_side = OrderSide.SELL if leg.side is OrderSide.BUY else OrderSide.BUY
-                contingent_orders = [
-                    self._make_contingent_order(
-                        is_limit=False,
-                        iid=iid,
-                        cid=entry_cid,
-                        side=leg.side,
-                        quantity=leg.qty_obj,
-                        price=quant_px,
-                        tif=leg.tif,
-                        reduce_only=False,
-                        now_ns=now_ns,
-                        expire_time=leg.deadline_ns,
-                        contingency_type=ContingencyType.OTO,
-                        order_list_id=ol_id,
-                        linked_order_ids=[tp_cid, sl_cid],
-                    ),
-                    *(
-                        self._make_contingent_order(
-                            is_limit=is_lim,
-                            iid=iid,
-                            cid=child_cid,
-                            side=exit_side,
-                            quantity=leg.qty_obj,
-                            price=child_px,
-                            tif=TimeInForce.GTC,
-                            reduce_only=True,
-                            now_ns=now_ns,
-                            contingency_type=ContingencyType.OUO,
-                            order_list_id=ol_id,
-                            linked_order_ids=[sibling_cid],
-                            parent_order_id=entry_cid,
-                        )
-                        for is_lim, child_cid, child_px, sibling_cid in (
-                            (True, tp_cid, tp_px_obj, sl_cid),
-                            (False, sl_cid, sl_px_obj, tp_cid),
-                        )
-                    ),
-                ]
+            )
         else:
-            child_cid = sl_cid if sl_cid is not None else tp_cid
-            child_px = sl_px_obj if sl_px_obj is not None else tp_px_obj
-            assert child_cid is not None and child_px is not None
+            # Stop-entry bracket (OrderFactory.bracket rejects STOP_MARKET) or single-child OTO.
             ol_id = factory.generate_order_list_id()
             now_ns = int(self._host.clock.timestamp_ns())
-            exit_side = OrderSide.SELL if leg.side is OrderSide.BUY else OrderSide.BUY
+            exit_side = _opposite_side(leg.side)
+            if tp_px_obj is not None and sl_px_obj is not None:
+                assert sl_cid is not None and tp_cid is not None
+                child_specs = (
+                    (True, tp_cid, tp_px_obj, ContingencyType.OUO, [sl_cid]),
+                    (False, sl_cid, sl_px_obj, ContingencyType.OUO, [tp_cid]),
+                )
+            else:
+                child_cid = sl_cid if sl_cid is not None else tp_cid
+                child_px = sl_px_obj if sl_px_obj is not None else tp_px_obj
+                assert child_cid is not None and child_px is not None
+                child_specs = (
+                    (sl_px_obj is None, child_cid, child_px, ContingencyType.NO_CONTINGENCY, None),
+                )
             contingent_orders = [
                 self._make_contingent_order(
                     is_limit=is_limit_entry,
@@ -1699,27 +1878,31 @@ class _ModeAExecutor(_LadderMixin):
                     quantity=leg.qty_obj,
                     price=quant_px,
                     tif=leg.tif,
-                    post_only=leg.order_spec.post_only,
+                    post_only=leg.order_spec.post_only if is_limit_entry else False,
                     reduce_only=False,
                     now_ns=now_ns,
                     expire_time=leg.deadline_ns,
                     contingency_type=ContingencyType.OTO,
                     order_list_id=ol_id,
-                    linked_order_ids=[child_cid],
+                    linked_order_ids=[c_cid for _, c_cid, _, _, _ in child_specs],
                 ),
-                self._make_contingent_order(
-                    is_limit=sl_px_obj is None,
-                    iid=iid,
-                    cid=child_cid,
-                    side=exit_side,
-                    quantity=leg.qty_obj,
-                    price=child_px,
-                    tif=TimeInForce.GTC,
-                    reduce_only=True,
-                    now_ns=now_ns,
-                    contingency_type=ContingencyType.NO_CONTINGENCY,
-                    order_list_id=ol_id,
-                    parent_order_id=entry_cid,
+                *(
+                    self._make_contingent_order(
+                        is_limit=is_lim,
+                        iid=iid,
+                        cid=c_cid,
+                        side=exit_side,
+                        quantity=leg.qty_obj,
+                        price=c_px,
+                        tif=TimeInForce.GTC,
+                        reduce_only=True,
+                        now_ns=now_ns,
+                        contingency_type=c_type,
+                        order_list_id=ol_id,
+                        linked_order_ids=c_linked,
+                        parent_order_id=entry_cid,
+                    )
+                    for is_lim, c_cid, c_px, c_type, c_linked in child_specs
                 ),
             ]
 
@@ -1737,7 +1920,7 @@ class _ModeAExecutor(_LadderMixin):
             sl_order_id=sl_cid,
             tp_order_id=tp_cid,
         )
-        exit_side_chk = OrderSide.SELL if leg.side is OrderSide.BUY else OrderSide.BUY
+        exit_side_chk = _opposite_side(leg.side)
         check_order_invariants(
             contingent_orders[0],
             expected_side=leg.side,
@@ -1814,7 +1997,7 @@ class _ModeAExecutor(_LadderMixin):
             return
         inst = meta.inst
 
-        net_abs_dec = _to_qty_decimal(abs(self._host.portfolio.net_position(iid)))
+        net_abs_dec = self._net_abs_decimal(iid)
         target_qty: float | Decimal = ctx.filled_qty
         if ctx.scale_out_done:
             if net_abs_dec is None or float(net_abs_dec) <= _QTY_EPS:
@@ -1829,7 +2012,7 @@ class _ModeAExecutor(_LadderMixin):
         if qty_obj is None:
             return
 
-        exit_side = OrderSide.SELL if ctx.side is OrderSide.BUY else OrderSide.BUY
+        exit_side = _opposite_side(ctx.side)
         frozen = ctx.frozen_risk
         anchor_px = ctx.avg_entry_px
 
@@ -1892,13 +2075,12 @@ class _ModeAExecutor(_LadderMixin):
                     symbol=lfsm.symbol,
                 )
 
-            if ctx.sl_order_id is not None or ctx.tp_order_id is not None:
-                self._resize_open_sl_tp(ctx, qty_f, qty_obj, sl_px=sl_px, tp_px=tp_px)
-                if ctx.sl_order_id is None and sl_px is not None:
-                    self._submit_stop_loss_order(idx, ctx, iid, exit_side, qty_obj, qty_f, sl_px)
-                if ctx.tp_order_id is None and tp_px is not None:
-                    self._submit_take_profit_order(idx, ctx, iid, exit_side, qty_obj, qty_f, tp_px)
-            elif sl_px is not None and tp_px is not None:
+            if (
+                ctx.sl_order_id is None
+                and ctx.tp_order_id is None
+                and sl_px is not None
+                and tp_px is not None
+            ):
                 factory = self._host.order_factory
                 sl_cid, tp_cid = (
                     factory.generate_client_order_id(),
@@ -1941,10 +2123,13 @@ class _ModeAExecutor(_LadderMixin):
                     )
                 check_mode_a_lifecycle_invariant(ctx, symbol=lfsm.symbol)
                 self._host.submit_order_list(oco_orders)
-            elif sl_px is not None:
-                self._submit_stop_loss_order(idx, ctx, iid, exit_side, qty_obj, qty_f, sl_px)
-            elif tp_px is not None:
-                self._submit_take_profit_order(idx, ctx, iid, exit_side, qty_obj, qty_f, tp_px)
+            else:
+                if ctx.sl_order_id is not None or ctx.tp_order_id is not None:
+                    self._resize_open_sl_tp(ctx, qty_f, qty_obj, sl_px=sl_px, tp_px=tp_px)
+                if ctx.sl_order_id is None and sl_px is not None:
+                    self._submit_sl_or_tp(idx, ProtectionSlot.STOP_LOSS, qty_obj, qty_f, sl_px)
+                if ctx.tp_order_id is None and tp_px is not None:
+                    self._submit_sl_or_tp(idx, ProtectionSlot.TAKE_PROFIT, qty_obj, qty_f, tp_px)
 
         # 2. Trailing stop protection
         if frozen.trail_kind is not None and _isfinite(frozen.trail_val) and frozen.trail_val > 0.0:
@@ -1969,8 +2154,7 @@ class _ModeAExecutor(_LadderMixin):
                     offset_dec, offset_type, trig_px_obj = trail_params
                     self._submit_protection_order(
                         idx,
-                        ctx,
-                        "trail_order_id",
+                        ProtectionSlot.TRAILING_STOP,
                         self._host.order_factory.trailing_stop_market(
                             instrument_id=iid,
                             order_side=exit_side,
@@ -1985,14 +2169,49 @@ class _ModeAExecutor(_LadderMixin):
 
     # --- Event Routing ---
 
-    def _consume_canceling_entry_fill(
-        self, tracking: dict[ClientOrderId, int], cid: ClientOrderId
+    def _on_canceling_entry_fill(
+        self,
+        tracking: dict[ClientOrderId, int],
+        cid: ClientOrderId,
+        idx: int,
+        ctx: LifecycleContext,
+        event: OrderFilled,
+        *,
+        is_oco_sibling: bool,
+        precomp: PrecomputedTapeState,
+        is_live: bool,
     ) -> None:
         if self.is_order_fully_filled(cid):
             tracking.pop(cid, None)
             self._order_to_tradable_idx.pop(cid, None)
         else:
             self.safe_cancel_order(cid)
+        iid = self._tradable_inst_ids[idx]
+        net_pos = self._host.portfolio.net_position(iid)
+        net_qty = float(net_pos)
+        if abs(net_qty) <= _QTY_EPS:
+            if is_oco_sibling:
+                self.cancel_lifecycle_orders(ctx)
+            return
+        if ctx.state is not LifecycleState.OPEN_PROTECTED:
+            self._flatten_stray_fill(
+                idx,
+                ctx,
+                iid,
+                net_pos,
+                event,
+                detail="stray_oco" if is_oco_sibling else "stray_partial",
+            )
+            return
+        actual_side = OrderSide.BUY if net_qty > 0.0 else OrderSide.SELL
+        if is_oco_sibling and ctx.side is not None and actual_side is not ctx.side:
+            self.cancel_lifecycle_orders(ctx)
+            ctx.side = actual_side
+            ctx.filled_qty = abs(net_qty)
+            self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
+        else:
+            ctx.filled_qty = abs(net_qty)
+            self.spawn_or_resize_fill_protection(idx, precomp=precomp)
 
     def on_order_filled(
         self,
@@ -2041,37 +2260,27 @@ class _ModeAExecutor(_LadderMixin):
             if not is_market_sweep:
                 self.spawn_or_resize_fill_protection(idx, precomp=precomp)
         elif cid in self._canceling_oco_siblings:
-            self._consume_canceling_entry_fill(self._canceling_oco_siblings, cid)
-            iid = self._tradable_inst_ids[idx]
-            net_pos = self._host.portfolio.net_position(iid)
-            net_qty = float(net_pos)
-            if abs(net_qty) <= _QTY_EPS:
-                self.cancel_lifecycle_orders(ctx)
-            elif ctx.state is not LifecycleState.OPEN_PROTECTED:
-                # Late OCO sibling fill after position already closed/exiting: flatten stray qty
-                self._flatten_stray_fill(idx, ctx, iid, net_pos, event, detail="stray_oco")
-            else:
-                actual_side = OrderSide.BUY if net_qty > 0.0 else OrderSide.SELL
-                if ctx.side is not None and actual_side is not ctx.side:
-                    self.cancel_lifecycle_orders(ctx)
-                    ctx.side = actual_side
-                    ctx.filled_qty = abs(net_qty)
-                    self.close_position(idx, reverse_to=None, precomp=precomp, is_live=is_live)
-                else:
-                    ctx.filled_qty = abs(net_qty)
-                    self.spawn_or_resize_fill_protection(idx, precomp=precomp)
+            self._on_canceling_entry_fill(
+                self._canceling_oco_siblings,
+                cid,
+                idx,
+                ctx,
+                event,
+                is_oco_sibling=True,
+                precomp=precomp,
+                is_live=is_live,
+            )
         elif cid in self._canceling_partial_entries:
-            self._consume_canceling_entry_fill(self._canceling_partial_entries, cid)
-            iid = self._tradable_inst_ids[idx]
-            net_pos = self._host.portfolio.net_position(iid)
-            net_qty = float(net_pos)
-            if abs(net_qty) > _QTY_EPS:
-                if ctx.state is LifecycleState.OPEN_PROTECTED:
-                    ctx.filled_qty = abs(net_qty)
-                    self.spawn_or_resize_fill_protection(idx, precomp=precomp)
-                else:
-                    # Late fill from a canceling partial entry after exit/close: flatten stray qty
-                    self._flatten_stray_fill(idx, ctx, iid, net_pos, event, detail="stray_partial")
+            self._on_canceling_entry_fill(
+                self._canceling_partial_entries,
+                cid,
+                idx,
+                ctx,
+                event,
+                is_oco_sibling=False,
+                precomp=precomp,
+                is_live=is_live,
+            )
         elif cid in self._stray_flatten_cids:
             if self.is_order_fully_filled(cid):
                 self._stray_flatten_cids.pop(cid, None)
@@ -2082,18 +2291,15 @@ class _ModeAExecutor(_LadderMixin):
         elif cid == ctx.exit_order_id and self.is_order_fully_filled(cid):
             self._order_to_tradable_idx.pop(cid, None)
         else:
-            for attr, diag_key, others in (
-                ("sl_order_id", "stop_hits", ("tp_order_id", "trail_order_id")),
-                ("tp_order_id", "tp_hits", ("sl_order_id", "trail_order_id")),
-                ("trail_order_id", "trail_hits", ("sl_order_id", "tp_order_id")),
-            ):
-                if cid == getattr(ctx, attr) and self.is_order_fully_filled(cid):
-                    self._diagnostics[diag_key] += 1
-                    setattr(ctx, attr, None)
+            for slot in ProtectionSlot:
+                if cid == _get_protection_id(ctx, slot) and self.is_order_fully_filled(cid):
+                    self._diagnostics[_PROTECTION_DIAG_KEY[slot]] += 1
+                    _set_protection_id(ctx, slot, None)
                     self._pending_modify_req.pop(cid, None)
                     self._order_to_tradable_idx.pop(cid, None)
-                    for other in others:
-                        self.safe_cancel_order(getattr(ctx, other))
+                    for other in ProtectionSlot:
+                        if other is not slot:
+                            self.safe_cancel_order(_get_protection_id(ctx, other))
                     return
 
     def on_order_accepted(self, event: OrderAccepted, *, precomp: PrecomputedTapeState) -> None:
@@ -2168,9 +2374,7 @@ class _ModeAExecutor(_LadderMixin):
             case UnfilledTerminationOutcome.NONE:
                 pass
             case UnfilledTerminationOutcome.CANCEL_BRACKET_CHILDREN:
-                self.safe_cancel_order(sl_cid)
-                self.safe_cancel_order(tp_cid)
-                self.safe_cancel_order(trail_cid)
+                self._cancel_orders(sl_cid, tp_cid, trail_cid)
             case UnfilledTerminationOutcome.CANCEL_OCO_SIBLING:
                 self.safe_cancel_order(lfsm.ctx.entry_order_id)
             case (

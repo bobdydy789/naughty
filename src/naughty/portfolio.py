@@ -14,6 +14,7 @@ lazy from naughty.expr.validation import (
     require_finite_number,
     require_int_ge,
     require_positive_finite_float,
+    require_trimmed_str,
 )
 lazy from naughty.streams import AUX_RESAMPLE_AGG
 
@@ -92,12 +93,7 @@ def _validate_stream_names(raw: Collection[str], label: str) -> frozenset[str]:
         raise InvalidExprError(
             f"{label} must be a collection of stream name strings, got {type(raw).__name__!r}."
         )
-    out: set[str] = set()
-    for item in raw:
-        if not isinstance(item, str) or not item or item != item.strip():
-            raise InvalidExprError(f"{label} entry must be a non-empty string, got {item!r}.")
-        out.add(item)
-    return frozenset(out)
+    return frozenset(require_trimmed_str(item, f"{label} entry") for item in raw)
 
 
 def _apply_pause_clamp(prev_w: float, raw_w: float) -> float:
@@ -192,13 +188,7 @@ def model_required_streams(model: PortfolioModel) -> frozenset[str]:
 
 def _model_non_neg_int(model: PortfolioModel, attr: str) -> int:
     raw = getattr(model, attr, 0)
-    if raw is None:
-        return 0
-    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
-        raise InvalidExprError(
-            f"PortfolioModel.{attr} must be a non-negative integer, got {raw!r}."
-        )
-    return raw
+    return 0 if raw is None else require_int_ge(raw, f"PortfolioModel.{attr}", 0)
 
 
 def model_exclude_symbols(model: PortfolioModel) -> frozenset[str]:
@@ -628,10 +618,7 @@ class SleeveSpec:
     enabled: bool = field(default=True, kw_only=True)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.name, str) or not self.name or self.name != self.name.strip():
-            raise InvalidExprError(
-                f"SleeveSpec.name must be a non-empty trimmed string, got {self.name!r}."
-            )
+        require_trimmed_str(self.name, "SleeveSpec.name")
         if not isinstance(self.model, PortfolioModel):
             raise InvalidExprError(
                 "SleeveSpec.model must implement PortfolioModel, "
@@ -734,11 +721,7 @@ class EwmaVolTargetConfig:
             )
         cleaned_mix: dict[str, float] = {}
         for name, raw_w in self.sleeve_mix.items():
-            if not isinstance(name, str) or not name or name != name.strip():
-                raise InvalidExprError(
-                    f"EwmaVolTargetConfig.sleeve_mix key must be a non-empty trimmed string, "
-                    f"got {name!r}."
-                )
+            require_trimmed_str(name, "EwmaVolTargetConfig.sleeve_mix key")
             cleaned_mix[name] = _validate_non_neg_float(
                 raw_w, f"EwmaVolTargetConfig.sleeve_mix[{name!r}]"
             )
@@ -1527,12 +1510,15 @@ class CompositePortfolioModel:
         self,
         rt: _SleeveRuntime,
         raw_targets: Mapping[str, float],
+        active_mask: Mapping[str, bool] | None = None,
     ) -> None:
         excl = rt.exclude_symbols
+        active_get = active_mask.get if active_mask is not None else None
         sanitized = {
             sym: val
             for sym, raw_val in raw_targets.items()
             if (not excl or sym not in excl)
+            and (active_get is None or active_get(sym, True))
             and _isfinite(val := (raw_val if type(raw_val) is float else float(raw_val)))
             and val != 0.0
         }
@@ -1540,7 +1526,8 @@ class CompositePortfolioModel:
             sanitized = {
                 sym: clamped
                 for sym in rt.latest_weights.keys() | sanitized.keys()
-                if (
+                if (active_get is None or active_get(sym, True))
+                and (
                     clamped := _apply_pause_clamp(
                         rt.latest_weights.get(sym, 0.0), sanitized.get(sym, 0.0)
                     )
@@ -1649,11 +1636,11 @@ class CompositePortfolioModel:
             if rt.rollup is None:
                 base_ctx = self._build_base_sleeve_context(rt, ctx)
                 raw_w = rt.spec.model.target_weights(base_ctx)
-                self._update_sleeve_weights(rt, raw_w)
+                self._update_sleeve_weights(rt, raw_w, base_ctx.active_mask)
             elif rt.needs_rebalance and rt.pending_boundary_ts == ts:
                 coarser_ctx = self._build_coarser_sleeve_context(rt, ctx)
                 raw_w = rt.spec.model.target_weights(coarser_ctx)
-                self._update_sleeve_weights(rt, raw_w)
+                self._update_sleeve_weights(rt, raw_w, coarser_ctx.active_mask)
                 rt.needs_rebalance = False
 
         if self._allocator is not None:

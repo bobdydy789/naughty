@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import lru_cache
-from typing import Any, Final, assert_never
+from typing import Any, Final, Literal, assert_never
 lazy import math
 
 lazy import numpy as np
@@ -24,6 +24,9 @@ _NEUTRALIZE_COLLINEAR_EPS: Final[float] = 1e-13
 _NEUTRALIZE_MAX_PROJ_ITERS: Final[int] = 64
 _NEUTRALIZE_MAX_GROSS_ITERS: Final[int] = 64
 
+type LongShortSides = Literal["both", "long", "short"]
+_VALID_LONG_SHORT_SIDES: Final[frozenset[str]] = frozenset({"both", "long", "short"})
+
 
 class CsOp(StrEnum):
     """Cross-sectional operators over the active tradable universe at ``ts_event``."""
@@ -38,11 +41,33 @@ class CsOp(StrEnum):
     SUM = "sum"
     MEAN = "mean"
     NEUTRALIZE = "neutralize"
+    LONG_SHORT = "long_short"
+
+
+def _validate_leg_spec(val: object, label: str, *, max_q: float) -> int | float:
+    """Validate an ``int >= 1`` leg count or finite quantile ``float`` in ``(0.0, max_q]``."""
+    if isinstance(val, int) and not isinstance(val, bool):
+        if val < 1:
+            raise InvalidExprError(f"{label} integer count must be >= 1, got {val!r}.")
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val) or not (0.0 < val <= max_q):
+            raise InvalidExprError(
+                f"{label} quantile float must be finite and in (0.0, {max_q}], got {val!r}."
+            )
+        return val
+    raise InvalidExprError(
+        f"{label} must be an integer >= 1 or quantile float in (0.0, {max_q}], got {val!r}."
+    )
 
 
 @dataclass(frozen=True, slots=True, eq=False)
 class CsExpr[T: (float, bool)](Expr[T]):
-    """Cross-sectional AST node operating across all valid universe instruments at step ``t``."""
+    """Cross-sectional AST node operating across all valid universe instruments at step ``t``.
+
+    Child expression order returned by ``children()`` is strictly deterministic:
+    ``(operand, factor, weight_by, where)`` omitting any ``None`` entries.
+    """
 
     op: CsOp
     operand: Expr[float]
@@ -53,6 +78,10 @@ class CsExpr[T: (float, bool)](Expr[T]):
     max_abs: float | None = None
     factor: Expr[float] | None = None
     where: Expr[bool] | None = None
+    top_spec: int | float | None = None
+    bottom_spec: int | float | None = None
+    sides: LongShortSides = "both"
+    weight_by: Expr[float] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.op, CsOp):
@@ -67,8 +96,10 @@ class CsExpr[T: (float, bool)](Expr[T]):
             raise InvalidExprError(f"winsorize(p) requires 0.0 <= p < 0.5, got {self.p!r}.")
 
         require_int_ge(self.k, f"{self.op.value}(k)", 1)
-        if self.op is CsOp.SCALE:
-            gross_val: float | None = require_positive_finite_float(self.gross, "scale(gross)")
+        if self.op in (CsOp.SCALE, CsOp.LONG_SHORT):
+            gross_val: float | None = require_positive_finite_float(
+                self.gross, f"{self.op.value}(gross)"
+            )
         elif self.op is CsOp.NEUTRALIZE:
             gross_val = (
                 None
@@ -91,8 +122,40 @@ class CsExpr[T: (float, bool)](Expr[T]):
         elif self.factor is not None:
             require_float_expr(self.factor, f"Cross-sectional op {self.op.value!r} factor")
 
+        if self.weight_by is not None:
+            require_float_expr(self.weight_by, f"Cross-sectional op {self.op.value!r} weight_by")
+
         if self.where is not None:
             require_bool_expr(self.where, f"Cross-sectional op {self.op.value!r} where")
+
+        if not isinstance(self.sides, str) or self.sides not in _VALID_LONG_SHORT_SIDES:
+            raise InvalidExprError(
+                f"long_short(sides=...) must be 'both', 'long', or 'short', got {self.sides!r}."
+            )
+
+        canon_top: int | float | None = None
+        canon_bottom: int | float | None = None
+        if self.op is CsOp.LONG_SHORT:
+            if self.sides == "long":
+                if self.bottom_spec is not None:
+                    raise InvalidExprError("long_short(sides='long') cannot specify bottom=.")
+                raw_top = 0.2 if self.top_spec is None else self.top_spec
+                canon_top = _validate_leg_spec(raw_top, "long_short(top)", max_q=1.0)
+            elif self.sides == "short":
+                if self.top_spec is not None:
+                    raise InvalidExprError("long_short(sides='short') cannot specify top=.")
+                raw_bottom = 0.2 if self.bottom_spec is None else self.bottom_spec
+                canon_bottom = _validate_leg_spec(raw_bottom, "long_short(bottom)", max_q=1.0)
+            else:
+                raw_top = 0.2 if self.top_spec is None else self.top_spec
+                canon_top = _validate_leg_spec(raw_top, "long_short(top)", max_q=0.5)
+                raw_bottom = canon_top if self.bottom_spec is None else self.bottom_spec
+                canon_bottom = _validate_leg_spec(raw_bottom, "long_short(bottom)", max_q=0.5)
+        else:
+            if self.top_spec is not None:
+                _validate_leg_spec(self.top_spec, f"{self.op.value}(top_spec)", max_q=1.0)
+            if self.bottom_spec is not None:
+                _validate_leg_spec(self.bottom_spec, f"{self.op.value}(bottom_spec)", max_q=1.0)
 
         # Canonicalize unused operator parameters for structural CSE equivalence.
         object.__setattr__(self, "pct", self.pct if self.op is CsOp.RANK else True)
@@ -102,9 +165,17 @@ class CsExpr[T: (float, bool)](Expr[T]):
         object.__setattr__(self, "k", self.k if self.op in (CsOp.TOP, CsOp.BOTTOM) else 1)
         object.__setattr__(self, "gross", gross_val)
         object.__setattr__(
-            self, "max_abs", max_abs if self.op in (CsOp.SCALE, CsOp.NEUTRALIZE) else None
+            self,
+            "max_abs",
+            max_abs if self.op in (CsOp.SCALE, CsOp.NEUTRALIZE, CsOp.LONG_SHORT) else None,
         )
         object.__setattr__(self, "factor", self.factor if self.op is CsOp.NEUTRALIZE else None)
+        object.__setattr__(self, "top_spec", canon_top)
+        object.__setattr__(self, "bottom_spec", canon_bottom)
+        object.__setattr__(self, "sides", self.sides if self.op is CsOp.LONG_SHORT else "both")
+        object.__setattr__(
+            self, "weight_by", self.weight_by if self.op is CsOp.LONG_SHORT else None
+        )
 
     @property
     def dtype(self) -> ExprDType:
@@ -114,7 +185,10 @@ class CsExpr[T: (float, bool)](Expr[T]):
         return True
 
     def children(self) -> tuple[Expr[Any], ...]:
-        return tuple(e for e in (self.operand, self.factor, self.where) if e is not None)
+        """Return direct child operands in order ``(operand, factor, weight_by, where)``."""
+        return tuple(
+            e for e in (self.operand, self.factor, self.weight_by, self.where) if e is not None
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,6 +258,30 @@ class CrossSection:
             max_abs=max_abs,
             factor=factor,
             where=where,
+        )
+
+    def long_short(
+        self,
+        *,
+        top: int | float | None = None,
+        bottom: int | float | None = None,
+        sides: LongShortSides = "both",
+        gross: float = 1.0,
+        max_abs: float | None = None,
+        weight_by: Expr[float] | None = None,
+        where: Expr[bool] | None = None,
+    ) -> CsExpr[float]:
+        """Construct a tie-safe dollar-neutral or one-sided cross-sectional long/short portfolio."""
+        return CsExpr(
+            CsOp.LONG_SHORT,
+            self.expr,
+            gross=gross,
+            max_abs=max_abs,
+            where=where,
+            top_spec=top,
+            bottom_spec=bottom,
+            sides=sides,
+            weight_by=weight_by,
         )
 
 
@@ -670,19 +768,104 @@ def _coerce_bool_mask(raw_mask: Any) -> np.ndarray:
     return arr.astype(np.bool_)
 
 
+def _resolve_leg_count(spec: int | float | None, n_valid: int) -> int:
+    if spec is None or n_valid <= 0:
+        return 0
+    if isinstance(spec, int):
+        return min(spec, n_valid)
+    return math.floor(spec * n_valid)
+
+
+def _compute_leg_weights_1d(
+    leg_idx: np.ndarray,
+    *,
+    leg_gross: float,
+    max_abs: float | None,
+    weight_by: np.ndarray | None,
+) -> np.ndarray:
+    """Compute positive 1D leg weights scaled to ``leg_gross`` under optional ``max_abs``."""
+    raw = np.ones(leg_idx.shape[0], dtype=np.float64) if weight_by is None else weight_by[leg_idx]
+    return _scale_waterfill_1d(raw, gross=leg_gross, max_abs=max_abs)
+
+
+def _long_short_1d(
+    active: np.ndarray,
+    *,
+    top_spec: int | float | None,
+    bottom_spec: int | float | None,
+    sides: LongShortSides,
+    gross: float,
+    max_abs: float | None,
+    weight_by: np.ndarray | None,
+) -> np.ndarray:
+    """Evaluate 1D ``CsOp.LONG_SHORT`` over pre-filtered finite ``active`` (``weight_by > 0``)."""
+    m = active.shape[0]
+    out = np.zeros(m, dtype=np.float64)
+    if m == 0:
+        return out
+    k_long = _resolve_leg_count(top_spec, m) if sides != "short" else 0
+    k_short = _resolve_leg_count(bottom_spec, m) if sides != "long" else 0
+    if sides == "both":
+        if (
+            k_long < 1
+            or k_short < 1
+            or k_long + k_short > m
+            or float(np.minimum.reduce(active)) == float(np.maximum.reduce(active))
+        ):
+            return out
+        target_gross, k_cap = 0.5 * gross, min(k_long, k_short)
+    else:
+        k_cap = k_long if sides == "long" else k_short
+        if k_cap < 1:
+            return out
+        target_gross = gross
+
+    leg_gross = target_gross if max_abs is None else min(target_gross, max_abs * k_cap)
+    if leg_gross <= 0.0:
+        return out
+    order = np.argsort(active, kind="mergesort")
+    w_long = (
+        _compute_leg_weights_1d(
+            order[m - k_long :], leg_gross=leg_gross, max_abs=max_abs, weight_by=weight_by
+        )
+        if k_long > 0
+        else None
+    )
+    w_short = (
+        _compute_leg_weights_1d(
+            order[:k_short], leg_gross=leg_gross, max_abs=max_abs, weight_by=weight_by
+        )
+        if k_short > 0
+        else None
+    )
+    if (
+        w_long is not None
+        and w_short is not None
+        and (float(np.add.reduce(w_long)) == 0.0 or float(np.add.reduce(w_short)) == 0.0)
+    ):
+        return out
+    if w_long is not None:
+        out[order[m - k_long :]] = w_long
+    if w_short is not None:
+        out[order[:k_short]] = -w_short
+    return out
+
+
 def _prepare_cs_inputs(
     raw_values: Any,
     raw_mask: Any,
     *,
     ndim: int,
-    op: CsOp,
+    node: CsExpr[Any],
     raw_factor: Any = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
-    """Coerce and validate 1D/2D inputs, returning ``(vals, valid, mask, factor)``."""
-    fn, vals_label, fac_label = (
-        ("eval_cs_op", "values", "factor")
+    raw_weight_by: Any = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """Coerce and validate 1D/2D inputs, returning ``(vals, valid, mask, factor, weight_by)``."""
+    op = node.op
+    fn, vals_label, fac_label, wb_label = (
+        ("eval_cs_op", "values", "factor", "weight_by")
         if ndim == 1
-        else ("eval_cs_op_2d", "values_2d", "factor_2d")
+        else ("eval_cs_op_2d", "values_2d", "factor_2d", "weight_by_2d")
     )
     vals = _coerce_float64(raw_values)
     if vals.ndim != ndim:
@@ -704,7 +887,20 @@ def _prepare_cs_inputs(
                 f"{fac_label} shape {fac.shape} does not match {vals_label} shape {vals.shape}."
             )
         valid &= np.isfinite(fac)
-    return vals, valid, mask, fac
+    wb: np.ndarray | None = None
+    if op is CsOp.LONG_SHORT:
+        if node.weight_by is not None and raw_weight_by is None:
+            raise ValueError(
+                f"{fn}(LONG_SHORT) with weight_by requires a {ndim}D {wb_label} array."
+            )
+        if raw_weight_by is not None:
+            wb = _coerce_float64(raw_weight_by)
+            if wb.shape != vals.shape:
+                raise ValueError(
+                    f"{wb_label} shape {wb.shape} does not match {vals_label} shape {vals.shape}."
+                )
+            valid &= np.isfinite(wb) & (wb > 0.0)
+    return vals, valid, mask, fac, wb
 
 
 def eval_cs_op(
@@ -713,6 +909,7 @@ def eval_cs_op(
     universe_mask: np.ndarray | None = None,
     *,
     factor: np.ndarray | None = None,
+    weight_by: np.ndarray | None = None,
 ) -> np.ndarray:
     """Evaluate a ``CsExpr`` over 1D ``values`` masked by ``universe_mask & np.isfinite(values)``.
 
@@ -720,15 +917,20 @@ def eval_cs_op(
     - ``np.nan`` on ``~valid`` for per-instrument float transforms
       (``rank``, ``zscore``, ``demean``, ``winsorize``, ``neutralize``)
     - ``False`` on ``~valid`` for boolean selectors (``top``, ``bottom``)
-    - ``0.0`` on ``~valid`` for portfolio weight normalization (``scale``)
+    - ``0.0`` on ``~valid`` for portfolio weight normalization (``scale``, ``long_short``)
     - For universe-wide reductions (``sum``, ``mean``): ``np.nan`` everywhere when zero active
       instruments are finite; otherwise the aggregate scalar broadcast across all active universe
       lanes (``universe_mask``, or all lanes when ``universe_mask is None``) and ``np.nan`` on
       masked-out lanes (``~universe_mask``).
     """
     op = node.op
-    vals, valid_arr, mask_arr, fac_arr = _prepare_cs_inputs(
-        values, universe_mask, ndim=1, op=op, raw_factor=factor
+    vals, valid_arr, mask_arr, fac_arr, wb_arr = _prepare_cs_inputs(
+        values,
+        universe_mask,
+        ndim=1,
+        node=node,
+        raw_factor=factor,
+        raw_weight_by=weight_by,
     )
     n_total = vals.shape[0]
 
@@ -747,17 +949,31 @@ def eval_cs_op(
         return out_bool
 
     with np.errstate(over="ignore", invalid="ignore"):
-        if op is CsOp.SCALE:
+        if op in (CsOp.SCALE, CsOp.LONG_SHORT):
             assert node.gross is not None
             if n_valid == 0:
                 return np.zeros(n_total, dtype=np.float64)
+            active = vals if valid is None else vals[valid]
+            if op is CsOp.SCALE:
+                res_w = _scale_waterfill_1d(active, gross=node.gross, max_abs=node.max_abs)
+            else:
+                active_wb = (
+                    (wb_arr if valid is None else wb_arr[valid]) if wb_arr is not None else None
+                )
+                res_w = _long_short_1d(
+                    active,
+                    top_spec=node.top_spec,
+                    bottom_spec=node.bottom_spec,
+                    sides=node.sides,
+                    gross=node.gross,
+                    max_abs=node.max_abs,
+                    weight_by=active_wb,
+                )
             if valid is None:
-                return _scale_waterfill_1d(vals, gross=node.gross, max_abs=node.max_abs)
-            out_scale = np.zeros(n_total, dtype=np.float64)
-            out_scale[valid] = _scale_waterfill_1d(
-                vals[valid], gross=node.gross, max_abs=node.max_abs
-            )
-            return out_scale
+                return res_w
+            out_w = np.zeros(n_total, dtype=np.float64)
+            out_w[valid] = res_w
+            return out_w
 
         if n_valid == 0:
             return np.full(n_total, math.nan, dtype=np.float64)
@@ -821,15 +1037,21 @@ def _scale_waterfill_2d(
     vals: np.ndarray,
     valid: np.ndarray,
     *,
-    gross: float,
+    gross: float | np.ndarray,
     max_abs: float | None,
+    non_negative: bool = False,
 ) -> np.ndarray:
     """Vectorized 2D water-filling scale along axis=1 matching row-wise ``_scale_waterfill_1d``."""
     t_len, n_cols = vals.shape
     clean = np.where(valid, vals, 0.0)
-    abs_c = np.abs(clean)
+    abs_c = clean if non_negative else np.abs(clean)
     l1 = abs_c.sum(axis=1)
+    gross_is_arr = isinstance(gross, np.ndarray)
     ok = (l1 > 0.0) & np.isfinite(l1)
+    if gross_is_arr:
+        ok &= gross > 0.0
+    elif gross <= 0.0:
+        return np.zeros((t_len, n_cols), dtype=np.float64)
     raw_scale = np.where(ok, gross / np.where(ok, l1, 1.0), 0.0)
     subnormal_ov = ok & (~np.isfinite(raw_scale))
     scale = np.where(subnormal_ov, 0.0, raw_scale)
@@ -847,7 +1069,9 @@ def _scale_waterfill_2d(
     if bool(needs_1d.any()):
         for r in np.flatnonzero(needs_1d):
             rv = valid[r]
-            out[r, rv] = _scale_waterfill_1d(vals[r, rv], gross=gross, max_abs=max_abs)
+            if bool(rv.any()):
+                row_gross = float(gross[r]) if gross_is_arr else gross
+                out[r, rv] = _scale_waterfill_1d(vals[r, rv], gross=row_gross, max_abs=max_abs)
     return out
 
 
@@ -1038,12 +1262,129 @@ def _neutralize_2d(
     return out
 
 
+def _resolve_leg_counts_2d(spec: int | float | None, counts: np.ndarray) -> np.ndarray:
+    if spec is None:
+        return np.zeros_like(counts)
+    if isinstance(spec, int):
+        return np.minimum(spec, counts)
+    return np.floor(spec * counts).astype(counts.dtype)
+
+
+def _compute_sorted_leg_weights_2d(
+    leg_mask: np.ndarray,
+    k_leg: np.ndarray,
+    leg_gross_arr: np.ndarray,
+    *,
+    max_abs: float | None,
+    sorted_wb: np.ndarray | None,
+) -> np.ndarray:
+    """Compute positive sorted-order leg weights row-wise for equal-weight or ``weight_by``."""
+    if sorted_wb is None:
+        w = leg_gross_arr / k_leg.astype(np.float64)
+        if max_abs is not None:
+            w = np.minimum(w, max_abs)
+        return np.where(leg_mask, w[:, None], 0.0)
+    return _scale_waterfill_2d(
+        sorted_wb, leg_mask, gross=leg_gross_arr, max_abs=max_abs, non_negative=True
+    )
+
+
+def _long_short_2d(
+    vals: np.ndarray,
+    valid: np.ndarray,
+    *,
+    top_spec: int | float | None,
+    bottom_spec: int | float | None,
+    sides: LongShortSides,
+    gross: float,
+    max_abs: float | None,
+    wb: np.ndarray | None,
+) -> np.ndarray:
+    """Vectorized 2D ``CsOp.LONG_SHORT`` matching row-wise ``_long_short_1d``."""
+    t_len, n_cols = vals.shape
+    out = np.zeros((t_len, n_cols), dtype=np.float64)
+    counts = valid.sum(axis=1)
+    if not bool(counts.any()):
+        return out
+
+    k_long = _resolve_leg_counts_2d(top_spec, counts) if sides != "short" else np.zeros_like(counts)
+    k_short = (
+        _resolve_leg_counts_2d(bottom_spec, counts) if sides != "long" else np.zeros_like(counts)
+    )
+    if sides == "both":
+        row_min = np.where(valid, vals, np.inf).min(axis=1)
+        row_max = np.where(valid, vals, -np.inf).max(axis=1)
+        active_row = (
+            (k_long >= 1) & (k_short >= 1) & ((k_long + k_short) <= counts) & (row_min < row_max)
+        )
+    else:
+        active_row = (k_long if sides == "long" else k_short) >= 1
+
+    if not bool(active_row.any()):
+        return out
+
+    act_rows = np.flatnonzero(active_row)
+    vals_act, valid_act, counts_act = vals[act_rows], valid[act_rows], counts[act_rows]
+    k_l_act, k_s_act = k_long[act_rows], k_short[act_rows]
+    order_act = np.argsort(np.where(valid_act, vals_act, np.inf), axis=1, kind="mergesort")
+    col_pos = np.arange(n_cols)[None, :]
+    sorted_wb = np.take_along_axis(wb[act_rows], order_act, axis=1) if wb is not None else None
+
+    target_gross = 0.5 * gross if sides == "both" else gross
+    k_cap = (
+        np.minimum(k_l_act, k_s_act)
+        if sides == "both"
+        else (k_l_act if sides == "long" else k_s_act)
+    )
+    leg_gross_arr = (
+        np.full(act_rows.shape[0], target_gross, dtype=np.float64)
+        if max_abs is None
+        else np.minimum(target_gross, max_abs * k_cap.astype(np.float64))
+    )
+
+    w_l_2d = (
+        _compute_sorted_leg_weights_2d(
+            (col_pos >= (counts_act - k_l_act)[:, None]) & (col_pos < counts_act[:, None]),
+            k_l_act,
+            leg_gross_arr,
+            max_abs=max_abs,
+            sorted_wb=sorted_wb,
+        )
+        if sides != "short"
+        else None
+    )
+    short_mask = col_pos < k_s_act[:, None] if sides != "long" else None
+    w_s_2d = (
+        _compute_sorted_leg_weights_2d(
+            short_mask, k_s_act, leg_gross_arr, max_abs=max_abs, sorted_wb=sorted_wb
+        )
+        if short_mask is not None
+        else None
+    )
+    if w_l_2d is not None and w_s_2d is not None:
+        sorted_w = w_l_2d - w_s_2d
+        if sorted_wb is not None:
+            both_ok = (w_l_2d.sum(axis=1) > 0.0) & (w_s_2d.sum(axis=1) > 0.0)
+            sorted_w = np.where(both_ok[:, None], sorted_w, 0.0)
+    elif w_l_2d is not None:
+        sorted_w = w_l_2d
+    else:
+        assert w_s_2d is not None and short_mask is not None
+        sorted_w = np.where(short_mask, -w_s_2d, 0.0)
+
+    out_act = np.zeros_like(vals_act)
+    np.put_along_axis(out_act, order_act, sorted_w, axis=1)
+    out[act_rows] = out_act
+    return out
+
+
 def eval_cs_op_2d(
     node: CsExpr[Any],
     values_2d: np.ndarray,
     mask_2d: np.ndarray | None = None,
     *,
     factor_2d: np.ndarray | None = None,
+    weight_by_2d: np.ndarray | None = None,
 ) -> np.ndarray:
     """Evaluate a ``CsExpr`` vectorized across 2D ``(T, N)`` array along axis=1.
 
@@ -1051,8 +1392,13 @@ def eval_cs_op_2d(
     (NaN/inf exclusion, ``universe_mask``, tie-breaking, constant rows, water-fill caps).
     """
     op = node.op
-    vals, valid, mask, fac = _prepare_cs_inputs(
-        values_2d, mask_2d, ndim=2, op=op, raw_factor=factor_2d
+    vals, valid, mask, fac, wb = _prepare_cs_inputs(
+        values_2d,
+        mask_2d,
+        ndim=2,
+        node=node,
+        raw_factor=factor_2d,
+        raw_weight_by=weight_by_2d,
     )
     t_len, n_cols = vals.shape
 
@@ -1067,6 +1413,18 @@ def eval_cs_op_2d(
             case CsOp.SCALE:
                 assert node.gross is not None
                 return _scale_waterfill_2d(vals, valid, gross=node.gross, max_abs=node.max_abs)
+            case CsOp.LONG_SHORT:
+                assert node.gross is not None
+                return _long_short_2d(
+                    vals,
+                    valid,
+                    top_spec=node.top_spec,
+                    bottom_spec=node.bottom_spec,
+                    sides=node.sides,
+                    gross=node.gross,
+                    max_abs=node.max_abs,
+                    wb=wb,
+                )
             case CsOp.DEMEAN:
                 return _demean_2d(vals, valid)
             case CsOp.ZSCORE:
@@ -1090,6 +1448,7 @@ __all__ = [
     "CrossSection",
     "CsExpr",
     "CsOp",
+    "LongShortSides",
     "eval_cs_op",
     "eval_cs_op_2d",
 ]

@@ -44,6 +44,10 @@ class LegStopContext:
     cooldown_from_sign: int = 0
     cooldown_ts_event: int = -1
     stop_close_order_id: ClientOrderId | None = None
+    resting_stop_order_id: ClientOrderId | None = None
+    resting_stop_px: float = math.nan
+    resting_stop_qty: float = 0.0
+    resting_stop_side: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -52,16 +56,25 @@ class LegStopContext:
             "cooldown_from_sign": self.cooldown_from_sign,
             "cooldown_ts_event": self.cooldown_ts_event,
             "stop_close_order_id": _fmt_cid(self.stop_close_order_id),
+            "resting_stop_order_id": _fmt_cid(self.resting_stop_order_id),
+            "resting_stop_px": _encode_opt_float(self.resting_stop_px),
+            "resting_stop_qty": _encode_opt_float(self.resting_stop_qty),
+            "resting_stop_side": self.resting_stop_side,
         }
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> LegStopContext:
+        qty_val = _decode_opt_float(raw.get("resting_stop_qty"))
         return cls(
             state=StopCooldownState(str(raw.get("state", StopCooldownState.ACTIVE.value))),
             rebalance_px=_decode_opt_float(raw.get("rebalance_px")),
             cooldown_from_sign=_parse_int(raw.get("cooldown_from_sign"), 0),
             cooldown_ts_event=_parse_int(raw.get("cooldown_ts_event"), -1),
             stop_close_order_id=_parse_cid(raw.get("stop_close_order_id")),
+            resting_stop_order_id=_parse_cid(raw.get("resting_stop_order_id")),
+            resting_stop_px=_decode_opt_float(raw.get("resting_stop_px")),
+            resting_stop_qty=qty_val if math.isfinite(qty_val) else 0.0,
+            resting_stop_side=_parse_int(raw.get("resting_stop_side"), 0),
         )
 
 
@@ -98,52 +111,114 @@ class RebalancerContext:
             "legs": [leg.to_dict() for leg in self.legs],
         }
 
-    def load_from_dict(self, raw: Mapping[str, object]) -> None:
+    def load_from_dict(
+        self,
+        raw: Mapping[str, object],
+        *,
+        lane_map: tuple[int | None, ...] | None = None,
+    ) -> None:
         if isinstance(phase_str := raw.get("phase"), str):
             self.phase = RebalancePhase(phase_str)
         if (cycle_ts := _parse_opt_int(raw.get("cycle_ts_event"))) is not None:
             self.cycle_ts_event = cycle_ts
         self.pending_p1_ids = _parse_cid_set(raw.get("pending_p1_ids"))
         self.pending_p2_ids = _parse_cid_set(raw.get("pending_p2_ids"))
+        old_to_new: dict[int, int] | None = (
+            {old_idx: new_idx for new_idx, old_idx in enumerate(lane_map) if old_idx is not None}
+            if lane_map is not None
+            else None
+        )
         p2_tgts_raw = raw.get("pending_p2_targets")
-        self.pending_p2_targets = (
-            [
-                (leg_i, float(pair[1]))
-                for pair in p2_tgts_raw
+        parsed_p2: list[tuple[int, float]] = []
+        if isinstance(p2_tgts_raw, list):
+            for pair in p2_tgts_raw:
                 if (
                     isinstance(pair, list)
                     and len(pair) == 2
                     and (leg_i := _parse_opt_int(pair[0])) is not None
                     and isinstance(pair[1], int | float)
                     and not isinstance(pair[1], bool)
-                )
-            ]
-            if isinstance(p2_tgts_raw, list)
-            else []
-        )
+                ):
+                    if old_to_new is not None:
+                        mapped_i = old_to_new.get(leg_i)
+                        if mapped_i is not None:
+                            parsed_p2.append((mapped_i, float(pair[1])))
+                    elif 0 <= leg_i < len(self.legs):
+                        parsed_p2.append((leg_i, float(pair[1])))
+        self.pending_p2_targets = parsed_p2
+
         legs_raw = raw.get("legs")
-        if isinstance(legs_raw, list) and len(legs_raw) == len(self.legs):
-            for idx, item in enumerate(legs_raw):
-                if isinstance(item, Mapping):
-                    self.legs[idx] = LegStopContext.from_dict(item)
+        if isinstance(legs_raw, list):
+            if lane_map is not None:
+                for new_idx, old_idx in enumerate(lane_map):
+                    if new_idx >= len(self.legs):
+                        break
+                    if (
+                        old_idx is not None
+                        and 0 <= old_idx < len(legs_raw)
+                        and isinstance(item := legs_raw[old_idx], Mapping)
+                    ):
+                        self.legs[new_idx] = LegStopContext.from_dict(item)
+                    else:
+                        self.legs[new_idx] = LegStopContext()
+            elif len(legs_raw) == len(self.legs):
+                for idx, item in enumerate(legs_raw):
+                    if isinstance(item, Mapping):
+                        self.legs[idx] = LegStopContext.from_dict(item)
 
 
 class RebalancerFSM:
     """Explicit ``match/case`` state machine for Mode B two-phase portfolio rebalancing."""
 
-    __slots__ = ("_cooldown_policy", "_stop_cid_to_leg", "ctx")
+    __slots__ = ("_cooldown_policy", "_resting_stop_cid_to_leg", "_stop_cid_to_leg", "ctx")
 
     def __init__(self, *, num_legs: int, cooldown_policy: StopCooldown) -> None:
         self._cooldown_policy = cooldown_policy
         self._stop_cid_to_leg: dict[ClientOrderId, int] = {}
+        self._resting_stop_cid_to_leg: dict[ClientOrderId, int] = {}
         self.ctx = RebalancerContext(legs=[LegStopContext() for _ in range(num_legs)])
 
     def rebuild_stop_index(self) -> None:
-        """Rebuild O(1) ``stop_close_order_id -> leg_idx`` index (e.g. after ``on_load``)."""
+        """Rebuild O(1) stop order ID -> leg_idx indices (e.g. after ``on_load``)."""
         self._stop_cid_to_leg.clear()
+        self._resting_stop_cid_to_leg.clear()
         for idx, leg in enumerate(self.ctx.legs):
             if leg.stop_close_order_id is not None:
                 self._stop_cid_to_leg[leg.stop_close_order_id] = idx
+            if leg.resting_stop_order_id is not None:
+                self._resting_stop_cid_to_leg[leg.resting_stop_order_id] = idx
+
+    def register_resting_stop(
+        self,
+        *,
+        leg_idx: int,
+        order_id: ClientOrderId,
+        trigger_px: float,
+        qty: float,
+        position_sign: int,
+    ) -> None:
+        leg = self.ctx.legs[leg_idx]
+        if leg.resting_stop_order_id is not None:
+            self._resting_stop_cid_to_leg.pop(leg.resting_stop_order_id, None)
+        leg.resting_stop_order_id = order_id
+        leg.resting_stop_px = trigger_px
+        leg.resting_stop_qty = qty
+        leg.resting_stop_side = position_sign
+        self._resting_stop_cid_to_leg[order_id] = leg_idx
+
+    def clear_resting_stop(self, leg_idx: int) -> ClientOrderId | None:
+        leg = self.ctx.legs[leg_idx]
+        old_cid = leg.resting_stop_order_id
+        if old_cid is not None:
+            self._resting_stop_cid_to_leg.pop(old_cid, None)
+        leg.resting_stop_order_id = None
+        leg.resting_stop_px = math.nan
+        leg.resting_stop_qty = 0.0
+        leg.resting_stop_side = 0
+        return old_cid
+
+    def leg_for_resting_stop(self, cid: ClientOrderId) -> int | None:
+        return self._resting_stop_cid_to_leg.get(cid)
 
     def trigger_leg_stop(
         self,
@@ -151,13 +226,14 @@ class RebalancerFSM:
         leg_idx: int,
         position_sign: int,
         ts_event: int,
-        close_order_id: ClientOrderId,
+        close_order_id: ClientOrderId | None,
     ) -> None:
         leg = self.ctx.legs[leg_idx]
         if leg.stop_close_order_id is not None:
             self._stop_cid_to_leg.pop(leg.stop_close_order_id, None)
         leg.stop_close_order_id = close_order_id
-        self._stop_cid_to_leg[close_order_id] = leg_idx
+        if close_order_id is not None:
+            self._stop_cid_to_leg[close_order_id] = leg_idx
         leg.cooldown_from_sign = position_sign
         leg.cooldown_ts_event = ts_event
         match self._cooldown_policy:
@@ -243,4 +319,5 @@ class RebalancerFSM:
     def reset(self) -> None:
         num_legs = len(self.ctx.legs)
         self._stop_cid_to_leg.clear()
+        self._resting_stop_cid_to_leg.clear()
         self.ctx = RebalancerContext(legs=[LegStopContext() for _ in range(num_legs)])

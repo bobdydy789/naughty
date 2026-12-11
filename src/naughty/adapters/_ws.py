@@ -139,23 +139,16 @@ class _ChunkedWsStream(ABC):
         del stream_tg
 
     def _run_loop(self) -> None:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        self._loop = loop
+        with contextlib.suppress(asyncio.CancelledError):
+            asyncio.run(self._run_main())
+
+    async def _run_main(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._main_task = asyncio.current_task()
         try:
-            task = loop.create_task(self._stream_all())
-            self._main_task = task
-            with contextlib.suppress(asyncio.CancelledError):
-                loop.run_until_complete(task)
+            await self._stream_all()
         finally:
             self._main_task = None
-            pending = asyncio.all_tasks(loop)
-            for p_task in pending:
-                p_task.cancel()
-            if pending:
-                with contextlib.suppress(Exception):
-                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-            loop.close()
             self._loop = None
 
     async def _stream_all(self) -> None:
@@ -195,7 +188,8 @@ class _ChunkedWsStream(ABC):
                             conn_tg.create_task(_ping(ws))
                             while not self._stop_event.is_set():
                                 try:
-                                    raw_msg = await asyncio.wait_for(ws.recv(), timeout=0.5)
+                                    async with asyncio.timeout(0.5):
+                                        raw_msg = await ws.recv()
                                 except TimeoutError:
                                     continue
                                 try:

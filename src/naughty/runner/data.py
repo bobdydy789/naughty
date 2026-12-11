@@ -5,7 +5,7 @@ import math
 import re
 import sys
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import ModuleType
@@ -32,12 +32,19 @@ lazy from nautilus_trader.persistence import ParquetDataCatalog
 from naughty.runner.venues import VenueSpec
 lazy from naughty.expr import (
     CompilationError,
+    FfillLimitInput,
     InvalidExprError,
     WallDurationInput,
     parse_timeframe_ns,
     parse_timeframe_spec,
     parse_wall_duration_ns,
     validate_symbol,
+)
+lazy from naughty.runner._stage1 import (
+    _build_stage1_quantized_ohlcv,
+    _plans_eligible_for_stage1_pruning,
+    _try_adapter_two_stage_pruning,
+    prune_never_picked_universe_symbols,
 )
 lazy from naughty.runner.venues import (
     _BAR_AGG_TO_UNIT,
@@ -47,7 +54,12 @@ lazy from naughty.runner.venues import (
     make_bar_type,
     resolve_venue_spec,
 )
-lazy from naughty.strategy import InstrumentsInput, StrategyPlan, resolve_instrument_map
+lazy from naughty.strategy import (
+    InstrumentsInput,
+    MissingBarPolicy,
+    StrategyPlan,
+    resolve_instrument_map,
+)
 lazy from naughty.streams import AUX_RESAMPLE_AGG, AdapterDataBundle
 
 if TYPE_CHECKING:
@@ -78,6 +90,7 @@ _TIMESTAMP_CANDIDATES: Final[tuple[str, ...]] = (
 )
 _REQUIRED_OHLCV: Final[tuple[str, ...]] = ("open", "high", "low", "close", "volume")
 _DATA_FILE_SUFFIXES: Final[frozenset[str]] = frozenset({".parquet", ".pq", ".csv"})
+_HOUR_NS: Final[int] = 3_600 * 1_000_000_000
 _DAY_NS: Final[int] = 86_400 * 1_000_000_000
 _EPOCH_DATE: Final[date] = date(1970, 1, 1)
 _DATE_ONLY_RE: Final[re.Pattern[str]] = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -359,6 +372,9 @@ class _PreparedDataset:
     reference_symbols: frozenset[str] = frozenset()
     instrument_specs: dict[str, Any] = field(default_factory=dict)
     ticks_by_symbol: dict[str, list[Any]] = field(default_factory=dict)
+    stage1_universe_overrides: dict[tuple[Any, ...], dict[int, frozenset[str]]] = field(
+        default_factory=dict
+    )
 
 
 def _epoch_ns_scale(max_abs: float) -> int:
@@ -433,8 +449,7 @@ def _require_pandas(feature: str) -> Any:
     except ImportError as exc:
         raise ImportError(
             f"pandas is required for {feature}. "
-            "Install optional support with `pip install 'naughty[pandas]'` "
-            "(or `pip install 'naughty[tearsheet]'`)."
+            "Install optional support with `pip install 'naughty[pandas]'`."
         ) from exc
     return pd
 
@@ -932,6 +947,44 @@ def _series_to_bars_and_quantized(
     return bars, q_ohlcv
 
 
+def _series_to_quantized_only(
+    series: BarArraySeries,
+    *,
+    instrument: NautilusInstrument,
+    timeframe: str,
+) -> QuantizedOhlcv | None:
+    """Fast vectorized 0-ULP OHLCV quantizer for Stage-1 universe precomputation."""
+    if len(series) == 0:
+        return None
+    p_prec = int(instrument.price_precision)
+    s_prec = int(instrument.size_precision)
+    fixed_prec = int(FIXED_PRECISION)
+    use_direct_ctor = (
+        0 <= p_prec <= fixed_prec
+        and 0 <= s_prec <= fixed_prec
+        and instrument.price_increment.raw == 10 ** (fixed_prec - p_prec)
+        and instrument.size_increment.raw == 10 ** (fixed_prec - s_prec)
+    )
+    if use_direct_ctor:
+        hi_arr = np.maximum(series.high, series.open)
+        np.maximum(hi_arr, series.close, out=hi_arr)
+        lo_arr = np.minimum(series.low, series.open)
+        np.minimum(lo_arr, series.close, out=lo_arr)
+        return QuantizedOhlcv(
+            series.ts_event,
+            _quantize_fixed_f64(series.open, p_prec),
+            _quantize_fixed_f64(hi_arr, p_prec),
+            _quantize_fixed_f64(lo_arr, p_prec),
+            _quantize_fixed_f64(series.close, p_prec),
+            _quantize_fixed_f64(series.volume, s_prec),
+            series.aux,
+        )
+    bars_chunk, q_ohlcv = _series_to_bars_and_quantized(
+        series, instrument=instrument, timeframe=timeframe
+    )
+    return q_ohlcv if bars_chunk else None
+
+
 def series_to_nautilus_bars(
     series: BarArraySeries,
     *,
@@ -1360,6 +1413,16 @@ def _collect_explicit_symbols(
     )
 
 
+def _is_dynamic_universe_plan(plan: StrategyPlan) -> bool:
+    """Return ``True`` when ``plan`` selects or scores an unbound multi-asset universe."""
+    return (
+        plan.uses_portfolio_model
+        or plan.universe_spec.is_ranked
+        or plan.universe_where_slot is not None
+        or any(s.is_cs for s in plan.slots)
+    )
+
+
 def _load_adapter_bundles(
     adapters: Sequence[Any],
     *,
@@ -1382,7 +1445,8 @@ def _load_adapter_bundles(
     """Query attached ``.use(*adapters)`` and merge their ``AdapterDataBundle`` outputs."""
     explicit_traded = _collect_explicit_symbols(symbol, symbols, instruments)
     requested_all = list(dict.fromkeys([*explicit_traded, *sorted(plan.referenced_symbols)]))
-    req_syms: tuple[str, ...] | None = tuple(requested_all) if requested_all else None
+    explicit_req_syms: tuple[str, ...] | None = tuple(requested_all) if requested_all else None
+    dynamic_discovery = not explicit_traded and _is_dynamic_universe_plan(plan)
 
     merged_bars: dict[str, dict[str, pl.DataFrame]] = {}
     merged_insts: dict[str, str] = {}
@@ -1393,6 +1457,37 @@ def _load_adapter_bundles(
     adapter_venue: VenueSpec | None = None
     adapter_fees: Fees | None = None
 
+    def _merge_one_bundle(bundle_obj: Any, *, adapter_name: str, is_tradeable_cap: bool) -> None:
+        nonlocal adapter_venue, adapter_fees
+        if bundle_obj is None:
+            return
+        if not isinstance(bundle_obj, AdapterDataBundle):
+            raise CompilationError(
+                f"Adapter {adapter_name!r}.load_backtest() must return AdapterDataBundle | None, "
+                f"got {type(bundle_obj).__name__!r}."
+            )
+        if isinstance(bundle_obj.venue_spec, VenueSpec):
+            adapter_venue = bundle_obj.venue_spec
+        if isinstance(bundle_obj.fees, Fees):
+            adapter_fees = bundle_obj.fees
+        if bundle_obj.tradeable_symbols is not None:
+            traded_syms_hint.update(bundle_obj.tradeable_symbols)
+        ref_syms.update(bundle_obj.reference_symbols)
+        if not is_tradeable_cap:
+            ref_syms.update(bundle_obj.bars.keys())
+
+        for sym_k, tf_map in bundle_obj.bars.items():
+            sym_dict = merged_bars.setdefault(sym_k, {})
+            for tf_k, df in tf_map.items():
+                if tf_k in sym_dict:
+                    sym_dict[tf_k] = _merge_polars_bar_frames(sym_dict[tf_k], df)
+                else:
+                    sym_dict[tf_k] = df
+        merged_insts.update(bundle_obj.instruments)
+        merged_specs.update(bundle_obj.instrument_specs)
+        for sym_k, tick_list in bundle_obj.ticks.items():
+            merged_ticks.setdefault(sym_k, []).extend(tick_list)
+
     for adapter in adapters:
         cap = adapter.capabilities()
         if adapter_venue is None and isinstance(cap.venue_spec, VenueSpec):
@@ -1400,41 +1495,33 @@ def _load_adapter_bundles(
         if adapter_fees is None and isinstance(cap.default_fees, Fees):
             adapter_fees = cap.default_fees
 
+        ad_req_syms = None if (dynamic_discovery and cap.tradeable) else explicit_req_syms
         bundle = adapter.load_backtest(
             plan,
             timeframe=timeframe,
-            symbols=req_syms,
+            symbols=ad_req_syms,
             start=start,
             end=end,
         )
-        if bundle is None:
-            continue
-        if not isinstance(bundle, AdapterDataBundle):
-            raise CompilationError(
-                f"Adapter {adapter.name!r}.load_backtest() must return AdapterDataBundle | None, "
-                f"got {type(bundle).__name__!r}."
-            )
-        if isinstance(bundle.venue_spec, VenueSpec):
-            adapter_venue = bundle.venue_spec
-        if isinstance(bundle.fees, Fees):
-            adapter_fees = bundle.fees
-        if bundle.tradeable_symbols is not None:
-            traded_syms_hint.update(bundle.tradeable_symbols)
-        ref_syms.update(bundle.reference_symbols)
-        if not cap.tradeable:
-            ref_syms.update(bundle.bars.keys())
+        _merge_one_bundle(bundle, adapter_name=adapter.name, is_tradeable_cap=cap.tradeable)
 
-        for sym_k, tf_map in bundle.bars.items():
-            sym_dict = merged_bars.setdefault(sym_k, {})
-            for tf_k, df in tf_map.items():
-                if tf_k in sym_dict:
-                    sym_dict[tf_k] = _merge_polars_bar_frames(sym_dict[tf_k], df)
-                else:
-                    sym_dict[tf_k] = df
-        merged_insts.update(bundle.instruments)
-        merged_specs.update(bundle.instrument_specs)
-        for sym_k, tick_list in bundle.ticks.items():
-            merged_ticks.setdefault(sym_k, []).extend(tick_list)
+        if dynamic_discovery and cap.tradeable and cap.provides_ohlcv and plan.referenced_symbols:
+            missing_refs = tuple(
+                s
+                for s in sorted(plan.referenced_symbols)
+                if s not in merged_bars and adapter.can_provide_symbol(s)
+            )
+            if missing_refs:
+                ref_bundle = adapter.load_backtest(
+                    plan,
+                    timeframe=timeframe,
+                    symbols=missing_refs,
+                    start=start,
+                    end=end,
+                )
+                _merge_one_bundle(
+                    ref_bundle, adapter_name=adapter.name, is_tradeable_cap=cap.tradeable
+                )
 
     # Explicitly requested traded symbols (via symbol= / symbols=) are never demoted to ref-only
     final_refs = frozenset(s for s in ref_syms if s not in traded_syms_hint)
@@ -1742,6 +1829,13 @@ def _complete_timeframes(
     return completed_series
 
 
+def _is_catalog_like_data_source(data: DataInput | None) -> bool:
+    """Return ``True`` for adapter, catalog, bundle, or directory multi-asset archives."""
+    if data is None or isinstance(data, ParquetDataCatalog | AdapterDataBundle):
+        return True
+    return isinstance(data, str | Path) and Path(data).is_dir()
+
+
 def _prepare_dataset(
     data: DataInput | None,
     *,
@@ -1761,12 +1855,18 @@ def _prepare_dataset(
     start: TimeBound | None = None,
     end: TimeBound | None = None,
     duration: WallDurationInput | None = None,
+    prune_empty_unpinned: bool | None = None,
     _ticks_from_adapters: bool = False,
     _parsed_bounds_ns: tuple[int | None, int | None] | None = None,
     _trailing_duration_ns: int | None = None,
 ) -> _PreparedDataset:
     parse_timeframe_ns(timeframe)
     _validate_bar_timestamps(bar_timestamps)
+    allow_unpinned_prune = (
+        _is_catalog_like_data_source(data)
+        if prune_empty_unpinned is None
+        else bool(prune_empty_unpinned)
+    )
     if symbols is not None:
         if isinstance(symbols, str | bytes | bytearray):
             raise InvalidExprError(
@@ -1782,6 +1882,9 @@ def _prepare_dataset(
         start_ns, end_ns, trailing_duration_ns = _resolve_window_bounds_ns(start, end, duration)
     requested_traded_list = _collect_explicit_symbols(symbol, symbols)
     requested_traded = frozenset(requested_traded_list)
+    pinned_syms = frozenset(_collect_explicit_symbols(symbol, symbols, instruments)) | (
+        referenced_symbols
+    )
 
     explicit_inst_map: dict[str, InstrumentId] | None = None
     precisions: dict[str, int] = {}
@@ -1901,20 +2004,36 @@ def _prepare_dataset(
                 for tf_k, bar_s in series_by_sym[sym_k].items()
             }
     if data is not None and (start_ns is not None or end_ns is not None):
-        for alias in inst_map:
-            if alias in effective_refs:
-                continue
-            base_series = series_by_sym[alias].get(timeframe)
-            if base_series is not None and len(base_series) == 0:
-                window_desc = (
-                    f"duration={duration!r}"
-                    if duration is not None and start is None and end is None
-                    else f"start={start!r}, end={end!r}"
-                )
+        tradable_aliases = [alias for alias in inst_map if alias not in effective_refs]
+        empty_tradable = [
+            alias
+            for alias in tradable_aliases
+            if (base_s := series_by_sym[alias].get(timeframe)) is not None and len(base_s) == 0
+        ]
+        if empty_tradable:
+            window_desc = (
+                f"duration={duration!r}"
+                if duration is not None and start is None and end is None
+                else f"start={start!r}, end={end!r}"
+            )
+            pinned_empty = next((alias for alias in empty_tradable if alias in pinned_syms), None)
+            if pinned_empty is not None:
                 raise CompilationError(
                     f"Time window [{window_desc}] left zero base-timeframe "
-                    f"({timeframe!r}) bars for tradable symbol {alias!r}."
+                    f"({timeframe!r}) bars for tradable symbol {pinned_empty!r}."
                 )
+            if not allow_unpinned_prune or len(empty_tradable) >= len(tradable_aliases):
+                raise CompilationError(
+                    f"Time window [{window_desc}] left zero base-timeframe "
+                    f"({timeframe!r}) bars for tradable symbol {empty_tradable[0]!r}."
+                )
+            for drop_sym in empty_tradable:
+                series_by_sym.pop(drop_sym, None)
+                inst_map.pop(drop_sym, None)
+                precisions.pop(drop_sym, None)
+                merged_inst_specs.pop(drop_sym, None)
+                data_ticks.pop(drop_sym, None)
+                user_syms.discard(drop_sym)
     completed_series = _complete_timeframes(
         series_by_sym,
         inst_map,
@@ -1969,6 +2088,10 @@ def _prepare_execution_dataset(
     venue: str | VenueSpec | None,
     fees: Fees | None,
     bar_timestamps: BarTimestampAlignment,
+    missing_bar: MissingBarPolicy = "ffill",
+    ffill_limit: FfillLimitInput = None,
+    universe_plans: Sequence[StrategyPlan] | None = None,
+    enable_stage1_pruning: bool = False,
 ) -> _PreparedDataset:
     start_ns, end_ns, trailing_duration_ns = _resolve_window_bounds_ns(start, end, duration)
     adapter_bars: dict[str, dict[str, pl.DataFrame]] | None = None
@@ -1978,6 +2101,14 @@ def _prepare_execution_dataset(
     adapter_venue: VenueSpec | None = None
     adapter_fees: Fees | None = None
     ref_syms = base_reference_symbols
+    target_plans: Sequence[StrategyPlan] = (
+        tuple(universe_plans) if universe_plans is not None else (plan,)
+    )
+    can_prune_stage1 = enable_stage1_pruning and _plans_eligible_for_stage1_pruning(
+        target_plans, symbol=symbol, symbols=symbols, instruments=instruments
+    )
+    stage1_overrides: dict[tuple[Any, ...], dict[int, frozenset[str]]] = {}
+    used_two_stage_adapter_pruning = False
 
     if adapters:
         if trailing_duration_ns is not None and data is None:
@@ -1994,6 +2125,28 @@ def _prepare_execution_dataset(
             if end is not None
             else (_format_ns_utc_iso(end_ns) if end_ns is not None else None)
         )
+        load_symbols: Sequence[str] | None = symbols
+        if data is None and can_prune_stage1:
+            two_stage = _try_adapter_two_stage_pruning(
+                adapters,
+                plan=plan,
+                target_plans=target_plans,
+                timeframe=timeframe,
+                referenced_symbols=referenced_symbols,
+                base_reference_symbols=base_reference_symbols,
+                adapter_start=adapter_start,
+                adapter_end=adapter_end,
+                start_ns=start_ns,
+                end_ns=end_ns,
+                venue=venue,
+                fees=fees,
+                missing_bar=missing_bar,
+                ffill_limit=ffill_limit,
+            )
+            if two_stage is not None:
+                load_symbols, stage1_overrides = two_stage
+                used_two_stage_adapter_pruning = True
+
         (
             adapter_bars,
             adapter_insts,
@@ -2007,7 +2160,7 @@ def _prepare_execution_dataset(
             plan=plan,
             timeframe=timeframe,
             symbol=symbol,
-            symbols=symbols,
+            symbols=load_symbols,
             instruments=instruments,
             start=adapter_start,
             end=adapter_end,
@@ -2025,7 +2178,14 @@ def _prepare_execution_dataset(
         effective_venue,
         fees=effective_fees,
     )
-    return _prepare_dataset(
+    has_explicit_universe = any(
+        p.universe_where_slot is not None
+        or p.universe_spec.is_ranked
+        or bool(p.universe_spec.exclude)
+        for p in target_plans
+    )
+    allow_empty_unpinned_prune = _is_catalog_like_data_source(data) or has_explicit_universe
+    prepared = _prepare_dataset(
         data,
         timeframe=timeframe,
         required_timeframes=required_timeframes,
@@ -2043,10 +2203,29 @@ def _prepare_execution_dataset(
         start=start,
         end=end,
         duration=duration,
+        prune_empty_unpinned=allow_empty_unpinned_prune,
         _ticks_from_adapters=bool(ticks_by_sym),
         _parsed_bounds_ns=(start_ns, end_ns),
         _trailing_duration_ns=trailing_duration_ns,
     )
+    if used_two_stage_adapter_pruning:
+        return (
+            replace(prepared, stage1_universe_overrides=stage1_overrides)
+            if stage1_overrides
+            else prepared
+        )
+    if can_prune_stage1:
+        return prune_never_picked_universe_symbols(
+            prepared,
+            plans=target_plans,
+            symbol=symbol,
+            symbols=symbols,
+            instruments=instruments,
+            referenced_symbols=referenced_symbols,
+            missing_bar=missing_bar,
+            ffill_limit=ffill_limit,
+        )
+    return prepared
 
 
 __all__ = [
@@ -2062,6 +2241,7 @@ __all__ = [
     "TimeBound",
     "_PreparedDataset",
     "_align_reference_series_asof",
+    "_build_stage1_quantized_ohlcv",
     "_format_adapter_bound",
     "_format_ns_utc_iso",
     "_parse_time_bound_ns",
@@ -2072,10 +2252,12 @@ __all__ = [
     "_resolve_window_bounds_ns",
     "_series_to_bars_and_quantized",
     "_slice_bar_series",
+    "_try_adapter_two_stage_pruning",
     "_utc_now_ns",
     "_validate_or_normalize_bar_series",
     "infer_price_precision",
     "normalize_ohlcv_frame",
+    "prune_never_picked_universe_symbols",
     "resample_closed_bars",
     "series_to_nautilus_bars",
 ]

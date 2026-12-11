@@ -1,7 +1,12 @@
 """Immutable Strategy builders, @strategy sweep templates, and static CSE validator."""
 
 lazy from naughty.strategy.builder import Strategy
-lazy from naughty.strategy.plan import SlotSpec, StrategyPlan, resolve_instrument_map
+lazy from naughty.strategy.plan import (
+    SlotSpec,
+    StrategyPlan,
+    UniverseSelectExpr,
+    resolve_instrument_map,
+)
 lazy from naughty.strategy.specs import (
     DriftMode,
     DriftModeLiteral,
@@ -22,6 +27,7 @@ lazy from naughty.strategy.specs import (
     ReenterMode,
     ResolutionModeLiteral,
     ScaleOutSpec,
+    ScheduleOrigin,
     SessionFlattenSpec,
     SideRule,
     SizeKind,
@@ -35,6 +41,8 @@ lazy from naughty.strategy.specs import (
     StopRef,
     StopRefLiteral,
     StrategyMode,
+    Universe,
+    UniverseDropPolicy,
     UniverseSpec,
     WeightsSpec,
     parse_duration,
@@ -64,6 +72,7 @@ __all__ = [
     "ReenterMode",
     "ResolutionModeLiteral",
     "ScaleOutSpec",
+    "ScheduleOrigin",
     "SessionFlattenSpec",
     "SideRule",
     "SizeKind",
@@ -81,6 +90,9 @@ __all__ = [
     "StrategyMode",
     "StrategyPlan",
     "StrategyTemplate",
+    "Universe",
+    "UniverseDropPolicy",
+    "UniverseSelectExpr",
     "UniverseSpec",
     "WeightsSpec",
     "parse_duration",

@@ -6,7 +6,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Final
+from typing import Any, Final, Literal
 lazy import contextlib
 lazy import threading
 lazy from collections import deque
@@ -43,6 +43,7 @@ lazy from naughty.adapters.hyperliquid_ws import (
     SynthesizedBar,
     is_sub_minute_timeframe,
 )
+lazy from naughty.adapters.live_venue import LiveVenueAdapter
 lazy from naughty.adapters.oxarchive import (
     OxArchive,
     OxArchiveLiveLiquidationStream,
@@ -50,8 +51,23 @@ lazy from naughty.adapters.oxarchive import (
 lazy from naughty.adapters.tradfi import ParquetTradFi, YahooTradFi
 lazy from naughty.expr import parse_timeframe_ns
 lazy from naughty.funding import _HOUR_NS, FundingLedgerFSM, floor_hour_ns
-lazy from naughty.live.ledger import LiveLedger
-lazy from naughty.live.state import _JsonlEventLogger, save_strategy_state
+lazy from naughty.live.ledger import (
+    DEFAULT_EQUITY_COMPACTION_INTERVAL_SECS,
+    DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS,
+    DEFAULT_EQUITY_RAW_RETENTION_SECS,
+    DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
+    LiveLedger,
+)
+lazy from naughty.live.sinks import EventBus
+lazy from naughty.live.state import (
+    _JsonlEventLogger,
+    clear_halt_request,
+    clear_resume_request,
+    peek_halt_request,
+    peek_resume_request,
+    save_strategy_state,
+)
+lazy from naughty.live.watchdog import LivenessMonitor, SystemdNotifier, require_finite_secs
 lazy from naughty.streams import AUX_STREAM_DATA_TYPE, AuxStreamUpdate, LiveAuxPollerProtocol
 
 logger = logging.getLogger(__name__)
@@ -172,10 +188,13 @@ def build_live_subscription_plan(
     custom_aux_poll_streams: frozenset[str] = frozenset(),
     timeframe: str | None = None,
     has_htf_bars: bool = False,
+    is_hyperliquid: bool = True,
 ) -> LiveSubscriptionPlan:
     """Derive the minimal set of live subscriptions from static strategy capabilities."""
     is_tick = str(min_resolution).strip().lower() == "tick"
-    synth_sub_min = timeframe is not None and is_sub_minute_timeframe(timeframe)
+    synth_sub_min = bool(
+        is_hyperliquid and timeframe is not None and is_sub_minute_timeframe(timeframe)
+    )
     needs_trade_flow = bool(required_streams & _TRADE_STREAMS)
     # Sub-minute trade-bar synthesis already computes exact USD buy_vol/sell_vol/quote_vol
     # for the base timeframe, so avoid opening a duplicate native trades WS unless tick
@@ -187,7 +206,7 @@ def build_live_subscription_plan(
         mark_prices=bool(required_streams & _MARK_PRICE_STREAMS),
         index_prices=bool(required_streams & _INDEX_PRICE_STREAMS),
         funding_rates=bool(settle_funding) or ("funding" in required_streams),
-        asset_ctxs_ws=bool(required_streams & _ASSET_CTX_POLL_STREAMS),
+        asset_ctxs_ws=bool(is_hyperliquid and (required_streams & _ASSET_CTX_POLL_STREAMS)),
         poll_asset_ctxs=False,
         poll_tradfi=bool(has_tradfi_adapters),
         liquidations=bool(required_streams & _LIQUIDATION_STREAMS) and bool(has_oxarchive_adapter),
@@ -201,6 +220,7 @@ class _PollPayloadKind(StrEnum):
 
     AUX = "aux"
     REF_BAR = "ref_bar"
+    UNIVERSE_ADD = "universe_add"
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,17 +237,19 @@ class _PollQueueItem:
     close: float = math.nan
     volume: float = 0.0
     timeframe: str | None = None
+    new_symbols: tuple[str, ...] = ()
 
 
 class _CoalescingPollBuffer:
     """Thread-safe bounded poll buffer coalescing latest ``AUX`` updates per symbol."""
 
-    __slots__ = ("_aux_by_symbol", "_has_items", "_lock", "_ref_bars")
+    __slots__ = ("_aux_by_symbol", "_has_items", "_lock", "_ref_bars", "_universe_adds")
 
     def __init__(self, *, max_ref_bars: int = _MAX_REF_BAR_QUEUE) -> None:
         self._lock = threading.Lock()
         self._aux_by_symbol: dict[str, _PollQueueItem] = {}
         self._ref_bars: deque[_PollQueueItem] = deque(maxlen=max_ref_bars)
+        self._universe_adds: list[_PollQueueItem] = []
         self._has_items: bool = False
 
     def put(self, item: _PollQueueItem) -> None:
@@ -244,6 +266,8 @@ class _CoalescingPollBuffer:
                         aux_values={**prev.aux_values, **item.aux_values},
                     )
                 )
+            elif item.kind is _PollPayloadKind.UNIVERSE_ADD:
+                self._universe_adds.append(item)
             else:
                 self._ref_bars.append(item)
             self._has_items = True
@@ -255,13 +279,14 @@ class _CoalescingPollBuffer:
 
     def __len__(self) -> int:
         with self._lock:
-            return len(self._aux_by_symbol) + len(self._ref_bars)
+            return len(self._universe_adds) + len(self._aux_by_symbol) + len(self._ref_bars)
 
     def drain(self) -> list[_PollQueueItem]:
         if not self._has_items:
             return []
         with self._lock:
-            items = [*self._aux_by_symbol.values(), *self._ref_bars]
+            items = [*self._universe_adds, *self._aux_by_symbol.values(), *self._ref_bars]
+            self._universe_adds.clear()
             self._aux_by_symbol.clear()
             self._ref_bars.clear()
             self._has_items = False
@@ -276,6 +301,63 @@ _DEFAULT_FULL_SUB_PLAN: Final[LiveSubscriptionPlan] = LiveSubscriptionPlan(
     funding_rates=True,
     asset_ctxs_ws=True,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _EquityRetention:
+    snapshot_interval_ns: int = round(DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS * 1_000_000_000)
+    raw_retention_ns: int | None = DEFAULT_EQUITY_RAW_RETENTION_SECS * 1_000_000_000
+    downsample_bucket_ns: int = DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS * 1_000_000_000
+    compaction_interval_ns: int = round(DEFAULT_EQUITY_COMPACTION_INTERVAL_SECS * 1_000_000_000)
+
+
+class _CapitalFlowPhase(StrEnum):
+    UNSEEDED = "unseeded"
+    TRACKING = "tracking"
+
+
+class _CapitalFlowTracker:
+    """Explicit ``UNSEEDED`` -> ``TRACKING`` detector for external live balance transfers."""
+
+    __slots__ = ("_cash", "_funding", "_phase", "_realized")
+
+    def __init__(self) -> None:
+        self._phase: _CapitalFlowPhase = _CapitalFlowPhase.UNSEEDED
+        self._cash: float = 0.0
+        self._realized: float = 0.0
+        self._funding: float = 0.0
+
+    def reset(self) -> None:
+        self._phase = _CapitalFlowPhase.UNSEEDED
+        self._cash = 0.0
+        self._realized = 0.0
+        self._funding = 0.0
+
+    def observe(
+        self, *, cash: float, realized_pnl: float, funding_pnl: float
+    ) -> tuple[float, float] | None:
+        """Return ``(inferred_flow, prev_cash)`` when an external deposit/withdrawal occurred."""
+        match self._phase:
+            case _CapitalFlowPhase.UNSEEDED:
+                self._cash = cash
+                self._realized = realized_pnl
+                self._funding = funding_pnl
+                self._phase = _CapitalFlowPhase.TRACKING
+                return None
+            case _CapitalFlowPhase.TRACKING:
+                prev_cash = self._cash
+                delta_cash = cash - prev_cash
+                tol = max(1.0, 1e-4 * max(abs(prev_cash), abs(cash)))
+                if abs(delta_cash) <= tol:
+                    # Exchange cash balance has not moved; do not infer a capital flow from
+                    # funding/realized-PnL attribution arriving ahead of the venue balance update.
+                    return None
+                expected_delta = (realized_pnl - self._realized) + (funding_pnl - self._funding)
+                inferred_flow = delta_cash - expected_delta
+                self._cash = cash
+                self._realized = realized_pnl
+                self._funding = funding_pnl
+                return (inferred_flow, prev_cash) if abs(inferred_flow) > tol else None
 
 
 class _LiveAuxBridgeActor(DataActor):
@@ -297,10 +379,13 @@ class _LiveAuxBridgeActor(DataActor):
         self._symbol_by_inst_id: dict[InstrumentId, str] = {}
         self._symbol_by_inst_id_str: dict[str, str] = {}
         self._hl: Hyperliquid | None = None
+        self._live_venue: LiveVenueAdapter | None = None
+        self._universe_refresh_secs: float | None = None
+        self._universe_exclude: frozenset[str] = frozenset()
         self._ox: OxArchive | None = None
         self._tradfi_adapters: tuple[YahooTradFi | ParquetTradFi, ...] = ()
         self._custom_aux_pollers: tuple[_ActiveAuxPoller, ...] = ()
-        self._logger: _JsonlEventLogger = _JsonlEventLogger(None)
+        self._logger: _JsonlEventLogger | EventBus = _JsonlEventLogger(None)
         self._strategy_state_path: Path | None = None
         self._mode: str = "paper"
         self._strategy_name: str = ""
@@ -319,6 +404,13 @@ class _LiveAuxBridgeActor(DataActor):
         self._last_mark_sync_mono: float = 0.0
         self._latest_marks: dict[str, float] = {}
         self._dirty_marks: dict[str, float] = {}
+        self._capital_flow = _CapitalFlowTracker()
+        self._equity_retention = _EquityRetention()
+        self._last_equity_snapshot_ts_ns: int | None = None
+        self._last_compaction_ts_ns: int | None = None
+        self._liveness = LivenessMonitor()
+        self._liveness_timer_name: str | None = None
+        self.equity_snapshots_compacted: int = 0
         self._on_bar_step: Callable[[int, Mapping[str, float]], None] | None = None
         self._max_seconds: float | None = None
         self._stop_callback: Callable[[], None] | None = None
@@ -352,6 +444,9 @@ class _LiveAuxBridgeActor(DataActor):
         self._sub_minute_bar_type_set: frozenset[BarType] = frozenset()
         self._trade_bar_stream: HyperliquidLiveTradeBarStream | None = None
         self._trade_bar_timer_name: str | None = None
+        self._control_timer_name: str | None = None
+        self._state_root: Path | None = None
+        self._on_disconnect: Literal["restart", "flatten_and_halt"] = "restart"
         self._trade_bar_stream_factory: Callable[..., Any] | None = None
 
         self._poll_queue: _CoalescingPollBuffer = _CoalescingPollBuffer()
@@ -366,14 +461,19 @@ class _LiveAuxBridgeActor(DataActor):
     def custom_aux_pollers(self) -> tuple[_ActiveAuxPoller, ...]:
         return self._custom_aux_pollers
 
+    @property
+    def stale_feed_timeout_secs(self) -> float | None:
+        return self._liveness.timeout_secs
+
     def configure(
         self,
         *,
         compiled_strategy: Any,
         symbol_by_inst_id: dict[InstrumentId, str],
-        hl_adapter: Hyperliquid,
-        tradfi_adapters: tuple[YahooTradFi | ParquetTradFi, ...],
-        event_logger: _JsonlEventLogger,
+        hl_adapter: Hyperliquid | None = None,
+        live_venue: LiveVenueAdapter | None = None,
+        tradfi_adapters: tuple[YahooTradFi | ParquetTradFi, ...] = (),
+        event_logger: _JsonlEventLogger | EventBus,
         state_path: Path | None = None,
         mode: str,
         strategy_name: str,
@@ -393,6 +493,16 @@ class _LiveAuxBridgeActor(DataActor):
         stop_callback: Callable[[], None] | None = None,
         sub_minute_bar_types: Mapping[str, BarType] | None = None,
         trade_bar_stream_factory: Callable[..., Any] | None = None,
+        equity_snapshot_interval_secs: float | None = DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
+        equity_raw_retention_secs: float | None = float(DEFAULT_EQUITY_RAW_RETENTION_SECS),
+        equity_downsample_bucket_secs: float = float(DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS),
+        equity_compaction_interval_secs: float = DEFAULT_EQUITY_COMPACTION_INTERVAL_SECS,
+        stale_feed_timeout_secs: float | None = None,
+        systemd_notifier: SystemdNotifier | None = None,
+        universe_refresh_secs: float | None = None,
+        universe_exclude: frozenset[str] = frozenset(),
+        on_disconnect: Literal["restart", "flatten_and_halt"] = "restart",
+        state_root: Path | None = None,
     ) -> None:
         del state_path  # Retained for backward compatibility with callers/tests.
         self._compiled = compiled_strategy
@@ -402,11 +512,20 @@ class _LiveAuxBridgeActor(DataActor):
         self._update_ref_bar_fn = upd_ref if callable(upd_ref) else None
         self._symbol_by_inst_id = dict(symbol_by_inst_id)
         self._symbol_by_inst_id_str = {str(k): v for k, v in symbol_by_inst_id.items()}
-        self._hl = hl_adapter
+        self._live_venue = live_venue if live_venue is not None else hl_adapter
+        self._hl = (
+            hl_adapter
+            if hl_adapter is not None
+            else (live_venue if isinstance(live_venue, Hyperliquid) else None)
+        )
         self._ox = ox_adapter
         self._tradfi_adapters = tradfi_adapters
         self._logger = event_logger
         self._strategy_state_path = strategy_state_path
+        self._state_root = state_root or (
+            strategy_state_path.parent if strategy_state_path is not None else None
+        )
+        self._on_disconnect = on_disconnect
         self._mode = mode
         self._strategy_name = strategy_name
         self._trader_id = trader_id
@@ -414,22 +533,56 @@ class _LiveAuxBridgeActor(DataActor):
         self._tf_ns = parse_timeframe_ns(timeframe)
         self._traded_symbols = traded_symbols
         self._reference_symbols = reference_symbols
-        self._coin_to_symbol = {
-            k: sym for sym in traded_symbols for k in (sym, canonical_hl_coin(sym))
-        }
+        canon_fn = (
+            self._live_venue.canonical_symbol if self._live_venue is not None else canonical_hl_coin
+        )
+        self._coin_to_symbol = {k: sym for sym in traded_symbols for k in (sym, canon_fn(sym))}
         self._funding_ledger = funding_ledger
         self._ledger = ledger
         self._last_mark_sync_mono = 0.0
         self._latest_marks.clear()
         self._dirty_marks.clear()
+        self._capital_flow.reset()
+        snap_s = require_finite_secs(
+            equity_snapshot_interval_secs,
+            "equity_snapshot_interval_secs",
+            allow_zero=True,
+            allow_none=True,
+        )
+        raw_s = require_finite_secs(
+            equity_raw_retention_secs,
+            "equity_raw_retention_secs",
+            allow_zero=True,
+            allow_none=True,
+        )
+        bucket_s = require_finite_secs(
+            equity_downsample_bucket_secs, "equity_downsample_bucket_secs"
+        )
+        comp_s = require_finite_secs(
+            equity_compaction_interval_secs, "equity_compaction_interval_secs"
+        )
+        assert bucket_s is not None and comp_s is not None
+        self._equity_retention = _EquityRetention(
+            snapshot_interval_ns=0 if snap_s is None else round(snap_s * 1_000_000_000),
+            raw_retention_ns=None if raw_s is None else round(raw_s * 1_000_000_000),
+            downsample_bucket_ns=max(1, round(bucket_s * 1_000_000_000)),
+            compaction_interval_ns=max(1, round(comp_s * 1_000_000_000)),
+        )
+        self._last_equity_snapshot_ts_ns = None
+        self._last_compaction_ts_ns = None
+        self._liveness = LivenessMonitor(
+            timeout_secs=stale_feed_timeout_secs,
+            notifier=systemd_notifier,
+            now_mono=time.monotonic(),
+        )
+        self._liveness_timer_name = None
+        self.equity_snapshots_compacted = 0
+        self._universe_refresh_secs = require_finite_secs(
+            universe_refresh_secs, "universe_refresh_secs", allow_zero=False, allow_none=True
+        )
+        self._universe_exclude = frozenset(universe_exclude)
         self._on_bar_step = on_bar_step
-        if max_seconds is not None and (
-            isinstance(max_seconds, bool)
-            or not math.isfinite(float(max_seconds))
-            or float(max_seconds) <= 0.0
-        ):
-            raise ValueError(f"max_seconds must be a positive finite float, got {max_seconds!r}")
-        self._max_seconds = float(max_seconds) if max_seconds is not None else None
+        self._max_seconds = require_finite_secs(max_seconds, "max_seconds", allow_none=True)
         self._stop_callback = stop_callback
         self._max_seconds_alert_name = None
         self._shutdown_done = False
@@ -499,9 +652,18 @@ class _LiveAuxBridgeActor(DataActor):
             self._logger.log(event, **fields)
 
     def _current_open_quantities(self) -> dict[str, float] | None:
-        """Read current open positions from cache; return ``None`` on cache failure."""
+        """Read current strategy-owned open positions from cache; return ``None`` on failure."""
+        strat_id = (
+            getattr(self._compiled, "strategy_id", None) if self._compiled is not None else None
+        )
         try:
-            open_positions = self.cache.positions_open()
+            if strat_id is not None:
+                try:
+                    open_positions = self.cache.positions_open(strategy_id=strat_id)
+                except TypeError:
+                    open_positions = self.cache.positions_open()
+            else:
+                open_positions = self.cache.positions_open()
         except Exception as exc:
             self._logger.log("positions_cache_warning", error=str(exc))
             return None
@@ -513,7 +675,141 @@ class _LiveAuxBridgeActor(DataActor):
             and sq != 0.0
         }
 
-    def _sync_ledger_mtm(self, ts_event: int, *, record_snapshot: bool = False) -> None:
+    def _audit_startup_account_state(self, ts_event: int) -> None:
+        """Eagerly seed live initial capital and warn on foreign shared-account positions."""
+        compiled = self._compiled
+        if compiled is None:
+            return
+        valuation = getattr(compiled, "_valuation", None)
+        if valuation is None:
+            return
+        try:
+            strat_id = getattr(compiled, "strategy_id", None)
+            foreign = valuation.detect_foreign_positions(cache=compiled.cache, strategy_id=strat_id)
+            if foreign:
+                self._logger.log(
+                    "shared_account_positions_warning",
+                    count=len(foreign),
+                    positions=foreign,
+                    isolated=bool(valuation.isolate_positions),
+                )
+        except Exception:
+            pass
+
+        if self._ledger is None or self._mode != "live":
+            return
+        try:
+            if valuation.allocated_capital is not None:
+                self._ledger.seed_initial_capital(valuation.allocated_capital, ts_event=ts_event)
+                return
+            init_eq = float(
+                valuation.compute_portfolio_equity(
+                    portfolio=compiled.portfolio,
+                    cache=compiled.cache,
+                    is_live=True,
+                    tape=getattr(compiled, "_tape", None),
+                    precomp=getattr(compiled, "_precomp", None),
+                )
+            )
+            if math.isfinite(init_eq) and init_eq > 0.0:
+                self._ledger.seed_initial_capital(init_eq, ts_event=ts_event)
+            cash = float(
+                valuation.compute_account_cash_balance(
+                    portfolio=compiled.portfolio,
+                    cache=compiled.cache,
+                )
+            )
+            if math.isfinite(cash) and cash > 0.0:
+                cur_rpnl, _, cur_fund, _ = self._ledger.current_pnl_totals()
+                self._capital_flow.observe(cash=cash, realized_pnl=cur_rpnl, funding_pnl=cur_fund)
+        except Exception:
+            pass
+
+    def _detect_live_capital_flow(
+        self,
+        *,
+        compiled: Any,
+        valuation: Any,
+        ledger: LiveLedger,
+        eff_eq: float,
+        ts_event: int,
+    ) -> None:
+        if self._mode != "live" or getattr(valuation, "allocated_capital", None) is not None:
+            return
+        try:
+            cash = float(
+                valuation.compute_account_cash_balance(
+                    portfolio=compiled.portfolio,
+                    cache=compiled.cache,
+                )
+            )
+        except Exception:
+            return
+        if not math.isfinite(cash):
+            return
+        cur_rpnl, _, cur_fund, _ = ledger.current_pnl_totals()
+        detected = self._capital_flow.observe(
+            cash=cash, realized_pnl=cur_rpnl, funding_pnl=cur_fund
+        )
+        if detected is None:
+            return
+        inferred_flow, prev_cash = detected
+        try:
+            ledger.record_capital_flow(
+                ts_event=ts_event,
+                amount=inferred_flow,
+                source="detected_balance_delta",
+                note=f"cash {prev_cash:.2f} -> {cash:.2f}",
+            )
+        except Exception as exc:
+            self._logger.log("ledger_capital_flow_warning", error=str(exc))
+        self._logger.log(
+            "capital_flow_detected",
+            ts_event=ts_event,
+            amount=inferred_flow,
+            prev_cash=prev_cash,
+            new_cash=cash,
+        )
+        notify_fn = getattr(compiled, "naughty_notify_capital_flow", None)
+        if callable(notify_fn):
+            notify_fn(inferred_flow, equity_before=eff_eq - inferred_flow)
+
+    def _maybe_compact_ledger(self, ts_event: int) -> None:
+        ledger = self._ledger
+        ret = self._equity_retention
+        if ledger is None or ret.raw_retention_ns is None:
+            return
+        if (
+            self._last_compaction_ts_ns is not None
+            and (ts_event - self._last_compaction_ts_ns) < ret.compaction_interval_ns
+        ):
+            return
+        self._last_compaction_ts_ns = ts_event
+        try:
+            deleted = ledger.compact_equity_snapshots(
+                now_ns=ts_event,
+                raw_retention_ns=ret.raw_retention_ns,
+                bucket_ns=ret.downsample_bucket_ns,
+            )
+        except Exception as exc:
+            self._logger.log("ledger_compaction_warning", error=str(exc))
+            return
+        if deleted > 0:
+            self.equity_snapshots_compacted += deleted
+            self._logger.log(
+                "ledger_compacted",
+                deleted_rows=deleted,
+                raw_retention_secs=ret.raw_retention_ns / 1_000_000_000.0,
+                bucket_secs=ret.downsample_bucket_ns / 1_000_000_000.0,
+            )
+
+    def _sync_ledger_mtm(
+        self,
+        ts_event: int,
+        *,
+        record_snapshot: bool = False,
+        force_snapshot: bool = False,
+    ) -> None:
         ledger = self._ledger
         if ledger is None:
             return
@@ -529,6 +825,14 @@ class _LiveAuxBridgeActor(DataActor):
                 self._logger.log("ledger_mtm_warning", error=str(exc))
         if not record_snapshot:
             return
+        ret = self._equity_retention
+        if (
+            not force_snapshot
+            and ret.snapshot_interval_ns > 0
+            and self._last_equity_snapshot_ts_ns is not None
+            and (ts_event - self._last_equity_snapshot_ts_ns) < ret.snapshot_interval_ns
+        ):
+            return
         compiled = self._compiled
         if compiled is None:
             return
@@ -541,6 +845,8 @@ class _LiveAuxBridgeActor(DataActor):
                     portfolio=compiled.portfolio,
                     cache=compiled.cache,
                     is_live=True,
+                    tape=getattr(compiled, "_tape", None),
+                    precomp=getattr(compiled, "_precomp", None),
                 )
             )
         except Exception:
@@ -552,10 +858,37 @@ class _LiveAuxBridgeActor(DataActor):
             if self._funding_ledger is not None
             else 0.0
         )
+        # Paper sandbox margin balance excludes perp funding, so add FundingLedgerFSM PnL.
+        # Live exchange margin balance ALREADY reflects settled funding (never double-count).
+        # Isolated allocated_capital valuation already incorporates strategy_funding_pnl.
+        add_funding = (
+            self._mode == "paper" and getattr(valuation, "allocated_capital", None) is None
+        )
+        eff_eq = acct_eq + funding_pnl if add_funding else acct_eq
+        self._detect_live_capital_flow(
+            compiled=compiled,
+            valuation=valuation,
+            ledger=ledger,
+            eff_eq=eff_eq,
+            ts_event=ts_event,
+        )
+        snapshot_ok = False
         try:
-            ledger.record_equity_snapshot(ts_event=ts_event, equity=acct_eq + funding_pnl)
+            ledger.record_equity_snapshot(
+                ts_event=ts_event,
+                equity=eff_eq,
+                funding_pnl=funding_pnl if self._funding_ledger is not None else None,
+            )
+            self._last_equity_snapshot_ts_ns = ts_event
+            snapshot_ok = True
         except Exception as exc:
             self._logger.log("ledger_snapshot_warning", error=str(exc))
+        eval_risk = getattr(compiled, "naughty_evaluate_risk_equity", None)
+        if callable(eval_risk):
+            with contextlib.suppress(Exception):
+                eval_risk(eff_eq, ts_event)
+        if snapshot_ok:
+            self._maybe_compact_ledger(ts_event)
 
     def _checkpoint_state(self, *, reason: str) -> None:
         if self._strategy_state_path is None or self._compiled is None:
@@ -650,6 +983,9 @@ class _LiveAuxBridgeActor(DataActor):
                 self._log_sampled(
                     self._aux_poll_events, "aux_poll", symbol=item.symbol, values=item.aux_values
                 )
+            elif item.kind is _PollPayloadKind.UNIVERSE_ADD:
+                if item.new_symbols:
+                    self._apply_new_universe_symbols(item.new_symbols)
             else:
                 updated = bool(
                     self._update_ref_bar_fn is not None
@@ -676,11 +1012,111 @@ class _LiveAuxBridgeActor(DataActor):
                         timeframe=item.timeframe,
                     )
 
+    @property
+    def traded_symbols(self) -> tuple[str, ...]:
+        """Current tuple of traded symbols (reflects any dynamically added contracts)."""
+        return self._traded_symbols
+
+    def _discover_new_universe_symbols(self) -> tuple[str, ...]:
+        """Query the live venue for newly listed symbols not yet in ``self._traded_symbols``."""
+        venue = self._live_venue
+        if venue is None:
+            return ()
+        discover_fn = getattr(venue, "discover_live_universe", None)
+        if not callable(discover_fn):
+            discover_fn = getattr(venue, "fetch_perp_universe", None)
+        if not callable(discover_fn):
+            return ()
+        discovered = discover_fn(exclude=set(self._universe_exclude))
+        known = set(self._traded_symbols)
+        return tuple(s for s in discovered if s not in known and s not in self._universe_exclude)
+
+    def _apply_new_universe_symbols(self, new_symbols: Sequence[str]) -> tuple[str, ...]:
+        """Hot-register newly listed symbols on the compiled strategy and live bridge."""
+        venue = self._live_venue
+        if venue is None or not new_symbols:
+            return ()
+        known = set(self._traded_symbols)
+        candidates = [s for s in new_symbols if s not in known and s not in self._universe_exclude]
+        if not candidates:
+            return ()
+        known_iids = set(self._symbol_by_inst_id.keys())
+        new_inst_map: dict[str, InstrumentId] = {}
+        for sym in candidates:
+            iid = InstrumentId.from_str(venue.resolve_instrument_id(sym))
+            if iid in known_iids:
+                continue
+            known_iids.add(iid)
+            new_inst_map[sym] = iid
+        if not new_inst_map:
+            return ()
+        add_fn = getattr(self._compiled, "naughty_add_symbols", None)
+        added: tuple[str, ...] = (
+            tuple(add_fn(new_inst_map, subscribe=True))
+            if callable(add_fn)
+            else tuple(new_inst_map.keys())
+        )
+        if not added:
+            return ()
+
+        canon_fn = getattr(venue, "canonical_symbol", canonical_hl_coin)
+        inst_subs = [
+            fn
+            for enabled, fn in (
+                (self._sub_plan.quotes, self.subscribe_quotes),
+                (self._sub_plan.trades, self.subscribe_trades),
+                (self._sub_plan.mark_prices, self.subscribe_mark_prices),
+                (self._sub_plan.index_prices, self.subscribe_index_prices),
+                (self._sub_plan.funding_rates, self.subscribe_funding_rates),
+            )
+            if enabled
+        ]
+        new_bts: list[BarType] = []
+        compiled_bts = set(getattr(self._compiled, "_subscribe_bar_types", ()))
+        for sym in added:
+            iid = new_inst_map[sym]
+            self._symbol_by_inst_id[iid] = sym
+            self._symbol_by_inst_id_str[str(iid)] = sym
+            self._coin_to_symbol[sym] = sym
+            self._coin_to_symbol[canon_fn(sym)] = sym
+            with contextlib.suppress(RuntimeError, AttributeError):
+                if self.cache.instrument(iid) is None:
+                    self.request_instrument(iid)
+                for subscribe_fn in inst_subs:
+                    subscribe_fn(iid)
+            new_bts.extend(
+                bt
+                for bt in compiled_bts
+                if bt.instrument_id == iid and bt not in self._subscribe_bar_types
+            )
+
+        self._traded_symbols = (*self._traded_symbols, *added)
+        if new_bts:
+            self._subscribe_bar_types = (*self._subscribe_bar_types, *new_bts)
+            for bt in new_bts:
+                with contextlib.suppress(RuntimeError, AttributeError):
+                    self.subscribe_bars(bt)
+
+        self._logger.log(
+            "universe_symbols_added",
+            symbols=list(added),
+            total_symbols=len(self._traded_symbols),
+        )
+        return added
+
+    def poll_universe_once(self) -> tuple[str, ...]:
+        """Synchronously discover and hot-add any newly listed venue contracts."""
+        new_syms = self._discover_new_universe_symbols()
+        if not new_syms:
+            return ()
+        return self._apply_new_universe_symbols(new_syms)
+
     def _has_active_poll_sources(self) -> bool:
         return (
             (self._sub_plan.poll_asset_ctxs and self._hl is not None)
             or (self._sub_plan.poll_tradfi and bool(self._tradfi_adapters))
             or (self._sub_plan.poll_custom_aux and bool(self._custom_aux_pollers))
+            or (self._universe_refresh_secs is not None and self._live_venue is not None)
         )
 
     def _enqueue_aux_updates(self, updates: Mapping[Any, Mapping[str, float]], ts_ns: int) -> None:
@@ -716,7 +1152,17 @@ class _LiveAuxBridgeActor(DataActor):
         hl_ctx_adapter = self._hl if self._sub_plan.poll_asset_ctxs else None
         poll_tradfi = self._sub_plan.poll_tradfi and bool(self._tradfi_adapters)
         custom_pollers = self._custom_aux_pollers if self._sub_plan.poll_custom_aux else ()
-        if hl_ctx_adapter is None and not poll_tradfi and not custom_pollers:
+        universe_iv = (
+            self._universe_refresh_secs
+            if (self._universe_refresh_secs is not None and self._live_venue is not None)
+            else None
+        )
+        if (
+            hl_ctx_adapter is None
+            and not poll_tradfi
+            and not custom_pollers
+            and universe_iv is None
+        ):
             return
 
         hl_interval = self._hl.poll_asset_ctx_secs if self._hl is not None else 60.0
@@ -724,6 +1170,7 @@ class _LiveAuxBridgeActor(DataActor):
         next_ctx_mono = -math.inf
         next_tradfi_mono = -math.inf
         next_custom_mono = [-math.inf] * len(custom_pollers)
+        next_universe_mono = time.monotonic() + universe_iv if universe_iv is not None else math.inf
 
         while not self._stop_event.is_set():
             deadlines: list[float] = []
@@ -790,6 +1237,27 @@ class _LiveAuxBridgeActor(DataActor):
                     next_custom_mono[idx] = time.monotonic() + entry.interval_secs
                 deadlines.append(next_custom_mono[idx])
 
+            if universe_iv is not None and not self._stop_event.is_set():
+                if time.monotonic() >= next_universe_mono:
+                    try:
+                        new_syms = self._discover_new_universe_symbols()
+                        if new_syms and not self._stop_event.is_set():
+                            self._poll_queue.put(
+                                _PollQueueItem(
+                                    kind=_PollPayloadKind.UNIVERSE_ADD,
+                                    symbol="",
+                                    ts_event=time.time_ns(),
+                                    new_symbols=new_syms,
+                                )
+                            )
+                    except Exception as exc:
+                        if not self._stop_event.is_set():
+                            self._logger.log(
+                                "poll_warning", source="universe_refresh", error=str(exc)
+                            )
+                    next_universe_mono = time.monotonic() + universe_iv
+                deadlines.append(next_universe_mono)
+
             if self._stop_event.is_set() or not deadlines:
                 break
             wait_secs = min(deadlines) - time.monotonic()
@@ -801,11 +1269,16 @@ class _LiveAuxBridgeActor(DataActor):
             "session_start",
             mode=self._mode,
             strategy=self._strategy_name,
-            environment=self._hl.environment if self._hl is not None else "mainnet",
+            environment=(
+                self._live_venue.environment_label
+                if self._live_venue is not None
+                else (self._hl.environment if self._hl is not None else "mainnet")
+            ),
             traded_symbols=list(self._traded_symbols),
             reference_symbols=list(self._reference_symbols),
             subscriptions=asdict(self._sub_plan),
         )
+        self._audit_startup_account_state(self._resolve_dispatch_ts_ns(None))
         inst_subs = [
             fn
             for enabled, fn in (
@@ -823,7 +1296,7 @@ class _LiveAuxBridgeActor(DataActor):
                 continue
             for subscribe_fn in inst_subs:
                 subscribe_fn(inst_id)
-        if self._sub_plan.asset_ctxs_ws:
+        if self._sub_plan.asset_ctxs_ws and self._hl is not None:
             self.subscribe_data(_ALL_DEXS_ASSET_CTXS_DATA_TYPE, client_id=HYPERLIQUID_CLIENT_ID)
         for bt in self._subscribe_bar_types:
             self.subscribe_bars(bt)
@@ -839,6 +1312,26 @@ class _LiveAuxBridgeActor(DataActor):
                         callback=self._on_max_seconds_alert,
                     )
                     self._max_seconds_alert_name = alert_name
+
+            if (liveness_iv := self._liveness.timer_interval_secs) is not None:
+                liveness_timer = f"naughty-liveness-{self._trader_id}"
+                with contextlib.suppress(RuntimeError):
+                    self.clock.set_timer_ns(
+                        name=liveness_timer,
+                        interval_ns=max(50_000_000, round(liveness_iv * 1_000_000_000)),
+                        callback=self._on_liveness_timer,
+                    )
+                    self._liveness_timer_name = liveness_timer
+
+            if self._state_root is not None:
+                control_timer = f"naughty-control-{self._trader_id}"
+                with contextlib.suppress(RuntimeError):
+                    self.clock.set_timer_ns(
+                        name=control_timer,
+                        interval_ns=1_500_000_000,
+                        callback=self._on_control_file_timer,
+                    )
+                    self._control_timer_name = control_timer
 
             if self._has_active_poll_sources():
                 self._stop_event.clear()
@@ -883,9 +1376,127 @@ class _LiveAuxBridgeActor(DataActor):
                             callback=self._on_synth_bar_timer,
                         )
                         self._trade_bar_timer_name = timer_name
+            self._liveness.start(
+                time.monotonic(),
+                status=f"Running {self._strategy_name} ({self._timeframe})",
+            )
         except BaseException:
             self.shutdown(reason="start_failure")
             raise
+
+    @property
+    def stale_feed_tripped(self) -> bool:
+        return self._liveness.stale_tripped
+
+    @property
+    def stale_feed_elapsed_secs(self) -> float:
+        return self._liveness.stale_elapsed_secs or 0.0
+
+    @property
+    def watchdog_pings_sent(self) -> int:
+        return self._liveness.pings_sent
+
+    def _mark_feed_active(self, now_mono: float | None = None) -> None:
+        self._liveness.mark_active(time.monotonic() if now_mono is None else float(now_mono))
+
+    def check_liveness(self, now_mono: float | None = None) -> bool:
+        """Advance liveness check; returns ``True`` while healthy, ``False`` if stalled/stopped."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        was_tripped = self._liveness.stale_tripped
+        status = (
+            f"Running {self._strategy_name} ({self._timeframe}) "
+            f"bars={self.bars_received} quotes={self.quotes_received}"
+        )
+        if self._liveness.tick(now, status=status):
+            return True
+        if not was_tripped and self._liveness.stale_tripped:
+            self._logger.log(
+                "stale_feed_tripwire",
+                elapsed_secs=round(self.stale_feed_elapsed_secs, 3),
+                timeout_secs=self._liveness.timeout_secs,
+                timeframe=self._timeframe,
+                on_disconnect=self._on_disconnect,
+                bars_received=self.bars_received,
+                quotes_received=self.quotes_received,
+                trades_received=self.trades_received,
+                aux_updates=self.aux_updates,
+                last_bar_ts_seen=self._last_bar_ts_seen,
+            )
+            if self._on_disconnect == "flatten_and_halt" and self._compiled is not None:
+                halt_fn = getattr(self._compiled, "naughty_halt", None)
+                if callable(halt_fn):
+                    with contextlib.suppress(Exception):
+                        halt_fn(reason="stale_feed_disconnect")
+                flatten_fn = getattr(self._compiled, "naughty_emergency_flatten", None)
+                summary: Any = None
+                if callable(flatten_fn):
+                    try:
+                        summary = flatten_fn(reason="disconnect_flatten")
+                    except Exception as exc:
+                        summary = {"error": str(exc)}
+                self._logger.log(
+                    "disconnect_flatten",
+                    severity="critical",
+                    elapsed_secs=round(self.stale_feed_elapsed_secs, 3),
+                    timeout_secs=self._liveness.timeout_secs,
+                    timeframe=self._timeframe,
+                    summary=summary,
+                )
+                self._checkpoint_state(reason="disconnect_flatten")
+            if self._stop_callback is not None:
+                self._stop_callback()
+        return False
+
+    def poll_control_files(self) -> None:
+        """Apply ``.halt_request`` / ``.resume_request`` in order, checkpointing before unlink."""
+        if self._state_root is None or self._compiled is None:
+            return
+        halt_req = peek_halt_request(self._state_root)
+        resume_req = peek_resume_request(self._state_root)
+        if halt_req is None and resume_req is None:
+            return
+
+        # Decide which action is newer; on tie or missing timestamp, halt wins for safety.
+        apply_halt = False
+        if halt_req is not None and resume_req is not None:
+            halt_ts = str(halt_req.get("requested_at_utc") or "")
+            resume_ts = str(resume_req.get("requested_at_utc") or "")
+            apply_halt = halt_ts >= resume_ts
+        elif halt_req is not None:
+            apply_halt = True
+
+        if apply_halt:
+            assert halt_req is not None
+            reason = str(halt_req.get("reason") or "remote_halt")
+            halt_fn = getattr(self._compiled, "naughty_halt", None)
+            if callable(halt_fn):
+                halt_fn(reason=reason)
+                self._checkpoint_state(reason="remote_halt")
+        else:
+            assert resume_req is not None
+            reason = str(resume_req.get("reason") or "remote_resume")
+            resume_fn = getattr(self._compiled, "naughty_resume", None)
+            if callable(resume_fn):
+                resume_fn(reason=reason)
+                self._checkpoint_state(reason="remote_resume")
+
+        # Unlink only after durable checkpointing and only if the file was not replaced mid-poll.
+        if halt_req is not None:
+            clear_halt_request(
+                self._state_root,
+                expected_requested_at_utc=str(halt_req.get("requested_at_utc") or ""),
+            )
+        if resume_req is not None:
+            clear_resume_request(
+                self._state_root,
+                expected_requested_at_utc=str(resume_req.get("requested_at_utc") or ""),
+            )
+
+    def _on_control_file_timer(self, _event: Any) -> None:
+        self.poll_control_files()
+
+    def _on_liveness_timer(self, _event: Any) -> None:
+        self.check_liveness()
 
     def _build_nautilus_bar(self, bar_type: BarType, sbar: SynthesizedBar) -> Bar:
         inst: Any = None
@@ -952,6 +1563,7 @@ class _LiveAuxBridgeActor(DataActor):
                 oi_val = float(payload.open_interest)
             except TypeError, ValueError:
                 return
+            self._mark_feed_active()
             self._emit_aux(sym, {"oi": oi_val}, ts_event=int(payload.ts_event))
             return
         if not isinstance(payload, HyperliquidAllDexsAssetCtxs):
@@ -981,6 +1593,7 @@ class _LiveAuxBridgeActor(DataActor):
             vals = parse_all_dex_asset_ctx_entry(entry)
             if not vals:
                 continue
+            self._mark_feed_active()
             self._emit_aux(sym, vals, ts_event=ts_ns)
             self._aux_poll_events += 1
             self._log_sampled(self._aux_poll_events, "aux_ws", symbol=sym, values=vals)
@@ -1066,6 +1679,7 @@ class _LiveAuxBridgeActor(DataActor):
     def on_quote(self, quote: Any) -> None:
         if (sym := self._resolve_event_symbol(quote)) is None:
             return
+        self._mark_feed_active()
         self.quotes_received += 1
         bid, ask = float(quote.bid_price.as_double()), float(quote.ask_price.as_double())
         bid_sz, ask_sz = float(quote.bid_size.as_double()), float(quote.ask_size.as_double())
@@ -1109,6 +1723,7 @@ class _LiveAuxBridgeActor(DataActor):
     def on_trade(self, trade: Any) -> None:
         if (sym := self._resolve_event_symbol(trade)) is None:
             return
+        self._mark_feed_active()
         self.trades_received += 1
         px, sz, ts_ns = (
             float(trade.price.as_double()),
@@ -1138,6 +1753,7 @@ class _LiveAuxBridgeActor(DataActor):
     def on_mark_price(self, mark_price: Any) -> None:
         if (sym := self._resolve_event_symbol(mark_price)) is None:
             return
+        self._mark_feed_active()
         self.mark_updates += 1
         px = float(mark_price.value.as_double())
         self.last_prices.setdefault(sym, px)
@@ -1159,6 +1775,7 @@ class _LiveAuxBridgeActor(DataActor):
     def on_index_price(self, index_price: Any) -> None:
         if (sym := self._resolve_event_symbol(index_price)) is None:
             return
+        self._mark_feed_active()
         self.index_updates += 1
         self._emit_aux(
             sym,
@@ -1169,6 +1786,7 @@ class _LiveAuxBridgeActor(DataActor):
     def on_funding_rate(self, funding_rate: Any) -> None:
         if (sym := self._resolve_event_symbol(funding_rate)) is None:
             return
+        self._mark_feed_active()
         self.funding_updates += 1
         rate, ts_ns = float(funding_rate.rate), int(funding_rate.ts_event)
         self._emit_aux(sym, {"funding": rate}, ts_event=ts_ns)
@@ -1191,12 +1809,19 @@ class _LiveAuxBridgeActor(DataActor):
         )
         if rec is not None:
             self._logger.log("funding_settlement", **rec.to_dict())
+            set_fund_fn = (
+                getattr(self._compiled, "naughty_set_funding_pnl", None)
+                if self._compiled is not None
+                else None
+            )
+            if callable(set_fund_fn):
+                set_fund_fn(self._funding_ledger.cumulative_funding)
             if self._ledger is not None:
                 try:
                     self._ledger.record_funding(rec)
                 except Exception as exc:
                     self._logger.log("ledger_funding_warning", error=str(exc))
-                self._sync_ledger_mtm(ts_ns, record_snapshot=True)
+                self._sync_ledger_mtm(ts_ns, record_snapshot=True, force_snapshot=True)
             self._checkpoint_state(reason="funding_settlement")
 
     def on_bar(self, bar: Any) -> None:
@@ -1207,6 +1832,7 @@ class _LiveAuxBridgeActor(DataActor):
         sym = self._symbol_by_inst_id.get(bar_type.instrument_id) if bar_type is not None else None
         if sym is None:
             return
+        self._mark_feed_active()
         bar_ts = int(bar.ts_event)
         if (bar_tf := self._bar_type_to_tf.get(bar_type)) is not None and bar_tf != self._timeframe:
             self._handle_htf_bar(sym, bar, bar_tf=bar_tf, bar_ts=bar_ts)
@@ -1274,7 +1900,13 @@ class _LiveAuxBridgeActor(DataActor):
             return
         self._shutdown_done = True
         self._stop_event.set()
-        for attr in ("_max_seconds_alert_name", "_trade_bar_timer_name"):
+        self._liveness.stop(reason=reason)
+        for attr in (
+            "_max_seconds_alert_name",
+            "_trade_bar_timer_name",
+            "_liveness_timer_name",
+            "_control_timer_name",
+        ):
             if (timer_name := getattr(self, attr)) is not None:
                 setattr(self, attr, None)
                 with contextlib.suppress(Exception):
@@ -1303,11 +1935,12 @@ class _LiveAuxBridgeActor(DataActor):
         self._sync_ledger_mtm(
             self._last_bar_ts_seen if self._last_bar_ts_seen > 0 else time.time_ns(),
             record_snapshot=True,
+            force_snapshot=True,
         )
         self._checkpoint_state(reason=reason)
 
     def on_stop(self) -> None:
-        self.shutdown(reason="session_stop")
+        self.shutdown(reason="stale_feed" if self.stale_feed_tripped else "session_stop")
         ledger = self._funding_ledger
         self._logger.log(
             "session_stop",
@@ -1321,14 +1954,10 @@ class _LiveAuxBridgeActor(DataActor):
         )
 
 
-# Backward-compatible alias for callers/tests referencing the former Strategy subclass name.
-_LiveAuxBridgeStrategy = _LiveAuxBridgeActor
-
 __all__ = [
     "LiveSubscriptionPlan",
     "_CoalescingPollBuffer",
     "_LiveAuxBridgeActor",
-    "_LiveAuxBridgeStrategy",
     "_PollPayloadKind",
     "_PollQueueItem",
     "build_live_subscription_plan",

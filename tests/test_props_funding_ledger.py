@@ -1,7 +1,5 @@
 """Hypothesis property tests for funding accrual, accounting conservation, and portfolio caps."""
 
-from __future__ import annotations
-
 import json
 import math
 import tempfile
