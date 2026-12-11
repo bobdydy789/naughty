@@ -62,6 +62,7 @@ lazy from naughty.live.service import (
     mark_manifest_stopped,
 )
 lazy from naughty.live.state import (
+    EVENTS_FILENAME,
     StateDirLock,
     _atomic_write_json,
     _JsonlEventLogger,
@@ -697,7 +698,7 @@ def _run_node(
     state_root = Path(state_dir) if state_dir is not None else None
     state_path = (state_root / "state.json") if state_root is not None else None
     strategy_state_path = (state_root / "strategy_state.json") if state_root is not None else None
-    events_path = (state_root / "events.jsonl") if state_root is not None else None
+    events_path = (state_root / EVENTS_FILENAME) if state_root is not None else None
     ledger_path: Path | None = None
 
     with contextlib.ExitStack() as stack:

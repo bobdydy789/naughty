@@ -32,7 +32,7 @@ To add `naughty` to a Python `>= 3.15` project managed by `uv`:
 ```toml
 [project]
 requires-python = ">=3.15"
-dependencies = ["naughty>=0.11.1"]
+dependencies = ["naughty>=0.11.2"]
 
 [tool.uv]
 prerelease = "allow"
@@ -72,7 +72,11 @@ uv run naughty run dry strategies/ema_cross.py --symbol BTC
 uv run naughty run paper strategies/ema_cross.py --symbol BTC --timeframe 1m --max-seconds 60
 uv run naughty run paper strategies/ema_cross.py --symbol BTC --timeframe 1m --service
 
-# Inspect live/stopped SQLite WAL ledger (summary, open positions, closed trades, CSV export) and stop runs
+# Inspect all managed runs (RUNNING, crashed STALE, STOPPED), tail logs, query ledger, and stop runs
+uv run naughty ps
+uv run naughty list --status running,stale
+uv run naughty logs ema-cross-paper -n 100 -f
+uv run naughty logs ema-cross-paper --source journal -f
 uv run naughty report ema-cross-paper --duration 24h
 uv run naughty stop ema-cross-paper --clean
 
@@ -354,3 +358,18 @@ When trade-gw runs in Docker, trade-gw automatically rewrites a loopback URL (`1
 ```bash
 uv run ruff format --check . && uv run ruff check . && uv run ty check && uv run pytest -v
 ```
+
+---
+
+## Disclaimer
+
+**Not financial advice. Use entirely at your own risk.**
+
+`naughty` is provided strictly for educational, research, and software development purposes. Nothing in this repository constitutes financial, investment, trading, legal, or tax advice. Algorithmic trading—especially in cryptocurrency, perpetual futures, and leveraged derivatives—carries a substantial risk of financial loss, including the complete loss of deployed capital, due to market volatility, slippage, liquidation, strategy or software defects, data feed issues, network interruptions, and exchange outages.
+
+The authors, maintainers, and contributors (`voladelta`) make no warranties of any kind and **accept zero responsibility or liability for any financial loss, trading loss, lost profits, or other damages** resulting from the use or misuse of this software, whether in historical backtesting, paper trading, signal feeds, or live order execution. You are solely responsible for validating your strategies, configuring risk limits, safeguarding private keys, and all orders submitted from your accounts.
+
+## License
+
+Licensed under the [MIT License](./LICENSE).
+

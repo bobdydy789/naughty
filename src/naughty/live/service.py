@@ -1,4 +1,4 @@
-"""Systemd ``--user`` service installation, run manifests, status inspection, and stop handling."""
+"""Systemd ``--user`` service installation, run manifests, fleet inspection, logs, and stop."""
 
 import os
 import re
@@ -6,21 +6,23 @@ import sys
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Literal
+lazy import collections
 lazy import contextlib
 lazy import json
 lazy import math
 lazy import signal
 lazy import subprocess
+lazy import threading
 lazy import time
-lazy from collections.abc import Callable, Mapping, Sequence
+lazy from collections.abc import Callable, Collection, Mapping, Sequence
 lazy from dataclasses import asdict, replace
 lazy from datetime import UTC, datetime
 
 from naughty.expr import NaughtyError
 lazy from naughty.adapters._http import atomic_write_file
 lazy from naughty.live.ledger import LEDGER_FILENAME, LiveLedgerReader
-lazy from naughty.live.state import _atomic_write_json
+lazy from naughty.live.state import EVENTS_FILENAME, _atomic_write_json
 
 if sys.platform == "win32":  # pragma: no cover - Windows fallback
     import msvcrt as _msvcrt
@@ -42,6 +44,8 @@ _FORBIDDEN_UNIT_SECRETS: Final[tuple[str, ...]] = (
     "HYPERLIQUID_PRIVATE_KEY",
     "NAUGHTY_SIGNAL_AUTH_TOKEN",
 )
+type LogSource = Literal["auto", "events", "journal"]
+type ResolvedLogSource = Literal["events", "journal"]
 
 
 class ServiceError(NaughtyError, RuntimeError):
@@ -59,6 +63,16 @@ class RunStatus(StrEnum):
     STOPPED = "stopped"
     STALE = "stale"
     UNKNOWN = "unknown"
+
+
+_STATUS_SORT_ORDER: Final[frozendict[RunStatus, int]] = frozendict(
+    {
+        RunStatus.RUNNING: 0,
+        RunStatus.STALE: 1,
+        RunStatus.STOPPED: 2,
+        RunStatus.UNKNOWN: 3,
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,9 +360,10 @@ def default_command_runner(cmd: Sequence[str]) -> CommandResult:
             check=False,
         )
     except FileNotFoundError as exc:
+        tool = cmd[0] if cmd else "systemd"
         raise ServiceError(
-            f"Command not found: {cmd[0]!r}.",
-            hint="Ensure systemd (`systemctl --user`) is available on this Linux host.",
+            f"Command not found: {tool!r}.",
+            hint=f"Ensure systemd (`{tool} --user`) is available on this Linux host.",
         ) from exc
     return CommandResult(
         returncode=int(proc.returncode),
@@ -505,6 +520,38 @@ def inspect_run_status(
         unit_active=unit_active,
         manifest=manifest,
     )
+
+
+def list_runs(
+    *,
+    runs_root: str | Path | None = None,
+    systemd_dir: Path | None = None,
+    command_runner: CommandRunner | None = None,
+    statuses: Collection[RunStatus] | None = None,
+) -> tuple[RunInspection, ...]:
+    """Discover and inspect all runs under ``runs_root`` (default: ``default_runs_root()``).
+
+    Surfaces ``RUNNING`` and crashed ``STALE`` runs first, followed by ``STOPPED`` and
+    ``UNKNOWN``, sorted alphabetically by run name within each status.
+    """
+    root = Path(runs_root).expanduser().resolve() if runs_root is not None else default_runs_root()
+    if not root.is_dir():
+        return ()
+    allowed = frozenset(statuses) if statuses is not None else None
+    inspections: list[RunInspection] = []
+    for child in sorted(root.iterdir(), key=lambda p: p.name):
+        if child.name.startswith(".") or not child.is_dir():
+            continue
+        insp = inspect_run_status(
+            child,
+            systemd_dir=systemd_dir,
+            command_runner=command_runner,
+        )
+        if allowed is not None and insp.status not in allowed:
+            continue
+        inspections.append(insp)
+    inspections.sort(key=lambda r: (_STATUS_SORT_ORDER[r.status], r.name))
+    return tuple(inspections)
 
 
 # ---------------------------------------------------------------------------
@@ -865,32 +912,338 @@ def stop_run(
     )
 
 
+# ---------------------------------------------------------------------------
+# Run Logs (events.jsonl & journalctl --user)
+# ---------------------------------------------------------------------------
+
+
+def _parse_iso_ts_ns(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    dt_utc = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    delta = dt_utc - datetime(1970, 1, 1, tzinfo=UTC)
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
+
+
+def resolve_log_source(
+    inspection: RunInspection,
+    *,
+    source: LogSource = "auto",
+) -> tuple[ResolvedLogSource, Path | None, str | None]:
+    """Resolve log source for a run -> ``(resolved_source, events_path, unit_name)``."""
+    events_path = inspection.state_dir / EVENTS_FILENAME
+    has_events = events_path.is_file()
+    has_nonempty_events = False
+    if has_events:
+        with contextlib.suppress(OSError):
+            has_nonempty_events = events_path.stat().st_size > 0
+    unit_name = inspection.unit_name
+
+    if source == "events":
+        return "events", events_path, unit_name
+    if source == "journal":
+        return (
+            "journal",
+            events_path if has_events else None,
+            unit_name or unit_name_for_run(inspection.name),
+        )
+    if has_nonempty_events:
+        return "events", events_path, unit_name
+    if unit_name is not None:
+        return "journal", events_path if has_events else None, unit_name
+    if has_events:
+        return "events", events_path, None
+    raise ServiceError(
+        f"No logs found for run {inspection.name!r} in {inspection.state_dir}.",
+        hint=(
+            f"Expected {events_path} or a systemd unit. Pass `--source journal` to query "
+            f"`journalctl --user -u {unit_name_for_run(inspection.name)}`."
+        ),
+    )
+
+
+def _parse_event_json_line(raw_line: str) -> dict[str, Any] | None:
+    stripped = raw_line.strip()
+    if not stripped:
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    return dict(parsed) if isinstance(parsed, Mapping) else None
+
+
+def _event_record_matches(
+    record: Mapping[str, Any] | None,
+    *,
+    events: frozenset[str] | None,
+    since_ns: int | None,
+) -> bool:
+    if events is not None:
+        if record is None:
+            return False
+        if str(record.get("event", "")) not in events:
+            return False
+    if since_ns is not None:
+        if record is None:
+            return False
+        raw_ts = record.get("ts_utc")
+        ts_ns = _parse_iso_ts_ns(str(raw_ts)) if raw_ts is not None else None
+        if ts_ns is None or ts_ns < since_ns:
+            return False
+    return True
+
+
+def read_events_log(
+    events_path: Path,
+    *,
+    lines: int = 50,
+    events: Collection[str] | None = None,
+    since_ns: int | None = None,
+) -> tuple[list[tuple[str, dict[str, Any] | None]], int]:
+    """Read trailing matching lines from ``events.jsonl`` -> ``(records, total_matched)``."""
+    if lines < 0:
+        raise ValueError(f"lines must be >= 0, got {lines!r}.")
+    if not events_path.is_file():
+        raise FileNotFoundError(f"Events log file not found: {events_path}")
+    allowed_events = frozenset(events) if events else None
+    window: collections.deque[tuple[str, dict[str, Any] | None]] = collections.deque(
+        maxlen=lines if lines > 0 else None
+    )
+    total_matched = 0
+    with events_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            raw = line.rstrip("\r\n")
+            if not raw:
+                continue
+            parsed = _parse_event_json_line(raw)
+            if _event_record_matches(parsed, events=allowed_events, since_ns=since_ns):
+                total_matched += 1
+                window.append((raw, parsed))
+    return list(window), total_matched
+
+
+def _read_new_complete_lines(
+    events_path: Path,
+    offset: int,
+    prev_file_id: tuple[int, int] | None,
+) -> tuple[list[str], int, tuple[int, int] | None]:
+    try:
+        st = events_path.stat()
+    except FileNotFoundError:
+        return [], offset, prev_file_id
+    file_id = (st.st_dev, st.st_ino)
+    eff_offset = 0 if (prev_file_id is not None and file_id != prev_file_id) else offset
+    if st.st_size < eff_offset:
+        eff_offset = 0
+    if st.st_size == eff_offset:
+        return [], eff_offset, file_id
+    with events_path.open("rb") as fh:
+        fh.seek(eff_offset)
+        chunk = fh.read()
+    if not chunk:
+        return [], eff_offset, file_id
+    last_nl = chunk.rfind(b"\n")
+    if last_nl == -1:
+        return [], eff_offset, file_id
+    complete = chunk[: last_nl + 1]
+    new_offset = eff_offset + len(complete)
+    decoded = [
+        part.decode("utf-8", errors="replace").rstrip("\r\n")
+        for part in complete.splitlines()
+        if part.strip()
+    ]
+    return decoded, new_offset, file_id
+
+
+def follow_events_log(
+    events_path: Path,
+    *,
+    on_record: Callable[[str, dict[str, Any] | None], None],
+    lines: int = 50,
+    events: Collection[str] | None = None,
+    since_ns: int | None = None,
+    poll_interval: float = 0.2,
+    stop_event: threading.Event | None = None,
+) -> int:
+    """Emit trailing lines from ``events.jsonl`` and follow newly appended lines until stopped."""
+    if lines < 0:
+        raise ValueError(f"lines must be >= 0, got {lines!r}.")
+    if not events_path.is_file():
+        raise FileNotFoundError(f"Events log file not found: {events_path}")
+    allowed_events = frozenset(events) if events else None
+    initial_lines, offset, file_id = _read_new_complete_lines(events_path, 0, None)
+    window: collections.deque[tuple[str, dict[str, Any] | None]] = collections.deque(
+        maxlen=lines if lines > 0 else None
+    )
+    for raw in initial_lines:
+        parsed = _parse_event_json_line(raw)
+        if _event_record_matches(parsed, events=allowed_events, since_ns=since_ns):
+            window.append((raw, parsed))
+
+    emitted = 0
+    for raw, parsed in window:
+        on_record(raw, parsed)
+        emitted += 1
+
+    sleep_secs = max(0.01, float(poll_interval))
+    while stop_event is None or not stop_event.is_set():
+        new_lines, offset, file_id = _read_new_complete_lines(events_path, offset, file_id)
+        for raw in new_lines:
+            parsed = _parse_event_json_line(raw)
+            if _event_record_matches(parsed, events=allowed_events, since_ns=since_ns):
+                on_record(raw, parsed)
+                emitted += 1
+        if stop_event is not None:
+            if stop_event.wait(sleep_secs):
+                break
+        else:
+            time.sleep(sleep_secs)
+    return emitted
+
+
+def build_journalctl_command(
+    unit_name: str,
+    *,
+    lines: int = 50,
+    follow: bool = False,
+    since: str | None = None,
+    output_json: bool = False,
+) -> list[str]:
+    """Build ``journalctl --user -u <unit_name> ...`` command list."""
+    if lines < 0:
+        raise ValueError(f"lines must be >= 0, got {lines!r}.")
+    cmd = ["journalctl", "--user", "-u", unit_name, "--no-pager"]
+    cmd.extend(["-n", str(lines) if lines > 0 else "all"])
+    if follow:
+        cmd.append("-f")
+    if since is not None:
+        cmd.extend(["--since", since])
+    if output_json:
+        cmd.extend(["-o", "json"])
+    return cmd
+
+
+def stream_journal_logs(
+    unit_name: str,
+    *,
+    lines: int = 50,
+    follow: bool = False,
+    since: str | None = None,
+    output_json: bool = False,
+    on_line: Callable[[str], None] | None = None,
+    command_runner: CommandRunner | None = None,
+) -> CommandResult:
+    """Read or stream ``journalctl --user`` logs for ``unit_name``."""
+    cmd = build_journalctl_command(
+        unit_name,
+        lines=lines,
+        follow=follow,
+        since=since,
+        output_json=output_json,
+    )
+    if command_runner is not None or not follow:
+        runner = command_runner or default_command_runner
+        res = runner(cmd)
+        if res.returncode != 0:
+            detail = res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}"
+            raise ServiceError(
+                f"journalctl --user failed for {unit_name}: {detail}",
+                hint="Verify systemd user journal is available (`journalctl --user -n 5`).",
+            )
+        if on_line is not None and res.stdout:
+            for raw_line in res.stdout.splitlines():
+                on_line(raw_line)
+        return res
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except FileNotFoundError as exc:
+        raise ServiceError(
+            "Command not found: 'journalctl'.",
+            hint="Ensure systemd (`journalctl --user`) is available on this Linux host.",
+        ) from exc
+
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+    stderr_text = ""
+    try:
+        for raw_line in proc.stdout:
+            if on_line is not None:
+                on_line(raw_line.rstrip("\r\n"))
+        rc = proc.wait()
+        stderr_text = proc.stderr.read()
+    except KeyboardInterrupt:
+        proc.terminate()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=2.0)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        raise
+    finally:
+        proc.stdout.close()
+        proc.stderr.close()
+        if proc.poll() is None:
+            proc.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=2.0)
+
+    if rc != 0:
+        detail = stderr_text.strip() or f"exit code {rc}"
+        raise ServiceError(
+            f"journalctl --user failed for {unit_name}: {detail}",
+            hint="Verify systemd user journal is available (`journalctl --user -n 5`).",
+        )
+    return CommandResult(returncode=0, stdout="", stderr=stderr_text)
+
+
 __all__ = [
     "RUN_MANIFEST_FILENAME",
     "CommandResult",
     "CommandRunner",
+    "LogSource",
+    "ResolvedLogSource",
     "RunInspection",
     "RunManifest",
     "RunStatus",
     "ServiceError",
     "ServiceInstallResult",
     "StopResult",
+    "build_journalctl_command",
     "build_service_exec_start",
     "default_command_runner",
     "default_run_name",
     "default_runs_root",
     "default_systemd_user_dir",
+    "follow_events_log",
     "inspect_run_status",
     "install_and_start_service",
     "is_pid_alive",
+    "list_runs",
     "load_run_manifest",
     "mark_manifest_started",
     "mark_manifest_stopped",
     "probe_state_lock",
+    "read_events_log",
     "render_systemd_unit",
+    "resolve_log_source",
     "resolve_run_dir",
     "sanitize_run_name",
     "save_run_manifest",
     "stop_run",
+    "stream_journal_logs",
     "unit_name_for_run",
 ]

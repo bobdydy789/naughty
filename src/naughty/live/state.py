@@ -4,7 +4,7 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import Any, Self, TextIO
+from typing import Any, Final, Self, TextIO
 lazy import base64
 lazy import contextlib
 lazy import json
@@ -25,6 +25,7 @@ else:
 
     _msvcrt = None
 
+EVENTS_FILENAME: Final[str] = "events.jsonl"
 logger = logging.getLogger(__name__)
 
 
@@ -212,6 +213,7 @@ class _JsonlEventLogger:
 
 
 __all__ = [
+    "EVENTS_FILENAME",
     "StateDirLock",
     "StateDirLockError",
     "_JsonlEventLogger",

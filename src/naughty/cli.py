@@ -1,4 +1,4 @@
-"""Command-line interface for ``naughty`` (init, backtest, sweep, validate, run, stop, report)."""
+"""CLI for ``naughty`` (init, backtest, sweep, validate, run, ps, logs, stop, report)."""
 
 import argparse
 import contextlib
@@ -18,9 +18,11 @@ lazy import operator
 lazy import shlex
 lazy import signal
 lazy import threading
+lazy import time
 lazy import traceback
 lazy from collections.abc import Callable, Generator, Mapping, Sequence
 lazy from dataclasses import asdict
+lazy from datetime import UTC, datetime
 lazy from importlib.resources.abc import Traversable
 lazy from pathlib import Path
 lazy from types import ModuleType, SimpleNamespace
@@ -35,7 +37,11 @@ lazy from naughty.live.ledger import LEDGER_FILENAME
 lazy from naughty.live.report import (
     CellAlign,
     ReportSection,
+    build_fleet_snapshot,
     build_run_report,
+    fleet_to_json_payload,
+    format_event_line,
+    format_fleet_table,
     format_run_report,
     render_table,
     report_to_json_payload,
@@ -43,14 +49,22 @@ lazy from naughty.live.report import (
 )
 lazy from naughty.live.service import (
     CommandRunner,
+    LogSource,
+    RunStatus,
     ServiceError,
     build_service_exec_start,
     default_run_name,
     default_runs_root,
+    follow_events_log,
+    inspect_run_status,
     install_and_start_service,
+    read_events_log,
+    resolve_log_source,
     resolve_run_dir,
     sanitize_run_name,
     stop_run,
+    stream_journal_logs,
+    unit_name_for_run,
 )
 lazy from naughty.runner.data import _DATA_FILE_SUFFIXES
 lazy from naughty.strategy import Strategy, StrategyTemplate
@@ -75,6 +89,7 @@ _LITERAL_PARAMS: Final[frozendict[str, Any]] = frozendict(
 )
 _SLUG_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
 _SERVICE_COMMAND_RUNNER: CommandRunner | None = None
+_LOGS_FOLLOW_STOP_EVENT: threading.Event | None = None
 
 _ANSI_RESET: Final[str] = "\033[0m"
 _ANSI_BOLD: Final[str] = "\033[1m"
@@ -1920,6 +1935,7 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
             print(f"  report:    naughty report {install_res.name}")
+            print(f"  logs:      naughty logs {install_res.name}")
             print(f"  stop:      naughty stop {install_res.name}")
         return 0
 
@@ -2074,6 +2090,252 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_status_filter(raw_items: Sequence[str] | None) -> tuple[RunStatus, ...] | None:
+    if not raw_items:
+        return None
+    valid = {s.value: s for s in RunStatus}
+    chosen: list[RunStatus] = []
+    for entry in raw_items:
+        for tok in entry.split(","):
+            key = tok.strip().lower()
+            if not key:
+                continue
+            if key == "all":
+                return None
+            status = valid.get(key)
+            if status is None:
+                choices = ", ".join(sorted(valid))
+                raise CliError(
+                    f"Invalid --status value {tok!r} (expected one of: {choices}).",
+                    hint=f"Pass one or more of {choices} (e.g. `--status running,stale`).",
+                    exit_code=2,
+                )
+            if status not in chosen:
+                chosen.append(status)
+    return tuple(chosen) or None
+
+
+def _parse_event_filter(raw_items: Sequence[str] | None) -> tuple[str, ...] | None:
+    if not raw_items:
+        return None
+    events = tuple(
+        dict.fromkeys(ev for entry in raw_items for tok in entry.split(",") if (ev := tok.strip()))
+    )
+    return events or None
+
+
+def _parse_logs_since(raw: str | None) -> tuple[int | None, str | None]:
+    """Parse ``--since`` -> ``(events_since_ns, journalctl_since_arg)``."""
+    if raw is None:
+        return None, None
+    text = raw.strip()
+    if not text:
+        raise CliError("--since cannot be empty.", exit_code=2)
+    with contextlib.suppress(InvalidExprError):
+        dur_ns = parse_wall_duration_ns(text)
+        cutoff_ns = max(0, time.time_ns() - dur_ns)
+        dt_utc = datetime.fromtimestamp(cutoff_ns / 1_000_000_000.0, tz=UTC)
+        return cutoff_ns, dt_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
+    with contextlib.suppress(ValueError):
+        dt = datetime.fromisoformat(text)
+        dt_utc = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+        delta = dt_utc - datetime(1970, 1, 1, tzinfo=UTC)
+        cutoff_ns = (
+            delta.days * 86_400 + delta.seconds
+        ) * 1_000_000_000 + delta.microseconds * 1_000
+        return cutoff_ns, dt_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
+    return None, text
+
+
+def _cmd_ps(args: argparse.Namespace) -> int:
+    status_filter = _parse_status_filter(args.status)
+    runs_dir: Path | None = None
+    if args.runs_dir is not None:
+        candidate = Path(args.runs_dir).expanduser()
+        if candidate.exists() and not candidate.is_dir():
+            raise CliError(
+                f"--runs-dir path exists and is not a directory: {candidate}",
+                exit_code=2,
+            )
+        runs_dir = candidate
+
+    runs_root, entries = build_fleet_snapshot(
+        runs_root=runs_dir,
+        command_runner=_SERVICE_COMMAND_RUNNER,
+        statuses=status_filter,
+    )
+    if args.json:
+        _print_json(fleet_to_json_payload(runs_root, entries))
+        return 0
+    if args.quiet:
+        return 0
+    print(
+        format_fleet_table(
+            runs_root,
+            entries,
+            stream=sys.stdout,
+            status_filter=status_filter,
+        )
+    )
+    return 0
+
+
+def _cmd_logs(args: argparse.Namespace) -> int:
+    lines = _validate_nonneg_int(args.lines, "--lines")
+    event_filter = _parse_event_filter(args.event)
+    since_ns, journal_since = _parse_logs_since(args.since)
+    source_arg: LogSource = args.source
+
+    state_dir = _resolve_run_dir_cli(
+        args.target,
+        hint="Pass a run name from `naughty ps` or a valid --state-dir path.",
+    )
+    inspection = inspect_run_status(state_dir, command_runner=_SERVICE_COMMAND_RUNNER)
+    resolved_source, events_path, unit_name = resolve_log_source(inspection, source=source_arg)
+
+    if resolved_source == "journal":
+        if event_filter:
+            raise CliError(
+                "--event filtering is only supported for `events.jsonl` logs.",
+                hint="Pass `--source events` to filter structured JSONL events.",
+                exit_code=2,
+            )
+        if args.raw:
+            raise CliError(
+                "--raw is only supported for `events.jsonl` logs.",
+                hint="Pass `--source events --raw` or omit `--raw` for `journalctl --user` output.",
+                exit_code=2,
+            )
+        eff_unit = unit_name or unit_name_for_run(inspection.name)
+        if args.follow:
+
+            def _emit_journal(line: str) -> None:
+                if not args.quiet:
+                    print(line, flush=True)
+
+            stream_journal_logs(
+                eff_unit,
+                lines=lines,
+                follow=True,
+                since=journal_since,
+                output_json=bool(args.json),
+                on_line=_emit_journal,
+                command_runner=_SERVICE_COMMAND_RUNNER,
+            )
+            return 0
+
+        res = stream_journal_logs(
+            eff_unit,
+            lines=lines,
+            follow=False,
+            since=journal_since,
+            output_json=bool(args.json),
+            command_runner=_SERVICE_COMMAND_RUNNER,
+        )
+        if args.json:
+            entries: list[dict[str, Any]] = []
+            for ln in res.stdout.splitlines():
+                stripped = ln.strip()
+                if not stripped:
+                    continue
+                try:
+                    parsed = json.loads(stripped)
+                except json.JSONDecodeError:
+                    entries.append({"raw": ln})
+                else:
+                    entries.append(
+                        dict(parsed) if isinstance(parsed, Mapping) else {"value": parsed}
+                    )
+            _print_json(
+                {
+                    "name": inspection.name,
+                    "status": inspection.status.value,
+                    "state_dir": str(inspection.state_dir),
+                    "source": "journal",
+                    "unit_name": eff_unit,
+                    "entries": entries,
+                }
+            )
+            return 0
+        if args.quiet:
+            return 0
+        if res.stdout:
+            sys.stdout.write(res.stdout if res.stdout.endswith("\n") else f"{res.stdout}\n")
+        else:
+            print(_style(f"(no journal entries for {eff_unit})", _ANSI_DIM))
+        return 0
+
+    if args.since is not None and since_ns is None:
+        raise CliError(
+            f"Invalid --since value {args.since!r} for `events.jsonl` logs.",
+            hint="Use a wall-clock duration like '30m', '24h', '7d' or an ISO-8601 timestamp.",
+            exit_code=2,
+        )
+    if events_path is None or not events_path.is_file():
+        raise CliError(
+            f"Events log file not found: {events_path}",
+            hint=(
+                "Pass `--source journal` to inspect `journalctl --user` logs for a "
+                "service-backed run."
+            ),
+            exit_code=1,
+        )
+
+    color = _use_color(sys.stdout)
+    if args.follow:
+
+        def _emit_event(raw: str, parsed: dict[str, Any] | None) -> None:
+            if args.quiet:
+                return
+            if args.json:
+                payload = parsed if parsed is not None else {"raw": raw}
+                print(json.dumps(_sanitize_json_value(payload), allow_nan=False), flush=True)
+            elif args.raw:
+                print(raw, flush=True)
+            else:
+                print(format_event_line(raw, parsed, color=color), flush=True)
+
+        follow_events_log(
+            events_path,
+            on_record=_emit_event,
+            lines=lines,
+            events=event_filter,
+            since_ns=since_ns,
+            stop_event=_LOGS_FOLLOW_STOP_EVENT,
+        )
+        return 0
+
+    records, total_matched = read_events_log(
+        events_path,
+        lines=lines,
+        events=event_filter,
+        since_ns=since_ns,
+    )
+    if args.json:
+        _print_json(
+            {
+                "name": inspection.name,
+                "status": inspection.status.value,
+                "state_dir": str(inspection.state_dir),
+                "source": "events",
+                "path": str(events_path),
+                "total_matched": total_matched,
+                "events": [
+                    parsed if parsed is not None else {"raw": raw} for raw, parsed in records
+                ],
+            }
+        )
+        return 0
+    if args.quiet:
+        return 0
+    if not records:
+        print(_style(f"(no matching events in {events_path})", _ANSI_DIM))
+        return 0
+    for raw, parsed in records:
+        print(raw if args.raw else format_event_line(raw, parsed, color=color))
+    return 0
+
+
 def _add_subparser(
     subparsers: _SubParsersAction,
     name: str,
@@ -2084,9 +2346,11 @@ def _add_subparser(
     handler: _CommandHandler | None = None,
     with_target: bool = False,
     with_param: bool = True,
+    aliases: Sequence[str] = (),
 ) -> argparse.ArgumentParser:
     parser = subparsers.add_parser(
         name,
+        aliases=aliases,
         help=help_text,
         description=description,
         epilog=epilog,
@@ -2253,6 +2517,8 @@ def _build_parser() -> argparse.ArgumentParser:
             "  `naughty validate strategies/ema_cross.py --stress --walk-forward`\n"
             "  `naughty run dry strategies/ema_cross.py --symbol BTC`\n"
             "  `naughty run paper strategies/ema_cross.py --symbol BTC -t 1m --service`\n"
+            "  `naughty ps`\n"
+            "  `naughty logs ema-cross-paper -f`\n"
             "  `naughty report ema-cross-paper --duration 24h`\n"
             "  `naughty stop ema-cross-paper --clean`\n"
         ),
@@ -2740,6 +3006,96 @@ def _build_parser() -> argparse.ArgumentParser:
         "--confirm-live",
         action="store_true",
         help="Required explicit confirmation to route real orders.",
+    )
+
+    ps_p = _add_subparser(
+        subparsers,
+        "ps",
+        aliases=("list",),
+        help_text="List managed runs under the runs root (surfacing RUNNING and STALE runs).",
+        description=(
+            "Inspect all run directories under `default_runs_root()` (or `--runs-dir`) via "
+            "`inspect_run_status`, surfacing active `RUNNING` and crashed `STALE` runs first."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  `naughty ps`\n"
+            "  `naughty list`\n"
+            "  `naughty ps --status running,stale`\n"
+            "  `naughty ps --runs-dir /path/to/runs --json`\n"
+        ),
+        handler=_cmd_ps,
+    )
+    ps_p.add_argument(
+        "--status",
+        action="append",
+        metavar="STATUS",
+        help=(
+            "Filter by status (`running`, `stale`, `stopped`, `unknown`, or `all`; "
+            "comma-separated or repeatable)."
+        ),
+    )
+    ps_p.add_argument(
+        "--runs-dir",
+        metavar="DIR",
+        help="Override runs root directory (default: `NAUGHTY_RUNS_DIR` or XDG data runs dir).",
+    )
+
+    logs_p = _add_subparser(
+        subparsers,
+        "logs",
+        help_text="Inspect or tail `events.jsonl` or `journalctl --user` logs for a run.",
+        description=(
+            "Read or follow structured `<state_dir>/events.jsonl` logs or systemd user journal "
+            "(`journalctl --user -u naughty-<name>.service`) for a managed run."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  `naughty logs ema-cross-paper`\n"
+            "  `naughty logs ema-cross-paper -n 100 -f`\n"
+            "  `naughty logs ema-cross-paper --event poll_warning --since 1h`\n"
+            "  `naughty logs ema-cross-paper --source journal -f`\n"
+            "  `naughty logs /path/to/state_dir --raw --lines 0`\n"
+        ),
+        handler=_cmd_logs,
+    )
+    logs_p.add_argument("target", help="Run name (under runs root) or `state_dir` path.")
+    logs_p.add_argument(
+        "-n",
+        "--lines",
+        type=int,
+        default=50,
+        help="Number of trailing log lines to display (default: `50`; `0` = all).",
+    )
+    logs_p.add_argument(
+        "-f",
+        "--follow",
+        action="store_true",
+        help="Follow new log lines continuously until interrupted.",
+    )
+    logs_p.add_argument(
+        "--source",
+        choices=("auto", "events", "journal"),
+        default="auto",
+        help=(
+            "Log source: `auto` (prefer non-empty `events.jsonl`, else systemd journal), "
+            "`events`, or `journal` (default: `auto`)."
+        ),
+    )
+    logs_p.add_argument(
+        "--event",
+        action="append",
+        metavar="NAME",
+        help="Filter `events.jsonl` records by event name (comma-separated or repeatable).",
+    )
+    logs_p.add_argument(
+        "--since",
+        help="Show logs since duration (e.g. `30m`, `24h`, `7d`) or ISO-8601 timestamp.",
+    )
+    logs_p.add_argument(
+        "--raw",
+        action="store_true",
+        help="Print raw JSONL lines from `events.jsonl` without formatting.",
     )
 
     stop_p = _add_subparser(
