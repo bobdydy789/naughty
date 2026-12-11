@@ -26,7 +26,7 @@ To add `naughty` to a `uv` project (`pandas` is optional and lazily imported):
 ```toml
 [project]
 requires-python = ">=3.15"
-dependencies = ["naughty>=0.12.0"]
+dependencies = ["naughty>=0.13.0"]
 
 [tool.uv]
 prerelease = "allow"
@@ -107,7 +107,9 @@ live_res = nt.paper(
     strat,
     timeframe="3m",
     symbol="xyz:XYZ100",
-    risk_limits=nt.RiskLimits(max_drawdown_pct=0.10, max_daily_loss_pct=0.05, on_trip="flatten_and_halt"),
+    risk_limits=nt.RiskLimits(
+        max_drawdown_pct=0.10, max_daily_loss_pct=0.05, on_trip="flatten_and_halt"
+    ),
     state_dir="./state/xyz100_fade",
 )
 ```
@@ -136,7 +138,9 @@ pit_universe = nt.Universe.top_k(
 # Stage 2: 7-day cross-sectional momentum with inverse-volatility weighting
 ret_7d = close.ret(42)
 vol_7d = close.ret_vol(42).clip(lower=1e-4)
-weights = ret_7d.cs.zscore().cs.long_short(top=5, bottom=5, gross=1.0, max_abs=0.12, weight_by=1.0 / vol_7d)
+weights = ret_7d.cs.zscore().cs.long_short(
+    top=5, bottom=5, gross=1.0, max_abs=0.12, weight_by=1.0 / vol_7d
+)
 
 pit_strat = (
     nt.Strategy("pit_cs_momentum")
@@ -170,20 +174,30 @@ def tradfi_lead_hl(
     )
     return (
         nt.Strategy("tradfi_lead_hl")
-        .use(nt.Hyperliquid(hip3=True, fee_preset="retail_tt"), nt.OxArchive(cache_dir="./data"), nt.ParquetTradFi("./data/tradfi"))
+        .use(
+            nt.Hyperliquid(hip3=True, fee_preset="retail_tt"),
+            nt.OxArchive(cache_dir="./data"),
+            nt.ParquetTradFi("./data/tradfi"),
+        )
         .long(enter=signal, exit=close["NQ=F"] < ema(close["NQ=F"], ema_n))
         .size(qty=5.0)
         .stop_loss(pct=0.01)
     )
 
 
-grid = nt.sweep(tradfi_lead_hl, timeframe="3m", symbol="xyz:XYZ100", start="2026-06-01", end="2026-06-15")
-print(grid.dsr().summary())          # Deflated Sharpe Ratio with effective trials
-print(grid.pbo().summary())          # Exact CSCV Probability of Backtest Overfitting
+grid = nt.sweep(
+    tradfi_lead_hl, timeframe="3m", symbol="xyz:XYZ100", start="2026-06-01", end="2026-06-15"
+)
+print(grid.dsr().summary())  # Deflated Sharpe Ratio with effective trials
+print(grid.pbo().summary())  # Exact CSCV Probability of Backtest Overfitting
 print(grid.plateau("sharpe").summary())
 
-wf = nt.walk_forward(tradfi_lead_hl, data=tapes, timeframe="15m", n_splits=5, embargo_bars=4, warmup_bars=60)
-mcpt = nt.mcpt(tradfi_lead_hl(ema_n=10, vix_max=0.85), data=tapes, timeframe="15m", n_perms=200, seed=42)
+wf = nt.walk_forward(
+    tradfi_lead_hl, data=tapes, timeframe="15m", n_splits=5, embargo_bars=4, warmup_bars=60
+)
+mcpt = nt.mcpt(
+    tradfi_lead_hl(ema_n=10, vix_max=0.85), data=tapes, timeframe="15m", n_perms=200, seed=42
+)
 stress = nt.stress_test(tradfi_lead_hl(ema_n=10, vix_max=0.85), data=tapes, timeframe="15m")
 ```
 
