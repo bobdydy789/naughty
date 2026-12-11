@@ -369,6 +369,7 @@ When trade-gw runs in Docker, trade-gw automatically rewrites a loopback URL (`1
 
 ## Documentation & Verification
 
+- Architecture & Reference Docs: [`docs/README.md`](./docs/README.md)
 - Agent Skill Runbook: [`.agents/skills/naughty/SKILL.md`](./.agents/skills/naughty/SKILL.md)
 
 ```bash
