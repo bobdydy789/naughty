@@ -38,6 +38,10 @@ lazy from naughty.funding import FundingLedgerFSM, FundingSettlementRecord
 LEDGER_FILENAME: Final[str] = "ledger.db"
 LEDGER_SCHEMA_VERSION: Final[int] = 1
 _BUSY_TIMEOUT_MS: Final[int] = 5_000
+DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS: Final[float] = 60.0
+DEFAULT_EQUITY_RAW_RETENTION_SECS: Final[int] = 7 * 86_400
+DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS: Final[int] = 3_600
+DEFAULT_EQUITY_COMPACTION_INTERVAL_SECS: Final[float] = 86_400.0
 
 _SCHEMA_SQL: Final[str] = """
 CREATE TABLE IF NOT EXISTS session_meta (
@@ -937,6 +941,146 @@ class LiveLedger:
         with self._lock:
             return (0.0, 0.0, 0.0, 0) if self._closed else self._query_pnl_totals_locked()
 
+    def compact_equity_snapshots(
+        self,
+        *,
+        now_ns: int | None = None,
+        raw_retention_ns: int = DEFAULT_EQUITY_RAW_RETENTION_SECS * 1_000_000_000,
+        bucket_ns: int = DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS * 1_000_000_000,
+        max_age_ns: int | None = None,
+        wal_checkpoint: bool = True,
+    ) -> int:
+        """Downsample older ``equity_snapshots`` while preserving recent raw fidelity & drawdowns.
+
+        Rows within ``raw_retention_ns`` (default: 7 days) of ``now_ns`` (or the latest recorded
+        snapshot) are preserved at full resolution. Older rows are bucketed into fixed
+        ``bucket_ns`` (default: 1 hour) windows, retaining each bucket's closing snapshot plus
+        its intra-bucket minimum and maximum equity snapshots (collapsing to 1 row/bucket when
+        equity is flat, at most 3 rows/bucket when equity moves) so multi-month ``ledger.db``
+        files stay compact without distorting cross-bucket peaks, troughs, or max drawdown.
+
+        Optional ``max_age_ns`` permanently prunes rows strictly older than
+        ``anchor_ns - max_age_ns``. Runs a non-blocking ``PRAGMA wal_checkpoint(PASSIVE)`` when
+        ``wal_checkpoint=True`` and at least one row was deleted.
+        """
+        if isinstance(raw_retention_ns, bool) or int(raw_retention_ns) < 0:
+            raise ValueError(
+                f"raw_retention_ns must be a non-negative integer, got {raw_retention_ns!r}."
+            )
+        if isinstance(bucket_ns, bool) or int(bucket_ns) <= 0:
+            raise ValueError(f"bucket_ns must be a positive integer, got {bucket_ns!r}.")
+        if max_age_ns is not None and (isinstance(max_age_ns, bool) or int(max_age_ns) <= 0):
+            raise ValueError(f"max_age_ns must be a positive integer or None, got {max_age_ns!r}.")
+
+        raw_ret = int(raw_retention_ns)
+        bucket = int(bucket_ns)
+        max_age = int(max_age_ns) if max_age_ns is not None else None
+
+        with self._lock:
+            if self._closed:
+                return 0
+            if now_ns is not None:
+                anchor_ns = int(now_ns)
+            else:
+                row = self._conn.execute("SELECT MAX(ts_event) FROM equity_snapshots").fetchone()
+                if row is None or row[0] is None:
+                    return 0
+                anchor_ns = int(row[0])
+
+            deleted = 0
+            if max_age is not None:
+                age_cutoff = anchor_ns - max_age
+                before = self._conn.total_changes
+                self._conn.execute(
+                    "DELETE FROM equity_snapshots WHERE ts_event < ?",
+                    (age_cutoff,),
+                )
+                deleted += self._conn.total_changes - before
+
+            cutoff_ns = anchor_ns - raw_ret
+            before = self._conn.total_changes
+            self._conn.execute(
+                """
+                WITH older AS (
+                    SELECT ts_event, equity, (ts_event / ?) AS bucket_id
+                    FROM equity_snapshots
+                    WHERE ts_event < ?
+                ),
+                with_peak AS (
+                    SELECT
+                        ts_event,
+                        equity,
+                        bucket_id,
+                        MAX(equity) OVER (
+                            PARTITION BY bucket_id ORDER BY ts_event ASC
+                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                        ) AS run_peak
+                    FROM older
+                ),
+                ranked AS (
+                    SELECT
+                        ts_event,
+                        equity,
+                        bucket_id,
+                        run_peak,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY bucket_id ORDER BY ts_event DESC
+                        ) AS rn_last,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY bucket_id ORDER BY equity ASC, ts_event ASC
+                        ) AS rn_min,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY bucket_id ORDER BY equity DESC, ts_event ASC
+                        ) AS rn_max,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY bucket_id
+                            ORDER BY CASE
+                                WHEN run_peak > 0.0 THEN (run_peak - equity) / run_peak
+                                ELSE 0.0
+                            END DESC,
+                            ts_event ASC
+                        ) AS rn_dd,
+                        MIN(equity) OVER (PARTITION BY bucket_id) AS min_eq,
+                        MAX(equity) OVER (PARTITION BY bucket_id) AS max_eq
+                    FROM with_peak
+                ),
+                dd_trough AS (
+                    SELECT bucket_id, ts_event AS trough_ts, run_peak AS peak_eq
+                    FROM ranked
+                    WHERE rn_dd = 1 AND run_peak > equity
+                ),
+                dd_peak AS (
+                    SELECT r.bucket_id, MIN(r.ts_event) AS peak_ts
+                    FROM ranked r
+                    JOIN dd_trough d
+                      ON r.bucket_id = d.bucket_id
+                     AND r.ts_event < d.trough_ts
+                     AND r.equity = d.peak_eq
+                    GROUP BY r.bucket_id
+                ),
+                keep AS (
+                    SELECT ts_event
+                    FROM ranked
+                    WHERE rn_last = 1
+                       OR (min_eq < max_eq AND (rn_min = 1 OR rn_max = 1))
+                       OR (rn_dd = 1 AND run_peak > equity)
+                    UNION
+                    SELECT peak_ts AS ts_event FROM dd_peak
+                )
+                DELETE FROM equity_snapshots
+                WHERE ts_event < ?
+                  AND ts_event NOT IN (SELECT ts_event FROM keep)
+                """,
+                (bucket, cutoff_ns, cutoff_ns),
+            )
+            deleted += self._conn.total_changes - before
+            if deleted > 0:
+                self._conn.commit()
+                if wal_checkpoint:
+                    with contextlib.suppress(sqlite3.Error):
+                        self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            return deleted
+
 
 # ---------------------------------------------------------------------------
 # Strategy Lifecycle Observer (attached to NaughtyStrategy in paper/live only)
@@ -1430,6 +1574,10 @@ class LiveLedgerReader:
 
 
 __all__ = [
+    "DEFAULT_EQUITY_COMPACTION_INTERVAL_SECS",
+    "DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS",
+    "DEFAULT_EQUITY_RAW_RETENTION_SECS",
+    "DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS",
     "LEDGER_FILENAME",
     "LEDGER_SCHEMA_VERSION",
     "EquitySnapshotRecord",

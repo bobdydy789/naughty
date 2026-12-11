@@ -15,11 +15,12 @@ lazy import signal
 lazy import subprocess
 lazy import threading
 lazy import time
-lazy from collections.abc import Callable, Collection, Mapping, Sequence
+lazy from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 lazy from dataclasses import asdict, replace
 lazy from datetime import UTC, datetime
 
 from naughty.expr import NaughtyError
+from naughty.live.watchdog import DEFAULT_WATCHDOG_SECS, require_finite_secs
 lazy from naughty.adapters._http import atomic_write_file
 lazy from naughty.live.ledger import LEDGER_FILENAME, LiveLedgerReader
 lazy from naughty.live.state import EVENTS_FILENAME, _atomic_write_json
@@ -592,6 +593,10 @@ def build_service_exec_start(
     warmup_bars: int | None = None,
     trader_id: str | None = None,
     no_settle_funding: bool = False,
+    stale_feed_timeout: str | float | None = None,
+    equity_snapshot_interval: str | float | None = None,
+    events_max_mb: float | None = None,
+    events_backups: int | None = None,
     account_address: str | None = None,
     vault_address: str | None = None,
     confirm_live: bool = False,
@@ -635,6 +640,10 @@ def build_service_exec_start(
             ("--warmup-minutes", warmup_minutes),
             ("--warmup-bars", warmup_bars),
             ("--trader-id", trader_id),
+            ("--stale-feed-timeout", stale_feed_timeout),
+            ("--equity-snapshot-interval", equity_snapshot_interval),
+            ("--events-max-mb", events_max_mb),
+            ("--events-backups", events_backups),
         )
     )
     if no_settle_funding:
@@ -670,8 +679,14 @@ def render_systemd_unit(
     exec_start: str,
     working_dir: Path,
     env_file: Path | None = None,
+    watchdog_sec: int | float | None = DEFAULT_WATCHDOG_SECS,
 ) -> str:
-    """Render a systemd ``--user`` unit file (never embedding private keys inline)."""
+    """Render a systemd ``--user`` unit file (never embedding private keys inline).
+
+    Defaults to ``Type=notify`` + ``WatchdogSec=60s``; ``watchdog_sec=None`` uses ``Type=simple``.
+    """
+    eff_watchdog = require_finite_secs(watchdog_sec, "watchdog_sec", allow_none=True)
+
     desc = _sanitize_systemd_description(f"naughty {mode} run: {name} ({strategy_name})")
     lines = [
         "[Unit]",
@@ -680,16 +695,19 @@ def render_systemd_unit(
         "Wants=network-online.target",
         "",
         "[Service]",
-        "Type=simple",
+        "Type=notify" if eff_watchdog is not None else "Type=simple",
         f"WorkingDirectory={_quote_systemd_arg(str(working_dir.resolve()), escape_dollar=False)}",
         "Environment=PYTHONUNBUFFERED=1",
     ]
     if env_file is not None:
         env_quoted = _quote_systemd_arg(str(env_file.resolve()), escape_dollar=False)
         lines.append(f"EnvironmentFile={env_quoted}")
+    lines.append(f"ExecStart={exec_start}")
+    if eff_watchdog is not None:
+        wd_fmt = f"{int(eff_watchdog)}s" if eff_watchdog.is_integer() else f"{eff_watchdog:g}s"
+        lines.extend(("TimeoutStartSec=180", f"WatchdogSec={wd_fmt}"))
     lines.extend(
         [
-            f"ExecStart={exec_start}",
             "Restart=on-failure",
             "RestartSec=5",
             "KillSignal=SIGTERM",
@@ -745,6 +763,7 @@ def install_and_start_service(
     exec_start: str,
     working_dir: Path | None = None,
     env_file: Path | None = None,
+    watchdog_sec: int | float | None = DEFAULT_WATCHDOG_SECS,
     systemd_dir: Path | None = None,
     command_runner: CommandRunner | None = None,
 ) -> ServiceInstallResult:
@@ -774,13 +793,13 @@ def install_and_start_service(
         exec_start=exec_start,
         working_dir=eff_workdir,
         env_file=resolved_env,
+        watchdog_sec=watchdog_sec,
     )
     _atomic_write_text(unit_path, unit_text)
 
     runner = command_runner or default_command_runner
     _run_systemctl(runner, ["daemon-reload"], action="daemon-reload")
-    _run_systemctl(runner, ["enable", "--now", unit_name], action=f"enable --now {unit_name}")
-
+    # Persist unit_name before `enable --now` so failed Type=notify starts stay cleanable.
     mark_manifest_started(
         state_dir=resolved_state,
         name=slug,
@@ -793,6 +812,7 @@ def install_and_start_service(
         unit_name=unit_name,
         _default_current_pid=False,
     )
+    _run_systemctl(runner, ["enable", "--now", unit_name], action=f"enable --now {unit_name}")
     manifest_path = resolved_state / RUN_MANIFEST_FILENAME
 
     return ServiceInstallResult(
@@ -1001,14 +1021,54 @@ def _event_record_matches(
     return True
 
 
+def _iter_events_log_paths(events_path: Path, *, include_rotated: bool) -> list[Path]:
+    """Return existing event log files in oldest-to-newest order (``.<N>`` .. ``.1``, active)."""
+    if not include_rotated:
+        return [events_path]
+    prefix = f"{events_path.name}."
+    rotated: list[tuple[int, Path]] = []
+    with contextlib.suppress(OSError):
+        for entry in events_path.parent.iterdir():
+            name = entry.name
+            if not name.startswith(prefix):
+                continue
+            suffix = name[len(prefix) :]
+            if suffix.isdigit() and (idx := int(suffix)) >= 1 and entry.is_file():
+                rotated.append((idx, entry))
+    rotated.sort(key=lambda item: item[0], reverse=True)
+    return [*(p for _, p in rotated), events_path]
+
+
+def _iter_matching_events(
+    paths: Sequence[Path],
+    *,
+    events: frozenset[str] | None,
+    since_ns: int | None,
+) -> Iterator[tuple[str, dict[str, Any] | None]]:
+    for path in paths:
+        try:
+            fh = path.open("r", encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            continue
+        with fh:
+            for line in fh:
+                raw = line.rstrip("\r\n")
+                if not raw:
+                    continue
+                parsed = _parse_event_json_line(raw)
+                if _event_record_matches(parsed, events=events, since_ns=since_ns):
+                    yield raw, parsed
+
+
 def read_events_log(
     events_path: Path,
     *,
     lines: int = 50,
     events: Collection[str] | None = None,
     since_ns: int | None = None,
+    include_rotated: bool = True,
 ) -> tuple[list[tuple[str, dict[str, Any] | None]], int]:
-    """Read trailing matching lines from ``events.jsonl`` -> ``(records, total_matched)``."""
+    """Read trailing matching lines from ``events.jsonl`` and rotated backups."""
     if lines < 0:
         raise ValueError(f"lines must be >= 0, got {lines!r}.")
     if not events_path.is_file():
@@ -1018,16 +1078,32 @@ def read_events_log(
         maxlen=lines if lines > 0 else None
     )
     total_matched = 0
-    with events_path.open("r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            raw = line.rstrip("\r\n")
-            if not raw:
-                continue
-            parsed = _parse_event_json_line(raw)
-            if _event_record_matches(parsed, events=allowed_events, since_ns=since_ns):
-                total_matched += 1
-                window.append((raw, parsed))
+    paths = _iter_events_log_paths(events_path, include_rotated=include_rotated)
+    for item in _iter_matching_events(paths, events=allowed_events, since_ns=since_ns):
+        total_matched += 1
+        window.append(item)
     return list(window), total_matched
+
+
+def _read_complete_lines_from(path: Path, offset: int) -> tuple[list[str], int]:
+    try:
+        with path.open("rb") as fh:
+            fh.seek(offset)
+            chunk = fh.read()
+    except FileNotFoundError:
+        return [], offset
+    if not chunk:
+        return [], offset
+    last_nl = chunk.rfind(b"\n")
+    if last_nl == -1:
+        return [], offset
+    complete = chunk[: last_nl + 1]
+    decoded = [
+        part.decode("utf-8", errors="replace").rstrip("\r\n")
+        for part in complete.splitlines()
+        if part.strip()
+    ]
+    return decoded, offset + len(complete)
 
 
 def _read_new_complete_lines(
@@ -1040,26 +1116,35 @@ def _read_new_complete_lines(
     except FileNotFoundError:
         return [], offset, prev_file_id
     file_id = (st.st_dev, st.st_ino)
-    eff_offset = 0 if (prev_file_id is not None and file_id != prev_file_id) else offset
+    rotated_tail: list[str] = []
+    if prev_file_id is not None and file_id != prev_file_id:
+        rotated_paths = _iter_events_log_paths(events_path, include_rotated=True)[:-1]
+        matched_idx: int | None = None
+        for idx, cand in enumerate(rotated_paths):
+            try:
+                cst = cand.stat()
+            except FileNotFoundError:
+                continue
+            if (cst.st_dev, cst.st_ino) == prev_file_id:
+                matched_idx = idx
+                if cst.st_size > offset:
+                    tail, _ = _read_complete_lines_from(cand, offset)
+                    rotated_tail.extend(tail)
+                break
+        if matched_idx is not None:
+            for newer in rotated_paths[matched_idx + 1 :]:
+                tail, _ = _read_complete_lines_from(newer, 0)
+                rotated_tail.extend(tail)
+        eff_offset = 0
+    else:
+        eff_offset = offset
     if st.st_size < eff_offset:
         eff_offset = 0
     if st.st_size == eff_offset:
-        return [], eff_offset, file_id
-    with events_path.open("rb") as fh:
-        fh.seek(eff_offset)
-        chunk = fh.read()
-    if not chunk:
-        return [], eff_offset, file_id
-    last_nl = chunk.rfind(b"\n")
-    if last_nl == -1:
-        return [], eff_offset, file_id
-    complete = chunk[: last_nl + 1]
-    new_offset = eff_offset + len(complete)
-    decoded = [
-        part.decode("utf-8", errors="replace").rstrip("\r\n")
-        for part in complete.splitlines()
-        if part.strip()
-    ]
+        return rotated_tail, eff_offset, file_id
+    decoded, new_offset = _read_complete_lines_from(events_path, eff_offset)
+    if rotated_tail:
+        return [*rotated_tail, *decoded], new_offset, file_id
     return decoded, new_offset, file_id
 
 
@@ -1072,6 +1157,7 @@ def follow_events_log(
     since_ns: int | None = None,
     poll_interval: float = 0.2,
     stop_event: threading.Event | None = None,
+    include_rotated: bool = True,
 ) -> int:
     """Emit trailing lines from ``events.jsonl`` and follow newly appended lines until stopped."""
     if lines < 0:
@@ -1079,10 +1165,13 @@ def follow_events_log(
     if not events_path.is_file():
         raise FileNotFoundError(f"Events log file not found: {events_path}")
     allowed_events = frozenset(events) if events else None
-    initial_lines, offset, file_id = _read_new_complete_lines(events_path, 0, None)
     window: collections.deque[tuple[str, dict[str, Any] | None]] = collections.deque(
         maxlen=lines if lines > 0 else None
     )
+    if include_rotated:
+        rot_paths = _iter_events_log_paths(events_path, include_rotated=True)[:-1]
+        window.extend(_iter_matching_events(rot_paths, events=allowed_events, since_ns=since_ns))
+    initial_lines, offset, file_id = _read_new_complete_lines(events_path, 0, None)
     for raw in initial_lines:
         parsed = _parse_event_json_line(raw)
         if _event_record_matches(parsed, events=allowed_events, since_ns=since_ns):

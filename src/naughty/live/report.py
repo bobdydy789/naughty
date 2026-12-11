@@ -808,7 +808,7 @@ def format_event_line(
         ts_str = f"{_fmt_utc_ts(ts_ns)}Z" if ts_ns is not None else raw_ts.strip()
     event_name = str(record.get("event", "event"))
     lowered = event_name.lower()
-    if lowered.endswith("_error") or lowered == "error":
+    if lowered.endswith(("_error", "_tripwire")) or lowered == "error":
         ev_code = f"{_ANSI_BOLD}{_ANSI_RED}"
     elif lowered.endswith("_warning") or lowered == "instrument_missing":
         ev_code = f"{_ANSI_BOLD}{_ANSI_YELLOW}"

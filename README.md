@@ -68,9 +68,9 @@ uv run naughty validate strategies/ema_cross.py:ema_cross --walk-forward --stres
 # Validate statically & compile without touching the network (add --verify-parity for 3-way parity)
 uv run naughty run dry strategies/ema_cross.py --symbol BTC
 
-# Paper trade on live Hyperliquid mainnet feeds + Nautilus Sandbox (add --service for a systemd --user unit)
+# Paper trade on live Hyperliquid mainnet feeds + Nautilus Sandbox (add --service for a Type=notify systemd watchdog unit)
 uv run naughty run paper strategies/ema_cross.py --symbol BTC --timeframe 1m --max-seconds 60
-uv run naughty run paper strategies/ema_cross.py --symbol BTC --timeframe 1m --service
+uv run naughty run paper strategies/ema_cross.py --symbol BTC --timeframe 1m --service --equity-snapshot-interval 60s
 
 # Inspect all managed runs (RUNNING, crashed STALE, STOPPED), tail logs, query ledger, and stop runs
 uv run naughty ps
@@ -323,7 +323,7 @@ print(live_res.summary())
 saved = nt.load_live_state("/tmp/hl_paper_state")
 ```
 
-`nt.paper(...)` connects NautilusTrader v2's native Rust `HyperliquidDataClient` to live Hyperliquid mainnet quotes, trades, mark/index prices, funding, native WS `HyperliquidAllDexsAssetCtxs`, and bars (automatically synthesizing sub-minute `< 1m` bars such as `5s` via `HyperliquidLiveTradeBarStream`), routes orders into Nautilus's `SandboxExecutionClient`, polls bulk `impactPxs` / extended 0xArchive barbell streams via `LiveAuxPollerProtocol`, streams live `liq_buy_usd`/`liq_sell_usd` over `OxArchiveLiveLiquidationStream` whenever an `OxArchive` adapter is attached and required by the strategy, supports external `stop_event` and `on_bar_step` lifecycle hooks, and persists atomic `state.json` + `strategy_state.json` + structured `events.jsonl` + concurrent SQLite WAL `ledger.db` (queryable via `naughty report` / `naughty.live.LiveLedgerReader`) guarded by `naughty.live.StateDirLock` in `state_dir`.
+`nt.paper(...)` connects NautilusTrader v2's native Rust `HyperliquidDataClient` to live Hyperliquid mainnet quotes, trades, mark/index prices, funding, native WS `HyperliquidAllDexsAssetCtxs`, and bars (automatically synthesizing sub-minute `< 1m` bars such as `5s` via `HyperliquidLiveTradeBarStream`), routes orders into Nautilus's `SandboxExecutionClient`, polls bulk `impactPxs` / extended 0xArchive barbell streams via `LiveAuxPollerProtocol`, streams live `liq_buy_usd`/`liq_sell_usd` over `OxArchiveLiveLiquidationStream` whenever an `OxArchive` adapter is attached and required by the strategy, supports external `stop_event` and `on_bar_step` lifecycle hooks, emits `sd_notify` `READY=1`/`WATCHDOG=1`/`STOPPING=1` heartbeats under `--service` (`Type=notify`, `WatchdogSec=60s` via `--watchdog-secs`) alongside a stale-feed liveness tripwire (`--stale-feed-timeout`, default `auto`, raising `nt.StaleFeedError` on silent WS stalls), and persists atomic `state.json` + `strategy_state.json` + size-rotated `events.jsonl` (10 MiB x 5 backups via `--events-max-mb`/`--events-backups`) + concurrent SQLite WAL `ledger.db` (queryable via `naughty report` / `naughty.live.LiveLedgerReader`, with bar-flush `equity_snapshots` throttled to `60s` by default via `--equity-snapshot-interval` / `equity_snapshot_interval_secs`—pass any duration or `0`/`off` for every bar—and automatic drawdown-preserving 7d-raw / 1h-bucket compaction) guarded by `naughty.live.StateDirLock` in `state_dir`.
 
 ### 6. Desired-Position WebSocket Feed into `trade-gw` (`nt.signal_feed`)
 

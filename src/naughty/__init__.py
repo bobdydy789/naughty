@@ -43,6 +43,7 @@ lazy from naughty.expr import (
 lazy from naughty.live import (
     LiveResult,
     ParityReport,
+    StaleFeedError,
     TradeGwSignalFeed,
     live,
     load_live_state,
@@ -165,6 +166,7 @@ __all__ = [
     "PriceRule",
     "Range",
     "SleeveSpec",
+    "StaleFeedError",
     "Strategy",
     "StrategyPlan",
     "StrategyTemplate",

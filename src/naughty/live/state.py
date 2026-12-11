@@ -26,6 +26,8 @@ else:
     _msvcrt = None
 
 EVENTS_FILENAME: Final[str] = "events.jsonl"
+DEFAULT_EVENTS_MAX_BYTES: Final[int] = 10 * 1024 * 1024
+DEFAULT_EVENTS_BACKUP_COUNT: Final[int] = 5
 logger = logging.getLogger(__name__)
 
 
@@ -150,18 +152,40 @@ def load_strategy_state(
 
 
 class _JsonlEventLogger:
-    """Thread-safe structured JSONL logger for live/paper sessions.
+    """Thread-safe structured JSONL logger with size-based atomic rotation.
 
-    Never reopens the log handle after ``close()`` and forwards warning events to Python's
-    standard ``logging`` subsystem so operational issues remain visible even when
-    ``state_dir=None``.
+    Rotates ``events.jsonl`` -> ``events.jsonl.1`` -> ... -> ``events.jsonl.<backup_count>``
+    using atomic ``os.replace`` whenever writing a record would exceed ``max_bytes`` (default:
+    10 MiB x 5 backups = 60 MiB max). Never reopens the log handle after ``close()`` and
+    forwards warning/error/tripwire events to Python's standard ``logging`` subsystem so
+    operational issues remain visible even when ``state_dir=None``.
     """
 
-    def __init__(self, path: Path | None) -> None:
+    def __init__(
+        self,
+        path: Path | None,
+        *,
+        max_bytes: int | None = DEFAULT_EVENTS_MAX_BYTES,
+        backup_count: int = DEFAULT_EVENTS_BACKUP_COUNT,
+    ) -> None:
+        if max_bytes is not None:
+            if isinstance(max_bytes, bool) or int(max_bytes) < 0:
+                raise ValueError(
+                    f"max_bytes must be a non-negative integer or None, got {max_bytes!r}."
+                )
+            eff_max = int(max_bytes) or None
+        else:
+            eff_max = None
+        if isinstance(backup_count, bool) or int(backup_count) < 0:
+            raise ValueError(f"backup_count must be a non-negative integer, got {backup_count!r}.")
         self._path = path
+        self._max_bytes: int | None = eff_max
+        self._backup_count: int = int(backup_count)
         self._lock = threading.Lock()
         self._fh: TextIO | None = None
+        self._bytes_written: int = 0
         self._closed: bool = False
+        self.rotations: int = 0
         if self._path is not None:
             self._path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -169,8 +193,64 @@ class _JsonlEventLogger:
     def closed(self) -> bool:
         return self._closed
 
+    @property
+    def max_bytes(self) -> int | None:
+        return self._max_bytes
+
+    @property
+    def backup_count(self) -> int:
+        return self._backup_count
+
+    def _open_handle_locked(self) -> TextIO:
+        assert self._path is not None
+        fh = self._fh
+        if fh is None or fh.closed:
+            try:
+                self._bytes_written = self._path.stat().st_size
+            except FileNotFoundError:
+                self._bytes_written = 0
+            fh = self._path.open("a", encoding="utf-8")
+            self._fh = fh
+        return fh
+
+    def _rotate_locked(self) -> None:
+        assert self._path is not None
+        fh = self._fh
+        self._fh = None
+        if fh is not None and not fh.closed:
+            fh.flush()
+            fh.close()
+        parent = self._path.parent
+        base_name = self._path.name
+        prefix = f"{base_name}."
+        min_prune = max(1, self._backup_count)
+        with contextlib.suppress(OSError):
+            for entry in parent.iterdir():
+                name = entry.name
+                if not name.startswith(prefix):
+                    continue
+                suffix = name[len(prefix) :]
+                if suffix.isdigit() and int(suffix) >= min_prune and entry.is_file():
+                    with contextlib.suppress(FileNotFoundError):
+                        entry.unlink()
+        if self._backup_count > 0:
+            for idx in range(self._backup_count - 1, 0, -1):
+                src = parent / f"{base_name}.{idx}"
+                if src.exists():
+                    dst = parent / f"{base_name}.{idx + 1}"
+                    src.replace(dst)
+            if self._path.exists():
+                self._path.replace(parent / f"{base_name}.1")
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                self._path.unlink()
+        self._bytes_written = 0
+        self.rotations += 1
+
     def log(self, event: str, **fields: Any) -> None:
-        if event.endswith("_warning") or event == "instrument_missing":
+        if event.endswith(("_error", "_tripwire")):
+            logger.error("live[%s] %s", event, fields)
+        elif event.endswith("_warning") or event == "instrument_missing":
             logger.warning("live[%s] %s", event, fields)
         if self._path is None:
             return
@@ -180,16 +260,22 @@ class _JsonlEventLogger:
             **fields,
         }
         line = json.dumps(record, sort_keys=True, default=str) + "\n"
+        line_bytes = len(line.encode("utf-8"))
         with self._lock:
             if self._closed:
                 logger.debug("Dropping event %r after JsonlEventLogger.close().", event)
                 return
-            fh = self._fh
-            if fh is None or fh.closed:
-                fh = self._path.open("a")
-                self._fh = fh
+            fh = self._open_handle_locked()
+            if (
+                self._max_bytes is not None
+                and self._bytes_written > 0
+                and (self._bytes_written + line_bytes) > self._max_bytes
+            ):
+                self._rotate_locked()
+                fh = self._open_handle_locked()
             fh.write(line)
             fh.flush()
+            self._bytes_written += line_bytes
 
     def close(self) -> None:
         with self._lock:
@@ -213,6 +299,8 @@ class _JsonlEventLogger:
 
 
 __all__ = [
+    "DEFAULT_EVENTS_BACKUP_COUNT",
+    "DEFAULT_EVENTS_MAX_BYTES",
     "EVENTS_FILENAME",
     "StateDirLock",
     "StateDirLockError",

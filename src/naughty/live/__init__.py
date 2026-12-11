@@ -49,6 +49,10 @@ lazy from naughty.live.feed import (
     TradeGwSignalFeed,
 )
 lazy from naughty.live.ledger import (
+    DEFAULT_EQUITY_COMPACTION_INTERVAL_SECS,
+    DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS,
+    DEFAULT_EQUITY_RAW_RETENTION_SECS,
+    DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS,
     LEDGER_FILENAME,
     LEDGER_SCHEMA_VERSION,
     EquitySnapshotRecord,
@@ -130,6 +134,8 @@ lazy from naughty.live.service import (
     unit_name_for_run,
 )
 lazy from naughty.live.state import (
+    DEFAULT_EVENTS_BACKUP_COUNT,
+    DEFAULT_EVENTS_MAX_BYTES,
     EVENTS_FILENAME,
     StateDirLock,
     StateDirLockError,
@@ -143,9 +149,27 @@ lazy from naughty.live.state import (
 lazy from naughty.live.state import (
     _JsonlEventLogger as _JsonlEventLogger,
 )
+lazy from naughty.live.watchdog import (
+    DEFAULT_STALE_FEED_MIN_SECS,
+    DEFAULT_WATCHDOG_SECS,
+    EquitySnapshotIntervalInput,
+    StaleFeedError,
+    StaleFeedTimeoutInput,
+    SystemdNotifier,
+    resolve_equity_snapshot_interval_secs,
+    resolve_stale_feed_timeout_secs,
+)
 lazy from naughty.streams import LiveAuxPollerProtocol as LiveAuxPollerProtocol
 
 __all__ = [
+    "DEFAULT_EQUITY_COMPACTION_INTERVAL_SECS",
+    "DEFAULT_EQUITY_DOWNSAMPLE_BUCKET_SECS",
+    "DEFAULT_EQUITY_RAW_RETENTION_SECS",
+    "DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS",
+    "DEFAULT_EVENTS_BACKUP_COUNT",
+    "DEFAULT_EVENTS_MAX_BYTES",
+    "DEFAULT_STALE_FEED_MIN_SECS",
+    "DEFAULT_WATCHDOG_SECS",
     "EVENTS_FILENAME",
     "LEDGER_FILENAME",
     "LEDGER_SCHEMA_VERSION",
@@ -154,6 +178,7 @@ __all__ = [
     "CellAlign",
     "CommandResult",
     "CommandRunner",
+    "EquitySnapshotIntervalInput",
     "EquitySnapshotRecord",
     "ExecStyleLiteral",
     "FillRecord",
@@ -181,9 +206,12 @@ __all__ = [
     "ServiceInstallResult",
     "SessionMetaRecord",
     "SignalFeedProtocol",
+    "StaleFeedError",
+    "StaleFeedTimeoutInput",
     "StateDirLock",
     "StateDirLockError",
     "StopResult",
+    "SystemdNotifier",
     "TargetModeLiteral",
     "TradeGwSignalFeed",
     "TradeRecord",
@@ -219,8 +247,10 @@ __all__ = [
     "render_systemd_unit",
     "render_table",
     "report_to_json_payload",
+    "resolve_equity_snapshot_interval_secs",
     "resolve_log_source",
     "resolve_run_dir",
+    "resolve_stale_feed_timeout_secs",
     "sanitize_run_name",
     "save_run_manifest",
     "save_strategy_state",
