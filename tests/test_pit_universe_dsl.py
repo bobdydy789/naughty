@@ -91,7 +91,6 @@ def test_listing_age_ast_binding_cse_and_plan_lowering() -> None:
 def test_universe_defaults_unset_max_stale_and_classmethods() -> None:
     """Universe and top_k/bottom_k distinguish omitted max_stale from explicit None."""
     assert nt.Universe is Universe
-    assert nt.UniverseSpec is UniverseSpec
     assert UniverseSpec is Universe
 
     empty = nt.Universe()

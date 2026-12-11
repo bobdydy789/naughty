@@ -1,4 +1,4 @@
-"""Command-line interface for ``naughty`` (init, backtest, run, stop, report)."""
+"""Command-line interface for ``naughty`` (init, backtest, sweep, validate, run, stop, report)."""
 
 import argparse
 import contextlib
@@ -6,6 +6,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass
+lazy import ast
 lazy import hashlib
 lazy import importlib
 lazy import importlib.resources
@@ -13,6 +14,7 @@ lazy import importlib.util
 lazy import inspect
 lazy import json
 lazy import math
+lazy import operator
 lazy import shlex
 lazy import signal
 lazy import threading
@@ -21,7 +23,7 @@ lazy from collections.abc import Callable, Generator, Mapping, Sequence
 lazy from dataclasses import asdict
 lazy from importlib.resources.abc import Traversable
 lazy from pathlib import Path
-lazy from types import ModuleType
+lazy from types import ModuleType, SimpleNamespace
 lazy from typing import Any, Final, TextIO
 
 lazy from nautilus_trader.execution import FeeModel
@@ -31,10 +33,13 @@ lazy from naughty.adapters.hyperliquid import resolve_hl_instrument_id
 lazy from naughty.expr import InvalidExprError, NaughtyError, parse_wall_duration_ns
 lazy from naughty.live.ledger import LEDGER_FILENAME
 lazy from naughty.live.report import (
+    CellAlign,
     ReportSection,
     build_run_report,
     format_run_report,
+    render_table,
     report_to_json_payload,
+    supports_unicode,
 )
 lazy from naughty.live.service import (
     CommandRunner,
@@ -49,10 +54,12 @@ lazy from naughty.live.service import (
 )
 lazy from naughty.runner.data import _DATA_FILE_SUFFIXES
 lazy from naughty.strategy import Strategy, StrategyTemplate
+lazy from naughty.validation.stats import _MINIMIZED_METRICS
 
 type _SubParsersAction = argparse._SubParsersAction[argparse.ArgumentParser]
 type _CommandHandler = Callable[[argparse.Namespace], int]
 type _Strategy = Strategy
+type _StrategyTemplate = StrategyTemplate[Any]
 type _FeeModel = FeeModel
 
 _DEFAULT_PROJECT_FOLDER: Final[str] = "naughty-project"
@@ -177,6 +184,216 @@ def _validate_nonneg_int(value: int, flag_name: str) -> int:
             exit_code=2,
         )
     return value
+
+
+def _validate_finite_float(value: float, flag_name: str) -> float:
+    if not math.isfinite(value):
+        raise CliError(f"{flag_name} must be a finite number, got {value!r}.", exit_code=2)
+    return value
+
+
+def _validate_open_unit_float(value: float, flag_name: str) -> float:
+    if not math.isfinite(value) or not (0.0 < value < 1.0):
+        raise CliError(
+            f"{flag_name} must be strictly between 0 and 1, got {value!r}.",
+            exit_code=2,
+        )
+    return value
+
+
+def _validate_even_int(value: int, flag_name: str, *, minimum: int = 4) -> int:
+    if value < minimum or value % 2 != 0:
+        raise CliError(
+            f"{flag_name} must be an even integer >= {minimum}, got {value!r}.",
+            exit_code=2,
+        )
+    return value
+
+
+def _parse_multipliers_arg(raw: str) -> tuple[float, ...]:
+    tokens = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    if not tokens:
+        raise CliError(
+            f"Invalid --multipliers value {raw!r}: must contain at least one number.",
+            hint="Pass comma-separated non-negative floats (e.g. `--multipliers 1.0,1.5,2.0,3.0`).",
+            exit_code=2,
+        )
+    values: list[float] = []
+    for tok in tokens:
+        try:
+            val = float(tok)
+        except ValueError as exc:
+            raise CliError(
+                f"Invalid number {tok!r} in --multipliers {raw!r}.",
+                hint="Pass comma-separated non-negative floats (e.g. `1.0,1.5,2.0,3.0`).",
+                exit_code=2,
+            ) from exc
+        if not math.isfinite(val) or val < 0.0:
+            raise CliError(
+                f"--multipliers values must be finite numbers >= 0, got {tok!r}.",
+                exit_code=2,
+            )
+        values.append(val)
+    return tuple(values)
+
+
+def _compile_where_predicate(raw: str) -> Callable[[SimpleNamespace], bool]:
+    """Parse a safe boolean filter expression over sweep parameters (no arbitrary eval)."""
+    expr_text = raw.strip()
+    if not expr_text:
+        raise CliError("--where expression cannot be empty.", exit_code=2)
+    try:
+        tree = ast.parse(expr_text, mode="eval")
+    except SyntaxError as exc:
+        raise CliError(
+            f"Invalid --where expression {raw!r}: {exc.msg}",
+            hint="Use a boolean comparison like `--where 'fast < slow'`.",
+            exit_code=2,
+        ) from exc
+
+    unary_ops: dict[type[ast.unaryop], Callable[[Any], Any]] = {
+        ast.UAdd: operator.pos,
+        ast.USub: operator.neg,
+        ast.Not: operator.not_,
+    }
+    bin_ops: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
+        ast.Add: operator.add,
+        ast.Sub: operator.sub,
+        ast.Mult: operator.mul,
+        ast.Div: operator.truediv,
+        ast.FloorDiv: operator.floordiv,
+        ast.Mod: operator.mod,
+        ast.Pow: operator.pow,
+    }
+    cmp_ops: dict[type[ast.cmpop], Callable[[Any, Any], bool]] = {
+        ast.Lt: operator.lt,
+        ast.LtE: operator.le,
+        ast.Gt: operator.gt,
+        ast.GtE: operator.ge,
+        ast.Eq: operator.eq,
+        ast.NotEq: operator.ne,
+        ast.In: lambda a, b: a in b,
+        ast.NotIn: lambda a, b: a not in b,
+    }
+
+    def _validate_node(node: ast.AST) -> None:
+        match node:
+            case ast.Expression(body=body):
+                _validate_node(body)
+            case ast.Constant(value=bool() | int() | float() | str() | None):
+                return
+            case ast.Name(id=ident):
+                if ident.startswith("_"):
+                    raise CliError(
+                        f"Disallowed identifier {ident!r} in --where expression.", exit_code=2
+                    )
+            case ast.Attribute(value=ast.Name(id=base), attr=attr):
+                if base.startswith("_") or attr.startswith("_"):
+                    raise CliError(
+                        f"Disallowed attribute access {base}.{attr} in --where expression.",
+                        exit_code=2,
+                    )
+            case ast.UnaryOp(op=op, operand=operand) if type(op) in unary_ops:
+                _validate_node(operand)
+            case ast.BinOp(left=left, op=op, right=right) if type(op) in bin_ops:
+                _validate_node(left)
+                _validate_node(right)
+            case ast.BoolOp(op=ast.And() | ast.Or(), values=values):
+                for val in values:
+                    _validate_node(val)
+            case ast.Compare(left=left, ops=ops, comparators=comparators):
+                _validate_node(left)
+                for op in ops:
+                    if type(op) not in cmp_ops:
+                        raise CliError(
+                            f"Unsupported comparison operator in --where expression {raw!r}.",
+                            exit_code=2,
+                        )
+                for comp in comparators:
+                    _validate_node(comp)
+            case ast.Tuple(elts=elts) | ast.List(elts=elts) | ast.Set(elts=elts):
+                for elt in elts:
+                    _validate_node(elt)
+            case ast.IfExp(test=test, body=body, orelse=orelse):
+                _validate_node(test)
+                _validate_node(body)
+                _validate_node(orelse)
+            case _:
+                raise CliError(
+                    f"Unsupported syntax ({type(node).__name__}) in --where expression {raw!r}.",
+                    hint="Use comparisons, arithmetic, and `and`/`or`/`not` over parameter names.",
+                    exit_code=2,
+                )
+
+    _validate_node(tree)
+
+    def _eval_node(node: ast.AST, ns: SimpleNamespace) -> Any:
+        params = vars(ns)
+        match node:
+            case ast.Expression(body=body):
+                return _eval_node(body, ns)
+            case ast.Constant(value=val):
+                return val
+            case ast.Name(id=ident):
+                if ident in params:
+                    return params[ident]
+                if ident == "p":
+                    return ns
+                avail = ", ".join(sorted(params)) or "<none>"
+                raise CliError(
+                    f"Unknown parameter {ident!r} in --where {raw!r} (available: {avail}).",
+                    exit_code=2,
+                )
+            case ast.Attribute(value=ast.Name(id=base), attr=attr):
+                target = _eval_node(ast.Name(id=base), ns)
+                if not isinstance(target, SimpleNamespace) or attr not in vars(target):
+                    avail = ", ".join(sorted(params)) or "<none>"
+                    raise CliError(
+                        f"Unknown parameter {base}.{attr} in --where {raw!r} (available: {avail}).",
+                        exit_code=2,
+                    )
+                return vars(target)[attr]
+            case ast.UnaryOp(op=op, operand=operand):
+                return unary_ops[type(op)](_eval_node(operand, ns))
+            case ast.BinOp(left=left, op=op, right=right):
+                return bin_ops[type(op)](_eval_node(left, ns), _eval_node(right, ns))
+            case ast.BoolOp(op=ast.And(), values=values):
+                res: Any = True
+                for val in values:
+                    res = _eval_node(val, ns)
+                    if not res:
+                        return res
+                return res
+            case ast.BoolOp(op=ast.Or(), values=values):
+                res = False
+                for val in values:
+                    res = _eval_node(val, ns)
+                    if res:
+                        return res
+                return res
+            case ast.Compare(left=left, ops=ops, comparators=comparators):
+                lhs = _eval_node(left, ns)
+                for op, comp in zip(ops, comparators, strict=True):
+                    rhs = _eval_node(comp, ns)
+                    if not cmp_ops[type(op)](lhs, rhs):
+                        return False
+                    lhs = rhs
+                return True
+            case ast.Tuple(elts=elts):
+                return tuple(_eval_node(e, ns) for e in elts)
+            case ast.List(elts=elts):
+                return [_eval_node(e, ns) for e in elts]
+            case ast.Set(elts=elts):
+                return {_eval_node(e, ns) for e in elts}
+            case ast.IfExp(test=test, body=body, orelse=orelse):
+                return _eval_node(body, ns) if _eval_node(test, ns) else _eval_node(orelse, ns)
+            case _:  # pragma: no cover - validated statically above
+                raise CliError(f"Unsupported syntax in --where {raw!r}.", exit_code=2)
+
+    def _predicate(ns: SimpleNamespace) -> bool:
+        return bool(_eval_node(tree, ns))
+
+    return _predicate
 
 
 def _parse_cli_duration_ns(raw: str, flag_name: str = "--duration") -> int:
@@ -673,10 +890,25 @@ def _discover_fee_model(
     return raw_model
 
 
-def _load_strategy_target(target: str, params: Mapping[str, Any]) -> LoadedTarget:
-    path_or_mod, attr_name = _split_target_spec(target)
-    module = _import_target_module(path_or_mod)
-    resolved_attr, strat = _discover_strategy_in_module(module, attr_name, params)
+@dataclass(frozen=True, slots=True)
+class _LoadedTemplate:
+    """Resolved ``@nt.strategy`` template plus module-level defaults discovered by the CLI."""
+
+    template: _StrategyTemplate
+    module_name: str
+    attr_name: str
+    default_timeframe: str | None = None
+    default_symbol: str | None = None
+    default_symbols: tuple[str, ...] | None = None
+    default_data: Any = None
+    load_data_fn: Callable[[], Any] | None = None
+    fee_model: _FeeModel | None = None
+    has_adapters: bool = False
+
+
+def _extract_module_defaults(
+    module: ModuleType,
+) -> tuple[str | None, str | None, tuple[str, ...] | None, Any, Callable[[], Any] | None]:
     raw_syms = getattr(module, "SYMBOLS", None)
     default_syms = (
         tuple(raw_syms)
@@ -684,17 +916,128 @@ def _load_strategy_target(target: str, params: Mapping[str, Any]) -> LoadedTarge
         else None
     )
     raw_loader = getattr(module, "load_data", None)
+    return (
+        _str_attr(module, "TIMEFRAME"),
+        _str_attr(module, "SYMBOL"),
+        default_syms,
+        getattr(module, "DATA", None),
+        raw_loader if callable(raw_loader) else None,
+    )
+
+
+def _discover_template_in_module(
+    module: ModuleType,
+    attr_name: str | None,
+) -> tuple[str, _StrategyTemplate]:
+    if attr_name is not None:
+        if not hasattr(module, attr_name):
+            raise CliError(
+                f"Attribute {attr_name!r} not found in module {module.__name__!r}.",
+                hint="Check the attribute name after `:` in your target path.",
+                exit_code=2,
+            )
+        obj = getattr(module, attr_name)
+        if not isinstance(obj, StrategyTemplate):
+            raise CliError(
+                f"Target {attr_name!r} has type {type(obj).__name__!r}; "
+                "expected a `@nt.strategy` StrategyTemplate.",
+                hint=(
+                    "Decorate your strategy function with `@nt.strategy` "
+                    "or point to `path.py:<template>`."
+                ),
+                exit_code=2,
+            )
+        return attr_name, obj
+
+    pub = {k: v for k, v in vars(module).items() if not k.startswith("_")}
+    templates = [(k, v) for k, v in pub.items() if isinstance(v, StrategyTemplate)]
+    if len(templates) == 1:
+        return templates[0]
+    if len(templates) > 1:
+        names = ", ".join(n for n, _ in templates)
+        raise CliError(
+            f"Multiple @nt.strategy templates found ({names}).",
+            hint="Specify one explicitly as `path.py:<name>`.",
+            exit_code=2,
+        )
+    raise CliError(
+        "No `@nt.strategy` StrategyTemplate found in target module.",
+        hint=(
+            "Decorate a parameterized function with `@nt.strategy` or specify `path.py:<template>`."
+        ),
+        exit_code=2,
+    )
+
+
+def _sample_template_strategy(template: _StrategyTemplate) -> Strategy | None:
+    raw_callable: Any = template
+    try:
+        built: Any = raw_callable()
+        if isinstance(built, Strategy):
+            return built
+    except TypeError:
+        pass
+    for _, strat in template.expand_grid():
+        return strat
+    return None
+
+
+def _load_strategy_target(target: str, params: Mapping[str, Any]) -> LoadedTarget:
+    path_or_mod, attr_name = _split_target_spec(target)
+    module = _import_target_module(path_or_mod)
+    resolved_attr, strat = _discover_strategy_in_module(module, attr_name, params)
+    default_tf, default_sym, default_syms, default_data, load_data_fn = _extract_module_defaults(
+        module
+    )
     return LoadedTarget(
         strategy=strat,
         module_name=module.__name__,
         attr_name=resolved_attr,
-        default_timeframe=_str_attr(module, "TIMEFRAME"),
-        default_symbol=_str_attr(module, "SYMBOL"),
+        default_timeframe=default_tf,
+        default_symbol=default_sym,
         default_symbols=default_syms,
-        default_data=getattr(module, "DATA", None),
-        load_data_fn=raw_loader if callable(raw_loader) else None,
+        default_data=default_data,
+        load_data_fn=load_data_fn,
         fee_model=_discover_fee_model(module, strat, params),
     )
+
+
+def _load_template_target(target: str) -> _LoadedTemplate:
+    path_or_mod, attr_name = _split_target_spec(target)
+    module = _import_target_module(path_or_mod)
+    resolved_attr, template = _discover_template_in_module(module, attr_name)
+    default_tf, default_sym, default_syms, default_data, load_data_fn = _extract_module_defaults(
+        module
+    )
+    sample_strat = _sample_template_strategy(template)
+    fee_model = _discover_fee_model(module, sample_strat, {}) if sample_strat is not None else None
+    return _LoadedTemplate(
+        template=template,
+        module_name=module.__name__,
+        attr_name=resolved_attr,
+        default_timeframe=default_tf,
+        default_symbol=default_sym,
+        default_symbols=default_syms,
+        default_data=default_data,
+        load_data_fn=load_data_fn,
+        fee_model=fee_model,
+        has_adapters=bool(sample_strat.adapters) if sample_strat is not None else False,
+    )
+
+
+def _resolve_target_scope(
+    args: argparse.Namespace,
+    loaded: LoadedTarget | _LoadedTemplate,
+    *,
+    fallback_timeframe: str,
+) -> tuple[str, str | None, tuple[str, ...] | None]:
+    timeframe: str = args.timeframe or loaded.default_timeframe or fallback_timeframe
+    symbols = _parse_symbols_arg(args.symbols)
+    symbol: str | None = args.symbol
+    if symbol is None and symbols is None:
+        symbol = loaded.default_symbol
+        symbols = loaded.default_symbols
+    return timeframe, symbol, symbols
 
 
 def _load_command_target(
@@ -703,16 +1046,13 @@ def _load_command_target(
     fallback_timeframe: str,
 ) -> tuple[LoadedTarget, str, str | None, tuple[str, ...] | None]:
     loaded = _load_strategy_target(args.target, _parse_params(args.param))
-    timeframe: str = args.timeframe or loaded.default_timeframe or fallback_timeframe
-    symbols = _parse_symbols_arg(args.symbols)
-    symbol: str | None = args.symbol
-    if symbol is None and symbols is None:
-        symbol = loaded.default_symbol
-        symbols = loaded.default_symbols
+    timeframe, symbol, symbols = _resolve_target_scope(
+        args, loaded, fallback_timeframe=fallback_timeframe
+    )
     return loaded, timeframe, symbol, symbols
 
 
-def _resolve_cli_data(raw_data: str | None, loaded: LoadedTarget) -> Any:
+def _resolve_cli_data(raw_data: str | None, loaded: LoadedTarget | _LoadedTemplate) -> Any:
     if raw_data is not None:
         data_path = Path(raw_data).expanduser()
         if not data_path.exists():
@@ -736,7 +1076,10 @@ def _resolve_cli_data(raw_data: str | None, loaded: LoadedTarget) -> Any:
             return {p.stem: p for p in files}
         return data_path
 
-    if loaded.strategy.adapters:
+    has_adapters = (
+        bool(loaded.strategy.adapters) if isinstance(loaded, LoadedTarget) else loaded.has_adapters
+    )
+    if has_adapters:
         return None
     if loaded.default_data is not None:
         return loaded.default_data
@@ -753,7 +1096,7 @@ def _resolve_cli_data(raw_data: str | None, loaded: LoadedTarget) -> Any:
     )
 
 
-def _cmd_backtest(args: argparse.Namespace) -> int:
+def _validate_backtest_window(args: argparse.Namespace) -> float:
     capital = _validate_positive_float(args.capital, "--capital")
     if args.duration is not None:
         if args.start is not None and args.end is not None:
@@ -766,6 +1109,26 @@ def _cmd_backtest(args: argparse.Namespace) -> int:
                 exit_code=2,
             )
         _parse_cli_duration_ns(args.duration, "--duration")
+    return capital
+
+
+def _render_tearsheet_args(res: Any, args: argparse.Namespace) -> tuple[Path | None, str | None]:
+    if not args.tearsheet:
+        return None, None
+    if args.tearsheet == "-":
+        return (
+            None,
+            res.tearsheet(None, format=args.tearsheet_format, theme=args.theme),
+        )
+    return (
+        res.tearsheet(args.tearsheet, format=args.tearsheet_format, theme=args.theme),
+        None,
+    )
+
+
+def _cmd_backtest(args: argparse.Namespace) -> int:
+    capital = _validate_backtest_window(args)
+    n_trials = _validate_positive_int(args.n_trials, "--n-trials") if args.validate else 1
     loaded, timeframe, symbol, symbols = _load_command_target(args, fallback_timeframe="1h")
     res = nt.run(
         loaded.strategy,
@@ -780,34 +1143,22 @@ def _cmd_backtest(args: argparse.Namespace) -> int:
         venue=args.venue,
         fee_model=loaded.fee_model,
     )
-    tearsheet_path: Path | None = None
-    tearsheet_stdout: str | None = None
-    if args.tearsheet:
-        if args.tearsheet == "-":
-            tearsheet_stdout = res.tearsheet(
-                None,
-                format=args.tearsheet_format,
-                theme=args.theme,
-            )
-        else:
-            tearsheet_path = res.tearsheet(
-                args.tearsheet,
-                format=args.tearsheet_format,
-                theme=args.theme,
-            )
+    tearsheet_path, tearsheet_stdout = _render_tearsheet_args(res, args)
+    val_report = res.validate(n_trials=n_trials, seed=args.seed) if args.validate else None
 
     if args.json:
-        _print_json(
-            {
-                "strategy": res.strategy_name,
-                "timeframe": res.timeframe,
-                "initial_capital": res.initial_capital,
-                "final_equity": res.final_equity,
-                "metrics": dict(res.metrics),
-                "diagnostics": res.diagnose(),
-                "tearsheet": str(tearsheet_path) if tearsheet_path is not None else None,
-            }
-        )
+        payload: dict[str, Any] = {
+            "strategy": res.strategy_name,
+            "timeframe": res.timeframe,
+            "initial_capital": res.initial_capital,
+            "final_equity": res.final_equity,
+            "metrics": dict(res.metrics),
+            "diagnostics": res.diagnose(),
+            "tearsheet": str(tearsheet_path) if tearsheet_path is not None else None,
+        }
+        if val_report is not None:
+            payload["validation"] = val_report.to_dict()
+        _print_json(payload)
     elif not args.quiet:
         if tearsheet_stdout is not None:
             print(tearsheet_stdout)
@@ -819,8 +1170,435 @@ def _cmd_backtest(args: argparse.Namespace) -> int:
             print(_style("\nDiagnostics:", _ANSI_BOLD))
             for key, value in res.diagnose().items():
                 print(f"  {key}: {value}")
+        if val_report is not None:
+            print(f"\n{val_report.summary()}")
         if tearsheet_path is not None:
             print(f"Tearsheet written to {tearsheet_path}")
+    return 0
+
+
+_SWEEP_DISPLAY_METRICS: Final[tuple[tuple[str, str, Callable[[Any], str]], ...]] = (
+    ("total_return", "return", lambda v: f"{float(v) * 100.0:+.2f}%"),
+    ("sharpe", "sharpe", lambda v: f"{float(v):+.3f}"),
+    ("max_drawdown", "max_dd", lambda v: f"{float(v) * 100.0:.2f}%"),
+    ("win_rate", "win_rate", lambda v: f"{float(v) * 100.0:.1f}%"),
+    ("trade_count", "trades", lambda v: f"{int(v)}"),
+    ("final_equity", "final_eq", lambda v: f"{float(v):,.2f}"),
+)
+
+
+def _format_sweep_cell(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, float):
+        return f"{val:g}" if math.isfinite(val) else "nan"
+    return str(val)
+
+
+def _format_sweep_table(df: Any, *, param_cols: Sequence[str], sort_by: str, top: int) -> str:
+    shown = df if top == 0 else df.head(top)
+    metric_specs = list(_SWEEP_DISPLAY_METRICS)
+    displayed_keys = {k for k, _, _ in metric_specs}
+    if sort_by not in displayed_keys and sort_by not in param_cols and sort_by in df.columns:
+        metric_specs.insert(0, (sort_by, sort_by, _format_sweep_cell))
+
+    headers = ["#", *param_cols, *(label for _, label, _ in metric_specs)]
+    alignments: list[CellAlign] = ["right", *("right",) * (len(param_cols) + len(metric_specs))]
+    rows: list[list[str]] = []
+    for rank, row in enumerate(shown.iter_rows(named=True), start=1):
+        cells = [str(rank), *(_format_sweep_cell(row.get(col)) for col in param_cols)]
+        for col_key, _, fmt in metric_specs:
+            val = row.get(col_key)
+            cells.append("n/a" if val is None else fmt(val))
+        rows.append(cells)
+
+    return render_table(
+        headers,
+        rows,
+        alignments=alignments,
+        unicode=supports_unicode(sys.stdout),
+        color=_use_color(sys.stdout),
+    )
+
+
+def _cmd_sweep(args: argparse.Namespace) -> int:
+    capital = _validate_backtest_window(args)
+    max_workers = (
+        _validate_positive_int(args.max_workers, "--max-workers")
+        if args.max_workers is not None
+        else None
+    )
+    top = _validate_nonneg_int(args.top, "--top")
+    where_fn = _compile_where_predicate(args.where) if args.where is not None else None
+    pbo_partitions = (
+        _validate_even_int(args.pbo_partitions, "--pbo-partitions", minimum=4)
+        if args.validate
+        else 16
+    )
+    confidence = (
+        _validate_open_unit_float(args.confidence, "--confidence") if args.validate else 0.95
+    )
+
+    export_path: Path | None = None
+    if args.export is not None:
+        export_path = Path(args.export).expanduser()
+        if export_path.suffix.lower() not in {".csv", ".parquet"}:
+            raise CliError(
+                f"Unsupported --export format {export_path.suffix!r} for {export_path}.",
+                hint="Use a `.csv` or `.parquet` output file path.",
+                exit_code=2,
+            )
+
+    loaded = _load_template_target(args.target)
+    timeframe, symbol, symbols = _resolve_target_scope(args, loaded, fallback_timeframe="1h")
+    grid = nt.sweep(
+        loaded.template,
+        data=_resolve_cli_data(args.data, loaded),
+        timeframe=timeframe,
+        where=where_fn,
+        max_workers=max_workers,
+        symbol=symbol,
+        symbols=symbols,
+        start=args.start,
+        end=args.end,
+        duration=args.duration,
+        capital=capital,
+        venue=args.venue,
+        fee_model=loaded.fee_model,
+    )
+
+    sort_by: str = args.sort_by
+    should_max = False if args.ascending else (sort_by not in _MINIMIZED_METRICS)
+    df = grid.to_polars(sort_by=sort_by, descending=should_max)
+    param_cols = list(grid.results[0].params) if grid.results else []
+    best_res = grid.best(sort_by, maximize=should_max) if grid.results else None
+
+    if export_path is not None:
+        export_path.parent.mkdir(parents=True, exist_ok=True)
+        if export_path.suffix.lower() == ".csv":
+            df.write_csv(export_path)
+        else:
+            df.write_parquet(export_path)
+
+    tearsheet_path: Path | None = None
+    tearsheet_stdout: str | None = None
+    if best_res is not None:
+        tearsheet_path, tearsheet_stdout = _render_tearsheet_args(best_res, args)
+
+    val_dsr: Any = None
+    val_pbo: Any = None
+    val_plateau: Any = None
+    if args.validate and grid.results:
+        val_dsr = grid.dsr(sort_by, maximize=should_max, confidence=confidence)
+        val_plateau = grid.plateau(sort_by, maximize=should_max)
+        if len(grid) >= 2:
+            val_pbo = grid.pbo(
+                n_partitions=pbo_partitions,
+                metric=args.pbo_metric,
+                seed=args.seed,
+            )
+
+    if args.json:
+        payload: dict[str, Any] = {
+            "template": grid.template_name,
+            "timeframe": timeframe,
+            "count": len(grid),
+            "sort_by": sort_by,
+            "descending": should_max,
+            "best": (
+                {
+                    "params": dict(best_res.params),
+                    "final_equity": best_res.final_equity,
+                    "metrics": dict(best_res.metrics),
+                }
+                if best_res is not None
+                else None
+            ),
+            "results": df.to_dicts(),
+            "export": str(export_path) if export_path is not None else None,
+            "tearsheet": str(tearsheet_path) if tearsheet_path is not None else None,
+        }
+        if args.validate:
+            payload["validation"] = (
+                {
+                    "dsr": val_dsr.to_dict(),
+                    "pbo": val_pbo.to_dict() if val_pbo is not None else None,
+                    "plateau": val_plateau.to_dict(),
+                }
+                if grid.results
+                else None
+            )
+        _print_json(payload)
+    elif not args.quiet:
+        if not grid.results:
+            print(f"Sweep {grid.template_name!r} produced 0 results.")
+        else:
+            shown_count = len(grid) if top == 0 else min(top, len(grid))
+            title = _style(
+                f"Sweep: {grid.template_name} ({len(grid)} combinations, showing top "
+                f"{shown_count} by {sort_by})",
+                _ANSI_BOLD,
+            )
+            print(title)
+            print(_format_sweep_table(df, param_cols=param_cols, sort_by=sort_by, top=top))
+            if best_res is not None:
+                print(f"Best params: {best_res.params}")
+        if val_dsr is not None:
+            print(f"\n{val_dsr.summary()}")
+        if val_pbo is not None:
+            print(f"\n{val_pbo.summary()}")
+        elif args.validate and grid.results:
+            print("\nCSCV/PBO skipped: requires at least 2 sweep variants.")
+        if val_plateau is not None:
+            print(f"\n{val_plateau.summary()}")
+        if tearsheet_stdout is not None:
+            print(f"\n{tearsheet_stdout}")
+        if export_path is not None:
+            print(f"Sweep results written to {export_path}")
+        if tearsheet_path is not None:
+            print(f"Best tearsheet written to {tearsheet_path}")
+    return 0
+
+
+def _load_validation_target(
+    args: argparse.Namespace,
+) -> tuple[
+    LoadedTarget | _LoadedTemplate,
+    Strategy | _StrategyTemplate,
+    Callable[[], Strategy],
+]:
+    params = _parse_params(args.param)
+    if params and args.template:
+        raise CliError(
+            "Cannot combine --param with --template.",
+            hint=(
+                "Use --param to evaluate a single concrete strategy, "
+                "or --template for grid optimization."
+            ),
+            exit_code=2,
+        )
+    if params and args.where is not None:
+        raise CliError(
+            "Cannot combine --param with --where.",
+            hint="--where filters `@nt.strategy` template grids; omit --param when using --where.",
+            exit_code=2,
+        )
+
+    path_or_mod, attr_name = _split_target_spec(args.target)
+    module = _import_target_module(path_or_mod)
+    default_tf, default_sym, default_syms, default_data, load_data_fn = _extract_module_defaults(
+        module
+    )
+
+    explicit_template = (
+        not params
+        and attr_name is not None
+        and isinstance(getattr(module, attr_name, None), StrategyTemplate)
+    )
+    prefer_template = bool(args.template or explicit_template or args.where is not None)
+    if prefer_template:
+        resolved_attr, tmpl = _discover_template_in_module(module, attr_name)
+        sample_strat = _sample_template_strategy(tmpl)
+        fee_model = (
+            _discover_fee_model(module, sample_strat, {}) if sample_strat is not None else None
+        )
+        loaded_tmpl = _LoadedTemplate(
+            template=tmpl,
+            module_name=module.__name__,
+            attr_name=resolved_attr,
+            default_timeframe=default_tf,
+            default_symbol=default_sym,
+            default_symbols=default_syms,
+            default_data=default_data,
+            load_data_fn=load_data_fn,
+            fee_model=fee_model,
+            has_adapters=bool(sample_strat.adapters) if sample_strat is not None else False,
+        )
+        return (
+            loaded_tmpl,
+            tmpl,
+            lambda: _instantiate_strategy_obj(tmpl, resolved_attr, {}),
+        )
+
+    # Without --param or --template, if the module exposes only a StrategyTemplate (and no
+    # concrete Strategy), keep the template for Layer-2 grid optimization while instantiating
+    # defaults lazily for Layer-1 / --stress.
+    if not params and attr_name is None:
+        pub = {k: v for k, v in vars(module).items() if not k.startswith("_")}
+        has_concrete = any(
+            isinstance(getattr(module, name, None), Strategy)
+            for name in _CONVENTIONAL_STRATEGY_NAMES
+        ) or any(isinstance(v, Strategy) for v in pub.values())
+        templates = [(k, v) for k, v in pub.items() if isinstance(v, StrategyTemplate)]
+        if not has_concrete and len(templates) == 1:
+            resolved_attr, tmpl = templates[0]
+            sample_strat = _sample_template_strategy(tmpl)
+            fee_model = (
+                _discover_fee_model(module, sample_strat, {}) if sample_strat is not None else None
+            )
+            loaded_tmpl = _LoadedTemplate(
+                template=tmpl,
+                module_name=module.__name__,
+                attr_name=resolved_attr,
+                default_timeframe=default_tf,
+                default_symbol=default_sym,
+                default_symbols=default_syms,
+                default_data=default_data,
+                load_data_fn=load_data_fn,
+                fee_model=fee_model,
+                has_adapters=bool(sample_strat.adapters) if sample_strat is not None else False,
+            )
+            return (
+                loaded_tmpl,
+                tmpl,
+                lambda: _instantiate_strategy_obj(tmpl, resolved_attr, {}),
+            )
+
+    resolved_attr, strat = _discover_strategy_in_module(module, attr_name, params)
+    loaded_strat = LoadedTarget(
+        strategy=strat,
+        module_name=module.__name__,
+        attr_name=resolved_attr,
+        default_timeframe=default_tf,
+        default_symbol=default_sym,
+        default_symbols=default_syms,
+        default_data=default_data,
+        load_data_fn=load_data_fn,
+        fee_model=_discover_fee_model(module, strat, params),
+    )
+    return loaded_strat, strat, lambda: strat
+
+
+def _cmd_validate(args: argparse.Namespace) -> int:
+    capital = _validate_backtest_window(args)
+    run_mcpt = bool(args.mcpt or args.all)
+    run_wfa = bool(args.walk_forward or args.all)
+    run_stress = bool(args.stress or args.all)
+    run_report = bool(args.report or args.all or not (run_mcpt or run_wfa or run_stress))
+
+    max_workers = (
+        _validate_positive_int(args.max_workers, "--max-workers")
+        if args.max_workers is not None
+        else None
+    )
+    where_fn = _compile_where_predicate(args.where) if args.where is not None else None
+    confidence = _validate_open_unit_float(args.confidence, "--confidence")
+    n_trials = _validate_positive_int(args.n_trials, "--n-trials")
+    n_boot = _validate_positive_int(args.n_boot, "--n-boot")
+    n_sims = _validate_positive_int(args.n_sims, "--n-sims")
+    n_blocks = _validate_positive_int(args.n_blocks, "--n-blocks")
+    benchmark_sharpe = _validate_finite_float(args.benchmark_sharpe, "--benchmark-sharpe")
+    n_perms = _validate_positive_int(args.n_perms, "--n-perms")
+    start_index = _validate_nonneg_int(args.start_index, "--start-index")
+    if args.oos_start is not None and start_index > 0:
+        raise CliError(
+            "Cannot combine --oos-start with --start-index > 0.",
+            hint="Use --oos-start for out-of-sample MCPT or --start-index for leading warmup bars.",
+            exit_code=2,
+        )
+    n_splits = _validate_positive_int(args.n_splits, "--n-splits")
+    train_ratio = _validate_open_unit_float(args.train_ratio, "--train-ratio")
+    embargo_bars = _validate_nonneg_int(args.embargo_bars, "--embargo-bars")
+    warmup_bars = _validate_nonneg_int(args.warmup_bars, "--warmup-bars")
+    multipliers = _parse_multipliers_arg(args.multipliers)
+
+    loaded, eval_target, get_concrete = _load_validation_target(args)
+    timeframe, symbol, symbols = _resolve_target_scope(args, loaded, fallback_timeframe="1h")
+    data = _resolve_cli_data(args.data, loaded)
+
+    common_kw: dict[str, Any] = {
+        "data": data,
+        "timeframe": timeframe,
+        "symbol": symbol,
+        "symbols": symbols,
+        "start": args.start,
+        "end": args.end,
+        "duration": args.duration,
+        "capital": capital,
+        "venue": args.venue,
+    }
+
+    concrete_strat: Strategy | None = None
+    if run_report or run_stress:
+        concrete_strat = get_concrete()
+
+    checks: list[str] = []
+    sections: list[str] = []
+    payload: dict[str, Any] = {
+        "strategy": eval_target.name,
+        "timeframe": timeframe,
+        "checks": checks,
+    }
+
+    if run_report:
+        assert concrete_strat is not None
+        bt_res = nt.run(concrete_strat, **common_kw, fee_model=loaded.fee_model)
+        report = bt_res.validate(
+            n_trials=n_trials,
+            n_boot=n_boot,
+            n_sims=n_sims,
+            n_blocks=n_blocks,
+            confidence=confidence,
+            benchmark_sharpe=benchmark_sharpe,
+            seed=args.seed,
+        )
+        checks.append("report")
+        payload["report"] = report.to_dict()
+        sections.append(report.summary())
+
+    if run_mcpt:
+        mcpt_res = nt.mcpt(
+            eval_target,
+            **common_kw,
+            n_perms=n_perms,
+            metric=args.metric,
+            seed=args.seed,
+            where=where_fn,
+            start_index=start_index,
+            oos_start=args.oos_start,
+            permute_volume=not bool(args.no_permute_volume),
+            permute_aux=bool(args.permute_aux),
+            max_workers=max_workers,
+            fee_model=loaded.fee_model,
+        )
+        checks.append("mcpt")
+        payload["mcpt"] = mcpt_res.to_dict()
+        sections.append(mcpt_res.summary())
+
+    if run_wfa:
+        wf_res = nt.walk_forward(
+            eval_target,
+            **common_kw,
+            n_splits=n_splits,
+            train_ratio=train_ratio,
+            anchored=bool(args.anchored),
+            embargo_bars=embargo_bars,
+            warmup_bars=warmup_bars,
+            metric=args.metric,
+            where=where_fn,
+            max_workers=max_workers,
+            fee_model=loaded.fee_model,
+        )
+        checks.append("walk_forward")
+        payload["walk_forward"] = wf_res.to_dict()
+        sections.append(wf_res.summary())
+
+    if run_stress:
+        assert concrete_strat is not None
+        stress_res = nt.stress_test(
+            concrete_strat,
+            **common_kw,
+            multipliers=multipliers,
+            metric=args.metric,
+        )
+        checks.append("stress")
+        payload["stress"] = stress_res.to_dict()
+        sections.append(stress_res.summary())
+
+    if args.json:
+        _print_json(payload)
+    elif not args.quiet:
+        print("\n\n".join(sections))
     return 0
 
 
@@ -1305,6 +2083,7 @@ def _add_subparser(
     description: str | None = None,
     handler: _CommandHandler | None = None,
     with_target: bool = False,
+    with_param: bool = True,
 ) -> argparse.ArgumentParser:
     parser = subparsers.add_parser(
         name,
@@ -1325,12 +2104,13 @@ def _add_subparser(
             action="append",
             help="Comma-separated or repeatable list of traded symbols.",
         )
-        parser.add_argument(
-            "--param",
-            action="append",
-            metavar="KEY=VALUE",
-            help="Override a `@nt.strategy` parameter (repeatable).",
-        )
+        if with_param:
+            parser.add_argument(
+                "--param",
+                action="append",
+                metavar="KEY=VALUE",
+                help="Override a `@nt.strategy` parameter (repeatable).",
+            )
     if handler is not None:
         parser.add_argument("-q", "--quiet", action="store_true", help="Suppress human output.")
         parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
@@ -1342,6 +2122,57 @@ def _add_subparser(
         )
         parser.set_defaults(handler=handler)
     return parser
+
+
+def _add_backtest_common_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "-d",
+        "--data",
+        help="Path to OHLCV `.parquet`/`.csv` file or directory of per-symbol files.",
+    )
+    parser.add_argument("--start", help="Backtest start ISO date/timestamp.")
+    parser.add_argument("--end", help="Backtest end ISO date/timestamp.")
+    parser.add_argument(
+        "--duration",
+        help="Wall-clock backtest window duration (e.g. `24h`, `7d`, `1d12h`).",
+    )
+    parser.add_argument(
+        "--capital",
+        type=float,
+        default=100_000.0,
+        help="Starting capital in quote currency (default: `100000.0`).",
+    )
+    parser.add_argument(
+        "--venue",
+        help=(
+            "Venue preset (e.g. `HYPERLIQUID_PERP`, `HYPERLIQUID_HIP3`, `BINANCE_PERP`, `EQUITY`)."
+        ),
+    )
+
+
+def _add_tearsheet_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--tearsheet",
+        metavar="PATH",
+        help=(
+            "Write a quant tearsheet to `PATH` (infers uPlot `.html`, `.md`, or `.txt` from "
+            "extension; pass `-` to print to stdout)."
+        ),
+    )
+    parser.add_argument(
+        "--tearsheet-format",
+        choices=("auto", "html", "markdown", "terminal"),
+        default="auto",
+        help=(
+            "Tearsheet output format (default: `auto` from file extension, or `terminal` for `-`)."
+        ),
+    )
+    parser.add_argument(
+        "--theme",
+        choices=("auto", "dark", "light"),
+        default="auto",
+        help="HTML tearsheet color theme (default: `auto` following system preference).",
+    )
 
 
 def _add_live_session_flags(
@@ -1417,7 +2248,9 @@ def _build_parser() -> argparse.ArgumentParser:
             "  `naughty init --skill-only`\n"
             "  `naughty backtest strategies/ema_cross.py`\n"
             "  `naughty backtest strategies/ema_cross.py --param fast=9 --param slow=21`\n"
-            "  `naughty backtest strategies/ema_cross.py --duration 7d`\n"
+            "  `naughty backtest strategies/ema_cross.py --validate`\n"
+            "  `naughty sweep strategies/ema_cross.py --where 'fast < slow' --validate`\n"
+            "  `naughty validate strategies/ema_cross.py --stress --walk-forward`\n"
             "  `naughty run dry strategies/ema_cross.py --symbol BTC`\n"
             "  `naughty run paper strategies/ema_cross.py --symbol BTC -t 1m --service`\n"
             "  `naughty report ema-cross-paper --duration 24h`\n"
@@ -1480,57 +2313,14 @@ def _build_parser() -> argparse.ArgumentParser:
             "  `naughty backtest strategies/ema_cross.py`\n"
             "  `naughty backtest strategies/ema_cross.py --param fast=9 --param slow=21`\n"
             "  `naughty backtest strategies/ema_cross.py --data data/btc_1h.parquet --symbol BTC`\n"
-            "  `naughty backtest strategies/ema_cross.py --duration 7d`\n"
+            "  `naughty backtest strategies/ema_cross.py --duration 7d --validate`\n"
             "  `naughty backtest strategies/ema_cross.py --diagnose --json`\n"
         ),
         handler=_cmd_backtest,
         with_target=True,
     )
-    bt_p.add_argument(
-        "-d",
-        "--data",
-        help="Path to OHLCV `.parquet`/`.csv` file or directory of per-symbol files.",
-    )
-    bt_p.add_argument("--start", help="Backtest start ISO date/timestamp.")
-    bt_p.add_argument("--end", help="Backtest end ISO date/timestamp.")
-    bt_p.add_argument(
-        "--duration",
-        help="Wall-clock backtest window duration (e.g. `24h`, `7d`, `1d12h`).",
-    )
-    bt_p.add_argument(
-        "--capital",
-        type=float,
-        default=100_000.0,
-        help="Starting capital in quote currency (default: `100000.0`).",
-    )
-    bt_p.add_argument(
-        "--venue",
-        help=(
-            "Venue preset (e.g. `HYPERLIQUID_PERP`, `HYPERLIQUID_HIP3`, `BINANCE_PERP`, `EQUITY`)."
-        ),
-    )
-    bt_p.add_argument(
-        "--tearsheet",
-        metavar="PATH",
-        help=(
-            "Write a quant tearsheet to `PATH` (infers uPlot `.html`, `.md`, or `.txt` from "
-            "extension; pass `-` to print to stdout)."
-        ),
-    )
-    bt_p.add_argument(
-        "--tearsheet-format",
-        choices=("auto", "html", "markdown", "terminal"),
-        default="auto",
-        help=(
-            "Tearsheet output format (default: `auto` from file extension, or `terminal` for `-`)."
-        ),
-    )
-    bt_p.add_argument(
-        "--theme",
-        choices=("auto", "dark", "light"),
-        default="auto",
-        help="HTML tearsheet color theme (default: `auto` following system preference).",
-    )
+    _add_backtest_common_flags(bt_p)
+    _add_tearsheet_flags(bt_p)
     bt_p.add_argument(
         "--chart",
         action="store_true",
@@ -1538,6 +2328,278 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     bt_p.add_argument(
         "--diagnose", action="store_true", help="Print detailed execution and OMS diagnostics."
+    )
+    bt_p.add_argument(
+        "--validate",
+        action="store_true",
+        help="Run Layer-1 statistical validation (PSR, DSR, Bootstrap, Trade MC, Stability).",
+    )
+    bt_p.add_argument(
+        "--n-trials",
+        type=int,
+        default=1,
+        help="Trial count for DSR adjustment with `--validate` (default: `1`).",
+    )
+    bt_p.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for `--validate` bootstrap/Monte Carlo checks (default: `42`).",
+    )
+
+    sweep_p = _add_subparser(
+        subparsers,
+        "sweep",
+        help_text="Run a parallel parameter-grid sweep on a `@nt.strategy` template.",
+        description=(
+            "Expand a `@nt.strategy` template's parameter grid, execute parallel backtests via "
+            "`nt.sweep(...)`, rank results, and optionally run sweep-level DSR/PBO/Plateau checks."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  `naughty sweep strategies/ema_cross.py`\n"
+            "  `naughty sweep strategies/ema_cross.py --where 'fast < slow' --sort-by sharpe`\n"
+            "  `naughty sweep strategies/ema_cross.py --validate --export sweep.csv`\n"
+            "  `naughty sweep strategies/ema_cross.py:ema_cross --tearsheet best.html --json`\n"
+        ),
+        handler=_cmd_sweep,
+        with_target=True,
+        with_param=False,
+    )
+    _add_backtest_common_flags(sweep_p)
+    sweep_p.add_argument(
+        "--where",
+        metavar="EXPR",
+        help="Safe boolean filter expression over parameter names (e.g. `'fast < slow'`).",
+    )
+    sweep_p.add_argument(
+        "--max-workers",
+        type=int,
+        help="Maximum parallel worker processes (default: automatic).",
+    )
+    sweep_p.add_argument(
+        "--sort-by",
+        default="sharpe",
+        help="Metric column to rank sweep combinations by (default: `sharpe`).",
+    )
+    sweep_p.add_argument(
+        "--ascending",
+        action="store_true",
+        help="Sort ascending instead of maximizing `--sort-by`.",
+    )
+    sweep_p.add_argument(
+        "--top",
+        type=int,
+        default=20,
+        help="Maximum ranked rows to print (default: `20`; `0` = all).",
+    )
+    sweep_p.add_argument(
+        "--export",
+        metavar="PATH",
+        help="Export full ranked sweep table to `.csv` or `.parquet`.",
+    )
+    sweep_p.add_argument(
+        "--validate",
+        action="store_true",
+        help="Run sweep-level overfitting checks (`grid.dsr()`, `grid.pbo()`, `grid.plateau()`).",
+    )
+    sweep_p.add_argument(
+        "--pbo-partitions",
+        type=int,
+        default=16,
+        help="Even partition count >= 4 for CSCV/PBO with `--validate` (default: `16`).",
+    )
+    sweep_p.add_argument(
+        "--pbo-metric",
+        choices=("sharpe", "total_return"),
+        default="sharpe",
+        help="CSCV/PBO scoring metric with `--validate` (default: `sharpe`).",
+    )
+    sweep_p.add_argument(
+        "--confidence",
+        type=float,
+        default=0.95,
+        help="Confidence level in `(0, 1)` for DSR with `--validate` (default: `0.95`).",
+    )
+    sweep_p.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for CSCV/PBO combination sampling (default: `42`).",
+    )
+    _add_tearsheet_flags(sweep_p)
+
+    val_p = _add_subparser(
+        subparsers,
+        "validate",
+        help_text="Run Layer-1 & Layer-2 statistical validation (PSR/DSR/MCPT/WFA/Stress).",
+        description=(
+            "Run statistical validation from `naughty.validation` on a strategy or `@nt.strategy` "
+            "template. Defaults to the Layer-1 bundle (`PSR`, `DSR`, `Bootstrap`, `Trade MC`, "
+            "`Stability`) when no Layer-2 flag (`--mcpt`, `--walk-forward`, `--stress`) is given."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  `naughty validate strategies/ema_cross.py`\n"
+            "  `naughty validate strategies/ema_cross.py --n-trials 20 --json`\n"
+            "  `naughty validate strategies/ema_cross.py --mcpt --n-perms 100`\n"
+            "  `naughty validate strategies/ema_cross.py:ema_cross --walk-forward --n-splits 5`\n"
+            "  `naughty validate strategies/ema_cross.py --stress --multipliers 1,1.5,2,3`\n"
+            "  `naughty validate strategies/ema_cross.py --all --n-perms 50`\n"
+        ),
+        handler=_cmd_validate,
+        with_target=True,
+    )
+    _add_backtest_common_flags(val_p)
+    val_p.add_argument(
+        "--template",
+        action="store_true",
+        help="Target the module's `@nt.strategy` template for grid-optimizing MCPT / WFA.",
+    )
+    val_p.add_argument(
+        "--report",
+        action="store_true",
+        help=(
+            "Run Layer-1 bundle (PSR, DSR, Bootstrap, Trade MC, Stability); "
+            "default if no Layer-2 flag."
+        ),
+    )
+    val_p.add_argument(
+        "--mcpt",
+        action="store_true",
+        help="Run Timothy Masters' Monte Carlo Permutation Test (`nt.mcpt`).",
+    )
+    val_p.add_argument(
+        "--walk-forward",
+        action="store_true",
+        help="Run rolling or anchored Walk-Forward Analysis (`nt.walk_forward`).",
+    )
+    val_p.add_argument(
+        "--stress",
+        action="store_true",
+        help="Run fee & slippage multiplier stress test (`nt.stress_test`).",
+    )
+    val_p.add_argument(
+        "--all",
+        action="store_true",
+        help="Run Layer-1 report plus MCPT, Walk-Forward, and Cost Stress.",
+    )
+    val_p.add_argument(
+        "--metric",
+        default="sharpe",
+        help="Objective metric for MCPT, Walk-Forward, and Stress (default: `sharpe`).",
+    )
+    val_p.add_argument(
+        "--where",
+        metavar="EXPR",
+        help="Safe boolean filter expression for `@nt.strategy` grids in MCPT / WFA.",
+    )
+    val_p.add_argument(
+        "--max-workers",
+        type=int,
+        help="Maximum parallel workers for MCPT / Walk-Forward (default: automatic).",
+    )
+    val_p.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for Bootstrap, Trade MC, and MCPT (default: `42`).",
+    )
+    val_p.add_argument(
+        "--confidence",
+        type=float,
+        default=0.95,
+        help="Confidence level in `(0, 1)` for PSR, DSR, and Bootstrap (default: `0.95`).",
+    )
+    val_p.add_argument(
+        "--n-trials",
+        type=int,
+        default=1,
+        help="Trial count for DSR multiple-testing adjustment (default: `1`).",
+    )
+    val_p.add_argument(
+        "--n-boot",
+        type=int,
+        default=1000,
+        help="Number of block bootstrap resamples (default: `1000`).",
+    )
+    val_p.add_argument(
+        "--n-sims",
+        type=int,
+        default=1000,
+        help="Number of trade-order Monte Carlo shuffles (default: `1000`).",
+    )
+    val_p.add_argument(
+        "--n-blocks",
+        type=int,
+        default=6,
+        help="Number of sub-period LOBO stability blocks (default: `6`).",
+    )
+    val_p.add_argument(
+        "--benchmark-sharpe",
+        type=float,
+        default=0.0,
+        help="Annualized benchmark Sharpe ratio for PSR (default: `0.0`).",
+    )
+    val_p.add_argument(
+        "--n-perms",
+        type=int,
+        default=200,
+        help="Number of bar permutations for `--mcpt` (default: `200`).",
+    )
+    val_p.add_argument(
+        "--oos-start",
+        help="Optional ISO date/timestamp splitting in-sample vs permuted OOS bars for `--mcpt`.",
+    )
+    val_p.add_argument(
+        "--start-index",
+        type=int,
+        default=0,
+        help="Leading unpermuted bars for `--mcpt` (default: `0`).",
+    )
+    val_p.add_argument(
+        "--no-permute-volume",
+        action="store_true",
+        help="Keep bar volume unpermuted during `--mcpt`.",
+    )
+    val_p.add_argument(
+        "--permute-aux",
+        action="store_true",
+        help="Also permute auxiliary streams during `--mcpt`.",
+    )
+    val_p.add_argument(
+        "--n-splits",
+        type=int,
+        default=5,
+        help="Number of chronological folds for `--walk-forward` (default: `5`).",
+    )
+    val_p.add_argument(
+        "--train-ratio",
+        type=float,
+        default=0.7,
+        help="In-sample training fraction in `(0, 1)` for `--walk-forward` (default: `0.7`).",
+    )
+    val_p.add_argument(
+        "--anchored",
+        action="store_true",
+        help="Use expanding anchored training windows instead of rolling for `--walk-forward`.",
+    )
+    val_p.add_argument(
+        "--embargo-bars",
+        type=int,
+        default=0,
+        help="Embargo gap bars between train and test folds for `--walk-forward` (default: `0`).",
+    )
+    val_p.add_argument(
+        "--warmup-bars",
+        type=int,
+        default=0,
+        help="Indicator warmup bars prepended before each OOS test fold (default: `0`).",
+    )
+    val_p.add_argument(
+        "--multipliers",
+        default="1.0,1.5,2.0,3.0",
+        help="Comma-separated cost multipliers for `--stress` (default: `1.0,1.5,2.0,3.0`).",
     )
 
     run_p = _add_subparser(

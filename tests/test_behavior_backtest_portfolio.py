@@ -23,7 +23,12 @@ import naughty as nt
 from conftest import DAY_NS, HOUR_NS, MIN_NS, make_hl_instrument, make_ohlcv_df
 from naughty.adapters import Hyperliquid, OxArchive, ParquetTradFi
 from naughty.adapters.base import AdapterCapabilities, BaseAdapter, synthesize_ticks_from_bars
-from naughty.expr import CompilationError, InvalidExprError, parse_wall_duration_ns
+from naughty.expr import (
+    CompilationError,
+    InvalidExprError,
+    parse_wall_duration_ns,
+    resolve_ffill_limit,
+)
 from naughty.portfolio import (
     BarSnapshot,
     CausalBarRollup,
@@ -1552,11 +1557,11 @@ def test_mode_b_portfolio_model_hybrid_drift_always_close_zero_and_six_dec_no_du
 
 def test_mode_b_ffill_limit_duration_bar_state_and_stale_position_policy() -> None:
     """Duration ffill_limit matches int, stale_bars/active_age track gaps, hold prevents churn."""
-    assert nt.resolve_ffill_limit("1h", "5s") == 720
-    assert nt.resolve_ffill_limit("90s", "1m") == 2
+    assert resolve_ffill_limit("1h", "5s") == 720
+    assert resolve_ffill_limit("90s", "1m") == 2
     for bad in (-1, True, "0s", "10b"):
         with pytest.raises(InvalidExprError, match="ffill_limit"):
-            nt.resolve_ffill_limit(cast("Any", bad), "1h")
+            resolve_ffill_limit(cast("Any", bad), "1h")
 
     ts_all = [_T0_DT + timedelta(hours=i + 1) for i in range(10)]
     ts_alt = [ts_all[i] for i in range(10) if i not in (3, 4, 5, 6)]

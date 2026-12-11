@@ -65,13 +65,19 @@ from conftest import (
 from naughty.adapters.base import LiquidationSide, LiquidationTick
 from naughty.adapters.hyperliquid_ws import SynthesizedBar
 from naughty.expr import close
+from naughty.funding import FundingLedgerFSM, FundingLedgerPhase, FundingSettlementRecord
 from naughty.live import (
     LEDGER_FILENAME,
     RUN_MANIFEST_FILENAME,
     CommandResult,
+    LiveLedger,
     LiveLedgerObserver,
+    LiveLedgerReader,
     LiveSubscriptionPlan,
+    RunStatus,
     ServiceError,
+    StateDirLock,
+    StateDirLockError,
     _CoalescingPollBuffer,
     _JsonlEventLogger,
     _LiveAuxBridgeActor,
@@ -98,12 +104,20 @@ from naughty.live import (
     supports_unicode,
     use_color,
 )
-from naughty.streams import AUX_STREAM_DATA_TYPE, AuxStreamUpdate
+from naughty.strategy import StrategyMode
+from naughty.streams import (
+    AUX_STREAM_DATA_TYPE,
+    AdapterCapabilities,
+    AdapterDataBundle,
+    AuxStreamUpdate,
+    WarmupAdapterProtocol,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from pathlib import Path
 
+    from naughty.compiler import NaughtyStrategy
     from naughty.portfolio import BarSnapshot, PortfolioContext
 
 type _ParityStream = tuple[list[float], list[float], list[float], int, int]
@@ -603,7 +617,7 @@ def test_differential_parity_mode_a_random_bar_funding_liq_streams(stream: _Pari
     )
     assert isinstance(report, nt.ParityReport)
     assert report.passed is True, report.summary()
-    assert report.mode is nt.StrategyMode.MODE_A
+    assert report.mode is StrategyMode.MODE_A
     assert report.compared_bars == len(closes) - warmup_bars
     assert report.max_abs_diff <= 1e-9
     assert report.mismatches == ()
@@ -637,7 +651,7 @@ def test_differential_parity_mode_b_stateful_model_random_streams(stream: _Parit
         capital=100_000.0,
     )
     assert report.passed is True, report.summary()
-    assert report.mode is nt.StrategyMode.MODE_B
+    assert report.mode is StrategyMode.MODE_B
     assert report.compared_bars == len(closes) - warmup_bars
     assert report.max_abs_diff <= 1e-9
     assert report.mismatches == ()
@@ -747,7 +761,7 @@ def test_ledger_accounting_conservation_and_idempotency_property(
     t0 = 1_750_000_000 * _NS_PER_SEC
     exp_closed = exp_fees = exp_funding = exp_open_rpnl = exp_open_upnl = 0.0
 
-    with nt.LiveLedger(db_path) as ledger:
+    with LiveLedger(db_path) as ledger:
         start_ledger_session(
             ledger,
             "prop-ledger",
@@ -793,9 +807,7 @@ def test_ledger_accounting_conservation_and_idempotency_property(
 
         for idx, (sym, rate, sqty, mpx) in enumerate(fundings, start=1):
             cf = -sqty * mpx * rate
-            rec = nt.FundingSettlementRecord(
-                idx, t0 + idx * HOUR_NS, sym, rate, sqty, mpx, cf, False
-            )
+            rec = FundingSettlementRecord(idx, t0 + idx * HOUR_NS, sym, rate, sqty, mpx, cf, False)
             ledger.record_funding(rec)
             ledger.record_funding(rec)
             exp_funding += cf
@@ -803,7 +815,7 @@ def test_ledger_accounting_conservation_and_idempotency_property(
         exp_net = exp_closed + exp_open_rpnl + exp_open_upnl + exp_funding
         ledger.record_equity_snapshot(ts_event=t0 + 50 * HOUR_NS, equity=capital + exp_net)
 
-    with nt.LiveLedgerReader(db_path) as rdr:
+    with LiveLedgerReader(db_path) as rdr:
         rep = rdr.query_report()
         summ = rep.summary
         assert (summ.closed_trades, summ.open_positions, summ.fill_count, summ.funding_count) == (
@@ -854,7 +866,7 @@ def test_ledger_observer_nautilus_pnl_and_commission_parity(tmp_path: Path) -> N
     compiled = strat.compile(instruments={"BTC": str(inst.id)}, timeframe="1h")
 
     db_path = tmp_path / LEDGER_FILENAME
-    with nt.LiveLedger(db_path) as ledger:
+    with LiveLedger(db_path) as ledger:
         start_ledger_session(ledger, "parity", 10_000.0, T0_NS, strategy_name=strat.name)
         compiled.naughty_set_observer(
             LiveLedgerObserver(ledger, symbol_by_inst_id={inst.id: "BTC"})
@@ -872,7 +884,7 @@ def test_ledger_observer_nautilus_pnl_and_commission_parity(tmp_path: Path) -> N
 
     bt_positions = eng["positions"]
     assert len(bt_positions) == 2
-    with nt.LiveLedgerReader(db_path) as rdr:
+    with LiveLedgerReader(db_path) as rdr:
         rep = rdr.query_report()
         assert (len(rep.positions), len(rep.trades), len(rep.fills)) == (0, 2, 5)
         for tr, bt_pos in zip(reversed(rep.trades), bt_positions, strict=True):
@@ -892,7 +904,7 @@ def test_ledger_wal_concurrency_window_baseline_and_csv_export(tmp_path: Path) -
     db_path = tmp_path / LEDGER_FILENAME
     t0 = 1_700_000_000 * _NS_PER_SEC
 
-    with nt.LiveLedger(db_path) as writer:
+    with LiveLedger(db_path) as writer:
         with sqlite3.connect(str(db_path)) as conn:
             assert str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
             assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 1
@@ -918,7 +930,7 @@ def test_ledger_wal_concurrency_window_baseline_and_csv_export(tmp_path: Path) -
 
         def _read() -> None:
             while not done.is_set():
-                with nt.LiveLedger.open_readonly(db_path) as rdr:
+                with LiveLedger.open_readonly(db_path) as rdr:
                     assert rdr.meta() is not None
 
         threads = [
@@ -941,7 +953,7 @@ def test_ledger_wal_concurrency_window_baseline_and_csv_export(tmp_path: Path) -
         )
         writer.record_session_stop(stopped_at_ns=t0 + 36 * HOUR_NS)
 
-    with nt.LiveLedgerReader(db_path) as rdr:
+    with LiveLedgerReader(db_path) as rdr:
         win = rdr.query_report(duration_ns=24 * HOUR_NS)
         assert win.summary.max_drawdown == pytest.approx(0.10)
         assert win.summary.realized_pnl == pytest.approx(-10.0)
@@ -961,12 +973,12 @@ def test_ledger_wal_concurrency_window_baseline_and_csv_export(tmp_path: Path) -
 def test_state_dir_lock_and_strategy_state_recovery_roundtrip(tmp_path: Path) -> None:
     """Exclusive .lock blocks re-entry/subprocesses; strategy+funding state saves atomically."""
     state_dir = tmp_path / "locked_state"
-    with nt.StateDirLock(state_dir) as lock1:
+    with StateDirLock(state_dir) as lock1:
         assert (state_dir / ".lock").is_file()
-        with pytest.raises(nt.StateDirLockError, match="already held"):
+        with pytest.raises(StateDirLockError, match="already held"):
             lock1.acquire()
-        with pytest.raises(nt.StateDirLockError, match="locked by another process"):
-            nt.StateDirLock(state_dir).acquire()
+        with pytest.raises(StateDirLockError, match="locked by another process"):
+            StateDirLock(state_dir).acquire()
 
         probe_code = (
             "import sys; from naughty.live import StateDirLock, StateDirLockError\n"
@@ -978,10 +990,10 @@ def test_state_dir_lock_and_strategy_state_recovery_roundtrip(tmp_path: Path) ->
         )
         assert probe.returncode == 0, f"stderr={probe.stderr!r}"
 
-    with nt.StateDirLock(state_dir):
+    with StateDirLock(state_dir):
         pass
 
-    def _compile_model(model: _CountingPortfolioModel) -> nt.NaughtyStrategy:
+    def _compile_model(model: _CountingPortfolioModel) -> NaughtyStrategy:
         return (
             nt.Strategy("persist_test")
             .weights(model=model, every="1h")
@@ -995,7 +1007,7 @@ def test_state_dir_lock_and_strategy_state_recovery_roundtrip(tmp_path: Path) ->
     assert model_a.bars_seen == 5
 
     t06 = 1_735_689_600_000_000_000
-    ledger_a = nt.FundingLedgerFSM(initial_watermark_ns=t06 - HOUR_NS)
+    ledger_a = FundingLedgerFSM(initial_watermark_ns=t06 - HOUR_NS)
     ledger_a.record_rebalance_cutoff(t06, {"BTC": 1.5})
 
     state_file = tmp_path / "strategy_state.json"
@@ -1007,7 +1019,7 @@ def test_state_dir_lock_and_strategy_state_recovery_roundtrip(tmp_path: Path) ->
     assert loaded_bytes is not None
     assert loaded_ledger is not None
     assert loaded_ledger.state == ledger_a.state
-    assert loaded_ledger.phase is nt.FundingLedgerPhase.AWAITING_DELAYED_SETTLEMENT
+    assert loaded_ledger.phase is FundingLedgerPhase.AWAITING_DELAYED_SETTLEMENT
 
     model_b = _CountingPortfolioModel({"BTC": 0.0})
     _compile_model(model_b).on_load(loaded_bytes)
@@ -1089,8 +1101,8 @@ def test_paper_lifecycle_warmup_reload_and_lock_preservation(
         def __init__(self, frames: dict[str, pl.DataFrame]) -> None:
             self.frames = frames
 
-        def capabilities(self) -> nt.AdapterCapabilities:
-            return nt.AdapterCapabilities(
+        def capabilities(self) -> AdapterCapabilities:
+            return AdapterCapabilities(
                 name=self.name,
                 provides_ohlcv=True,
                 provides_streams=frozenset({"funding"}),
@@ -1101,7 +1113,7 @@ def test_paper_lifecycle_warmup_reload_and_lock_preservation(
         def can_provide_symbol(self, symbol: str) -> bool:
             return symbol in self.frames
 
-        def load_backtest(self, *_a: Any, **_kw: Any) -> nt.AdapterDataBundle | None:
+        def load_backtest(self, *_a: Any, **_kw: Any) -> AdapterDataBundle | None:
             return None
 
         def hydrate_warmup_bulk(
@@ -1116,7 +1128,7 @@ def test_paper_lifecycle_warmup_reload_and_lock_preservation(
             "ETH": _make_hourly_df([50.0 + i for i in range(6)], funding_rates=[0.0002] * 6),
         }
     )
-    assert isinstance(archive, nt.WarmupAdapterProtocol)
+    assert isinstance(archive, WarmupAdapterProtocol)
 
     captured_steps: list[tuple[int, dict[str, float]]] = []
     node_running, stop_ev = threading.Event(), threading.Event()
@@ -1164,7 +1176,7 @@ def test_paper_lifecycle_warmup_reload_and_lock_preservation(
     assert res1.ledger_path == state_dir / LEDGER_FILENAME
     assert (state_dir / "strategy_state.json").is_file()
     assert (state_dir / "state.json").is_file()
-    with nt.LiveLedgerReader(state_dir / LEDGER_FILENAME) as rdr:
+    with LiveLedgerReader(state_dir / LEDGER_FILENAME) as rdr:
         meta = rdr.meta()
         assert meta is not None
         assert meta.run_name == "lifecycle-slug"
@@ -1183,9 +1195,9 @@ def test_paper_lifecycle_warmup_reload_and_lock_preservation(
 
     # Locked state_dir rejects concurrent writer WITHOUT clobbering run.json
     locked_dir = tmp_path / "locked_run"
-    with nt.StateDirLock(locked_dir):
+    with StateDirLock(locked_dir):
         _mark_started(locked_dir, "active-owner", 424242, target="owner.py")
-        with pytest.raises(nt.StateDirLockError):
+        with pytest.raises(StateDirLockError):
             nt.paper(
                 strat2, timeframe="1m", symbol="BTC", state_dir=locked_dir, run_name="intruder"
             )
@@ -1335,12 +1347,12 @@ def test_bridge_on_start_ws_asset_ctxs_dex_filtering_premium_and_funding_cutoff(
 
     compiled.naughty_set_aux = _spy_set_aux  # type: ignore[method-assign]
 
-    ledger_fsm = nt.FundingLedgerFSM(initial_watermark_ns=t06 - HOUR_NS)
+    ledger_fsm = FundingLedgerFSM(initial_watermark_ns=t06 - HOUR_NS)
     state_file = tmp_path / "strategy_state.json"
     db_path = tmp_path / LEDGER_FILENAME
     events_path = tmp_path / "events.jsonl"
 
-    with nt.LiveLedger(db_path) as live_ledger:
+    with LiveLedger(db_path) as live_ledger:
         start_ledger_session(live_ledger, "bridge-ws", 10_000.0, t06, symbols=("BTC", "xyz:XYZ100"))
 
         bridge = _BridgeTestHarness()
@@ -1449,7 +1461,7 @@ def test_bridge_on_start_ws_asset_ctxs_dex_filtering_premium_and_funding_cutoff(
         json.loads(line)["event"] for line in events_path.read_text(encoding="utf-8").splitlines()
     ]
     assert {"session_start", "funding_settlement", "session_stop"} <= set(logged_events)
-    with nt.LiveLedgerReader(db_path) as rdr:
+    with LiveLedgerReader(db_path) as rdr:
         assert rdr.query_report().summary.funding_count == 1
 
 
@@ -1484,7 +1496,7 @@ def test_bridge_quote_trade_htf_flow_liquidation_bucketing_and_nonfinite_filter(
 
     t0 = T0_NS
     db_path = tmp_path / LEDGER_FILENAME
-    with nt.LiveLedger(db_path) as live_ledger:
+    with LiveLedger(db_path) as live_ledger:
         start_ledger_session(
             live_ledger, "flow-liq", 10_000.0, t0, symbols=("BTC", "ETH"), timeframe="1m"
         )
@@ -1574,7 +1586,7 @@ def test_bridge_quote_trade_htf_flow_liquidation_bucketing_and_nonfinite_filter(
             bridge.on_mark_price(_px_ev(iid, price_str, t0 + 6 * MIN_NS))
         bridge.on_stop()
 
-    with nt.LiveLedgerReader(db_path) as rdr:
+    with LiveLedgerReader(db_path) as rdr:
         by_sym = {p.symbol: p.mark_px for p in rdr.query_report().positions}
         assert by_sym == pytest.approx({"BTC": 110.0, "ETH": 60.0})
 
@@ -1753,7 +1765,7 @@ def test_bridge_subminute_synth_drain_cache_error_and_partial_start_cleanup(
     def _boom_positions() -> list[Any]:
         raise RuntimeError("cache unavailable")
 
-    ledger_fsm = nt.FundingLedgerFSM(initial_watermark_ns=t0 - HOUR_NS)
+    ledger_fsm = FundingLedgerFSM(initial_watermark_ns=t0 - HOUR_NS)
     err_bridge = _BridgeTestHarness().configure_for_test(
         strategy_name="cache_err",
         open_positions_fn=_boom_positions,
@@ -2255,8 +2267,8 @@ def test_service_paths_status_escaping_and_stop_safety(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Service helpers enforce error hierarchy, slugs, escaping, secret refusal, and stop safety."""
-    assert issubclass(nt.StateDirLockError, nt.NaughtyError)
-    assert issubclass(nt.StateDirLockError, RuntimeError)
+    assert issubclass(StateDirLockError, nt.NaughtyError)
+    assert issubclass(StateDirLockError, RuntimeError)
     assert issubclass(ServiceError, nt.NaughtyError)
 
     for var in ("NAUGHTY_RUNS_DIR", "XDG_DATA_HOME", "NAUGHTY_SYSTEMD_USER_DIR", "XDG_CONFIG_HOME"):
@@ -2274,12 +2286,12 @@ def test_service_paths_status_escaping_and_stop_safety(
     empty, stale = tmp_path / "empty", tmp_path / "stale"
     empty.mkdir()
     stale.mkdir()
-    assert inspect_run_status(empty).status is nt.RunStatus.UNKNOWN
+    assert inspect_run_status(empty).status is RunStatus.UNKNOWN
     _mark_started(stale, "stale", os.getpid())
-    assert inspect_run_status(stale).status is nt.RunStatus.STALE
+    assert inspect_run_status(stale).status is RunStatus.STALE
     stale_res = stop_run(stale)
     assert stale_res.stopped_via == "already_stopped"
-    assert stale_res.status is nt.RunStatus.STOPPED
+    assert stale_res.status is RunStatus.STOPPED
 
     exec_start = build_service_exec_start(
         mode="paper",
@@ -2397,7 +2409,7 @@ def test_stop_real_subprocess_sigterm_force_sigkill_and_timeout(
         assert proc.stdout is not None
         assert proc.stdout.readline().strip() == "LOCKED"
         _mark_started(state_dir, name, proc.pid)
-        assert inspect_run_status(state_dir).status is nt.RunStatus.RUNNING
+        assert inspect_run_status(state_dir).status is RunStatus.RUNNING
         if expected_via is None:
             with pytest.raises(ServiceError, match="did not exit within"):
                 stop_run(state_dir, **stop_kwargs)
@@ -2405,7 +2417,7 @@ def test_stop_real_subprocess_sigterm_force_sigkill_and_timeout(
             assert stop_run(state_dir, **stop_kwargs).stopped_via == expected_via
             proc.wait(timeout=5.0)
             assert wait_until(
-                lambda: inspect_run_status(state_dir).status is nt.RunStatus.STOPPED, timeout=2.0
+                lambda: inspect_run_status(state_dir).status is RunStatus.STOPPED, timeout=2.0
             )
     finally:
         if proc.poll() is None:
@@ -2453,7 +2465,7 @@ def test_report_renderer_alignment_unicode_ascii_and_color_env(
 
     state_dir = tmp_path / "rep_run"
     state_dir.mkdir()
-    with nt.LiveLedger.for_state_dir(state_dir) as ledger:
+    with LiveLedger.for_state_dir(state_dir) as ledger:
         start_ledger_session(ledger, "rep-run", 10_000.0, T0_NS, timeframe="1m")
         ledger.record_session_stop(stopped_at_ns=T0_NS + HOUR_NS)
     _mark_started(state_dir, "rep-run", None)
