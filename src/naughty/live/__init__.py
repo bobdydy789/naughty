@@ -34,9 +34,6 @@ lazy from naughty.live.bridge import (
     _LiveAuxBridgeActor as _LiveAuxBridgeActor,
 )
 lazy from naughty.live.bridge import (
-    _LiveAuxBridgeStrategy as _LiveAuxBridgeStrategy,
-)
-lazy from naughty.live.bridge import (
     _PollPayloadKind as _PollPayloadKind,
 )
 lazy from naughty.live.bridge import (

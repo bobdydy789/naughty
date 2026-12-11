@@ -361,7 +361,6 @@ When trade-gw runs in Docker, trade-gw automatically rewrites a loopback URL (`1
 ## Documentation & Verification
 
 - Agent Skill Runbook: [`.agents/skills/naughty/SKILL.md`](./.agents/skills/naughty/SKILL.md)
-- Full Technical Specification: [`.agents/skills/naughty/references/spec.md`](./.agents/skills/naughty/references/spec.md)
 
 ```bash
 uv run ruff format --check . && uv run ruff check . && uv run ty check && uv run pytest -v

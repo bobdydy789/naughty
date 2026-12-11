@@ -53,7 +53,6 @@ lazy from naughty.compiler.hydration import (
     _AuxStreamCursor,
     _write_ohlcv_row,
     apply_bar_freshness_step,
-    classify_bar_freshness,
     hydrate_frames,
     ingest_historical_warmup_bars,
     populate_aux_for_step,
@@ -76,7 +75,7 @@ lazy from naughty.compiler.precompute import (
 )
 lazy from naughty.compiler.rebalancer import RebalancePhase, RebalancerFSM
 lazy from naughty.compiler.risk import RiskGuard, RiskLimits, RiskOnTrip, RiskTripRecord
-lazy from naughty.compiler.tape import BarFreshness, _compile_tape
+lazy from naughty.compiler.tape import _compile_tape
 lazy from naughty.compiler.valuation import _PortfolioValuation
 lazy from naughty.expr import (
     CompilationError,
@@ -1342,27 +1341,6 @@ class NaughtyStrategy(NautilusStrategy):
             return
         self.naughty_step_timeframe(base_idx, batch)
         self.naughty_finalize_base_step(batch.ts_event, allow_orders=allow_orders)
-
-    # --- Backward-Compatible Private Delegators (for existing tests) ---
-
-    def _step_timeframe_sub_tape(self, tf_idx: int, batch: FlushBatch) -> None:
-        self.naughty_step_timeframe(tf_idx, batch)
-
-    def _classify_bar_freshness(
-        self, *, has_bar: bool, has_init: bool, prev_streak: int
-    ) -> tuple[BarFreshness, int]:
-        return classify_bar_freshness(
-            has_bar=has_bar,
-            has_init=has_init,
-            prev_streak=prev_streak,
-            missing_bar=self._missing_bar,
-            ffill_limit=self._ffill_limit,
-        )
-
-    def _check_mode_a_dynamic_targets_and_scale_out(self, idx: int, ts_event: int) -> None:
-        self._mode_a.check_dynamic_targets_and_scale_out(
-            idx, ts_event, precomp=self._precomp, is_live=self._barrier.is_live
-        )
 
     # --- Nautilus Lifecycle & Data Hooks ---
 

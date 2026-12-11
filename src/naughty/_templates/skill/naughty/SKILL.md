@@ -450,7 +450,3 @@ print(stress.summary())
 | `naughty logs <target>` | Inspect or tail structured `<state_dir>/events.jsonl` or `journalctl --user -u naughty-<name>.service` logs (accepts run name or `state_dir` path). Supports `-n`/`--lines N` (default `50`, `0` = all), `-f`/`--follow`, `--source {auto,events,journal}`, `--event NAME` (filter `events.jsonl` events), `--since SPEC` (wall-clock duration or ISO-8601), `--raw`, `-q`/`--quiet`, `--json`. |
 | `naughty stop <target>` | Stop a running systemd `--user` unit or PID-backed run (accepts run name or `state_dir` path). Supports `--timeout` (default `15.0`s), `--force` (`SIGKILL`), `--clean`/`--remove-service` (disables/deletes `.service` unit & reloads daemon while preserving `state_dir` and `ledger.db`), `-q`/`--quiet`, `--json`. |
 | `naughty report <target>` | Query `<state_dir>/ledger.db` concurrently in WAL read-only mode (accepts run name or `state_dir` path) and display Run & PnL Summary, Open Positions, and Closed Trades tables. Supports `--duration` (trailing wall-clock window), `--section {all,summary,positions,trades}`, `--limit N` (default `20`, `0` = all), `--export-csv DIR`, `-q`/`--quiet`, `--json`. |
-
-## 6. Deep Semantics & Verification
-
-For full compiler internals, adapter protocols, causal alignment contracts, Rust `nautilus_trader.indicators` & `nautilus_trader.analysis` mappings, and `LiveNode` paper/live internals, read [references/spec.md](./references/spec.md).

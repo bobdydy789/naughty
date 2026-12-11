@@ -1,12 +1,6 @@
 """Immutable, statically typed 5D expression AST and scoped CSE primitives."""
 
 lazy from naughty.expr.ast import (
-    _CS_FACTORY as _CS_FACTORY,
-)
-lazy from naughty.expr.ast import (
-    _TA_DISPATCH as _TA_DISPATCH,
-)
-lazy from naughty.expr.ast import (
     ARITHMETIC_BINARY_OPS,
     COMPARISON_BINARY_OPS,
     EQUALITY_COMPARISON_OPS,

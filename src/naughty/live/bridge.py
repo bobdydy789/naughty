@@ -1862,14 +1862,10 @@ class _LiveAuxBridgeActor(DataActor):
         )
 
 
-# Backward-compatible alias for callers/tests referencing the former Strategy subclass name.
-_LiveAuxBridgeStrategy = _LiveAuxBridgeActor
-
 __all__ = [
     "LiveSubscriptionPlan",
     "_CoalescingPollBuffer",
     "_LiveAuxBridgeActor",
-    "_LiveAuxBridgeStrategy",
     "_PollPayloadKind",
     "_PollQueueItem",
     "build_live_subscription_plan",

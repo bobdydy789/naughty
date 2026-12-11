@@ -161,14 +161,18 @@ def starter_project(tmp_path_factory: TempPathFactory) -> tuple[Path, Path]:
     return project_dir, project_dir / "strategies" / "ema_cross.py"
 
 
-@pytest.mark.parametrize("rel", ["SKILL.md", "references/spec.md"])
-def test_bundled_skill_matches_repo_agents_skill(rel: str) -> None:
+def test_bundled_skill_matches_repo_agents_skill() -> None:
     """Bundled skill files shipped in wheel templates stay byte-identical to .agents/skills."""
-    repo_file = _REPO_ROOT / ".agents" / "skills" / "naughty" / rel
-    bundled_file = _REPO_ROOT / "src" / "naughty" / "_templates" / "skill" / "naughty" / rel
-    assert repo_file.is_file()
-    assert bundled_file.is_file()
-    assert bundled_file.read_bytes() == repo_file.read_bytes()
+    repo_dir = _REPO_ROOT / ".agents" / "skills" / "naughty"
+    bundled_dir = _REPO_ROOT / "src" / "naughty" / "_templates" / "skill" / "naughty"
+    repo_files = sorted(p.relative_to(repo_dir) for p in repo_dir.rglob("*") if p.is_file())
+    bundled_files = sorted(
+        p.relative_to(bundled_dir) for p in bundled_dir.rglob("*") if p.is_file()
+    )
+    assert repo_files == bundled_files
+    assert repo_files
+    for rel in repo_files:
+        assert (bundled_dir / rel).read_bytes() == (repo_dir / rel).read_bytes()
 
 
 def test_cli_version_and_help_examples(capsys: CaptureFixture[str]) -> None:
@@ -224,7 +228,6 @@ def test_cli_init_scaffolds_project_force_skill_only_and_tty_guards(
         "README.md",
         "strategies/ema_cross.py",
         ".agents/skills/naughty/SKILL.md",
-        ".agents/skills/naughty/references/spec.md",
     ):
         assert (target / rel).is_file(), f"Missing scaffolded file: {rel}"
 

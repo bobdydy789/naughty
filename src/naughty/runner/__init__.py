@@ -15,9 +15,6 @@ lazy from naughty.runner.data import (
     series_to_nautilus_bars,
 )
 lazy from naughty.runner.data import (
-    _align_reference_series_asof as _align_reference_series_asof,
-)
-lazy from naughty.runner.data import (
     _prepare_dataset as _prepare_dataset,
 )
 lazy from naughty.runner.results import BacktestResult, SweepResult
