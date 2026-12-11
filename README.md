@@ -63,7 +63,43 @@ See [Getting Started and the CLI](./docs/1.1-getting-started-and-cli.md) for all
 
 ## Code Examples
 
-### 1. Mode A: Microstructure + TradFi Guard, Research to Paper/Live
+### 1. Quickstart: Dual-EMA Crossover, Backtest to Paper/Live
+
+```python
+import naughty as nt
+from naughty.ta import close, ema
+
+fast, slow = ema(close, 12), ema(close, 26)
+cross_up = nt.all_of(fast.lag(1) <= slow.lag(1), fast > slow)
+cross_down = nt.all_of(fast.lag(1) >= slow.lag(1), fast < slow)
+
+strat = (
+    nt.Strategy("ema_cross")
+    .use(nt.Hyperliquid(hip3=False, fee_preset="retail_tt"), nt.Binance(market="usdm"))
+    .long(enter=cross_up, exit=cross_down)
+    .short(enter=cross_down, exit=cross_up)
+    .size(pct_equity=0.25)
+    .stop_loss(pct=0.02)
+)
+
+plan = strat.inspect(timeframe="1h")  # static check before loading any data
+res = nt.run(strat, timeframe="1h", symbol="BTC", start="2026-01-01", end="2026-06-01")
+print(res.summary())
+res.tearsheet("ema_cross.html")
+
+# Run the exact same strategy object in paper mode (or nt.live(..., confirm_live=True))
+live_res = nt.paper(
+    strat,
+    timeframe="1m",
+    symbol="BTC",
+    risk_limits=nt.RiskLimits(
+        max_drawdown_pct=0.10, max_daily_loss_pct=0.05, on_trip="flatten_and_halt"
+    ),
+    state_dir="./state/ema_cross",
+)
+```
+
+### 2. Mode A: Microstructure + TradFi Guard on Hyperliquid HIP-3
 
 ```python
 import naughty as nt
@@ -97,24 +133,11 @@ strat = (
     .session_flatten("09:30", tz="America/New_York")
 )
 
-plan = strat.inspect(timeframe="3m")  # static validation before loading any data
 res = nt.run(strat, timeframe="3m", symbol="xyz:XYZ100")
 print(res.summary())
-res.tearsheet("xyz100_tearsheet.html")
-
-# Same strategy object runs in paper or live mode with risk circuit breakers
-live_res = nt.paper(
-    strat,
-    timeframe="3m",
-    symbol="xyz:XYZ100",
-    risk_limits=nt.RiskLimits(
-        max_drawdown_pct=0.10, max_daily_loss_pct=0.05, on_trip="flatten_and_halt"
-    ),
-    state_dir="./state/xyz100_fade",
-)
 ```
 
-### 2. Mode B: Survivorship-Free PIT Cross-Sectional Portfolio
+### 3. Mode B: Survivorship-Free PIT Cross-Sectional Portfolio
 
 ```python
 import naughty as nt
@@ -153,7 +176,7 @@ pit_strat = (
 res = nt.run(pit_strat, timeframe="4h", start="2025-01-01", end="2025-12-31")
 ```
 
-### 3. Parameterized Templates, Parallel Sweeps & Statistical Validation
+### 4. Parameterized Templates, Parallel Sweeps & Statistical Validation
 
 ```python
 from typing import Annotated
