@@ -433,9 +433,7 @@ class NaughtyStrategy(NautilusStrategy):
             build_ctx_cb=self.naughty_build_portfolio_context,
             timeout_cb=self._on_rebalance_timeout_alert,
             stale_position=self._cfg.stale_position,
-            max_stale_bars=resolve_ffill_limit(
-                self._plan.universe_spec.max_stale, base_timeframe
-            ),
+            max_stale_bars=resolve_ffill_limit(self._plan.universe_spec.max_stale, base_timeframe),
         )
 
     # --- Public Introspection, Risk & Emergency Flatten Hooks ---

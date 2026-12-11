@@ -31,7 +31,9 @@ lazy from typing import Any, Final, TextIO
 lazy from nautilus_trader.execution import FeeModel
 
 lazy import naughty as nt
+lazy from naughty.adapters.base import AdapterError
 lazy from naughty.adapters.hyperliquid import resolve_hl_instrument_id
+lazy from naughty.adapters.live_venue import resolve_live_venue
 lazy from naughty.compiler.risk import RiskLimits
 lazy from naughty.expr import InvalidExprError, NaughtyError, parse_wall_duration_ns
 lazy from naughty.live.ledger import (
@@ -1779,14 +1781,28 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             raise CliError(
                 "Refusing to start live trading without --confirm-live.",
                 hint=(
-                    "Live mode places real orders with real capital. Set HL_PRIVATE_KEY in your "
-                    "environment and pass `--confirm-live`, or use `naughty run paper` for "
-                    "simulated execution."
+                    "Live mode places real orders with real capital. Set your venue credentials "
+                    "in your environment (e.g. `HL_PRIVATE_KEY` or `BINANCE_API_KEY` / "
+                    "`BINANCE_API_SECRET`) and pass `--confirm-live`, or use `naughty run paper` "
+                    "for simulated execution."
                 ),
                 exit_code=2,
             )
     else:
         capital = _validate_positive_float(args.capital, "--capital")
+
+    venue_name: str | None = None
+    if args.venue is not None:
+        venue_name = str(args.venue).strip()
+        if not venue_name:
+            raise CliError("--venue must be a non-empty venue name.", exit_code=2)
+        try:
+            probe_venue = resolve_live_venue(venue_name)
+        except (AdapterError, TypeError, ValueError) as exc:
+            raise CliError(str(exc), exit_code=2) from exc
+        close_probe = getattr(probe_venue, "close", None)
+        if callable(close_probe):
+            close_probe()
 
     signal_symbol_map: dict[str, str] | None = None
     signal_max_notional_usd: float | None = None
@@ -1856,6 +1872,13 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
         ev_mb = require_finite_secs(args.events_max_mb, "--events-max-mb", allow_zero=True)
         equity_snapshot_interval_secs = resolve_equity_snapshot_interval_secs(
             args.equity_snapshot_interval
+        )
+        universe_refresh_secs = (
+            require_finite_secs(
+                args.universe_refresh_secs, "--universe-refresh-secs", allow_zero=True
+            )
+            if args.universe_refresh_secs is not None
+            else None
         )
     except ValueError as exc:
         raise CliError(str(exc), exit_code=2) from exc
@@ -1940,6 +1963,7 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             state_dir=resolved_state_dir,
             name=run_name,
             timeframe=timeframe,
+            venue=venue_name,
             symbol=symbol,
             symbols=symbols,
             params=args.param,
@@ -1949,6 +1973,7 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             warmup_minutes=warmup_minutes if args.warmup_minutes != 90 else None,
             warmup_bars=warmup_bars,
             trader_id=args.trader_id,
+            universe_refresh_secs=universe_refresh_secs,
             no_settle_funding=bool(args.no_settle_funding),
             stale_feed_timeout=stale_feed_spec if stale_feed_spec.lower() != "auto" else None,
             equity_snapshot_interval=(
@@ -1956,9 +1981,7 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
                 if equity_snapshot_interval_secs != DEFAULT_EQUITY_SNAPSHOT_INTERVAL_SECS
                 else None
             ),
-            events_max_mb=(
-                ev_mb if ev_mb is not None and ev_mb != default_events_mb else None
-            ),
+            events_max_mb=(ev_mb if ev_mb is not None and ev_mb != default_events_mb else None),
             events_backups=(
                 events_backup_count if events_backup_count != DEFAULT_EVENTS_BACKUP_COUNT else None
             ),
@@ -2012,9 +2035,9 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
             elif is_live:
                 note = _style("note:", f"{_ANSI_BOLD}{_ANSI_YELLOW}", stream=sys.stderr)
                 print(
-                    f"{note} Live credentials (HL_PRIVATE_KEY) are never written inline in "
-                    f"{install_res.unit_name}. Pass --env-file <path> or import them into your "
-                    "systemd user environment.",
+                    f"{note} Live credentials (e.g. HL_PRIVATE_KEY / BINANCE_API_SECRET) are never "
+                    f"written inline in {install_res.unit_name}. Pass --env-file <path> or import "
+                    "them into your systemd user environment.",
                     file=sys.stderr,
                 )
             print(f"  report:    naughty report {install_res.name}")
@@ -2024,8 +2047,10 @@ def _cmd_run_session(args: argparse.Namespace) -> int:
 
     common_kwargs: dict[str, Any] = {
         "timeframe": timeframe,
+        "venue": venue_name,
         "symbol": symbol,
         "symbols": symbols,
+        "universe_refresh_secs": universe_refresh_secs,
         "settle_funding": not bool(args.no_settle_funding),
         "state_dir": resolved_state_dir,
         "max_seconds": max_seconds,
@@ -2607,6 +2632,13 @@ def _add_live_session_flags(
             help="Sandbox starting capital (default: `100000.0`).",
         )
     parser.add_argument(
+        "--venue",
+        help=(
+            "Live/paper venue override (e.g. `hyperliquid`, `binance`, `binance_spot`, "
+            "`binance_coinm`, `okx`, `bybit`, `kraken`, `dydx`, `deribit`)."
+        ),
+    )
+    parser.add_argument(
         "--name",
         help=(
             "Managed run slug (default: sanitized `<strategy>-<mode>`); implies default state dir."
@@ -2648,6 +2680,15 @@ def _add_live_session_flags(
     )
     parser.add_argument(
         "--trader-id", help=f"Custom Nautilus TraderId (default: `{default_trader_id}`)."
+    )
+    parser.add_argument(
+        "--universe-refresh-secs",
+        type=float,
+        metavar="SEC",
+        help=(
+            "Dynamic universe polling interval in seconds to hot-add new listings without "
+            "restart (`0` disables; default: `300` for dynamic universes)."
+        ),
     )
     parser.add_argument(
         "--no-settle-funding",
@@ -3131,16 +3172,17 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "Validate or run a naughty strategy:\n"
             "  `dry`         - static inspect + compile check (zero network, zero orders)\n"
-            "  `paper`       - live Hyperliquid mainnet feeds + Nautilus Sandbox execution\n"
+            "  `paper`       - live exchange feeds (`--venue`) + Nautilus Sandbox execution\n"
             "  `signal-feed` - paper session broadcasting desired positions to `trade-gw` over WS\n"
-            "  `live`        - real Hyperliquid execution "
-            "(requires `HL_PRIVATE_KEY` + `--confirm-live`)"
+            "  `live`        - real exchange execution "
+            "(requires venue credentials + `--confirm-live`)"
         ),
         epilog=(
             "Examples:\n"
             "  `naughty run dry strategies/ema_cross.py --symbol BTC`\n"
             "  `naughty run dry strategies/ema_cross.py --verify-parity`\n"
             "  `naughty run paper strategies/ema_cross.py --symbol BTC -t 1m --max-seconds 60`\n"
+            "  `naughty run paper strategies/ema_cross.py --venue binance --symbol BTCUSDT`\n"
             "  `naughty run signal-feed strategies/ema_cross.py --symbol BTC -t 1m --port 8765`\n"
             "  `naughty run live strategies/ema_cross.py --symbol BTC -t 1m --confirm-live`\n"
         ),
@@ -3170,10 +3212,11 @@ def _build_parser() -> argparse.ArgumentParser:
     paper_p = _add_subparser(
         run_sub,
         "paper",
-        help_text="Paper trade against live Hyperliquid feeds + Nautilus Sandbox.",
+        help_text="Paper trade against live exchange feeds + Nautilus Sandbox.",
         epilog=(
             "Examples:\n"
             "  `naughty run paper strategies/ema_cross.py --symbol BTC -t 1m --max-seconds 60`\n"
+            "  `naughty run paper strategies/ema_cross.py --venue binance --symbol BTCUSDT`\n"
             "  `naughty run paper strategies/ema_cross.py --symbol BTC --state-dir state/paper`\n"
         ),
         handler=_cmd_run_session,
@@ -3186,7 +3229,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "signal-feed",
         help_text="Broadcast paper desired positions to `trade-gw` over a local WebSocket.",
         description=(
-            "Run a paper session against live Hyperliquid feeds + Nautilus Sandbox while "
+            "Run a paper session against live exchange feeds + Nautilus Sandbox while "
             "broadcasting `desired_position` intents to `trade-gw`. "
             "Set `NAUGHTY_SIGNAL_AUTH_TOKEN` (or `--env-file` with `--service`) for bearer auth."
         ),
@@ -3245,10 +3288,12 @@ def _build_parser() -> argparse.ArgumentParser:
     live_p = _add_subparser(
         run_sub,
         "live",
-        help_text="Trade live with real capital (requires `HL_PRIVATE_KEY` + `--confirm-live`).",
+        help_text="Trade live with real capital (requires venue credentials + `--confirm-live`).",
         epilog=(
             "Examples:\n"
             "  `naughty run live strategies/ema_cross.py --symbol BTC -t 1m --confirm-live`\n"
+            "  `naughty run live strategies/ema_cross.py --venue binance --symbol BTCUSDT "
+            "--confirm-live`\n"
             "  `naughty run live strategies/ema_cross.py --symbol BTC --state-dir state/live "
             "--confirm-live`\n"
         ),

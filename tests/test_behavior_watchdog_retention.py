@@ -179,30 +179,24 @@ def test_systemd_notifier_unix_dgram_and_env_parsing(
 
 
 def test_resolve_stale_feed_and_equity_snapshot_durations() -> None:
-    assert (
-        resolve_stale_feed_timeout_secs("auto", timeframe="4h", has_continuous_feed=False)
-        == pytest.approx(2.5 * 14_400.0)
-    )
-    assert (
-        resolve_stale_feed_timeout_secs("auto", timeframe="1m", has_continuous_feed=False)
-        == pytest.approx(DEFAULT_STALE_FEED_MIN_SECS)
-    )
-    assert (
-        resolve_stale_feed_timeout_secs("auto", timeframe="4h", has_continuous_feed=True)
-        == pytest.approx(DEFAULT_STALE_FEED_MIN_SECS)
-    )
-    assert (
-        resolve_stale_feed_timeout_secs("90s", timeframe="1m", has_continuous_feed=False)
-        == pytest.approx(90.0)
-    )
-    assert (
-        resolve_stale_feed_timeout_secs("3m", timeframe="1m", has_continuous_feed=False)
-        == pytest.approx(180.0)
-    )
-    assert (
-        resolve_stale_feed_timeout_secs(45, timeframe="1m", has_continuous_feed=False)
-        == pytest.approx(45.0)
-    )
+    assert resolve_stale_feed_timeout_secs(
+        "auto", timeframe="4h", has_continuous_feed=False
+    ) == pytest.approx(2.5 * 14_400.0)
+    assert resolve_stale_feed_timeout_secs(
+        "auto", timeframe="1m", has_continuous_feed=False
+    ) == pytest.approx(DEFAULT_STALE_FEED_MIN_SECS)
+    assert resolve_stale_feed_timeout_secs(
+        "auto", timeframe="4h", has_continuous_feed=True
+    ) == pytest.approx(DEFAULT_STALE_FEED_MIN_SECS)
+    assert resolve_stale_feed_timeout_secs(
+        "90s", timeframe="1m", has_continuous_feed=False
+    ) == pytest.approx(90.0)
+    assert resolve_stale_feed_timeout_secs(
+        "3m", timeframe="1m", has_continuous_feed=False
+    ) == pytest.approx(180.0)
+    assert resolve_stale_feed_timeout_secs(
+        45, timeframe="1m", has_continuous_feed=False
+    ) == pytest.approx(45.0)
     for disabled in (None, 0, 0.0, "0", "off", "none", "disabled", "false"):
         assert (
             resolve_stale_feed_timeout_secs(disabled, timeframe="1m", has_continuous_feed=False)
@@ -493,7 +487,7 @@ def test_ledger_compact_equity_snapshots_preserves_drawdown_and_idempotency(
             10_500.0,
             12_000.0,  # peak
             11_200.0,
-            9_000.0,   # trough (25% drawdown from 12,000)
+            9_000.0,  # trough (25% drawdown from 12,000)
             9_500.0,
             10_800.0,  # closing snapshot
         ]
@@ -768,8 +762,7 @@ def test_cli_watchdog_and_retention_flags_service_install(
 ) -> None:
     strat_file = tmp_path / "demo_strat.py"
     strat_file.write_text(
-        "import naughty as nt\n"
-        "STRATEGY = nt.Strategy('demo_wd').weights(nt.close * 0.0)\n",
+        "import naughty as nt\nSTRATEGY = nt.Strategy('demo_wd').weights(nt.close * 0.0)\n",
         encoding="utf-8",
     )
     runs_root = tmp_path / "runs"
@@ -843,10 +836,7 @@ def test_cli_watchdog_and_retention_flags_service_install(
         ["--stale-feed-timeout", "not-a-duration"],
     ):
         assert (
-            naughty_cli.main(
-                ["run", "paper", str(strat_file), "--symbol", "BTC", *bad_args]
-            )
-            == 2
+            naughty_cli.main(["run", "paper", str(strat_file), "--symbol", "BTC", *bad_args]) == 2
         )
 
 

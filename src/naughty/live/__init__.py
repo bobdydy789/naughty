@@ -10,14 +10,15 @@ Design invariants:
   ``HyperliquidAllDexsAssetCtxs``) actually required by ``plan.required_streams``,
   ``plan.min_resolution``, and ``settle_funding`` — scaling cleanly to 200+ perpetuals on bar
   timeframes.
-- Native Nautilus v2 Rust execution & data:
-  * ``nt.paper()`` wires Nautilus ``HyperliquidDataClient`` (real mainnet/testnet market
+- Native Nautilus v2 live execution & data across pluggable venues (``Hyperliquid`` default,
+  ``Binance``, or any ``NautilusVenue`` via ``venue=``):
+  * ``nt.paper()`` wires the venue's live Nautilus data client (real mainnet/testnet market
     data) + Nautilus ``SandboxExecutionClient`` (realistic paper fills + fees) +
     ``FundingLedgerFSM`` for hourly ``:00`` perpetual funding attribution.
   * ``nt.signal_feed()`` (or ``nt.paper(..., signal_feed=nt.TradeGwSignalFeed(...))``)
     broadcasts paper-session net positions to ``trade-gw`` over a local WebSocket on
     position changes and bar-close heartbeats without placing exchange orders directly.
-  * ``nt.live()`` wires Nautilus ``HyperliquidDataClient`` + ``HyperliquidExecutionClient``
+  * ``nt.live()`` wires the venue's live Nautilus data & execution clients
     and requires an explicit ``confirm_live=True`` safety flag.
 """
 

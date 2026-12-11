@@ -197,9 +197,7 @@ class RiskGuard:
         self.consecutive_rejections = 0
         self.trip_record = None
 
-    def _trip(
-        self, *, reason: str, detail: str, ts_event: int, equity: float
-    ) -> RiskTripRecord:
+    def _trip(self, *, reason: str, detail: str, ts_event: int, equity: float) -> RiskTripRecord:
         record = RiskTripRecord(
             reason=reason,
             detail=detail,
@@ -217,9 +215,7 @@ class RiskGuard:
         self.blocked_orders += 1
         return reason
 
-    def adjust_for_capital_flow(
-        self, amount: float, *, equity_before: float | None = None
-    ) -> None:
+    def adjust_for_capital_flow(self, amount: float, *, equity_before: float | None = None) -> None:
         """Adjust HWM & daily anchor for an external deposit/withdrawal without false trips."""
         flow = float(amount)
         if not math.isfinite(flow) or flow == 0.0:

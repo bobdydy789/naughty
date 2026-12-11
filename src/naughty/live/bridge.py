@@ -517,13 +517,9 @@ class _LiveAuxBridgeActor(DataActor):
         self._traded_symbols = traded_symbols
         self._reference_symbols = reference_symbols
         canon_fn = (
-            self._live_venue.canonical_symbol
-            if self._live_venue is not None
-            else canonical_hl_coin
+            self._live_venue.canonical_symbol if self._live_venue is not None else canonical_hl_coin
         )
-        self._coin_to_symbol = {
-            k: sym for sym in traded_symbols for k in (sym, canon_fn(sym))
-        }
+        self._coin_to_symbol = {k: sym for sym in traded_symbols for k in (sym, canon_fn(sym))}
         self._funding_ledger = funding_ledger
         self._ledger = ledger
         self._last_mark_sync_mono = 0.0
@@ -672,9 +668,7 @@ class _LiveAuxBridgeActor(DataActor):
             return
         try:
             strat_id = getattr(compiled, "strategy_id", None)
-            foreign = valuation.detect_foreign_positions(
-                cache=compiled.cache, strategy_id=strat_id
-            )
+            foreign = valuation.detect_foreign_positions(cache=compiled.cache, strategy_id=strat_id)
             if foreign:
                 self._logger.log(
                     "shared_account_positions_warning",
@@ -710,9 +704,7 @@ class _LiveAuxBridgeActor(DataActor):
             )
             if math.isfinite(cash) and cash > 0.0:
                 cur_rpnl, _, cur_fund, _ = self._ledger.current_pnl_totals()
-                self._capital_flow.observe(
-                    cash=cash, realized_pnl=cur_rpnl, funding_pnl=cur_fund
-                )
+                self._capital_flow.observe(cash=cash, realized_pnl=cur_rpnl, funding_pnl=cur_fund)
         except Exception:
             pass
 
@@ -1161,9 +1153,7 @@ class _LiveAuxBridgeActor(DataActor):
         next_ctx_mono = -math.inf
         next_tradfi_mono = -math.inf
         next_custom_mono = [-math.inf] * len(custom_pollers)
-        next_universe_mono = (
-            time.monotonic() + universe_iv if universe_iv is not None else math.inf
-        )
+        next_universe_mono = time.monotonic() + universe_iv if universe_iv is not None else math.inf
 
         while not self._stop_event.is_set():
             deadlines: list[float] = []

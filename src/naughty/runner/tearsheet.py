@@ -33,12 +33,8 @@ _THEME_ALIASES: Final[dict[str, Literal["auto", "dark", "light"]]] = {
     "nautilus_dark": "dark",
     "nautilus_light": "light",
 }
-_UPLOT_CDN_CSS: Final[str] = (
-    "https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.min.css"
-)
-_UPLOT_CDN_JS: Final[str] = (
-    "https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.iife.min.js"
-)
+_UPLOT_CDN_CSS: Final[str] = "https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.min.css"
+_UPLOT_CDN_JS: Final[str] = "https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.iife.min.js"
 _PLEX_FONTS_CSS: Final[str] = (
     "https://fonts.googleapis.com/css2?"
     "family=IBM+Plex+Mono:wght@400;500;600&"
@@ -179,9 +175,9 @@ class TearsheetData:
     trade_cum_pnls: np.ndarray
 
 
-def resolve_format(path: str | Path | None, fmt: TearsheetFormat) -> Literal[
-    "html", "markdown", "terminal"
-]:
+def resolve_format(
+    path: str | Path | None, fmt: TearsheetFormat
+) -> Literal["html", "markdown", "terminal"]:
     """Validate and resolve output format from explicit choice or file extension."""
     if fmt not in _VALID_FORMATS:
         raise InvalidExprError(
@@ -586,11 +582,7 @@ def _compute_chart_returns_and_rolling(
         empty_f = np.empty(0, dtype=np.float64)
         return label, r_ts, rets, 0, empty_i, empty_f, empty_f
 
-    win = (
-        (60 if n >= 240 else min(30, max(7, n // 4)))
-        if use_daily
-        else min(60, max(10, n // 5))
-    )
+    win = (60 if n >= 240 else min(30, max(7, n // 4))) if use_daily else min(60, max(10, n // 5))
     win = min(win, n)
     if win < 5:
         empty_i = np.empty(0, dtype=np.int64)
@@ -903,9 +895,7 @@ def tearsheet_to_dict(data: TearsheetData) -> dict[str, Any]:
         "monthly": [
             {
                 "year": yr,
-                "months": {
-                    _MONTH_NAMES[i]: vals[i] for i in range(12) if vals[i] is not None
-                },
+                "months": {_MONTH_NAMES[i]: vals[i] for i in range(12) if vals[i] is not None},
                 "ytd": ytd,
             }
             for yr, vals, ytd in data.monthly_matrix
@@ -1281,9 +1271,7 @@ def render_terminal(data: TearsheetData, *, width: int = 80) -> str:
         hdr = "  Year  " + " ".join(f"{m:>5}" for m in _MONTH_NAMES) + "    YTD"
         m_lines = ["Monthly Returns (%)", hdr, "  " + "─" * (len(hdr) - 2)]
         for yr, vals, ytd in data.monthly_matrix:
-            cells = " ".join(
-                f"{val * 100.0:+5.1f}" if val is not None else "    ·" for val in vals
-            )
+            cells = " ".join(f"{val * 100.0:+5.1f}" if val is not None else "    ·" for val in vals)
             m_lines.append(f"  {yr:<4}  {cells}  {ytd * 100.0:+5.1f}%")
         sections.append("\n".join(m_lines))
 
@@ -1426,9 +1414,7 @@ def render_markdown(data: TearsheetData, *, width: int = 76) -> str:
             "| :--- | " + " | ".join("---:" for _ in _MONTH_NAMES) + " | ---: |",
         ]
         for yr, vals, ytd in data.monthly_matrix:
-            cells = " | ".join(
-                f"{val * 100.0:+.1f}%" if val is not None else "—" for val in vals
-            )
+            cells = " | ".join(f"{val * 100.0:+.1f}%" if val is not None else "—" for val in vals)
             m_lines.append(f"| **{yr}** | {cells} | **{ytd * 100.0:+.1f}%** |")
         parts.append("\n".join(m_lines))
 
@@ -1599,7 +1585,7 @@ def _build_html_tables(data: TearsheetData) -> dict[str, str]:
             m_rows.append(f"<tr>{''.join(tds)}</tr>")
         monthly_html = (
             '<div class="card"><div class="sec-head"><span class="sec-idx">05</span>'
-            '<h3>Monthly Returns Matrix</h3></div>'
+            "<h3>Monthly Returns Matrix</h3></div>"
             '<div class="table-wrap"><table class="heatmap">'
             f"<thead><tr><th>Year</th>{hdr}<th>YTD</th></tr></thead>"
             f"<tbody>{''.join(m_rows)}</tbody></table></div></div>"
@@ -1622,7 +1608,7 @@ def _build_html_tables(data: TearsheetData) -> dict[str, str]:
         )
         dd_html = (
             '<div class="card"><div class="sec-head"><span class="sec-idx">B1</span>'
-            '<h3>Top Drawdown Episodes</h3></div>'
+            "<h3>Top Drawdown Episodes</h3></div>"
             '<div class="table-wrap"><table class="data">'
             "<thead><tr><th>#</th><th>Peak</th><th>Trough</th><th>Recovery</th>"
             "<th class='num'>Depth</th><th class='num'>Duration</th></tr></thead>"
@@ -1631,7 +1617,7 @@ def _build_html_tables(data: TearsheetData) -> dict[str, str]:
     else:
         dd_html = (
             '<div class="card"><div class="sec-head"><span class="sec-idx">B1</span>'
-            '<h3>Top Drawdown Episodes</h3></div>'
+            "<h3>Top Drawdown Episodes</h3></div>"
             '<p class="muted">No underwater drawdown episodes recorded.</p></div>'
         )
 
@@ -1651,7 +1637,7 @@ def _build_html_tables(data: TearsheetData) -> dict[str, str]:
         )
         extra_cards.append(
             '<div class="card"><div class="sec-head"><span class="sec-idx">B2</span>'
-            '<h3>Long vs Short Attribution</h3></div>'
+            "<h3>Long vs Short Attribution</h3></div>"
             '<div class="table-wrap"><table class="data">'
             "<thead><tr><th>Side</th><th class='num'>Trades</th><th class='num'>Win Rate</th>"
             "<th class='num'>PF</th><th class='num'>Net PnL</th>"
@@ -1665,7 +1651,7 @@ def _build_html_tables(data: TearsheetData) -> dict[str, str]:
         )
         extra_cards.append(
             '<div class="card"><div class="sec-head"><span class="sec-idx">B3</span>'
-            '<h3>Execution &amp; Exit Diagnostics</h3></div>'
+            "<h3>Execution &amp; Exit Diagnostics</h3></div>"
             f'<table class="kv"><tbody>{e_rows}</tbody></table></div>'
         )
     if data.benchmark_stats is not None:
@@ -1767,9 +1753,7 @@ def render_html(data: TearsheetData, *, theme: TearsheetTheme = "auto") -> str:
         if data.bar_count > 0 and data.start_ts > 0
         else f"{data.bar_count:,} bars"
     )
-    params_badge = (
-        " · ".join(f"{k}={v}" for k, v in data.params.items()) if data.params else ""
-    )
+    params_badge = " · ".join(f"{k}={v}" for k, v in data.params.items()) if data.params else ""
     meta_line = f"{period} · {data.asset_class}" + (f" · {params_badge}" if params_badge else "")
     html_theme_attr = "" if resolved_theme == "auto" else f' data-theme="{resolved_theme}"'
 

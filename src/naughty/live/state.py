@@ -138,7 +138,7 @@ def consume_flatten_request(state_dir: str | Path) -> dict[str, Any] | None:
     try:
         raw = json.loads(req_path.read_text())
         payload: dict[str, Any] = dict(raw) if isinstance(raw, Mapping) else {"reason": "flatten"}
-    except (OSError, json.JSONDecodeError):
+    except OSError, json.JSONDecodeError:
         payload = {"reason": "flatten"}
     with contextlib.suppress(OSError):
         req_path.unlink()
@@ -194,9 +194,7 @@ def load_strategy_state(
     try:
         payload = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError) as exc:
-        raise CheckpointCompatibilityError(
-            f"Corrupt strategy_state.json at {path}: {exc}"
-        ) from exc
+        raise CheckpointCompatibilityError(f"Corrupt strategy_state.json at {path}: {exc}") from exc
     if not isinstance(payload, Mapping):
         raise CheckpointCompatibilityError(
             f"Invalid strategy_state.json root at {path}: expected JSON object."

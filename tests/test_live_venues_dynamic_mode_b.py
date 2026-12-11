@@ -165,9 +165,8 @@ def _make_bar(inst_id: InstrumentId, ts_ns: int, px: float) -> Bar:
 
 
 def test_strategy_naughty_add_symbols_preserves_state_and_ingests_new_symbol() -> None:
-    strat_spec = (
-        nt.Strategy("dyn_uni_hot_add")
-        .weights(nt.when(nt.close > nt.close.lag(1), 0.5).otherwise(0.0), drift=0.01)
+    strat_spec = nt.Strategy("dyn_uni_hot_add").weights(
+        nt.when(nt.close > nt.close.lag(1), 0.5).otherwise(0.0), drift=0.01
     )
     btc_id = InstrumentId.from_str("BTC-USD-PERP.HYPERLIQUID")
     sol_id = InstrumentId.from_str("SOL-USD-PERP.HYPERLIQUID")
@@ -253,7 +252,7 @@ def test_poll_buffer_preserves_universe_add_and_bridge_poll_universe_once() -> N
     bridge.configure(
         compiled_strategy=compiled,
         symbol_by_inst_id={btc_id: "BTC"},
-        live_venue=venue,  # type: ignore[arg-type]
+        live_venue=venue,  # ty: ignore[invalid-argument-type]
         event_logger=_JsonlEventLogger(None),
         mode="paper",
         strategy_name="bridge_dyn",
@@ -266,8 +265,8 @@ def test_poll_buffer_preserves_universe_add_and_bridge_poll_universe_once() -> N
     )
     # Stub Nautilus Actor request/subscribe calls since actor isn't attached to a live Trader
     requested: list[InstrumentId] = []
-    bridge.request_instrument = requested.append  # type: ignore[method-assign]
-    bridge.subscribe_bars = lambda _bt: None  # type: ignore[method-assign]
+    bridge.request_instrument = requested.append  # ty: ignore[invalid-assignment]
+    bridge.subscribe_bars = lambda _bt: None  # ty: ignore[invalid-assignment]
 
     added = bridge.poll_universe_once()
     assert added == ("ETH",)
@@ -493,7 +492,7 @@ class _SimHarness:
         self.compiled = strat_spec.compile(instruments={"BTC": self.iid}, timeframe="1h")
         # Bind executor host and valuation to this harness
         self.mb = self.compiled._mode_b
-        self.mb._host = self  # type: ignore[assignment]
+        self.mb._host = self  # ty: ignore[invalid-assignment]
         self._meta = _build_inst_meta(self.inst)
         harness = self
 
@@ -522,7 +521,7 @@ class _SimHarness:
             def latest_mark_price(self, idx: int, *, tape: Any, **_kw: Any) -> float:
                 return float(tape.ohlcv[tape.base_tf_idx][idx, 3])
 
-        self.mb._valuation = _SimValuation()  # type: ignore[assignment]
+        self.mb._valuation = _SimValuation()  # ty: ignore[invalid-assignment]
 
     @property
     def cache(self) -> Any:
@@ -565,11 +564,7 @@ class _SimHarness:
                 self.cancel_order(o)
 
     def cancel_order(self, order_or_cid: Any) -> None:
-        o = (
-            order_or_cid
-            if isinstance(order_or_cid, _SimOrder)
-            else self.orders.get(order_or_cid)
-        )
+        o = order_or_cid if isinstance(order_or_cid, _SimOrder) else self.orders.get(order_or_cid)
         if o is not None and not o.is_closed:
             o.is_closed = True
             self.canceled.append(o.client_order_id)
@@ -721,6 +716,7 @@ def test_mode_b_resting_stop_market_placement_fill_cooldown_and_rebalance_cancel
     stop_ord = stop_orders[0]
     assert stop_ord.is_reduce_only is True
     assert stop_ord.side is OrderSide.SELL
+    assert stop_ord.trigger_price is not None
     assert float(stop_ord.trigger_price.as_double()) == pytest.approx(95.0)
     assert float(stop_ord.quantity.as_double()) == pytest.approx(50.0)
     assert h.mb._rebalancer.ctx.legs[0].resting_stop_order_id == stop_ord.client_order_id

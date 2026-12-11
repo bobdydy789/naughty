@@ -1095,9 +1095,7 @@ def _run_node(
                 f"got {universe_refresh_secs!r}"
             )
         elif float(universe_refresh_secs) < 0.0:
-            raise ValueError(
-                f"universe_refresh_secs must be >= 0, got {universe_refresh_secs!r}"
-            )
+            raise ValueError(f"universe_refresh_secs must be >= 0, got {universe_refresh_secs!r}")
         elif float(universe_refresh_secs) == 0.0:
             eff_universe_refresh_secs = None
         else:
@@ -1213,9 +1211,7 @@ def _run_node(
             signal_feed_url=(signal_feed.url if signal_feed is not None else None),
             risk_tripped=bool(rg is not None and rg.is_tripped),
             risk_trip_reason=(
-                rg.trip_record.reason
-                if rg is not None and rg.trip_record is not None
-                else None
+                rg.trip_record.reason if rg is not None and rg.trip_record is not None else None
             ),
             risk_blocks=int(compiled.naughty_diagnostics().get("risk_blocks", 0)),
             flattened_on_stop=bool(compiled.flattened_on_stop),
@@ -1294,8 +1290,9 @@ def paper(
 ) -> LiveResult:
     """Run ``strategy`` in paper-trading mode against live exchange market data + Nautilus Sandbox.
 
-    Uses NautilusTrader v2's native Rust ``HyperliquidDataClient`` paired with
-    ``SandboxExecutionClient``, capability-driven market data subscriptions,
+    Uses NautilusTrader v2's native data client for the configured ``venue`` (default
+    ``Hyperliquid``, or any ``LiveVenueAdapter`` such as ``Binance`` or ``NautilusVenue``)
+    paired with ``SandboxExecutionClient``, capability-driven market data subscriptions,
     ``FundingLedgerFSM`` for hourly ``:00`` perpetual funding accounting, and
     atomic ``state_dir`` persistence protected by an exclusive ``.lock`` file.
 
@@ -1446,7 +1443,10 @@ def live(
     isolate_positions: bool = False,
     _manifest_target: str | None = None,
 ) -> LiveResult:
-    """Run ``strategy`` live with real capital on NautilusTrader v2 ``HyperliquidExecutionClient``.
+    """Run ``strategy`` live with real capital on the configured NautilusTrader v2 venue.
+
+    Uses the attached ``LiveVenueAdapter`` or ``venue=`` override (default ``Hyperliquid``,
+    plus ``Binance`` or any ``NautilusVenue``).
 
     Safety guard: requires explicit ``confirm_live=True`` to prevent accidental live order routing.
     """

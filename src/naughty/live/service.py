@@ -51,6 +51,21 @@ _FORBIDDEN_UNIT_SECRETS: Final[tuple[str, ...]] = (
     "HL_PRIVATE_KEY",
     "HYPERLIQUID_PRIVATE_KEY",
     "NAUGHTY_SIGNAL_AUTH_TOKEN",
+    "BINANCE_API_SECRET",
+    "BINANCE_US_API_SECRET",
+    "BYBIT_API_SECRET",
+    "OKX_API_SECRET",
+    "OKX_API_PASSPHRASE",
+    "KRAKEN_API_SECRET",
+    "DERIBIT_API_SECRET",
+    "DYDX_PRIVATE_KEY",
+    "DYDX_MNEMONIC",
+    "COINBASE_API_SECRET",
+    "POLYMARKET_PRIVATE_KEY",
+    "KALSHI_PRIVATE_KEY",
+)
+_FORBIDDEN_UNIT_SECRET_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b[A-Z][A-Z0-9_]*(?:_PRIVATE_KEY|_API_SECRET|_API_PASSPHRASE|_SECRET_KEY|_AUTH_TOKEN)\b"
 )
 type LogSource = Literal["auto", "events", "journal"]
 type ResolvedLogSource = Literal["events", "journal"]
@@ -609,6 +624,7 @@ def build_service_exec_start(
     state_dir: Path,
     name: str,
     timeframe: str | None = None,
+    venue: str | None = None,
     symbol: str | None = None,
     symbols: Sequence[str] | None = None,
     params: Sequence[str] | None = None,
@@ -618,6 +634,7 @@ def build_service_exec_start(
     warmup_minutes: int | None = None,
     warmup_bars: int | None = None,
     trader_id: str | None = None,
+    universe_refresh_secs: float | None = None,
     no_settle_funding: bool = False,
     stale_feed_timeout: str | float | None = None,
     equity_snapshot_interval: str | float | None = None,
@@ -654,7 +671,7 @@ def build_service_exec_start(
             if val is not None:
                 cmd.extend((flag, str(val)))
 
-    _add_opts((("--timeframe", timeframe), ("--symbol", symbol)))
+    _add_opts((("--timeframe", timeframe), ("--venue", venue), ("--symbol", symbol)))
     if symbols:
         cmd.extend([*("--symbols", sym) for sym in symbols])
     if params:
@@ -670,6 +687,7 @@ def build_service_exec_start(
             ("--warmup-minutes", warmup_minutes),
             ("--warmup-bars", warmup_bars),
             ("--trader-id", trader_id),
+            ("--universe-refresh-secs", universe_refresh_secs),
             ("--stale-feed-timeout", stale_feed_timeout),
             ("--equity-snapshot-interval", equity_snapshot_interval),
             ("--events-max-mb", events_max_mb),
@@ -777,6 +795,10 @@ def render_systemd_unit(
     for forbidden in _FORBIDDEN_UNIT_SECRETS:
         if forbidden in content:
             raise ServiceError(f"Refusing to write secret {forbidden} inline in systemd unit file.")
+    if secret_match := _FORBIDDEN_UNIT_SECRET_RE.search(content):
+        raise ServiceError(
+            f"Refusing to write secret {secret_match.group(0)} inline in systemd unit file."
+        )
     return content
 
 

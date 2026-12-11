@@ -158,8 +158,10 @@ class SystemdNotifier:
         watchdog_usec: int | None = None,
         from_env: bool = True,
     ) -> None:
-        raw_sock = notify_socket if notify_socket is not None else (
-            os.environ.get("NOTIFY_SOCKET") if from_env else None
+        raw_sock = (
+            notify_socket
+            if notify_socket is not None
+            else (os.environ.get("NOTIFY_SOCKET") if from_env else None)
         )
         self._addr = _normalize_notify_socket(raw_sock)
 
@@ -322,10 +324,9 @@ class LivenessMonitor:
                     "stopping for restart"
                 )
                 return False
-        if (
-            (ping_iv := self._notifier.watchdog_ping_interval_secs) is not None
-            and (now_mono - self._last_ping_mono) >= ping_iv
-        ):
+        if (ping_iv := self._notifier.watchdog_ping_interval_secs) is not None and (
+            now_mono - self._last_ping_mono
+        ) >= ping_iv:
             if self._notifier.notify_watchdog(status=status):
                 self.pings_sent += 1
             self._last_ping_mono = now_mono

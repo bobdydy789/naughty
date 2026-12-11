@@ -455,13 +455,9 @@ class OrderSpec:
                 raise InvalidExprError(
                     f"Order.twap(slices=...) must be an int >= 2, got {self.twap_slices!r}."
                 )
-            t_iv = require_finite_number(
-                self.twap_interval_secs, "Order.twap(interval_secs=...)"
-            )
+            t_iv = require_finite_number(self.twap_interval_secs, "Order.twap(interval_secs=...)")
             if t_iv <= 0.0:
-                raise InvalidExprError(
-                    f"Order.twap(interval_secs=...) must be > 0, got {t_iv}."
-                )
+                raise InvalidExprError(f"Order.twap(interval_secs=...) must be > 0, got {t_iv}.")
             object.__setattr__(self, "twap_interval_secs", float(t_iv))
 
 

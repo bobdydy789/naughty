@@ -1661,9 +1661,7 @@ class LiveLedgerReader:
         else:
             profit_factor = 0.0
 
-        max_dd = _compute_max_drawdown(
-            snapshots, initial_peak=dd_initial_peak, capital_flows=flows
-        )
+        max_dd = _compute_max_drawdown(snapshots, initial_peak=dd_initial_peak, capital_flows=flows)
 
         summary = LedgerSummary(
             capital=capital,

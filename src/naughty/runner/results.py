@@ -350,9 +350,7 @@ class BacktestResult:
         if self._equity_raw is not None:
             dd_vals = self._equity_raw[2]
         else:
-            dd_vals = (
-                self._ensure_equity_df().get_column("drawdown").to_numpy().astype(np.float64)
-            )
+            dd_vals = self._ensure_equity_df().get_column("drawdown").to_numpy().astype(np.float64)
         episodes = _tearsheet.detect_drawdown_episodes(
             eq_ts, dd_vals, parse_timeframe_ns(self.timeframe)
         )[:top]

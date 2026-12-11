@@ -158,9 +158,7 @@ class TestRiskLimitsAndGuard:
         assert trip_usd.reason == "max_daily_loss_usd"
 
     def test_order_notional_gross_leverage_and_reduce_only_bypass(self) -> None:
-        guard = RiskGuard(
-            RiskLimits(max_order_notional_usd=5_000.0, max_gross_leverage=1.5)
-        )
+        guard = RiskGuard(RiskLimits(max_order_notional_usd=5_000.0, max_gross_leverage=1.5))
         # Fat-finger notional cap
         notional_block = guard.check_new_order(
             order_notional=6_000.0, current_gross_notional=0.0, equity=100_000.0
@@ -922,9 +920,7 @@ class TestReviewHardeningRegressions:
             compiled._precomp, skip_idxs={0}
         ) == pytest.approx(0.0)
 
-    def test_risk_halt_cancels_resting_entry_orders(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_risk_halt_cancels_resting_entry_orders(self, monkeypatch: pytest.MonkeyPatch) -> None:
         strat = (
             nt.Strategy("halt_cancel")
             .long(enter=nt.close > 0.0, exit=nt.close < 0.0)
@@ -1096,4 +1092,3 @@ class TestReviewHardeningRegressions:
         c1 = strat_pct.compile(instruments={"BTC": _BTC_IID}, timeframe="1h")
         c2 = strat_offset.compile(instruments={"BTC": _BTC_IID}, timeframe="1h")
         assert c1.naughty_plan_fingerprint() != c2.naughty_plan_fingerprint()
-

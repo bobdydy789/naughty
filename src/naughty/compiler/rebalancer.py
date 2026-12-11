@@ -124,11 +124,7 @@ class RebalancerContext:
         self.pending_p1_ids = _parse_cid_set(raw.get("pending_p1_ids"))
         self.pending_p2_ids = _parse_cid_set(raw.get("pending_p2_ids"))
         old_to_new: dict[int, int] | None = (
-            {
-                old_idx: new_idx
-                for new_idx, old_idx in enumerate(lane_map)
-                if old_idx is not None
-            }
+            {old_idx: new_idx for new_idx, old_idx in enumerate(lane_map) if old_idx is not None}
             if lane_map is not None
             else None
         )

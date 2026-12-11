@@ -23,11 +23,14 @@ from naughty.live import (
     CommandResult,
     LiveLedger,
     LiveResult,
+    ServiceError,
     StateDirLock,
+    build_service_exec_start,
     display_width,
     load_run_manifest,
     mark_manifest_started,
     mark_manifest_stopped,
+    render_systemd_unit,
 )
 from naughty.runner import TieredFeeModel
 
@@ -1380,3 +1383,116 @@ def test_license_and_financial_disclaimer_present() -> None:
     assert "## Disclaimer" in readme_text
     assert "financial loss" in readme_text.lower()
     assert "## License" in readme_text
+
+
+def test_cli_venue_universe_refresh_and_multivenue_secret_guards(
+    starter_project: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    capsys: CaptureFixture[str],
+) -> None:
+    """Verify --venue/--universe-refresh-secs CLI+systemd parity & multi-venue secret guards."""
+    _, strat_file = starter_project
+    strat_arg = str(strat_file)
+    calls = _patch_live_runners(monkeypatch)
+
+    assert (
+        cli.main(
+            [
+                "run",
+                "paper",
+                strat_arg,
+                "--venue",
+                "binance",
+                "--universe-refresh-secs",
+                "120",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert calls[-1][0] == "paper"
+    assert calls[-1][1]["venue"] == "binance"
+    assert calls[-1][1]["universe_refresh_secs"] == pytest.approx(120.0)
+
+    assert (
+        cli.main(
+            [
+                "run",
+                "live",
+                strat_arg,
+                "--venue",
+                "binance",
+                "--universe-refresh-secs",
+                "0",
+                "--confirm-live",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert calls[-1][0] == "live"
+    assert calls[-1][1]["venue"] == "binance"
+    assert calls[-1][1]["universe_refresh_secs"] == pytest.approx(0.0)
+
+    for bad_argv in (
+        ["run", "paper", strat_arg, "--venue", "bogus_venue_xyz"],
+        ["run", "paper", strat_arg, "--venue", "   "],
+        ["run", "paper", strat_arg, "--universe-refresh-secs", "-1"],
+    ):
+        assert cli.main(bad_argv) == 2
+        capsys.readouterr()
+
+    exec_start = build_service_exec_start(
+        mode="paper",
+        target=strat_arg,
+        state_dir=tmp_path / "svc_state",
+        name="binance-svc",
+        venue="binance",
+        universe_refresh_secs=0.0,
+    )
+    assert "--venue binance" in exec_start
+    assert "--universe-refresh-secs 0.0" in exec_start
+
+    runs_root, sd_dir = tmp_path / "runs", tmp_path / "sd_user"
+    monkeypatch.setenv("NAUGHTY_RUNS_DIR", str(runs_root))
+    monkeypatch.setenv("NAUGHTY_SYSTEMD_USER_DIR", str(sd_dir))
+    monkeypatch.setattr(cli, "_SERVICE_COMMAND_RUNNER", lambda _cmd: CommandResult(0))
+
+    svc_payload = _run_json(
+        capsys,
+        [
+            "run",
+            "paper",
+            strat_arg,
+            "--name",
+            "binance-paper-svc",
+            "--venue",
+            "binance",
+            "--universe-refresh-secs",
+            "120",
+            "--service",
+            "--json",
+        ],
+    )
+    unit_text = Path(svc_payload["unit_path"]).read_text(encoding="utf-8")
+    assert "--venue binance" in unit_text
+    assert "--universe-refresh-secs 120.0" in unit_text
+
+    for secret_key in (
+        "BINANCE_API_SECRET",
+        "OKX_API_PASSPHRASE",
+        "FOO_PRIVATE_KEY",
+        "BAR_API_SECRET",
+        "CUSTOM_SECRET_KEY",
+    ):
+        with pytest.raises(ServiceError, match=secret_key):
+            render_systemd_unit(
+                name="bad-secret",
+                mode="live",
+                strategy_name="demo",
+                exec_start=f"env {secret_key}=xyz naughty",
+                working_dir=tmp_path,
+            )
