@@ -290,6 +290,8 @@ class _ReusableBacktestSession:
                 fee_model=fee_model,
                 modules=v_modules,
                 allow_cash_borrowing=venue_spec.allow_cash_borrowing,
+                bar_adaptive_high_low_ordering=venue_spec.bar_adaptive_high_low_ordering,
+                bar_execution=venue_spec.bar_execution,
             )
         usd_ccy = Currency.from_str("USD")
         for rv in ref_only_venues:

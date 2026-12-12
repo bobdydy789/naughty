@@ -8,6 +8,7 @@ from math import ceil, floor
 from math import isfinite as _isfinite
 from math import nan as _NAN
 from typing import Any
+
 lazy from nautilus_trader.model import ClientOrderId, OrderSide, Price, TimeInForce
 
 from naughty.compiler._primitives import _QTY_EPS

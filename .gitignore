@@ -27,5 +27,9 @@ Thumbs.db
 .review/
 research/
 strategies/
+data/
+lanes/
+tearsheets-preview/
+.hypothesis/
 out.json
 results_sleeves.json

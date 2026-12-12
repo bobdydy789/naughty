@@ -51,6 +51,7 @@ from naughty.compiler.lifecycle import (
     LifecycleStepDecision,
     UnfilledTerminationOutcome,
 )
+from naughty.compiler.oms_ladder import _LadderMixin
 lazy from naughty.compiler.invariants import (
     check_mode_a_entry_notional,
     check_mode_a_lifecycle_invariant,
@@ -60,7 +61,6 @@ lazy from naughty.compiler.invariants import (
     check_oco_entry_pair,
     check_order_invariants,
 )
-from naughty.compiler.oms_ladder import _LadderMixin
 lazy from naughty.compiler.precompute import PrecomputedTapeState
 lazy from naughty.compiler.tape import CompiledTape
 lazy from naughty.compiler.valuation import _PortfolioValuation
