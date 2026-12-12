@@ -1043,14 +1043,15 @@ def _compute_order_totals(orders: Sequence[Any]) -> tuple[float, float]:
     total_notional = 0.0
     total_commissions = 0.0
     for order in orders:
-        filled = float(order.filled_qty.as_double())
+        filled = order.filled_qty.as_double()
         if filled > 0.0:
             avg_px = order.avg_px
             if avg_px is not None:
                 total_notional += filled * float(avg_px)
         if ord_comms := order.commissions():
             vals = ord_comms.values() if isinstance(ord_comms, Mapping) else ord_comms
-            total_commissions += sum(float(m.as_double()) for m in vals)
+            for m in vals:
+                total_commissions += m.as_double()
     return total_notional, total_commissions
 
 

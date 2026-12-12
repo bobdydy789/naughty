@@ -2,7 +2,7 @@
 
 import math
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -68,6 +68,7 @@ from naughty.compiler import (
     StopCooldownState,
     compile_strategy,
 )
+from naughty.compiler._primitives import _build_inst_meta, _quantize_qty_down
 from naughty.compiler.invariants import (
     OmsInvariantError,
     check_mode_a_entry_notional,
@@ -2262,3 +2263,78 @@ def test_mode_a_dynamic_stop_loss_restart_partial_expiry_and_edge_cases() -> Non
     assert strat6.lifecycle_fsms[0].ctx.state is LifecycleState.EXITING
     assert strat6.naughty_diagnostics()["stop_hits"] == 1
     assert _open_stops(ex6) == []
+
+
+def test_quantize_qty_down_float_fast_path_matches_decimal() -> None:
+    """Float fast path in ``_quantize_qty_down`` matches exact Decimal rounding on boundaries."""
+    for lot in ("1", "0.01", "0.001", "0.0001", "0.000001", "0.05"):
+        inst = make_linear_perp("BTCUSDT", size_increment=lot)
+        meta = _build_inst_meta(inst)
+        inc_dec = meta.size_inc_dec
+        cases = [
+            0.0,
+            -1.0,
+            math.nan,
+            math.inf,
+            1e-10,
+            0.06999999999999998,
+            0.06999999999999999,
+            0.07,
+            0.29,
+            0.299999999999,
+            1.23456789,
+            math.nextafter(16.000002, 0.0),
+            16.000002,
+            math.nextafter(16.000002, math.inf),
+            99.9999999999,
+            12345.6789,
+            1e12,
+        ]
+        for raw in cases:
+            got_f, got_q = _quantize_qty_down(meta, raw)
+            if not math.isfinite(raw) or raw <= 0.0:
+                assert got_f == 0.0 and got_q is None
+                continue
+            ref_dec = (Decimal(str(raw)) / inc_dec).to_integral_value(rounding=ROUND_DOWN) * inc_dec
+            if ref_dec <= 0:
+                assert got_f == 0.0 and got_q is None
+            else:
+                assert got_q is not None
+                assert got_q.as_decimal() == ref_dec
+                assert got_f == float(ref_dec)
+
+
+def test_mode_a_multi_asset_flat_fast_path_preserves_watch() -> None:
+    """Multi-asset Mode A flat no-signal fast path records every symbol's watched columns."""
+    n = 12
+    ts = pl.datetime_range(
+        pl.datetime(2025, 1, 1, 0, 0, time_zone="UTC"),
+        pl.datetime(2025, 1, 1, n - 1, 0, time_zone="UTC"),
+        interval="1h",
+        eager=True,
+    )
+    data = {
+        sym: pl.DataFrame(
+            {
+                "timestamp": ts,
+                "open": [100.0 + i for i in range(n)],
+                "high": [101.0 + i for i in range(n)],
+                "low": [99.0 + i for i in range(n)],
+                "close": [100.0 + i + k for i in range(n)],
+                "volume": [1000.0] * n,
+            }
+        )
+        for k, sym in enumerate(("BTCUSDT", "ETHUSDT", "SOLUSDT"))
+    }
+    spec = (
+        Strategy("ma_flat_watch")
+        .long(enter=close < 0.0, exit=close > 0.0)
+        .size(pct_equity=0.2)
+        .watch(c2=close * 2.0)
+    )
+    res = nt.run(spec, data=data, timeframe="1h", capital=10_000.0)
+    watched = res.watched()
+    assert len(watched) == n * 3
+    assert set(watched["symbol"].to_list()) == {"BTCUSDT", "ETHUSDT", "SOLUSDT"}
+    assert len(res.equity_curve()) == n
+    assert res.final_equity == pytest.approx(10_000.0)

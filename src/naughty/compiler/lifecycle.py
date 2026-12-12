@@ -72,6 +72,9 @@ class LifecycleStepDecision:
     target_side: OrderSide | None = None
 
 
+_NO_ACTION = LifecycleStepDecision()
+
+
 @dataclass(slots=True)
 class FrozenRiskSpec:
     """Risk distances frozen at Mode A entry-order submission time."""
@@ -392,7 +395,7 @@ class LifecycleFSM:
         """
         match self.ctx.state:
             case LifecycleState.FLAT_READY:
-                return LifecycleStepDecision(), False
+                return _NO_ACTION, False
 
             case LifecycleState.FLAT_LOCKOUT:
                 locked = self.ctx.lockout_side
@@ -404,7 +407,7 @@ class LifecycleFSM:
                 if not still_signaling:
                     self.ctx.lockout_side = None
                     self.ctx.state = LifecycleState.FLAT_READY
-                return LifecycleStepDecision(), False
+                return _NO_ACTION, False
 
             case LifecycleState.ENTRY_WORKING:
                 oco_rule = (
@@ -423,7 +426,7 @@ class LifecycleFSM:
                         LifecycleStepDecision(action=LifecycleActionKind.CANCEL_EXPIRED_ENTRY),
                         False,
                     )
-                return LifecycleStepDecision(), False
+                return _NO_ACTION, False
 
             case LifecycleState.OPEN_PROTECTED:
                 rule = self._rule_for_side(self.ctx.side)
@@ -460,7 +463,7 @@ class LifecycleFSM:
                             LifecycleStepDecision(action=LifecycleActionKind.CANCEL_EXPIRED_ENTRY),
                             is_conflict,
                         )
-                    return LifecycleStepDecision(), is_conflict
+                    return _NO_ACTION, is_conflict
 
                 # Opposite signal with REVERSE policy (unless same-side enter is also True)
                 if (
@@ -486,10 +489,10 @@ class LifecycleFSM:
                         LifecycleStepDecision(action=LifecycleActionKind.CANCEL_EXPIRED_ENTRY),
                         False,
                     )
-                return LifecycleStepDecision(), False
+                return _NO_ACTION, False
 
             case LifecycleState.EXITING | LifecycleState.REVERSING:
-                return LifecycleStepDecision(), False
+                return _NO_ACTION, False
 
     def begin_entry(
         self,

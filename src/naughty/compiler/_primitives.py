@@ -3,6 +3,8 @@
 import math
 from dataclasses import dataclass
 from enum import StrEnum
+from math import floor as _floor
+from math import inf as _INF
 from math import isfinite as _isfinite
 from math import nan as _NAN
 from typing import Any, Final, Protocol
@@ -29,6 +31,7 @@ from nautilus_trader.indicators import (
     WilderMovingAverage,
 )
 from nautilus_trader.model import (
+    FIXED_PRECISION,
     AggregationSource,
     BarAggregation,
     BarSpecification,
@@ -460,6 +463,8 @@ class _InstMeta:
     size_inc_dec: Decimal
     size_precision: int
     is_pow10_size_inc: bool
+    size_scale: float
+    size_raw_mult: int
     min_qty: float
     has_min_qty: bool
     min_notional: float
@@ -527,6 +532,9 @@ def _build_inst_meta(inst: Any) -> _InstMeta:
     if inc_dec <= 0:
         inc_dec = Decimal("0.000001")
     is_pow10_size = inc_dec == (Decimal(10) ** (-s_prec))
+    fixed_prec = int(FIXED_PRECISION)
+    size_scale = float(10**s_prec) if is_pow10_size and 0 <= s_prec <= fixed_prec else 0.0
+    size_raw_mult = 10 ** (fixed_prec - s_prec) if size_scale > 0.0 else 0
     min_qty_obj = getattr(inst, "min_quantity", None)
     has_min_qty = min_qty_obj is not None
     min_qty_f = float(min_qty_obj.as_double()) if has_min_qty else 0.0
@@ -540,6 +548,8 @@ def _build_inst_meta(inst: Any) -> _InstMeta:
         size_inc_dec=inc_dec,
         size_precision=s_prec,
         is_pow10_size_inc=is_pow10_size,
+        size_scale=size_scale,
+        size_raw_mult=size_raw_mult,
         min_qty=min_qty_f,
         has_min_qty=has_min_qty,
         min_notional=min_not_f,
@@ -566,6 +576,22 @@ def _to_qty_decimal(raw_qty: float | Decimal) -> Decimal | None:
 
 def _quantize_qty_down(meta: _InstMeta, raw_qty: float | Decimal) -> tuple[float, Quantity | None]:
     """Quantize ``raw_qty`` toward zero using cached ``_InstMeta``."""
+    raw_mult = meta.size_raw_mult
+    if raw_mult > 0 and type(raw_qty) is float:
+        if not (0.0 < raw_qty < _INF):
+            return 0.0, None
+        scale = meta.size_scale
+        scaled = raw_qty * scale
+        if scaled < 1e14:
+            fl = _floor(scaled)
+            frac = scaled - fl
+            # Allow for rounding both the decimal input to float and the scaled product.
+            # Near either lot boundary, use the exact Decimal path below.
+            margin = 2.0 * math.ulp(scaled)
+            if margin < frac < (1.0 - margin):
+                if fl <= 0:
+                    return 0.0, None
+                return fl / scale, Quantity.from_raw(fl * raw_mult, meta.size_precision)
     raw_dec = _to_qty_decimal(raw_qty)
     if raw_dec is None:
         return 0.0, None

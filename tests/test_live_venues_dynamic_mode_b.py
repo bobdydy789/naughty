@@ -553,6 +553,9 @@ class _SimHarness:
     def naughty_can_open_positions(self) -> bool:
         return True
 
+    def naughty_risk_max_gross(self) -> float | None:
+        return None
+
     def naughty_check_new_order(self, *_a: Any, **_kw: Any) -> bool:
         return True
 

@@ -69,9 +69,11 @@ def make_linear_perp(
     margin_init: str = "0.05",
     margin_maint: str = "0.025",
     lot_size: str | None = None,
+    size_increment: str = "0.001",
 ) -> CryptoPerpetual:
     """Build a standard linear USDT-settled ``CryptoPerpetual`` test instrument."""
     usdt = Currency.from_str("USDT")
+    increment = Quantity.from_str(size_increment)
     kwargs: dict[str, Any] = {
         "instrument_id": InstrumentId.from_str(f"{symbol}.{venue_name}"),
         "raw_symbol": Symbol(symbol),
@@ -80,9 +82,9 @@ def make_linear_perp(
         "settlement_currency": usdt,
         "is_inverse": False,
         "price_precision": 2,
-        "size_precision": 3,
+        "size_precision": increment.precision,
         "price_increment": Price.from_str("0.01"),
-        "size_increment": Quantity.from_str("0.001"),
+        "size_increment": increment,
         "ts_event": 0,
         "ts_init": 0,
         "multiplier": Quantity.from_str(f"{multiplier:.3f}"),

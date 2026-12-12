@@ -63,6 +63,7 @@ lazy from naughty.expr.session import _NO_SESSION, SessionRangeFieldExpr, Sessio
 lazy from naughty.strategy import (
     MissingBarPolicy,
     SlotSpec,
+    StrategyMode,
     StrategyPlan,
     UniverseSelectExpr,
 )
@@ -164,19 +165,17 @@ class PrecomputedTapeState:
     active_base: np.ndarray | None = None
     ffilled_base: np.ndarray | None = None
     stale_base: np.ndarray | None = None
+    any_stale: np.ndarray | None = None
     missing_streak_base: np.ndarray | None = None
     fslots: dict[int, np.ndarray] = field(default_factory=dict)
     flists: dict[int, tuple[list[float], ...]] = field(default_factory=dict)
     blists: dict[int, tuple[list[bool], ...]] = field(default_factory=dict)
     close_lists: tuple[list[float], ...] = ()
-    active_lists: tuple[list[bool], ...] = ()
+    flat_entry_mask: tuple[bytes, ...] = ()
+    any_flat_entry: bytes = b""
     watch_cols: list[tuple[list[Any], tuple[list[Any], ...]]] = field(default_factory=list)
     model_base_cols: list[ModelBaseCol] = field(default_factory=list)
     model_aux_has_any: list[bool] = field(default_factory=list)
-    sa_active: list[bool] = field(default_factory=list)
-    sa_uni: list[bool] | None = None
-    sa_long_en: list[bool] | None = None
-    sa_short_en: list[bool] | None = None
     fast_barrier_ready: bool = False
     all_ts: list[int] = field(default_factory=list)
     expected_counts: list[int] = field(default_factory=list)
@@ -2049,13 +2048,12 @@ def precompute_backtest_tape(
         }
 
     flists: dict[int, tuple[list[float], ...]] = _to_lane_lists(fslots)
-    blists: dict[int, tuple[list[bool], ...]] = _to_lane_lists(
-        {
-            sid: np.ascontiguousarray(slot_vals[sid], dtype=np.bool_)
-            for sid in needed_b
-            if sid in slot_vals
-        }
-    )
+    bslots = {
+        sid: np.ascontiguousarray(slot_vals[sid], dtype=np.bool_)
+        for sid in needed_b
+        if sid in slot_vals
+    }
+    blists: dict[int, tuple[list[bool], ...]] = _to_lane_lists(bslots)
 
     base_ohlcv_3d = frames.ohlcv_3d[base_tf_idx]
     base_active_2d = frames.active_2d[base_tf_idx]
@@ -2064,7 +2062,26 @@ def precompute_backtest_tape(
     base_missing_streak_2d = frames.missing_streak_2d[base_tf_idx]
 
     close_lists = tuple(base_ohlcv_3d[:, i, 3].tolist() for i in range(num_tradable))
-    active_lists = tuple(base_active_2d[:, i].tolist() for i in range(num_tradable))
+    flat_entry_mask: tuple[bytes, ...] = ()
+    any_flat_entry = b""
+    any_stale = None
+    if plan.mode is StrategyMode.MODE_A:
+        # One byte per symbol/bar. Broadcast scalar slots without modifying shared CSE arrays.
+        entries = np.zeros((base_ts_grid.size, num_tradable), dtype=np.bool_, order="F")
+        for sid in (plan.long_enter_slot, plan.short_enter_slot):
+            if sid is not None:
+                entries |= bslots[sid]
+        entries &= base_active_2d[:, :num_tradable]
+        if plan.universe_where_slot is not None:
+            entries &= bslots[plan.universe_where_slot]
+        flat_entry_mask = tuple(lane.tobytes() for lane in entries.T)
+        any_flat_entry = (
+            flat_entry_mask[0]
+            if num_tradable == 1
+            else np.ascontiguousarray(entries.any(axis=1), dtype=np.bool_).tobytes()
+        )
+    else:
+        any_stale = base_stale_2d[:, :num_tradable].any(axis=1)
 
     precomp_watch_cols: list[tuple[list[Any], tuple[list[Any], ...]]] = (
         [
@@ -2104,14 +2121,6 @@ def precompute_backtest_tape(
             aux_slice = base_ohlcv_3d[:, sub_syms, :][:, :, aux_col_indices]
             model_aux_has_any = np.any(np.isfinite(aux_slice), axis=(1, 2)).tolist()
 
-    def _sa_col(slot_id: int | None) -> list[bool] | None:
-        return blists[slot_id][0] if (num_tradable == 1 and slot_id is not None) else None
-
-    sa_active = active_lists[0] if num_tradable == 1 else []
-    sa_uni = _sa_col(plan.universe_where_slot)
-    sa_long_en = _sa_col(plan.long_enter_slot)
-    sa_short_en = _sa_col(plan.short_enter_slot)
-
     pos_mask = schedule.actual_arr > 0
     all_pos = bool(np.all(pos_mask))
     fast_ts = schedule.all_flush_ts if all_pos else schedule.all_flush_ts[pos_mask]
@@ -2127,19 +2136,17 @@ def precompute_backtest_tape(
         active_base=base_active_2d,
         ffilled_base=base_ffilled_2d,
         stale_base=base_stale_2d,
+        any_stale=any_stale,
         missing_streak_base=base_missing_streak_2d,
         fslots=fslots,
         flists=flists,
         blists=blists,
         close_lists=close_lists,
-        active_lists=active_lists,
+        flat_entry_mask=flat_entry_mask,
+        any_flat_entry=any_flat_entry,
         watch_cols=precomp_watch_cols,
         model_base_cols=model_base_cols,
         model_aux_has_any=model_aux_has_any,
-        sa_active=sa_active,
-        sa_uni=sa_uni,
-        sa_long_en=sa_long_en,
-        sa_short_en=sa_short_en,
         fast_barrier_ready=(
             schedule.all_strictly_mono and (not is_live) and all_pos and schedule.htf_all_aligned
         ),

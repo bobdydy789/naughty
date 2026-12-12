@@ -1,6 +1,6 @@
 [project]
 name = "naughty"
-version = "0.13.0"
+version = "0.13.1"
 description = "Declarative DSL and compiler for NautilusTrader"
 readme = "README.md"
 license = "MIT"

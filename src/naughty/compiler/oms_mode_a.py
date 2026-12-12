@@ -432,9 +432,6 @@ class _ModeAExecutor:
 
     # --- Low-level Order Helpers ---
 
-    def _read_bool(self, precomp: PrecomputedTapeState, slot_id: int | None, sym_idx: int) -> bool:
-        return precomp.read_bool(self._tape, slot_id, sym_idx)
-
     def _read_float(
         self, precomp: PrecomputedTapeState, slot_id: int | None, sym_idx: int
     ) -> float:
@@ -639,7 +636,7 @@ class _ModeAExecutor:
             _, _, _, base_stale = precomp.base_step_arrays(self._tape)
             uni_slot = self._plan.universe_where_slot
             if not bool(base_stale[idx]) and (
-                uni_slot is None or self._read_bool(precomp, uni_slot, idx)
+                uni_slot is None or precomp.read_bool(self._tape, uni_slot, idx)
             ):
                 self.submit_entry(
                     idx=idx, side=rev, ts_event=ts_event, precomp=precomp, is_live=is_live
@@ -698,7 +695,7 @@ class _ModeAExecutor:
         if state in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT):
             return False, False
         out_of_uni = is_stale or (
-            uni_slot is not None and not self._read_bool(precomp, uni_slot, idx)
+            uni_slot is not None and not precomp.read_bool(self._tape, uni_slot, idx)
         )
         if not out_of_uni:
             return False, False
@@ -734,60 +731,113 @@ class _ModeAExecutor:
             return True, None
         return True, OrderSide.BUY if long_en else OrderSide.SELL
 
+    def is_all_flat_ready(self) -> bool:
+        """True when every tradable symbol is ``FLAT_READY`` with no pending stray retries."""
+        if self._stray_flatten_retry_idxs:
+            return False
+        lfs = self._lifecycles
+        if len(lfs) == 1:
+            return lfs[0].ctx.state is LifecycleState.FLAT_READY
+        return all(lf.ctx.state is LifecycleState.FLAT_READY for lf in lfs)
+
     def evaluate(self, ts_event: int, *, precomp: PrecomputedTapeState, is_live: bool) -> None:
         plan = self._plan
         uni_slot = plan.universe_where_slot
         use_precomp = precomp.active and precomp.row >= 0
         prow = precomp.row
         lifecycles = self._lifecycles
-        act_lists = precomp.active_lists if use_precomp else ()
-        _, base_active, _, base_stale = precomp.base_step_arrays(self._tape)
+        tape = self._tape
+        _, base_active, _, base_stale = precomp.base_step_arrays(tape)
         eligible_flat_indices: list[int] = []
         can_open = self._host.naughty_can_open_positions()
+        has_dynamic_risk = self._has_dynamic_risk
+        stray_retry = self._stray_flatten_retry_idxs
+
+        if use_precomp:
+            blists = precomp.blists
+            flat_entry_mask = precomp.flat_entry_mask
+            le_lists = blists[plan.long_enter_slot] if plan.long_enter_slot is not None else None
+            lx_lists = blists[plan.long_exit_slot] if plan.long_exit_slot is not None else None
+            se_lists = blists[plan.short_enter_slot] if plan.short_enter_slot is not None else None
+            sx_lists = blists[plan.short_exit_slot] if plan.short_exit_slot is not None else None
+            uni_lists = blists[uni_slot] if uni_slot is not None else None
+        else:
+            flat_entry_mask = ()
+            le_lists = lx_lists = se_lists = sx_lists = uni_lists = None
 
         # Pass 1: Process open, working, and lockout symbols first (same-bar exit > enter)
         for idx, lfsm in enumerate(lifecycles):
-            if self._stray_flatten_retry_idxs and idx in self._stray_flatten_retry_idxs:
+            if stray_retry and idx in stray_retry:
                 iid = self._tradable_inst_ids[idx]
                 net_pos = self._host.portfolio.net_position(iid)
                 if abs(float(net_pos)) <= _QTY_EPS or self._submit_stray_flatten(
                     idx, iid, net_pos, abs(net_pos), detail="stray_retry"
                 ):
-                    self._stray_flatten_retry_idxs.discard(idx)
+                    stray_retry.discard(idx)
                 continue
 
             ctx = lfsm.ctx
-            out_of_uni, skip_step = self._handle_universe_drop(
-                idx,
-                ctx,
-                uni_slot=uni_slot,
-                is_stale=bool(base_stale[idx]),
-                precomp=precomp,
-                is_live=is_live,
-            )
-            if skip_step:
-                continue
-
-            is_active = act_lists[idx][prow] if use_precomp else bool(base_active[idx])
-            if not is_active:
-                continue
-
             state = ctx.state
+            # Lockouts and working orders must still advance on bars without signals.
+            if (
+                use_precomp
+                and state is LifecycleState.FLAT_READY
+                and not flat_entry_mask[idx][prow]
+            ):
+                continue
+
+            is_stale = bool(base_stale[idx])
+            out_of_uni = False
+            if (is_stale or uni_slot is not None) and state not in (
+                LifecycleState.FLAT_READY,
+                LifecycleState.FLAT_LOCKOUT,
+            ):
+                out_of_uni, skip_step = self._handle_universe_drop(
+                    idx,
+                    ctx,
+                    uni_slot=uni_slot,
+                    is_stale=is_stale,
+                    precomp=precomp,
+                    is_live=is_live,
+                )
+                if skip_step:
+                    continue
+
+            if not base_active[idx]:
+                continue
+
             if state is LifecycleState.FLAT_READY:
                 eligible_flat_indices.append(idx)
                 continue
 
+            if use_precomp:
+                long_en = le_lists[idx][prow] if le_lists is not None else False
+                long_ex = lx_lists[idx][prow] if lx_lists is not None else False
+                short_en = se_lists[idx][prow] if se_lists is not None else False
+                short_ex = sx_lists[idx][prow] if sx_lists is not None else False
+            else:
+                long_en = precomp.read_bool(tape, plan.long_enter_slot, idx)
+                long_ex = precomp.read_bool(tape, plan.long_exit_slot, idx)
+                short_en = precomp.read_bool(tape, plan.short_enter_slot, idx)
+                short_ex = precomp.read_bool(tape, plan.short_exit_slot, idx)
+
             decision, conflict = lfsm.on_step(
                 ts_event=ts_event,
-                long_enter=self._read_bool(precomp, plan.long_enter_slot, idx),
-                long_exit=self._read_bool(precomp, plan.long_exit_slot, idx),
-                short_enter=self._read_bool(precomp, plan.short_enter_slot, idx),
-                short_exit=self._read_bool(precomp, plan.short_exit_slot, idx),
+                long_enter=long_en,
+                long_exit=long_ex,
+                short_enter=short_en,
+                short_exit=short_ex,
             )
             if ctx.state is not state:
                 self._check_lifecycle(lfsm, state)
             if state is LifecycleState.FLAT_LOCKOUT:
                 eligible_flat_indices.append(idx)
+                continue
+            if (
+                decision.action is LifecycleActionKind.NONE
+                and not conflict
+                and not has_dynamic_risk
+            ):
                 continue
             if (out_of_uni or not can_open) and (
                 decision.action is LifecycleActionKind.REVERSE_POSITION
@@ -821,13 +871,19 @@ class _ModeAExecutor:
             lf_ctx = lifecycles[idx].ctx
             if lf_ctx.state not in (LifecycleState.FLAT_READY, LifecycleState.FLAT_LOCKOUT):
                 continue
-            if uni_slot is not None and not self._read_bool(precomp, uni_slot, idx):
+            if uni_slot is not None and not (
+                uni_lists[idx][prow]
+                if uni_lists is not None
+                else precomp.read_bool(tape, uni_slot, idx)
+            ):
                 continue
-            should_enter, side = self._resolve_flat_entry_side(
-                lf_ctx,
-                self._read_bool(precomp, plan.long_enter_slot, idx),
-                self._read_bool(precomp, plan.short_enter_slot, idx),
-            )
+            if use_precomp:
+                long_en = le_lists[idx][prow] if le_lists is not None else False
+                short_en = se_lists[idx][prow] if se_lists is not None else False
+            else:
+                long_en = precomp.read_bool(tape, plan.long_enter_slot, idx)
+                short_en = precomp.read_bool(tape, plan.short_enter_slot, idx)
+            should_enter, side = self._resolve_flat_entry_side(lf_ctx, long_en, short_en)
             if not should_enter:
                 continue
             if rank_slot is not None:
