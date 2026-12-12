@@ -1,9 +1,10 @@
 """Hypothesis differential & causality tests for naughty.ta and naughty.expr."""
 
 import math
+import pickle
 from collections import deque
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import numpy as np
 import pandas as pd
@@ -1513,3 +1514,66 @@ def test_bbands_pct_b_flat_plateau_after_trend_emits_nan() -> None:
         lo=bb_ema.lower,
     )
     assert float(w_decay["u"][-1]) > float(w_decay["lo"][-1])
+
+
+@indicator(window="period", min_periods=2)
+def _pickle_test_udf(values: np.ndarray, *, period: int = 4) -> float:
+    del period
+    return float(np.mean(values))
+
+
+@nt.strategy
+def _pickle_test_sweep_template(
+    period: Annotated[int, nt.Choice(3, 5)] = 3,
+    mult: Annotated[float, nt.Choice(1.0, 1.5)] = 1.0,
+) -> nt.Strategy:
+    mm = masked_mean(close, close > 0.0, period)
+    udf = _pickle_test_udf(close, period=period)
+    return (
+        nt.Strategy("pickle_sweep_test")
+        .long(enter=close > mm * mult, exit=close < udf)
+        .size(pct_equity=0.25)
+    )
+
+
+def test_udf_indicator_masked_stats_and_template_pickle_and_parallel_sweep() -> None:
+    """Decorated @indicator UDFs, masked stats, and @strategy templates round-trip via pickle."""
+    exprs = (
+        masked_mean(high - low, nt.weekday_mask(), 5).tf("1d"),
+        masked_sum(close, close > 0.0, 4),
+        masked_std(close, close > 0.0, 4),
+        masked_max(high, close > 0.0, 4),
+        masked_min(low, close > 0.0, 4),
+        _pickle_test_udf(close, period=6),
+    )
+    for expr in exprs:
+        restored = pickle.loads(pickle.dumps(expr))
+        assert restored.structural_eq(expr)
+        assert hash(restored) == hash(expr)
+
+    assert pickle.loads(pickle.dumps(_pickle_test_udf)) is _pickle_test_udf
+    assert pickle.loads(pickle.dumps(_pickle_test_sweep_template)) is _pickle_test_sweep_template
+
+    strat = _pickle_test_sweep_template(period=3, mult=1.0)
+    restored_strat = pickle.loads(pickle.dumps(strat))
+    assert restored_strat.name == strat.name
+
+    df = _make_ohlcv_df([100.0 + 0.5 * i + (i % 4) for i in range(40)])
+    serial = nt.sweep(
+        _pickle_test_sweep_template,
+        data={"BTC": df},
+        timeframe="1h",
+        max_workers=1,
+    )
+    parallel = nt.sweep(
+        _pickle_test_sweep_template,
+        data={"BTC": df},
+        timeframe="1h",
+        max_workers=2,
+    )
+    assert len(parallel) == len(serial) == 4
+    assert (
+        parallel.to_polars()
+        .sort(["period", "mult"])
+        .equals(serial.to_polars().sort(["period", "mult"]))
+    )

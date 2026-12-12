@@ -10,8 +10,10 @@ from typing import (
     get_type_hints,
     overload,
 )
+lazy import importlib
 lazy import inspect
 lazy import itertools
+lazy import sys
 lazy from collections.abc import Callable
 lazy from decimal import Decimal
 lazy from types import SimpleNamespace
@@ -105,6 +107,40 @@ class ParamSpec:
         )
 
 
+def _resolve_template_attr(module_name: str, qualname: str) -> Any:
+    obj: Any = importlib.import_module(module_name)
+    for part in qualname.split("."):
+        obj = getattr(obj, part)
+    return obj
+
+
+def _find_decorated_template_ref(
+    fn: Callable[..., Any],
+    wrapper: object,
+) -> tuple[str, str] | None:
+    mod_name = getattr(fn, "__module__", None)
+    qualname = getattr(fn, "__qualname__", None)
+    if (
+        not isinstance(mod_name, str)
+        or not mod_name
+        or not isinstance(qualname, str)
+        or not qualname
+        or "<locals>" in qualname
+    ):
+        return None
+    obj: Any = sys.modules.get(mod_name)
+    if obj is None:
+        return None
+    for part in qualname.split("."):
+        try:
+            obj = getattr(obj, part)
+        except AttributeError:
+            return None
+    if obj is wrapper:
+        return (mod_name, qualname)
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class StrategyTemplate[**P]:
     """Immutable parameterized strategy template produced by ``@strategy``."""
@@ -144,6 +180,12 @@ class StrategyTemplate[**P]:
                 continue
             expanded.append((param_dict, call_fn(**param_dict)))
         return expanded
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        ref = _find_decorated_template_ref(self.fn, self)
+        if ref is not None:
+            return (_resolve_template_attr, ref)
+        return (StrategyTemplate, (self.name, self.fn, self.params))
 
 
 def _callable_name(fn: object) -> str:

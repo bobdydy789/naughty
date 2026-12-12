@@ -3,7 +3,9 @@
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, ClassVar, Literal, NamedTuple, cast
+lazy import importlib
 lazy import inspect
+lazy import sys
 lazy from collections.abc import Callable, Mapping
 
 from naughty.expr import (
@@ -698,6 +700,70 @@ def _resolve_udf_warmup(
     return max(mp, explicit_warm), mp
 
 
+def _resolve_module_attr(module_name: str, qualname: str) -> Any:
+    obj: Any = importlib.import_module(module_name)
+    for part in qualname.split("."):
+        obj = getattr(obj, part)
+    return obj
+
+
+def _find_decorated_ref(fn: Callable[..., Any], wrapper_cls: type[Any]) -> tuple[str, str] | None:
+    mod_name = getattr(fn, "__module__", None)
+    qualname = getattr(fn, "__qualname__", None)
+    if (
+        not isinstance(mod_name, str)
+        or not mod_name
+        or not isinstance(qualname, str)
+        or not qualname
+        or "<locals>" in qualname
+    ):
+        return None
+    obj: Any = sys.modules.get(mod_name)
+    if obj is None:
+        return None
+    for part in qualname.split("."):
+        try:
+            obj = getattr(obj, part)
+        except AttributeError:
+            return None
+    if isinstance(obj, wrapper_cls) and obj.fn is fn:
+        return (mod_name, qualname)
+    return None
+
+
+def _unpickle_udf_fn(module_name: str, qualname: str) -> Callable[..., float]:
+    obj = _resolve_module_attr(module_name, qualname)
+    if isinstance(obj, UdfIndicator):
+        return obj.fn
+    if callable(obj):
+        return cast("Callable[..., float]", obj)
+    raise TypeError(f"Resolved UDF target {module_name}.{qualname} is not callable: {obj!r}")
+
+
+def _unpickle_udf_expr(
+    fn_or_ref: Callable[..., float] | tuple[str, str],
+    fn_is_ref: bool,
+    inputs: tuple[Expr[float], ...],
+    params: tuple[tuple[str, Any], ...],
+    window: int,
+    warmup: int,
+    min_periods: int | None,
+) -> UdfExpr:
+    fn = (
+        _unpickle_udf_fn(*cast("tuple[str, str]", fn_or_ref))
+        if fn_is_ref
+        else cast("Callable[..., float]", fn_or_ref)
+    )
+    return UdfExpr(
+        fn=fn,
+        inputs=inputs,
+        params=params,
+        window=window,
+        warmup=warmup,
+        min_periods=min_periods,
+    )
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class UdfExpr(_FloatTaExpr):
     """Custom rolling NumPy user-defined indicator AST node."""
@@ -734,6 +800,22 @@ class UdfExpr(_FloatTaExpr):
 
     def intrinsic_warmup(self) -> int:
         return self.warmup
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        ref = _find_decorated_ref(self.fn, UdfIndicator)
+        fn_payload: Any = ref if ref is not None else self.fn
+        return (
+            _unpickle_udf_expr,
+            (
+                fn_payload,
+                ref is not None,
+                self.inputs,
+                self.params,
+                self.window,
+                self.warmup,
+                self.min_periods,
+            ),
+        )
 
 
 def _validate_window_spec(spec: object, name: str) -> None:
@@ -814,6 +896,12 @@ class UdfIndicator:
     @property
     def __wrapped__(self) -> Callable[..., float]:
         return self.fn
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        ref = _find_decorated_ref(self.fn, UdfIndicator)
+        if ref is not None:
+            return (_resolve_module_attr, ref)
+        return (UdfIndicator, (self.fn, self.window, self.warmup, self.min_periods))
 
     def __call__(self, *args: Any, **kwargs: Any) -> UdfExpr:
         fn_name = self.__name__

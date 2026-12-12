@@ -10,7 +10,7 @@
 
 This section covers the engineering surface of the repository rather than the trading domain: how `naughty` is packaged and built, which static-analysis gates it enforces, how the test suite is organized, and the templates/agent-skill assets shipped inside the distribution.
 
-The project is a single `uv_build`-backed Python package (`naughty`, version `0.14.0`) requiring Python `>=3.15`, with runtime deps limited to `httpx`, `nautilus-trader>=2.0.0rc10`, `numpy`, `polars` and `websockets`, and a console entrypoint `naughty = "naughty.cli:main"` [pyproject.toml#L1-L46](../pyproject.toml#L1-L46) Development tooling (`pytest`, `pytest-asyncio`, `hypothesis`, `ruff`, `ty`, plus `pandas`/`pyarrow`) lives in the `dev` dependency group [pyproject.toml#L48-L57](../pyproject.toml#L48-L57)
+The project is a single `uv_build`-backed Python package (`naughty`, version `0.14.1`) requiring Python `>=3.15`, with runtime deps limited to `httpx`, `nautilus-trader>=2.0.0rc10`, `numpy`, `polars` and `websockets`, and a console entrypoint `naughty = "naughty.cli:main"` [pyproject.toml#L1-L46](../pyproject.toml#L1-L46) Development tooling (`pytest`, `pytest-asyncio`, `hypothesis`, `ruff`, `ty`, plus `pandas`/`pyarrow`) lives in the `dev` dependency group [pyproject.toml#L48-L57](../pyproject.toml#L48-L57)
 
 Sources: [pyproject.toml#L1-L57](../pyproject.toml#L1-L57), [src/naughty/cli.py#L1-L2](../src/naughty/cli.py#L1-L2)
 
