@@ -87,6 +87,7 @@ from naughty.compiler.invariants import (
 from naughty.compiler.lifecycle import LifecycleContext
 from naughty.compiler.rebalancer import LegStopContext, RebalancerContext
 from naughty.expr import close, cooldown, in_session, when
+from naughty.runner.venues import resolve_venue_spec
 from naughty.strategy import Order, Strategy
 from naughty.ta import indicator, sma
 
@@ -171,6 +172,10 @@ class _SimOrderView:
             if self._rec.trigger_price is None
             else Price.from_str(f"{self._rec.trigger_price:.2f}")
         )
+
+    @property
+    def is_closed(self) -> bool:
+        return not self._rec.is_open
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._rec, name)
@@ -711,6 +716,112 @@ def _build_sim_strategy(
     if start:
         strat.on_start()
     return ex, strat
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_working_limit_amends_only_while_armed(dynamic: bool) -> None:
+    btc = make_linear_perp("BTCUSDT")
+    spec = (
+        Strategy("working_limit_price")
+        .long(enter=close > 100.0, order=Order.limit(at=close - 10.0, dynamic=dynamic))
+        .size(qty=close / 5.0)
+        .take_profit(at=close + 10.0, dynamic=True)
+    )
+    exchange, strategy = _build_sim_strategy(spec, {"BTCUSDT": btc})
+    exchange.push_bar(strategy, 1, [(btc, 105.0)])
+    cid = exchange.open_cids()[0]
+    exchange.deliver_accept(strategy, cid)
+    exchange.push_bar(strategy, 2, [(btc, 110.0)])
+    assert exchange.open_cids() == [cid]
+    assert exchange.orders[cid].price == (100.0 if dynamic else 95.0)
+    assert exchange.orders[cid].quantity == Decimal("22" if dynamic else "21")
+    assert strategy.lifecycle_fsms[0].ctx.frozen_risk.tp_val == (120.0 if dynamic else 115.0)
+
+    exchange.push_bar(strategy, 3, [(btc, 99.0)])
+    assert exchange.open_cids() == [cid]
+    assert exchange.orders[cid].price == (100.0 if dynamic else 95.0)
+
+
+def test_long_limit_ladder_keeps_all_bids_working_and_exits_total() -> None:
+    btc = make_linear_perp("BTCUSDT")
+    spec = (
+        Strategy("three_bids")
+        .long(enter=close > 100.0)
+        .long_limit_ladder(close - 3.0, close - 9.0, close - 10.0)
+        .size(pct_equity=1 / 3)
+        .take_profit(at=close, dynamic=True)
+    )
+    exchange, strategy = _build_sim_strategy(spec, {"BTCUSDT": btc})
+    exchange.push_bar(strategy, 1, [(btc, 105.0)])
+    bids = exchange.open_cids()
+    assert [exchange.orders[cid].price for cid in bids] == [102.0, 96.0, 95.0]
+    exchange.push_bar(strategy, 2, [(btc, 106.0)])
+    assert exchange.open_cids() == bids
+    assert [exchange.orders[cid].price for cid in bids] == [103.0, 97.0, 96.0]
+
+    for cid in bids:
+        exchange.deliver_fill(strategy, cid)
+    (exit_cid,) = exchange.open_cids()
+    exit_order = exchange.orders[exit_cid]
+    assert exit_order.price == 106.0
+    assert exit_order.quantity == exchange.net_pos[btc.id]
+    exchange.deliver_fill(strategy, exit_cid)
+    assert not exchange.open_cids()
+    assert exchange.net_pos[btc.id] == 0
+
+
+def test_long_limit_ladder_fills_three_levels_on_one_wick() -> None:
+    btc = make_linear_perp("BTCUSDT")
+    strategy = (
+        Strategy("wick_ladder")
+        .long(enter=close > 100.0)
+        .long_limit_ladder(102.0, 96.0, 95.0)
+        .size(pct_equity=1 / 3)
+        .take_profit(at=close, dynamic=True)
+    ).compile(timeframe="1h", instruments={"BTCUSDT": btc.id})
+    bars = make_bars(
+        btc,
+        [
+            (T0_NS + HOUR_NS, 105, 105, 105, 105, 200_000),
+            (T0_NS + 2 * HOUR_NS, 105, 106, 94, 103, 200_000),
+            (T0_NS + 3 * HOUR_NS, 103, 109, 103, 109, 200_000),
+        ],
+    )
+    run = run_engine(strategy, instruments=[btc], bars=bars, capital=10_000.0)
+    buys = [order for order in run["orders"] if order.side is OrderSide.BUY]
+    assert [float(order.price) for order in buys[:3]] == [102.0, 96.0, 95.0]
+    assert all(order.status is OrderStatus.FILLED for order in buys[:3])
+    assert {order.ts_last for order in buys[:3]} == {bars[1].ts_event}
+    assert run["net_positions"][str(btc.id)] == 0.0
+
+
+def test_long_limit_ladder_respects_default_venue_bar_path() -> None:
+    spec = (
+        Strategy("ladder_bar_path")
+        .long(enter=close == 103.0)
+        .long_limit_ladder(99.0, 98.0, 97.0)
+        .size(pct_equity=1 / 3)
+        .take_profit(at=110.0, dynamic=True)
+    )
+    data = pl.DataFrame(
+        {
+            "ts_event": [T0_NS + HOUR_NS, T0_NS + 2 * HOUR_NS, T0_NS + 3 * HOUR_NS],
+            "open": [103.0, 103.0, 100.0],
+            "high": [103.0, 103.0, 118.0],
+            "low": [103.0, 99.0, 95.0],
+            "close": [103.0, 101.0, 100.0],
+            "volume": [200_000.0] * 3,
+        }
+    )
+    result = nt.run(
+        spec,
+        data=data,
+        timeframe="1h",
+        symbol="BTCUSDT",
+        venue=resolve_venue_spec("BINANCE_PERP"),
+    )
+    assert result.trades()["is_closed"].to_list() == [True, False]
+
 
 
 class _BaseOmsStateMachine(RuleBasedStateMachine):
