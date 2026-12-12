@@ -196,6 +196,8 @@ class VenueSpec:
     margin_maint: float = 0.025
     symbol_suffix: str = ""
     allow_cash_borrowing: bool = False
+    bar_adaptive_high_low_ordering: bool = False
+    bar_execution: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
@@ -206,6 +208,9 @@ class VenueSpec:
             )
         if not (0.0 < self.margin_init <= 1.0) or not (0.0 < self.margin_maint <= 1.0):
             raise InvalidExprError("VenueSpec margin_init and margin_maint must be in (0.0, 1.0].")
+        for name in ("bar_adaptive_high_low_ordering", "bar_execution"):
+            if not isinstance(getattr(self, name), bool):
+                raise InvalidExprError(f"VenueSpec.{name} must be a bool.")
 
     def __reduce__(self) -> tuple[Any, ...]:
         kw = {
