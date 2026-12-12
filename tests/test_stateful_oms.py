@@ -42,6 +42,7 @@ from nautilus_trader.model import (
     PositionId,
     Price,
     Quantity,
+    QuoteTick,
     StrategyId,
     Symbol,
     TimeInForce,
@@ -89,6 +90,7 @@ from naughty.compiler.rebalancer import LegStopContext, RebalancerContext
 from naughty.expr import close, cooldown, in_session, when
 from naughty.runner.venues import resolve_venue_spec
 from naughty.strategy import Order, Strategy
+from naughty.streams import AdapterDataBundle
 from naughty.ta import indicator, sma
 
 if TYPE_CHECKING:
@@ -823,6 +825,44 @@ def test_long_limit_ladder_respects_default_venue_bar_path() -> None:
     assert result.trades()["is_closed"].to_list() == [True, False]
 
 
+
+
+def test_tick_path_can_open_and_exit_ladder_inside_one_bar() -> None:
+    btc = make_linear_perp("BTCUSDT")
+    spec = (
+        Strategy("ladder_tick_path")
+        .long(enter=close == 103.0)
+        .long_limit_ladder(99.0, 98.0, 97.0)
+        .size(pct_equity=1 / 3)
+        .take_profit(at=110.0, dynamic=True)
+    )
+    data = pl.DataFrame(
+        {
+            "ts_event": [T0_NS, T0_NS + HOUR_NS],
+            "open": [103.0, 100.0],
+            "high": [103.0, 118.0],
+            "low": [103.0, 95.0],
+            "close": [103.0, 100.0],
+            "volume": [200_000.0] * 2,
+        }
+    )
+    qty = btc.make_qty(200_000)
+    ticks = []
+    for offset, level in ((1, 100.0), (2, 95.0), (3, 118.0), (HOUR_NS - 1, 100.0)):
+        price = btc.make_price(level)
+        stamp = T0_NS + offset
+        ticks.append(QuoteTick(btc.id, price, price, qty, qty, stamp, stamp))
+    bundle = AdapterDataBundle(
+        bars={"BTCUSDT": {"1h": data}},
+        instruments={"BTCUSDT": str(btc.id)},
+        instrument_specs={"BTCUSDT": btc},
+        venue_spec=resolve_venue_spec("BINANCE_PERP"),
+        ticks={"BTCUSDT": ticks},
+    )
+    trades = nt.run(spec, data=bundle, timeframe="1h", symbol="BTCUSDT").trades()
+    assert trades.select("ts_opened", "ts_closed", "avg_px_close").rows() == [
+        (T0_NS + 2, T0_NS + 3, 110.0)
+    ]
 
 class _BaseOmsStateMachine(RuleBasedStateMachine):
     """Shared async-exchange state & rules for Mode A and Mode B stateful OMS machines."""
