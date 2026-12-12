@@ -606,6 +606,10 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         return self.environment.value
 
     @property
+    def quote_currency(self) -> str:
+        return "USDC"
+
+    @property
     def venue_spec(self) -> VenueSpec:
         preset_key = "HYPERLIQUID_HIP3" if self.hip3 else "HYPERLIQUID_PERP"
         return PRESET_VENUES.get(preset_key, PRESET_VENUES["HYPERLIQUID_PERP"])
@@ -678,7 +682,7 @@ class Hyperliquid(PooledHttpClientMixin, BaseAdapter):
         """Build Nautilus v2 ``SandboxExecutionClientConfig`` for paper trading on HYPERLIQUID."""
         return _build_sandbox_exec_config(
             venue=HYPERLIQUID_VENUE,
-            quote_currency="USD",
+            quote_currency=self.quote_currency,
             default_fees=self.fees,
             capital=capital,
             fees=fees,

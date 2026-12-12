@@ -25,12 +25,15 @@ from nautilus_trader.model import (
     BarSpecification,
     BarType,
     ClientOrderId,
+    Currency,
     InstrumentId,
+    Money,
     OrderSide,
     OrderType,
     Price,
     PriceType,
     Quantity,
+    Venue,
 )
 
 import naughty as nt
@@ -38,6 +41,7 @@ from naughty.adapters import AdapterError
 from naughty.adapters.binance import Binance
 from naughty.adapters.hyperliquid import Hyperliquid
 from naughty.adapters.live_venue import (
+    _DEFAULT_QUOTE_CURRENCY_BY_VENUE,
     LiveVenueAdapter,
     NautilusVenue,
     list_supported_nautilus_venues,
@@ -46,6 +50,7 @@ from naughty.adapters.live_venue import (
 from naughty.compiler._primitives import _build_inst_meta
 from naughty.compiler.barrier import FlushBatch
 from naughty.compiler.rebalancer import RebalancePhase, StopCooldownState
+from naughty.compiler.valuation import _PortfolioValuation
 from naughty.expr import InvalidExprError
 from naughty.live.bridge import (
     _CoalescingPollBuffer,
@@ -98,13 +103,91 @@ def test_okx_and_generic_nautilus_venue_resolution() -> None:
 
     bn = resolve_live_venue("binance")
     assert isinstance(bn, Binance)
+    assert bn.quote_currency == "USDT"
+    assert bn.build_sandbox_exec_config(capital=50_000.0).starting_balances == [
+        Money.from_str("50000.00 USDT")
+    ]
+    bn_coinm = Binance(market="coinm")
+    assert bn_coinm.quote_currency == "USD"
+    assert bn_coinm.build_sandbox_exec_config(capital=50_000.0).starting_balances == [
+        Money.from_str("50000.00 USD")
+    ]
     hl = resolve_live_venue("hyperliquid")
     assert isinstance(hl, Hyperliquid)
+    assert hl.quote_currency == "USDC"
+    assert _DEFAULT_QUOTE_CURRENCY_BY_VENUE["HYPERLIQUID"] == "USDC"
+    assert hl.build_sandbox_exec_config(capital=50_000.0).starting_balances == [
+        Money.from_str("50000.00 USDC")
+    ]
     assert isinstance(hl.build_data_client_factory(), HyperliquidDataClientFactory)
     assert isinstance(hl.build_exec_client_factory(), HyperliquidExecutionClientFactory)
 
     with pytest.raises(AdapterError, match="Unknown or unavailable NautilusTrader adapter"):
         resolve_live_venue("nonexistent_exchange_xyz")
+
+
+def test_hyperliquid_sandbox_usdc_matches_instrument_settlement_valuation() -> None:
+    """Hyperliquid paper sandbox balances (USDC) must match BTC-USD-PERP settlement currency."""
+    hl = Hyperliquid(hip3=False)
+    sandbox_cfg = hl.build_sandbox_exec_config(capital=50_000.0)
+    balances_by_ccy = {m.currency: m for m in sandbox_cfg.starting_balances}
+    usdc = Currency.from_str("USDC")
+    hl_venue = Venue("HYPERLIQUID")
+    btc_iid = InstrumentId.from_str("BTC-USD-PERP.HYPERLIQUID")
+
+    @dataclass
+    class _FakeInst:
+        quote_currency: Currency = usdc
+        settlement_currency: Currency = usdc
+
+    @dataclass
+    class _FakeAccount:
+        base_currency: Currency | None = None
+
+        def is_cash_account(self) -> bool:
+            return False
+
+        def currencies(self) -> list[Currency]:
+            return list(balances_by_ccy.keys())
+
+        def balance_total(self, ccy: Currency) -> Money | None:
+            return balances_by_ccy.get(ccy)
+
+    acct = _FakeAccount()
+
+    class _FakeCache:
+        def instrument(self, iid: InstrumentId) -> Any:
+            return _FakeInst() if iid == btc_iid else None
+
+    class _FakePortfolio:
+        def account(self, venue: Venue) -> Any:
+            return acct if venue == hl_venue else None
+
+        def equity(self, venue: Venue) -> dict[Currency, Money]:
+            return dict(balances_by_ccy) if venue == hl_venue else {}
+
+        def unrealized_pnls(self, venue: Venue) -> dict[Currency, Money]:
+            del venue
+            return {}
+
+        def net_position(self, iid: InstrumentId) -> Decimal:
+            del iid
+            return Decimal("0")
+
+    engine = _PortfolioValuation(
+        inst_map={"BTC": btc_iid},
+        tradable_symbols=("BTC",),
+        tradable_inst_ids=(btc_iid,),
+        venues=(hl_venue,),
+    )
+    cache = _FakeCache()
+    portfolio = _FakePortfolio()
+    engine.init_runtime_caches(cache=cache, portfolio=portfolio)
+    assert engine.quote_currency_for_venue(hl_venue, acct, cache) == usdc
+    assert (
+        engine.compute_portfolio_equity(portfolio=portfolio, cache=cache, is_live=True) == 50_000.0
+    )
+    assert engine.compute_account_cash_balance(portfolio=portfolio, cache=cache) == 50_000.0
 
 
 def test_extract_live_adapters_instrument_map_and_subscription_plan_for_non_hl_venues() -> None:

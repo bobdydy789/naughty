@@ -57,7 +57,7 @@ _EXCHANGE_MODULE_ALIASES: dict[str, str] = {
 }
 
 _DEFAULT_QUOTE_CURRENCY_BY_VENUE: dict[str, str] = {
-    "HYPERLIQUID": "USD",
+    "HYPERLIQUID": "USDC",
     "BINANCE": "USDT",
     "OKX": "USDT",
     "BYBIT": "USDT",

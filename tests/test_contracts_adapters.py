@@ -737,9 +737,10 @@ def test_hl_presets_asset_ctx_and_configs(tmp_path: Path, monkeypatch: pytest.Mo
         adapter.build_data_client_config(http_timeout_secs=15).environment
         == HyperliquidEnvironment.TESTNET
     )
-    assert isinstance(
-        adapter.build_sandbox_exec_config(capital=50_000.0).fee_model, MakerTakerFeeModel
-    )
+    assert adapter.quote_currency == "USDC"
+    sandbox_cfg = adapter.build_sandbox_exec_config(capital=50_000.0)
+    assert isinstance(sandbox_cfg.fee_model, MakerTakerFeeModel)
+    assert [str(b) for b in sandbox_cfg.starting_balances] == ["50000.00000000 USDC"]
     assert adapter.build_live_exec_config().environment == HyperliquidEnvironment.TESTNET
     with pytest.raises(TypeError, match="Nautilus FeeModel"):
         adapter.build_sandbox_exec_config(fee_model=cast("Any", "bad"))

@@ -450,6 +450,10 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
     def environment_label(self) -> str:
         return self._environment_label
 
+    @property
+    def quote_currency(self) -> str:
+        return "USDT" if self.market is not BinanceMarket.COINM else "USD"
+
     def capabilities(self) -> AdapterCapabilities:
         return AdapterCapabilities(
             name=self._name,
@@ -532,7 +536,7 @@ class Binance(PooledHttpClientMixin, BaseAdapter):
         """Build Nautilus v2 ``SandboxExecutionClientConfig`` for paper trading on BINANCE."""
         return _build_sandbox_exec_config(
             venue=BINANCE_VENUE,
-            quote_currency="USDT" if self.market is not BinanceMarket.COINM else "USD",
+            quote_currency=self.quote_currency,
             default_fees=self._fees,
             capital=capital,
             fees=fees,
