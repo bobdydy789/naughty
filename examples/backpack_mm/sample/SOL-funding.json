@@ -1,0 +1,197 @@
+[
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-11T19:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-11T18:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-11T17:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-11T16:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-11T15:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-11T14:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-11T13:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000009031",
+    "intervalEndTimestamp": "2026-12-11T12:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000011296",
+    "intervalEndTimestamp": "2026-12-11T11:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000006842",
+    "intervalEndTimestamp": "2026-12-11T10:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000001259",
+    "intervalEndTimestamp": "2026-12-11T09:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.00000309",
+    "intervalEndTimestamp": "2026-12-11T08:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000006339",
+    "intervalEndTimestamp": "2026-12-11T07:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000004439",
+    "intervalEndTimestamp": "2026-12-11T06:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000007824",
+    "intervalEndTimestamp": "2026-12-11T05:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000003338",
+    "intervalEndTimestamp": "2026-12-11T04:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000001505",
+    "intervalEndTimestamp": "2026-12-11T03:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000000103",
+    "intervalEndTimestamp": "2026-12-11T02:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000007745",
+    "intervalEndTimestamp": "2026-12-11T01:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000008293",
+    "intervalEndTimestamp": "2026-12-11T00:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-10T23:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-10T22:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-10T21:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-10T20:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-10T19:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000010386",
+    "intervalEndTimestamp": "2026-12-10T18:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000004167",
+    "intervalEndTimestamp": "2026-12-10T17:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000002038",
+    "intervalEndTimestamp": "2026-12-10T16:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000009487",
+    "intervalEndTimestamp": "2026-12-10T15:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000005895",
+    "intervalEndTimestamp": "2026-12-10T14:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000010633",
+    "intervalEndTimestamp": "2026-12-10T13:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000011015",
+    "intervalEndTimestamp": "2026-12-10T12:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000009873",
+    "intervalEndTimestamp": "2026-12-10T11:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000002501",
+    "intervalEndTimestamp": "2026-12-10T10:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000002144",
+    "intervalEndTimestamp": "2026-12-10T09:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000003432",
+    "intervalEndTimestamp": "2026-12-10T08:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000003546",
+    "intervalEndTimestamp": "2026-12-10T07:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000003373",
+    "intervalEndTimestamp": "2026-12-10T06:00:00",
+    "symbol": "SOL_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000005124",
+    "intervalEndTimestamp": "2026-12-10T05:00:00",
+    "symbol": "SOL_USDC_PERP"
+  }
+]

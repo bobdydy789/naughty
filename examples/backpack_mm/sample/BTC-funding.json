@@ -1,0 +1,62 @@
+[
+  {
+    "fundingRate": "-0.00000059",
+    "intervalEndTimestamp": "2026-12-11T20:00:00",
+    "symbol": "BTC_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000001959",
+    "intervalEndTimestamp": "2026-12-11T19:00:00",
+    "symbol": "BTC_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000005997",
+    "intervalEndTimestamp": "2026-12-11T18:00:00",
+    "symbol": "BTC_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000006728",
+    "intervalEndTimestamp": "2026-12-11T17:00:00",
+    "symbol": "BTC_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000011434",
+    "intervalEndTimestamp": "2026-12-11T16:00:00",
+    "symbol": "BTC_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000005488",
+    "intervalEndTimestamp": "2026-12-11T15:00:00",
+    "symbol": "BTC_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000003925",
+    "intervalEndTimestamp": "2026-12-11T14:00:00",
+    "symbol": "BTC_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000006603",
+    "intervalEndTimestamp": "2026-12-11T13:00:00",
+    "symbol": "BTC_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000010599",
+    "intervalEndTimestamp": "2026-12-11T12:00:00",
+    "symbol": "BTC_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000010492",
+    "intervalEndTimestamp": "2026-12-11T11:00:00",
+    "symbol": "BTC_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000005702",
+    "intervalEndTimestamp": "2026-12-11T10:00:00",
+    "symbol": "BTC_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.00000891",
+    "intervalEndTimestamp": "2026-12-11T09:00:00",
+    "symbol": "BTC_USDC_PERP"
+  }
+]

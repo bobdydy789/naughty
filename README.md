@@ -367,6 +367,10 @@ When trade-gw runs in Docker, trade-gw automatically rewrites a loopback URL (`1
 
 ---
 
+## Backpack perpetual market making
+
+Naughty can broadcast two-sided post-only quotes over the signal WebSocket to trade-gw. The example includes a public-data paper mode, a reproducible five-market replay, and instructions for connecting the gateway. [Strategy and run instructions](examples/backpack_mm/README.md)
+
 ## Documentation & Verification
 
 - Agent Skill Runbook: [`.agents/skills/naughty/SKILL.md`](./.agents/skills/naughty/SKILL.md)

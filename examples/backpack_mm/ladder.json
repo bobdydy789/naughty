@@ -1,0 +1,25 @@
+{
+  "end_exclusive": "2026-12-10T00:00:00+00:00",
+  "markets": {
+    "BTC": {
+      "bid_bps": 17.47,
+      "ask_bps": 16.62
+    },
+    "ETH": {
+      "bid_bps": 15.78,
+      "ask_bps": 15.55
+    },
+    "SOL": {
+      "bid_bps": 16.14,
+      "ask_bps": 15.5
+    },
+    "HYPE": {
+      "bid_bps": 20.3,
+      "ask_bps": 19.66
+    },
+    "PAXG": {
+      "bid_bps": 4.12,
+      "ask_bps": 4.13
+    }
+  }
+}

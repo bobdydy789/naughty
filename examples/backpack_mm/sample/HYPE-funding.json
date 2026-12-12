@@ -1,0 +1,182 @@
+[
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-11T19:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-11T18:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-11T17:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-11T16:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-11T15:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-11T14:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-11T13:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-11T12:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-11T11:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-11T10:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-11T09:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-11T08:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-11T07:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-11T06:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000000097",
+    "intervalEndTimestamp": "2026-12-11T05:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000015697",
+    "intervalEndTimestamp": "2026-12-11T04:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.00002934",
+    "intervalEndTimestamp": "2026-12-11T03:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000035587",
+    "intervalEndTimestamp": "2026-12-11T02:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000041157",
+    "intervalEndTimestamp": "2026-12-11T01:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000035555",
+    "intervalEndTimestamp": "2026-12-11T00:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.00003044",
+    "intervalEndTimestamp": "2026-12-10T23:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000024271",
+    "intervalEndTimestamp": "2026-12-10T22:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000033406",
+    "intervalEndTimestamp": "2026-12-10T21:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000034324",
+    "intervalEndTimestamp": "2026-12-10T20:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.00004236",
+    "intervalEndTimestamp": "2026-12-10T19:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000026248",
+    "intervalEndTimestamp": "2026-12-10T18:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000001821",
+    "intervalEndTimestamp": "2026-12-10T17:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.000008714",
+    "intervalEndTimestamp": "2026-12-10T16:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-10T15:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-10T14:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-10T13:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-10T12:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-10T11:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.0000125",
+    "intervalEndTimestamp": "2026-12-10T10:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "0.000000627",
+    "intervalEndTimestamp": "2026-12-10T09:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  },
+  {
+    "fundingRate": "-0.00000626",
+    "intervalEndTimestamp": "2026-12-10T08:00:00",
+    "symbol": "HYPE_USDC_PERP"
+  }
+]
