@@ -246,18 +246,32 @@ def test_dsr_monotonic_in_trials_and_effective_trials() -> None:
         dsr_small = nt.validation.deflated_sharpe_ratio(
             r, periods_per_year=252.0, n_trials=4, n_effective_trials=eff_n
         )
-        assert dsr_small.expected_max_sharpe >= 0.0
-        assert dsr_small.dsr <= psr0.psr + 1e-12
+        assert dsr_small.expected_max_sharpe > 0.0
+        assert dsr_small.dsr < psr0.psr
         assert dsr_small.excess_kurtosis == pytest.approx(dsr_small.kurtosis - 3.0)
 
-    # Effective trials: clones -> 1.0, anti-correlated -> 2.0, independent -> ~N.
+    # Exact normal order-statistic moments: E[max(Z1, Z2)] = 1/sqrt(pi), N=3 -> 1.5/sqrt(pi)
+    dsr_n2 = nt.validation.deflated_sharpe_ratio(
+        r, periods_per_year=252.0, n_trials=2, sr_variance=1.0
+    )
+    dsr_n3 = nt.validation.deflated_sharpe_ratio(
+        r, periods_per_year=252.0, n_trials=3, sr_variance=1.0
+    )
+    assert dsr_n2.expected_max_sharpe == pytest.approx(1.0 / math.sqrt(math.pi), abs=1e-13)
+    assert dsr_n3.expected_max_sharpe == pytest.approx(1.5 / math.sqrt(math.pi), abs=1e-13)
+
+    # Effective trials: clones -> 1.0, anti-correlated -> 2.0, independent -> ~N, dup-invariant.
     assert nt.validation.estimate_effective_trials(np.column_stack([r, r, r, r])) == pytest.approx(
         1.0, abs=1e-6
     )
     assert nt.validation.estimate_effective_trials(np.column_stack([r, -r])) == pytest.approx(
         2.0, abs=1e-6
     )
-    assert 5.5 < nt.validation.estimate_effective_trials(rng.standard_normal((2000, 6))) <= 6.0
+    ind6 = rng.standard_normal((2000, 6))
+    eff6 = nt.validation.estimate_effective_trials(ind6)
+    assert 5.5 < eff6 <= 6.0
+    ind6_dup = np.hstack([ind6, np.repeat(ind6[:, [-1]], 50, axis=1)])
+    assert nt.validation.estimate_effective_trials(ind6_dup) == pytest.approx(eff6, abs=1e-12)
 
 
 def test_block_bootstrap_stationary_and_circular_and_left_tail() -> None:
@@ -336,6 +350,163 @@ def test_trade_mc_and_stability_report() -> None:
             inf_rets, periods_per_year=252.0, n_blocks=3
         ).lobo_mean_return
     )
+
+
+def test_rademacher_complexity_hand_example_invariance_and_bounds() -> None:
+    # 1. Lecture Slide 36 & 44 four-date hand example: exact R = 0.375, Massart = 0.5*sqrt(2*log 3).
+    hand_x = np.array(
+        [[1.0, 1.0, -1.0], [1.0, 1.0, -1.0], [-1.0, -1.0, 1.0], [-1.0, -1.0, 1.0]],
+        dtype=np.float64,
+    )
+    rad_hand = nt.validation.rademacher_complexity(
+        hand_x,
+        periods_per_year=252.0,
+        metric="mean_return",
+        n_draws=20_000,
+        block_lengths=(1, 2),
+        seed=0,
+    )
+    assert rad_hand.units == "return_per_bar"
+    assert rad_hand.rademacher == pytest.approx(0.375, abs=0.01)
+    assert rad_hand.haircut == pytest.approx(2.0 * rad_hand.rademacher, abs=1e-12)
+    assert rad_hand.massart_bound == pytest.approx(0.5 * math.sqrt(2.0 * math.log(3.0)), rel=1e-12)
+    assert rad_hand.best_observed == pytest.approx(0.0, abs=1e-12)
+    assert rad_hand.rademacher_positive is False
+    assert "Rademacher Complexity" in rad_hand.summary()
+
+    # Duplicating every column 50x leaves Rademacher identical while Massart grows with log(N).
+    hand_dup = np.tile(hand_x, (1, 50))
+    rad_dup = nt.validation.rademacher_complexity(
+        hand_dup,
+        periods_per_year=252.0,
+        metric="mean_return",
+        n_draws=20_000,
+        block_lengths=(1, 2),
+        seed=0,
+    )
+    assert rad_dup.rademacher == pytest.approx(rad_hand.rademacher, abs=1e-12)
+    assert rad_dup.massart_bound > rad_hand.massart_bound
+
+    # 2. Single strategy & collinear clones yield exact R == 0.0 and SE == 0.0 on even draws.
+    rng = np.random.default_rng(707)
+    single_col = 0.01 * rng.standard_normal((120, 1))
+    rad_1 = nt.validation.rademacher_complexity(single_col, periods_per_year=252.0, n_draws=200)
+    rad_clones = nt.validation.rademacher_complexity(
+        np.repeat(single_col, 8, axis=1), periods_per_year=252.0, n_draws=200
+    )
+    assert (rad_1.rademacher, rad_1.mc_std_error, rad_1.massart_bound) == (0.0, 0.0, 0.0)
+    assert (rad_clones.rademacher, rad_clones.mc_std_error) == (0.0, 0.0)
+
+    # Odd draw counts (1 and 7) execute cleanly.
+    assert math.isfinite(
+        nt.validation.rademacher_complexity(hand_x, periods_per_year=252.0, n_draws=1).rademacher
+    )
+    assert (
+        nt.validation.rademacher_complexity(hand_x, periods_per_year=252.0, n_draws=7).mc_std_error
+        >= 0.0
+    )
+
+    # 3. Leverage / volatility invariance in default "sharpe" mode vs sensitivity in "mean_return".
+    base_mat = 0.005 * rng.standard_normal((400, 5))
+    base_mat[:, 0] += 0.0025  # genuine high-Sharpe winner
+    lev_mat = base_mat.copy()
+    lev_mat[:, -1] *= 15.0  # 15x levered noisy loser
+    rad_sr_base = nt.validation.rademacher_complexity(base_mat, periods_per_year=252.0, seed=11)
+    rad_sr_lev = nt.validation.rademacher_complexity(lev_mat, periods_per_year=252.0, seed=11)
+    rad_ret_base = nt.validation.rademacher_complexity(
+        base_mat, periods_per_year=252.0, metric="mean_return", seed=11
+    )
+    rad_ret_lev = nt.validation.rademacher_complexity(
+        lev_mat, periods_per_year=252.0, metric="mean_return", seed=11
+    )
+    assert rad_sr_lev.rademacher == pytest.approx(rad_sr_base.rademacher, rel=1e-12)
+    assert rad_sr_lev.best_adjusted == pytest.approx(rad_sr_base.best_adjusted, rel=1e-12)
+    assert rad_sr_lev.rademacher_positive is True
+    assert rad_ret_lev.rademacher > 3.0 * rad_ret_base.rademacher
+
+    # 4. Slide 47 & 82 bounded-theorem estimation term: 3 * kappa * sqrt(2 * log(2/delta) / T).
+    small_ic = np.clip(0.004 + 0.005 * rng.standard_normal((2500, 4)), -0.019, 0.019)
+    rad_ok = nt.validation.rademacher_complexity(
+        small_ic,
+        periods_per_year=251.0,
+        metric="mean_return",
+        n_draws=1_000,
+        delta=0.01,
+        kappa=0.02,
+        seed=3,
+    )
+    expected_est = 3.0 * 0.02 * math.sqrt(2.0 * math.log(2.0 / 0.01) / 2500.0)
+    assert rad_ok.kappa_satisfied is True
+    assert rad_ok.estimation_haircut == pytest.approx(expected_est, rel=1e-12)
+    assert rad_ok.best_lower_bound == pytest.approx(rad_ok.best_adjusted - expected_est, rel=1e-12)
+    assert "(ok)" in rad_ok.summary()
+
+    rad_viol = nt.validation.rademacher_complexity(
+        small_ic,
+        periods_per_year=251.0,
+        metric="mean_return",
+        n_draws=500,
+        delta=0.01,
+        kappa=0.001,
+        seed=3,
+    )
+    assert rad_viol.kappa_satisfied is False
+    assert "(VIOLATED)" in rad_viol.summary()
+
+
+def test_dsr_equicorrelated_calibration_and_duplicate_loser_invariance() -> None:
+    # Slide 55 equicorrelated Gaussian null: N=500, a=0.8 (corr c=0.64), T=2500, ppy=251.
+    rng = np.random.default_rng(42)
+    t_len, n_vars, ppy, a = 2500, 500, 251.0, 0.8
+    c = a * a
+    mat = a * rng.standard_normal((t_len, 1)) + math.sqrt(1.0 - c) * rng.standard_normal(
+        (t_len, n_vars)
+    )
+    stds = np.std(mat, axis=0, ddof=1)
+    trial_srs = (np.mean(mat, axis=0) / stds) * math.sqrt(ppy)
+    best_i = int(np.argmax(trial_srs))
+
+    dsr_mat = nt.validation.deflated_sharpe_ratio(
+        mat[:, best_i],
+        periods_per_year=ppy,
+        n_trials=n_vars,
+        trial_sharpes=trial_srs,
+        return_matrix=mat,
+        seed=0,
+    )
+    # Slide 55 formula: sqrt((1 - 0.64) / 2500) * 3.037 * sqrt(251) = 0.577.
+    assert dsr_mat.expected_max_sharpe == pytest.approx(0.577, abs=0.06)
+
+    # Duplicate-loser invariance on correlated strategy returns.
+    mat_sub = mat[:, :18]
+    srs_sub = trial_srs[:18]
+    best_sub = int(np.argmax(srs_sub))
+    worst_sub = int(np.argmin(srs_sub))
+    worst_col = mat_sub[:, [worst_sub]]
+    worst_sr = float(srs_sub[worst_sub])
+
+    dsr_base = nt.validation.deflated_sharpe_ratio(
+        mat_sub[:, best_sub],
+        periods_per_year=ppy,
+        n_trials=18,
+        trial_sharpes=srs_sub,
+        return_matrix=mat_sub,
+        seed=0,
+    )
+    for extra in (10, 100):
+        mat_aug = np.hstack([mat_sub, np.repeat(worst_col, extra, axis=1)])
+        srs_aug = np.concatenate([srs_sub, np.full(extra, worst_sr)])
+        dsr_aug = nt.validation.deflated_sharpe_ratio(
+            mat_sub[:, best_sub],
+            periods_per_year=ppy,
+            n_trials=18 + extra,
+            trial_sharpes=srs_aug,
+            return_matrix=mat_aug,
+            seed=0,
+        )
+        assert dsr_aug.n_effective_trials == pytest.approx(dsr_base.n_effective_trials, abs=1e-12)
+        assert dsr_aug.expected_max_sharpe == pytest.approx(dsr_base.expected_max_sharpe, abs=1e-12)
+        assert dsr_aug.dsr == pytest.approx(dsr_base.dsr, abs=1e-12)
 
 
 def test_cscv_pbo_distinguishes_real_alpha_from_overfit() -> None:
@@ -470,6 +641,20 @@ def test_parameter_plateau_detects_spike_vs_smooth(
             [0.01, -0.01, 0.02], periods_per_year=252.0, n_effective_trials=cast("Any", "bad")
         ),
         lambda: nt.validation.parameter_plateau([{"x": [1, 2]}, {"x": [3, 4]}], [1.0, 2.0]),
+        lambda: nt.validation.rademacher_complexity(np.zeros(10), periods_per_year=252.0),
+        lambda: nt.validation.rademacher_complexity(np.zeros((1, 3)), periods_per_year=252.0),
+        lambda: nt.validation.rademacher_complexity(
+            np.zeros((6, 3)), periods_per_year=252.0, block_len=4
+        ),
+        lambda: nt.validation.rademacher_complexity(
+            np.zeros((20, 3)), periods_per_year=252.0, metric=cast("Any", "bad")
+        ),
+        lambda: nt.validation.rademacher_complexity(
+            np.zeros((20, 3)), periods_per_year=252.0, kappa=-0.1
+        ),
+        lambda: nt.validation.deflated_sharpe_ratio(
+            [0.01, -0.01, 0.02], periods_per_year=252.0, return_matrix=np.zeros(3)
+        ),
     ],
 )
 def test_validation_error_guards(fn: Callable[[], object]) -> None:
@@ -686,6 +871,103 @@ def test_result_and_sweep_validation_methods_end_to_end() -> None:
     assert 0.0 <= pbo_sw.pbo <= 1.0
     assert pbo_sw.n_variants == 4
     assert sw.plateau("sharpe").neighbor_count == 2
+
+    rad_sw = sw.rademacher(n_draws=2_000, seed=42)
+    assert rad_sw.n_variants == 4
+    assert rad_sw.best_observed == pytest.approx(float(sw.best("sharpe").metrics["sharpe"]))
+    assert rad_sw.rademacher >= 0.0
+
+    # Adding 25 copies of the worst variant leaves both sw.dsr() and sw.rademacher() unchanged.
+    worst_variant = min(sw.results, key=lambda item: float(item.metrics["sharpe"]))
+    sw_padded = SweepResult(
+        template_name=sw.template_name, results=sw.results + (worst_variant,) * 25
+    )
+    assert sw_padded.dsr().dsr == pytest.approx(dsr_sw.dsr, abs=1e-12)
+    assert sw_padded.rademacher(n_draws=2_000, seed=42).rademacher == pytest.approx(
+        rad_sw.rademacher, abs=1e-12
+    )
+
+
+def test_return_ledger_persistence_multi_run_and_mixed_timeframe(tmp_path: Any) -> None:
+    df = _make_ohlcv_df(320, seed=13)
+    fees = nt.Fees(maker=0.0002, taker=0.0004)
+    sw = nt.sweep(_ema_cross, data=df, timeframe="1h", symbol="BTC", fees=fees, max_workers=1)
+    wf = _wf(_ema_cross, df, n_splits=2, train_ratio=0.5, fees=fees)
+    bt = nt.run(_EMA, data=df, timeframe="1h", symbol="BTC", fees=fees)
+
+    # 1. Export sweep returns to Parquet and walk-forward OOS returns to CSV, then load jointly.
+    pq_path = tmp_path / "sweep_rets.parquet"
+    csv_path = tmp_path / "wf_rets.csv"
+    assert (
+        sw.export_returns(pq_path, code_version="v-test", recorded_at_utc="2026-12-12T00:00:00Z")
+        == pq_path
+    )
+    assert (
+        wf.to_ledger(code_version="v-test", recorded_at_utc="2026-12-12T00:00:00Z").save(csv_path)
+        == csv_path
+    )
+
+    loaded = nt.validation.ReturnLedger.load(pq_path, csv_path)
+    direct = nt.validation.ReturnLedger.from_runs(
+        sw, wf, code_version="v-test", recorded_at_utc="2026-12-12T00:00:00Z"
+    )
+    assert len(loaded) == 5
+    assert [rec.run_order for rec in loaded] == [0, 1, 2, 3, 4]
+    assert [rec.source_kind for rec in loaded] == [
+        "sweep",
+        "sweep",
+        "sweep",
+        "sweep",
+        "walk_forward",
+    ]
+    assert loaded.candidates_polars().height == 5
+    assert "Return Ledger (5 candidates)" in loaded.summary()
+    _assert_json_dict(loaded)
+
+    # Parquet + CSV round-trip preserves joint Rademacher, DSR, and PBO.
+    assert loaded.rademacher(n_draws=1_000, seed=7).rademacher == pytest.approx(
+        direct.rademacher(n_draws=1_000, seed=7).rademacher, rel=1e-9
+    )
+    assert loaded.dsr(seed=7).dsr == pytest.approx(direct.dsr(seed=7).dsr, rel=1e-9)
+    assert 0.0 <= loaded.pbo(n_partitions=4, seed=7).pbo <= 1.0
+
+    combined = direct + nt.validation.ReturnLedger.from_runs(bt)
+    assert len(combined) == 6
+    assert combined[-1].run_order == 5
+    assert combined[-1].source_kind == "backtest"
+
+    # 2. Mixed-timeframe causal rollup: 15m returns compound to exact 1h returns.
+    rng = np.random.default_rng(808)
+    n_15m = 80  # 20 hours of 15m bars
+    q_ns = HOUR_NS // 4
+    ts_15m = T0_NS + np.arange(1, n_15m + 1, dtype=np.int64) * q_ns
+    rets_15m = 0.002 * rng.standard_normal((n_15m, 1))
+    ts_1h = T0_NS + np.arange(1, 21, dtype=np.int64) * HOUR_NS
+    expected_1h = np.expm1(np.sum(np.log1p(rets_15m[:, 0].reshape(20, 4)), axis=1))
+
+    led_15m = nt.validation.ReturnLedger.from_matrix(
+        rets_15m, timeframe="15m", ts_event=ts_15m, strategy_name="fine_15m"
+    )
+    led_1h = nt.validation.ReturnLedger.from_matrix(
+        expected_1h[:, None], timeframe="1h", ts_event=ts_1h, strategy_name="coarse_1h"
+    )
+    mixed = led_15m + led_1h
+    c_ts, c_mat, c_ppy = mixed.aligned_return_matrix()
+    assert c_ts.size == 20
+    assert c_ppy == pytest.approx(led_1h[0].periods_per_year)
+    assert np.allclose(c_mat[:, 0], c_mat[:, 1], atol=1e-12)
+    assert mixed.rademacher(n_draws=500, seed=1).rademacher == pytest.approx(0.0, abs=1e-12)
+
+    # Incompatible crypto vs equity RTH periods_per_year raises InvalidExprError.
+    led_eq = nt.validation.ReturnLedger.from_matrix(
+        expected_1h[:, None],
+        timeframe="1h",
+        periods_per_year=252.0 * 6.5,
+        ts_event=ts_1h,
+        strategy_name="equity_rth",
+    )
+    with pytest.raises(InvalidExprError, match="Incompatible annualization"):
+        (led_1h + led_eq).aligned_return_matrix()
 
 
 def test_sweep_aligned_return_matrix_and_metric_guards() -> None:
@@ -999,6 +1281,11 @@ def test_validation_dataclass_eq_repr_to_dict_and_field_order() -> None:
 
     st = _stress(df, multipliers=(1.0, 2.0), fees=nt.Fees())
 
+    rad = nt.validation.rademacher_complexity(mat, periods_per_year=252.0, n_draws=500, seed=1)
+    assert rad == nt.validation.rademacher_complexity(
+        mat, periods_per_year=252.0, n_draws=500, seed=1
+    )
+
     for obj in (
         report.psr,
         report.dsr,
@@ -1007,6 +1294,7 @@ def test_validation_dataclass_eq_repr_to_dict_and_field_order() -> None:
         report.stability,
         report,
         pbo1,
+        rad,
         plat,
         plat_nan,
         m1,
@@ -1016,9 +1304,13 @@ def test_validation_dataclass_eq_repr_to_dict_and_field_order() -> None:
         d = _assert_json_dict(obj)
         if obj is pbo1:
             assert "logits_median" in d
+        if obj is rad:
+            assert "block_sensitivity" in d
+            assert "observed_scores" not in d
 
     for obj, hidden in (
         (pbo1, ("logits=",)),
+        (rad, ("observed_scores=", "adjusted_scores=")),
         (m1, ("perm_scores=", "real_result=")),
         (wf1, ("_oos_eq_ts=",)),
         (wf1.folds[0], ("train_result=", "test_result=")),

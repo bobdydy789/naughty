@@ -872,10 +872,67 @@ def test_cli_backtest_validate_and_sweep_parity(
     assert sweep_json["count"] == 4  # fast in {8, 12} x slow in {24} x stop_pct in {0.02, 0.03}
     assert len(sweep_json["results"]) == 4
     assert sweep_json["best"]["params"]["slow"] == 24
-    assert set(sweep_json["validation"]) == {"dsr", "pbo", "plateau"}
+    assert set(sweep_json["validation"]) == {"dsr", "rademacher", "pbo", "plateau"}
     assert sweep_json["validation"]["pbo"] is not None
+    assert sweep_json["validation"]["rademacher"]["n_variants"] == 4
     assert csv_out.is_file()
     assert ts_out.is_file()
+
+    # --export-returns + --include-ledger chains multi-sweep candidate ledgers cleanly
+    rets_pq = tmp_path / "sweep_returns.parquet"
+    chained_pq = tmp_path / "chained_returns.parquet"
+    assert (
+        cli.main(
+            [
+                "sweep",
+                strat_arg,
+                "--where",
+                "fast == 8 and slow == 24",
+                "--max-workers",
+                "1",
+                "--export-returns",
+                str(rets_pq),
+                "--quiet",
+            ]
+        )
+        == 0
+    )
+    assert rets_pq.is_file()
+
+    chained_json = _run_json(
+        capsys,
+        [
+            "sweep",
+            strat_arg,
+            "--where",
+            "fast == 12 and slow == 24",
+            "--max-workers",
+            "1",
+            "--include-ledger",
+            str(rets_pq),
+            "--export-returns",
+            str(chained_pq),
+            "--validate",
+            "--rademacher-draws",
+            "400",
+            "--pbo-partitions",
+            "8",
+            "--json",
+        ],
+        parse_constant=_reject_nonstandard,
+    )
+    assert chained_json["count"] == 2
+    assert chained_json["ledger_count"] == 4
+    assert chained_json["validation"]["rademacher"]["n_variants"] == 4
+    assert chained_json["validation"]["dsr"]["n_trials"] == 4
+    assert chained_pq.is_file()
+
+    for bad_argv in (
+        ["sweep", strat_arg, "--export-returns", str(tmp_path / "bad.json")],
+        ["sweep", strat_arg, "--include-ledger", str(tmp_path / "missing.parquet")],
+    ):
+        assert cli.main(bad_argv) == 2
+        capsys.readouterr()
 
     # p.<name> syntax matches bare <name> syntax and exports .parquet + renders human table
     assert (
@@ -903,6 +960,7 @@ def test_cli_backtest_validate_and_sweep_parity(
     sweep_txt = capsys.readouterr().out
     assert "Sweep: ema_cross (2 combinations" in sweep_txt
     assert "Best params:" in sweep_txt
+    assert "Rademacher Complexity" in sweep_txt
     assert "CSCV / PBO" in sweep_txt
     assert "Parameter Plateau Check" in sweep_txt
     assert pq_out.is_file()

@@ -1,5 +1,6 @@
-"""Statistical validation: PSR, DSR, Bootstrap, Trade MC, Stability, PBO, MCPT, WFA, Stress."""
+"""Statistical validation: PSR, DSR, Bootstrap, Trade MC, Stability, PBO, RAS, MCPT, WFA, Stress."""
 
+lazy from naughty.runner.results import CandidateRecord, ReturnLedger
 lazy from naughty.validation.permute import permute_bars
 lazy from naughty.validation.runner import (
     MCPTMode,
@@ -20,6 +21,9 @@ lazy from naughty.validation.stats import (
     PBOResult,
     PlateauResult,
     PSRResult,
+    RademacherMetric,
+    RademacherResult,
+    RademacherUnits,
     StabilityResult,
     TradeMonteCarloResult,
     ValidationReport,
@@ -29,6 +33,7 @@ lazy from naughty.validation.stats import (
     estimate_effective_trials,
     parameter_plateau,
     probabilistic_sharpe_ratio,
+    rademacher_complexity,
     stability_report,
     trade_monte_carlo,
 )
@@ -37,12 +42,17 @@ __all__ = [
     "BootstrapMethod",
     "BootstrapResult",
     "CSCVMetric",
+    "CandidateRecord",
     "DSRResult",
     "MCPTMode",
     "MCPTResult",
     "PBOResult",
     "PSRResult",
     "PlateauResult",
+    "RademacherMetric",
+    "RademacherResult",
+    "RademacherUnits",
+    "ReturnLedger",
     "StabilityResult",
     "StressPoint",
     "StressResult",
@@ -58,6 +68,7 @@ __all__ = [
     "parameter_plateau",
     "permute_bars",
     "probabilistic_sharpe_ratio",
+    "rademacher_complexity",
     "stability_report",
     "stress_test",
     "trade_monte_carlo",

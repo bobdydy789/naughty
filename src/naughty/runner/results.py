@@ -1,15 +1,19 @@
-"""BacktestResult, SweepResult, performance metrics, and tearsheet generation."""
+"""BacktestResult, SweepResult, ReturnLedger, performance metrics, and tearsheet generation."""
 
+import hashlib
+import json
 import logging
 import math
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Final, overload
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any, Final, Literal, overload
 lazy from pathlib import Path
 
 import numpy as np
 import polars as pl
 
+lazy import naughty as _nt
 lazy from naughty.expr import InvalidExprError, parse_timeframe_ns
 lazy from naughty.runner import tearsheet as _tearsheet
 lazy from naughty.runner.data import _DAY_NS
@@ -18,6 +22,10 @@ lazy from naughty.validation import stats as _vstats
 
 if TYPE_CHECKING:
     from naughty.runner.tearsheet import TearsheetFormat, TearsheetTheme
+    from naughty.validation.runner import WalkForwardResult
+
+type LedgerSourceKind = Literal["sweep", "backtest", "walk_forward", "matrix"]
+type LedgerMetric = Literal["sharpe", "total_return"]
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +106,193 @@ _SWEEP_METRIC_COLS: Final[tuple[str, ...]] = (
     "stop_hit_rate",
     "final_equity",
 )
+_CANDIDATE_META_SCHEMA: Final[tuple[tuple[str, Any], ...]] = (
+    ("run_order", pl.Int64),
+    ("candidate_id", pl.String),
+    ("source_kind", pl.String),
+    ("strategy_name", pl.String),
+    ("params_json", pl.String),
+    ("timeframe", pl.String),
+    ("periods_per_year", pl.Float64),
+    ("initial_capital", pl.Float64),
+    ("sharpe", pl.Float64),
+    ("total_return", pl.Float64),
+    ("fee_drag_pct", pl.Float64),
+    ("total_commissions", pl.Float64),
+    ("total_funding_pnl", pl.Float64),
+    ("data_fingerprint", pl.String),
+    ("code_version", pl.String),
+    ("recorded_at_utc", pl.String),
+)
+_RETURN_LEDGER_SCHEMA: Final[frozendict[str, Any]] = frozendict(
+    {
+        **dict(_CANDIDATE_META_SCHEMA),
+        "ts_event": pl.Int64,
+        "timestamp": pl.Datetime("ns", "UTC"),
+        "net_return": pl.Float64,
+    }
+)
+_CANDIDATE_SUMMARY_SCHEMA: Final[frozendict[str, Any]] = frozendict(
+    {
+        **dict(_CANDIDATE_META_SCHEMA[:8]),
+        "n_bars": pl.Int64,
+        **dict(_CANDIDATE_META_SCHEMA[8:]),
+    }
+)
+_CACHED_CODE_VERSION: str | None = None
+
+
+def _read_git_short_sha(start_dir: Path) -> str | None:
+    """Resolve current 7-char git SHA from ``.git`` metadata without spawning a subprocess."""
+    for base in (start_dir, *start_dir.parents):
+        dot_git = base / ".git"
+        if dot_git.is_file():
+            try:
+                first_line = dot_git.read_text(encoding="utf-8").splitlines()[0].strip()
+            except OSError, IndexError:
+                return None
+            if not first_line.startswith("gitdir:"):
+                return None
+            raw_dir = Path(first_line.removeprefix("gitdir:").strip())
+            git_dir = raw_dir if raw_dir.is_absolute() else (base / raw_dir).resolve()
+        elif dot_git.is_dir():
+            git_dir = dot_git
+        else:
+            continue
+
+        try:
+            head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        if not head:
+            return None
+        if not head.startswith("ref:"):
+            return head[:7] if len(head) >= 7 else None
+
+        ref_rel = head.removeprefix("ref:").strip()
+        ref_file = git_dir / ref_rel
+        if ref_file.is_file():
+            try:
+                sha = ref_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                return None
+            return sha[:7] if len(sha) >= 7 else None
+
+        packed = git_dir / "packed-refs"
+        if packed.is_file():
+            try:
+                for line in packed.read_text(encoding="utf-8").splitlines():
+                    stripped = line.strip()
+                    if stripped and not stripped.startswith(("#", "^")):
+                        parts = stripped.split(None, 1)
+                        if len(parts) == 2 and parts[1] == ref_rel and len(parts[0]) >= 7:
+                            return parts[0][:7]
+            except OSError:
+                return None
+        return None
+    return None
+
+
+def _resolve_code_version(explicit: str | None = None) -> str:
+    global _CACHED_CODE_VERSION  # noqa: PLW0603
+    if explicit is not None:
+        val = str(explicit).strip()
+        if not val:
+            raise InvalidExprError("code_version must be a non-empty string when provided.")
+        return val
+    if _CACHED_CODE_VERSION is None:
+        ver = _nt.__version__
+        sha = _read_git_short_sha(Path.cwd())
+        _CACHED_CODE_VERSION = f"naughty=={ver}+git.{sha}" if sha else f"naughty=={ver}"
+    return _CACHED_CODE_VERSION
+
+
+def _utc_iso(recorded_at_utc: str | None) -> str:
+    return (
+        datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        if recorded_at_utc is None
+        else str(recorded_at_utc)
+    )
+
+
+def _validate_ledger_path(path: str | Path) -> tuple[Path, str]:
+    out = Path(path).expanduser()
+    suffix = out.suffix.lower()
+    if suffix not in {".parquet", ".csv"}:
+        raise InvalidExprError(
+            f"Unsupported ReturnLedger file format {out.suffix!r} for {out}; "
+            "use '.parquet' or '.csv'."
+        )
+    return out, suffix
+
+
+def _compute_data_fingerprint(timeframe: str, ts_event: np.ndarray) -> str:
+    h = hashlib.sha256()
+    h.update(f"{timeframe}|{int(ts_event.size)}".encode())
+    if ts_event.size > 0:
+        sample_idx = np.linspace(0, ts_event.size - 1, min(64, ts_event.size), dtype=np.intp)
+        h.update(np.ascontiguousarray(ts_event[sample_idx], dtype="<i8").tobytes())
+    return f"sha256:{h.hexdigest()[:16]}"
+
+
+def _canonical_params_json(params: Mapping[str, Any]) -> str:
+    return json.dumps(
+        _vstats._to_json_value(dict(params)),
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+
+
+def _sort_ts_returns(ts: np.ndarray, rets: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    c_ts = np.ascontiguousarray(ts, dtype=np.int64).ravel()
+    c_rets = np.ascontiguousarray(rets, dtype=np.float64).ravel()
+    if c_ts.size != c_rets.size:
+        raise InvalidExprError(
+            f"ts_event length ({c_ts.size}) does not match net_returns length ({c_rets.size})."
+        )
+    if c_ts.size >= 2 and bool(np.any(c_ts[1:] < c_ts[:-1])):
+        order = np.argsort(c_ts, kind="mergesort")
+        return np.ascontiguousarray(c_ts[order]), np.ascontiguousarray(c_rets[order])
+    return c_ts, c_rets
+
+
+def _align_ts_return_pairs(
+    pairs: Sequence[tuple[np.ndarray, np.ndarray]],
+) -> tuple[np.ndarray, np.ndarray]:
+    if not pairs or any(ts.size == 0 for ts, _ in pairs):
+        return np.empty(0, dtype=np.int64), np.empty((0, len(pairs)), dtype=np.float64)
+    ref_ts = pairs[0][0]
+    if all(ts.shape == ref_ts.shape and bool(np.array_equal(ts, ref_ts)) for ts, _ in pairs[1:]):
+        return ref_ts.copy(), np.column_stack([rets for _, rets in pairs])
+
+    sorted_pairs = [_sort_ts_returns(ts, rets) for ts, rets in pairs]
+    common_ts = sorted_pairs[0][0]
+    for ts, _ in sorted_pairs[1:]:
+        common_ts = np.intersect1d(common_ts, ts, assume_unique=False)
+        if common_ts.size == 0:
+            return np.empty(0, dtype=np.int64), np.empty((0, len(pairs)), dtype=np.float64)
+    cols = [rets[np.searchsorted(ts, common_ts, side="left")] for ts, rets in sorted_pairs]
+    return common_ts, np.column_stack(cols)
+
+
+def _matrix_column_scores(mat: np.ndarray, *, ppy: float) -> tuple[np.ndarray, np.ndarray]:
+    """Return vectorized ``(annualized_sharpes, compounded_total_returns)`` across columns."""
+    n_rows, n_cols = mat.shape
+    if n_rows == 0 or n_cols == 0:
+        zeros = np.zeros(n_cols, dtype=np.float64)
+        return zeros, zeros.copy()
+    if n_rows >= 2:
+        stds = np.std(mat, axis=0, ddof=1)
+        valid = stds > 1e-15
+        sharpes = np.where(
+            valid, (np.mean(mat, axis=0) / np.where(valid, stds, 1.0)) * math.sqrt(ppy), 0.0
+        )
+    else:
+        sharpes = np.zeros(n_cols, dtype=np.float64)
+    log_sums = np.sum(np.log1p(np.clip(mat, -0.999999, None)), axis=0)
+    tot_rets = np.expm1(np.clip(log_sums, -700.0, 700.0))
+    return sharpes, tot_rets
 
 
 def _step_returns(eq_vals: np.ndarray, initial_capital: float) -> np.ndarray:
@@ -683,32 +878,8 @@ class SweepResult:
     def _aligned_return_matrix(self) -> tuple[np.ndarray, float]:
         if not self.results:
             raise InvalidExprError(f"Sweep {self.template_name!r} produced zero results.")
-        ppy = self.results[0]._periods_per_year()
-        pairs = [res._step_return_series() for res in self.results]
-        if any(ts.size == 0 for ts, _ in pairs):
-            return np.empty((0, len(pairs)), dtype=np.float64), ppy
-
-        ref_ts = pairs[0][0]
-        if all(
-            ts.shape == ref_ts.shape and bool(np.array_equal(ts, ref_ts)) for ts, _ in pairs[1:]
-        ):
-            return np.column_stack([rets for _, rets in pairs]), ppy
-
-        common_ts = ref_ts
-        for ts, _ in pairs[1:]:
-            common_ts = np.intersect1d(common_ts, ts, assume_unique=False)
-            if common_ts.size == 0:
-                return np.empty((0, len(pairs)), dtype=np.float64), ppy
-
-        aligned_cols: list[np.ndarray] = []
-        for raw_ts, raw_rets in pairs:
-            if raw_ts.size >= 2 and bool(np.any(raw_ts[1:] < raw_ts[:-1])):
-                order = np.argsort(raw_ts, kind="mergesort")
-                s_ts, s_rets = raw_ts[order], raw_rets[order]
-            else:
-                s_ts, s_rets = raw_ts, raw_rets
-            aligned_cols.append(s_rets[np.searchsorted(s_ts, common_ts, side="left")])
-        return np.column_stack(aligned_cols), ppy
+        _, mat = _align_ts_return_pairs([res._step_return_series() for res in self.results])
+        return mat, self.results[0]._periods_per_year()
 
     def dsr(
         self,
@@ -717,22 +888,26 @@ class SweepResult:
         maximize: bool | None = None,
         effective_trials: bool = True,
         confidence: float = 0.95,
+        n_draws: int = 4096,
+        seed: _vstats.SeedInput = 0,
     ) -> _vstats.DSRResult:
         """Compute Deflated Sharpe Ratio of the winning variant across the sweep."""
         winner = self.best(metric, maximize=maximize)
         trial_sharpes = [float(r.metrics.get("sharpe", 0.0)) for r in self.results]
-        n_eff: float | None = None
+        ret_mat: np.ndarray | None = None
         if effective_trials and len(self.results) >= 2:
-            ret_mat, _ = self._aligned_return_matrix()
-            if ret_mat.shape[0] >= 3:
-                n_eff = _vstats.estimate_effective_trials(ret_mat)
+            mat, _ = self._aligned_return_matrix()
+            if mat.shape[0] >= 3:
+                ret_mat = mat
         return _vstats.deflated_sharpe_ratio(
             winner._step_return_array(),
             periods_per_year=winner._periods_per_year(),
             n_trials=len(self.results),
-            n_effective_trials=n_eff,
             trial_sharpes=trial_sharpes,
+            return_matrix=ret_mat,
             confidence=confidence,
+            n_draws=n_draws,
+            seed=seed,
         )
 
     def pbo(
@@ -754,6 +929,31 @@ class SweepResult:
             seed=seed,
         )
 
+    def rademacher(
+        self,
+        *,
+        metric: _vstats.RademacherMetric = "sharpe",
+        n_draws: int = 10_000,
+        block_len: int = 1,
+        block_lengths: Sequence[int] = (1, 4, 16),
+        delta: float = 0.05,
+        kappa: float | None = None,
+        seed: _vstats.SeedInput = 42,
+    ) -> _vstats.RademacherResult:
+        """Compute empirical Rademacher complexity and simultaneous search haircut."""
+        ret_mat, ppy = self._aligned_return_matrix()
+        return _vstats.rademacher_complexity(
+            ret_mat,
+            periods_per_year=ppy,
+            metric=metric,
+            n_draws=n_draws,
+            block_len=block_len,
+            block_lengths=block_lengths,
+            delta=delta,
+            kappa=kappa,
+            seed=seed,
+        )
+
     def plateau(
         self,
         metric: str = "sharpe",
@@ -770,6 +970,709 @@ class SweepResult:
             metric=metric,
             maximize=maximize,
         )
+
+    def to_ledger(
+        self,
+        *,
+        code_version: str | None = None,
+        recorded_at_utc: str | None = None,
+    ) -> ReturnLedger:
+        """Archive every sweep candidate's timestamped net returns and provenance metadata."""
+        return ReturnLedger.from_runs(
+            self,
+            code_version=code_version,
+            recorded_at_utc=recorded_at_utc,
+        )
+
+    def returns_frame(
+        self,
+        *,
+        code_version: str | None = None,
+        recorded_at_utc: str | None = None,
+    ) -> pl.DataFrame:
+        """Materialize timestamped net returns for every sweep candidate as a Polars DataFrame."""
+        return self.to_ledger(
+            code_version=code_version,
+            recorded_at_utc=recorded_at_utc,
+        ).to_polars()
+
+    def export_returns(
+        self,
+        path: str | Path,
+        *,
+        code_version: str | None = None,
+        recorded_at_utc: str | None = None,
+    ) -> Path:
+        """Write every sweep candidate's timestamped net returns to ``.parquet`` or ``.csv``."""
+        return self.to_ledger(
+            code_version=code_version,
+            recorded_at_utc=recorded_at_utc,
+        ).save(path)
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateRecord:
+    """Single candidate return history with provenance metadata inside :class:`ReturnLedger`."""
+
+    run_order: int
+    candidate_id: str
+    source_kind: LedgerSourceKind
+    strategy_name: str
+    params: dict[str, Any]
+    params_json: str
+    timeframe: str
+    periods_per_year: float
+    initial_capital: float
+    sharpe: float
+    total_return: float
+    fee_drag_pct: float
+    total_commissions: float
+    total_funding_pnl: float
+    data_fingerprint: str
+    code_version: str
+    recorded_at_utc: str
+    ts_event: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int64), repr=False)
+    net_returns: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.float64),
+        repr=False,
+    )
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, CandidateRecord):
+            return NotImplemented
+        return _vstats._array_safe_eq(self, other)
+
+    def to_dict(self) -> dict[str, Any]:
+        n_bars = int(self.ts_event.size)
+        return _vstats._dataclass_to_dict(
+            self,
+            exclude=("ts_event", "net_returns"),
+            extra={
+                "n_bars": n_bars,
+                "start_ts": int(self.ts_event[0]) if n_bars > 0 else None,
+                "end_ts": int(self.ts_event[-1]) if n_bars > 0 else None,
+            },
+        )
+
+
+def _record_from_backtest_result(
+    res: BacktestResult,
+    *,
+    run_order: int,
+    source_kind: LedgerSourceKind,
+    strategy_label: str | None = None,
+    code_ver: str,
+    recorded_utc: str,
+) -> CandidateRecord:
+    raw_ts, raw_rets = res._step_return_series()
+    ts, rets = _sort_ts_returns(raw_ts, raw_rets)
+    name = strategy_label if strategy_label is not None else res.strategy_name
+    p_dict = dict(res.params)
+    p_json = _canonical_params_json(p_dict)
+    m = res.metrics
+    return CandidateRecord(
+        run_order=run_order,
+        candidate_id=f"{name}#{run_order}",
+        source_kind=source_kind,
+        strategy_name=name,
+        params=p_dict,
+        params_json=p_json,
+        timeframe=res.timeframe,
+        periods_per_year=res._periods_per_year(),
+        initial_capital=res.initial_capital,
+        sharpe=float(m.get("sharpe", 0.0)),
+        total_return=float(m.get("total_return", 0.0)),
+        fee_drag_pct=float(m.get("fee_drag_pct", 0.0)),
+        total_commissions=float(m.get("total_commissions", 0.0)),
+        total_funding_pnl=float(m.get("total_funding_pnl", 0.0)),
+        data_fingerprint=_compute_data_fingerprint(res.timeframe, ts),
+        code_version=code_ver,
+        recorded_at_utc=recorded_utc,
+        ts_event=ts,
+        net_returns=rets,
+    )
+
+
+def _rollup_returns_to_coarse(
+    fine_ts: np.ndarray,
+    fine_rets: np.ndarray,
+    *,
+    coarse_ts: np.ndarray,
+    coarse_tf_ns: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compound fine step returns over closed coarse intervals ``(t_k - coarse_tf_ns, t_k]``."""
+    if fine_ts.size == 0 or coarse_ts.size == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
+    idx = np.searchsorted(coarse_ts, fine_ts, side="left")
+    in_bounds = idx < coarse_ts.size
+    safe_idx = np.where(in_bounds, idx, 0)
+    valid = in_bounds & (fine_ts > (coarse_ts[safe_idx] - coarse_tf_ns))
+    if not bool(np.any(valid)):
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
+
+    v_idx = idx[valid]
+    v_log = np.log1p(np.clip(fine_rets[valid], -0.999999, None))
+    n_c = int(coarse_ts.size)
+    counts = np.bincount(v_idx, minlength=n_c)
+    covered = counts > 0
+    log_sums = np.bincount(v_idx, weights=v_log, minlength=n_c)[covered]
+    return (
+        np.ascontiguousarray(coarse_ts[covered], dtype=np.int64),
+        np.expm1(np.clip(log_sums, -700.0, 700.0)),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ReturnLedger:
+    """Immutable research ledger of candidate net-return series across sweeps and WFA runs."""
+
+    records: tuple[CandidateRecord, ...] = ()
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __len__(self) -> int:
+        return len(self.records)
+
+    def __iter__(self) -> Iterator[CandidateRecord]:
+        return iter(self.records)
+
+    def __getitem__(self, idx: int) -> CandidateRecord:
+        return self.records[idx]
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, ReturnLedger):
+            return NotImplemented
+        return len(self.records) == len(other.records) and all(
+            a == b for a, b in zip(self.records, other.records, strict=True)
+        )
+
+    def __add__(self, other: ReturnLedger) -> ReturnLedger:
+        if not isinstance(other, ReturnLedger):
+            return NotImplemented
+        return ReturnLedger._reindex((*self.records, *other.records))
+
+    @staticmethod
+    def _reindex(items: Sequence[CandidateRecord]) -> ReturnLedger:
+        reindexed = tuple(
+            replace(rec, run_order=i) if rec.run_order != i else rec for i, rec in enumerate(items)
+        )
+        return ReturnLedger(records=reindexed)
+
+    @classmethod
+    def from_runs(
+        cls,
+        *runs: BacktestResult | SweepResult | WalkForwardResult | ReturnLedger,
+        code_version: str | None = None,
+        recorded_at_utc: str | None = None,
+    ) -> ReturnLedger:
+        """Collect candidate return histories from sweeps, backtests, WFA runs, or ledgers."""
+        code_ver = _resolve_code_version(code_version)
+        rec_utc = _utc_iso(recorded_at_utc)
+        collected: list[CandidateRecord] = []
+        for item in runs:
+            if isinstance(item, ReturnLedger):
+                for existing in item.records:
+                    collected.append(replace(existing, run_order=len(collected)))
+            elif isinstance(item, SweepResult):
+                for res in item.results:
+                    collected.append(
+                        _record_from_backtest_result(
+                            res,
+                            run_order=len(collected),
+                            source_kind="sweep",
+                            strategy_label=item.template_name,
+                            code_ver=code_ver,
+                            recorded_utc=rec_utc,
+                        )
+                    )
+            elif isinstance(item, BacktestResult):
+                collected.append(
+                    _record_from_backtest_result(
+                        item,
+                        run_order=len(collected),
+                        source_kind="backtest",
+                        code_ver=code_ver,
+                        recorded_utc=rec_utc,
+                    )
+                )
+            elif (
+                hasattr(item, "_oos_eq_ts")
+                and hasattr(item, "_oos_eq_vals")
+                and hasattr(item, "oos_metrics")
+                and hasattr(item, "folds")
+            ):
+                # WalkForwardResult (duck-typed cleanly to avoid eager circular import).
+                wf: Any = item
+                eq_ts = np.ascontiguousarray(wf._oos_eq_ts, dtype=np.int64)
+                eq_vals = np.ascontiguousarray(wf._oos_eq_vals, dtype=np.float64)
+                step_r = (
+                    _step_returns(eq_vals, float(wf.initial_capital))
+                    if eq_vals.size > 0
+                    else np.empty(0, dtype=np.float64)
+                )
+                ts, rets = _sort_ts_returns(eq_ts, step_r)
+                asset_cls = wf.folds[0].test_result._asset_class if wf.folds else None
+                ppy = _annualization_periods(parse_timeframe_ns(wf.timeframe), asset_cls)
+                wf_params: dict[str, Any] = {
+                    "anchored": bool(wf.anchored),
+                    "embargo_bars": int(wf.embargo_bars),
+                    "metric": str(wf.metric),
+                    "n_splits": int(wf.n_splits),
+                    "warmup_bars": int(wf.warmup_bars),
+                }
+                order = len(collected)
+                oos_m = wf.oos_metrics
+                total_comm = sum(
+                    float(f.test_result.metrics.get("total_commissions", 0.0)) for f in wf.folds
+                )
+                total_fund = sum(
+                    float(f.test_result.metrics.get("total_funding_pnl", 0.0)) for f in wf.folds
+                )
+                init_cap = float(wf.initial_capital)
+                collected.append(
+                    CandidateRecord(
+                        run_order=order,
+                        candidate_id=f"{wf.name}#wf_{order}",
+                        source_kind="walk_forward",
+                        strategy_name=str(wf.name),
+                        params=wf_params,
+                        params_json=_canonical_params_json(wf_params),
+                        timeframe=str(wf.timeframe),
+                        periods_per_year=ppy,
+                        initial_capital=init_cap,
+                        sharpe=float(oos_m.get("sharpe", 0.0)),
+                        total_return=float(oos_m.get("total_return", 0.0)),
+                        fee_drag_pct=(total_comm / init_cap) if init_cap > 0.0 else 0.0,
+                        total_commissions=total_comm,
+                        total_funding_pnl=total_fund,
+                        data_fingerprint=_compute_data_fingerprint(str(wf.timeframe), ts),
+                        code_version=code_ver,
+                        recorded_at_utc=rec_utc,
+                        ts_event=ts,
+                        net_returns=rets,
+                    )
+                )
+            else:
+                raise InvalidExprError(
+                    "ReturnLedger.from_runs() expects BacktestResult, SweepResult, "
+                    f"WalkForwardResult, or ReturnLedger instances, got {type(item).__name__!r}."
+                )
+        return cls(records=tuple(collected))
+
+    @classmethod
+    def from_matrix(
+        cls,
+        returns_matrix: np.ndarray,
+        *,
+        timeframe: str = "1h",
+        periods_per_year: float | None = None,
+        ts_event: np.ndarray | None = None,
+        strategy_name: str = "matrix",
+        params_list: Sequence[Mapping[str, Any]] | None = None,
+        code_version: str | None = None,
+        recorded_at_utc: str | None = None,
+    ) -> ReturnLedger:
+        """Build a :class:`ReturnLedger` directly from a ``(T, N)`` aligned return matrix."""
+        mat = np.asarray(returns_matrix, dtype=np.float64)
+        if mat.ndim != 2:
+            raise InvalidExprError(f"returns_matrix must be 2D (T, N), got shape {mat.shape}.")
+        t_len, n_vars = mat.shape
+        tf_ns = parse_timeframe_ns(timeframe)
+        ppy = (
+            _annualization_periods(tf_ns)
+            if periods_per_year is None
+            else _vstats._validate_finite_float(periods_per_year, "periods_per_year", gt=0.0)
+        )
+        if params_list is not None and len(params_list) != n_vars:
+            raise InvalidExprError(
+                f"params_list length ({len(params_list)}) must match column count ({n_vars})."
+            )
+        if ts_event is None:
+            ts = np.arange(1, t_len + 1, dtype=np.int64) * tf_ns
+        else:
+            ts = np.ascontiguousarray(ts_event, dtype=np.int64).ravel()
+            if ts.size != t_len:
+                raise InvalidExprError(
+                    f"ts_event length ({ts.size}) must match matrix row count ({t_len})."
+                )
+
+        code_ver = _resolve_code_version(code_version)
+        rec_utc = _utc_iso(recorded_at_utc)
+        fp = _compute_data_fingerprint(timeframe, ts)
+        col_srs, col_rets = _matrix_column_scores(mat, ppy=ppy)
+        records = [
+            CandidateRecord(
+                run_order=j,
+                candidate_id=f"{strategy_name}#{j}",
+                source_kind="matrix",
+                strategy_name=strategy_name,
+                params=(
+                    p_dict := dict(params_list[j]) if params_list is not None else {"variant": j}
+                ),
+                params_json=_canonical_params_json(p_dict),
+                timeframe=timeframe,
+                periods_per_year=ppy,
+                initial_capital=100_000.0,
+                sharpe=float(col_srs[j]),
+                total_return=float(col_rets[j]),
+                fee_drag_pct=0.0,
+                total_commissions=0.0,
+                total_funding_pnl=0.0,
+                data_fingerprint=fp,
+                code_version=code_ver,
+                recorded_at_utc=rec_utc,
+                ts_event=(pair := _sort_ts_returns(ts, mat[:, j]))[0],
+                net_returns=pair[1],
+            )
+            for j in range(n_vars)
+        ]
+        return cls(records=tuple(records))
+
+    def to_polars(self) -> pl.DataFrame:
+        """Materialize timestamped net returns and provenance metadata for every candidate."""
+        non_empty = [rec for rec in self.records if rec.ts_event.size > 0]
+        if not non_empty:
+            return pl.DataFrame(schema=_RETURN_LEDGER_SCHEMA)
+
+        ne_counts = np.asarray([rec.ts_event.size for rec in non_empty], dtype=np.int64)
+        ne_counts_s = pl.Series(ne_counts)
+        cols: dict[str, Any] = {
+            name: (
+                pl.Series([getattr(rec, name) for rec in non_empty], dtype=pl.String)
+                .repeat_by(ne_counts_s)
+                .explode()
+                if dtype == pl.String
+                else np.repeat(
+                    np.asarray(
+                        [getattr(rec, name) for rec in non_empty],
+                        dtype=np.int64 if dtype == pl.Int64 else np.float64,
+                    ),
+                    ne_counts,
+                )
+            )
+            for name, dtype in _CANDIDATE_META_SCHEMA
+        }
+        cols["ts_event"] = np.concatenate([rec.ts_event for rec in non_empty])
+        cols["net_return"] = np.concatenate([rec.net_returns for rec in non_empty])
+        return (
+            pl.DataFrame(cols)
+            .with_columns(
+                pl.from_epoch(pl.col("ts_event"), time_unit="ns")
+                .dt.replace_time_zone("UTC")
+                .alias("timestamp")
+            )
+            .select(list(_RETURN_LEDGER_SCHEMA))
+        )
+
+    def candidates_polars(self) -> pl.DataFrame:
+        """Return a 1-row-per-candidate summary ledger table with parameters and provenance."""
+        if not self.records:
+            return pl.DataFrame(schema=_CANDIDATE_SUMMARY_SCHEMA)
+        rows = [
+            {
+                **{k: getattr(rec, k) for k, _ in _CANDIDATE_META_SCHEMA},
+                "n_bars": int(rec.ts_event.size),
+            }
+            for rec in self.records
+        ]
+        return pl.DataFrame(rows, schema=_CANDIDATE_SUMMARY_SCHEMA)
+
+    @classmethod
+    def from_frame(cls, df: pl.DataFrame) -> ReturnLedger:
+        """Reconstruct a :class:`ReturnLedger` from a Polars DataFrame exported by ``to_polars``."""
+        required = {
+            "run_order",
+            "strategy_name",
+            "params_json",
+            "timeframe",
+            "ts_event",
+            "net_return",
+        }
+        missing = sorted(required - set(df.columns))
+        if missing:
+            raise InvalidExprError(f"ReturnLedger frame is missing required column(s): {missing}.")
+        if df.height == 0:
+            return cls(records=())
+
+        sorted_df = df.sort(["run_order", "ts_event"])
+        parts = sorted_df.partition_by("run_order", maintain_order=True)
+        records: list[CandidateRecord] = []
+        for idx, part in enumerate(parts):
+            first = part.row(0, named=True)
+            tf = str(first["timeframe"])
+            tf_ns = parse_timeframe_ns(tf)
+            ppy = (
+                float(first["periods_per_year"])
+                if "periods_per_year" in part.columns and first["periods_per_year"] is not None
+                else _annualization_periods(tf_ns)
+            )
+            raw_p_json = str(first["params_json"]) if first["params_json"] is not None else "{}"
+            try:
+                parsed_params = json.loads(raw_p_json)
+            except json.JSONDecodeError as exc:
+                raise InvalidExprError(
+                    f"Invalid params_json in ReturnLedger row {idx}: {raw_p_json!r}."
+                ) from exc
+            if not isinstance(parsed_params, dict):
+                raise InvalidExprError(
+                    f"params_json in ReturnLedger row {idx} must decode to a JSON object."
+                )
+
+            raw_kind = str(first.get("source_kind") or "sweep")
+            if raw_kind in ("sweep", "backtest", "walk_forward", "matrix"):
+                kind: LedgerSourceKind = raw_kind
+            else:
+                kind = "sweep"
+            ts = part.get_column("ts_event").to_numpy().astype(np.int64, copy=False)
+            rets = part.get_column("net_return").to_numpy().astype(np.float64, copy=False)
+            s_ts, s_rets = _sort_ts_returns(ts, rets)
+
+            s_name = str(first["strategy_name"])
+            cand_id = str(first.get("candidate_id") or f"{s_name}#{idx}")
+            fp = str(first.get("data_fingerprint") or _compute_data_fingerprint(tf, s_ts))
+            c_ver = str(first.get("code_version") or _resolve_code_version())
+            rec_utc = str(first.get("recorded_at_utc") or "")
+
+            def_sr, def_ret = _matrix_column_scores(s_rets[:, None], ppy=ppy)
+            sr = (
+                float(first["sharpe"])
+                if "sharpe" in part.columns and first["sharpe"] is not None
+                else float(def_sr[0])
+            )
+            tot_r = (
+                float(first["total_return"])
+                if "total_return" in part.columns and first["total_return"] is not None
+                else float(def_ret[0])
+            )
+
+            records.append(
+                CandidateRecord(
+                    run_order=idx,
+                    candidate_id=cand_id,
+                    source_kind=kind,
+                    strategy_name=s_name,
+                    params=parsed_params,
+                    params_json=_canonical_params_json(parsed_params),
+                    timeframe=tf,
+                    periods_per_year=ppy,
+                    initial_capital=float(first.get("initial_capital") or 100_000.0),
+                    sharpe=sr,
+                    total_return=tot_r,
+                    fee_drag_pct=float(first.get("fee_drag_pct") or 0.0),
+                    total_commissions=float(first.get("total_commissions") or 0.0),
+                    total_funding_pnl=float(first.get("total_funding_pnl") or 0.0),
+                    data_fingerprint=fp,
+                    code_version=c_ver,
+                    recorded_at_utc=rec_utc,
+                    ts_event=s_ts,
+                    net_returns=s_rets,
+                )
+            )
+        return cls(records=tuple(records))
+
+    def save(self, path: str | Path) -> Path:
+        """Write the full timestamped return ledger to ``.parquet`` or ``.csv``."""
+        out, suffix = _validate_ledger_path(path)
+        df = self.to_polars()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if suffix == ".parquet":
+            df.write_parquet(out)
+        else:
+            df.write_csv(out)
+        return out
+
+    @classmethod
+    def load(cls, *paths: str | Path) -> ReturnLedger:
+        """Load and concatenate one or more ``.parquet`` or ``.csv`` return ledger archives."""
+        if not paths:
+            raise InvalidExprError("ReturnLedger.load() requires at least one file path.")
+        combined: list[CandidateRecord] = []
+        for raw_p in paths:
+            p, suffix = _validate_ledger_path(raw_p)
+            df = pl.read_parquet(p) if suffix == ".parquet" else pl.read_csv(p)
+            for rec in cls.from_frame(df).records:
+                combined.append(replace(rec, run_order=len(combined)))
+        return cls(records=tuple(combined))
+
+    def aligned_return_matrix(self) -> tuple[np.ndarray, np.ndarray, float]:
+        """Align candidates on common dates, returning ``(common_ts, mat_2d, periods_per_year)``.
+
+        When candidates use mixed bar timeframes (e.g. ``15m`` and ``1h`` on the same asset class),
+        finer-timeframe step returns are causally compounded over the coarsest timeframe's closed
+        bar intervals ``(t_k - tf_ns, t_k]`` before intersecting timestamps.
+        """
+        if not self.records:
+            raise InvalidExprError("ReturnLedger contains zero candidates.")
+        if any(rec.ts_event.size == 0 for rec in self.records):
+            return (
+                np.empty(0, dtype=np.int64),
+                np.empty((0, len(self.records)), dtype=np.float64),
+                self.records[0].periods_per_year,
+            )
+
+        tf_ns_list = [parse_timeframe_ns(rec.timeframe) for rec in self.records]
+        coarse_tf_ns = max(tf_ns_list)
+        coarse_idx = tf_ns_list.index(coarse_tf_ns)
+        target_ppy = self.records[coarse_idx].periods_per_year
+
+        for rec, rec_tf_ns in zip(self.records, tf_ns_list, strict=True):
+            implied_ppy = rec.periods_per_year * (float(rec_tf_ns) / float(coarse_tf_ns))
+            if abs(implied_ppy - target_ppy) > 0.05 * target_ppy:
+                raise InvalidExprError(
+                    f"Incompatible annualization conventions in ReturnLedger: "
+                    f"{rec.candidate_id!r} ({rec.timeframe}, ppy={rec.periods_per_year:.1f}) "
+                    f"conflicts with target periods_per_year={target_ppy:.1f}."
+                )
+
+        if all(ns == coarse_tf_ns for ns in tf_ns_list):
+            pairs = [(rec.ts_event, rec.net_returns) for rec in self.records]
+        else:
+            coarse_ref = self.records[coarse_idx].ts_event
+            for rec, rec_tf_ns in zip(self.records, tf_ns_list, strict=True):
+                if rec_tf_ns == coarse_tf_ns:
+                    coarse_ref = np.intersect1d(coarse_ref, rec.ts_event, assume_unique=False)
+            if coarse_ref.size == 0:
+                return (
+                    np.empty(0, dtype=np.int64),
+                    np.empty((0, len(self.records)), dtype=np.float64),
+                    target_ppy,
+                )
+            pairs = [
+                (rec.ts_event, rec.net_returns)
+                if rec_tf_ns == coarse_tf_ns
+                else _rollup_returns_to_coarse(
+                    rec.ts_event,
+                    rec.net_returns,
+                    coarse_ts=coarse_ref,
+                    coarse_tf_ns=coarse_tf_ns,
+                )
+                for rec, rec_tf_ns in zip(self.records, tf_ns_list, strict=True)
+            ]
+
+        common_ts, mat = _align_ts_return_pairs(pairs)
+        return common_ts, mat, target_ppy
+
+    def best(self, metric: LedgerMetric = "sharpe") -> CandidateRecord:
+        """Return the winning :class:`CandidateRecord` across the ledger on aligned common dates."""
+        if metric not in ("sharpe", "total_return"):
+            raise InvalidExprError(f"metric must be 'sharpe' or 'total_return', got {metric!r}.")
+        _, mat, ppy = self.aligned_return_matrix()
+        if mat.shape[0] < 2:
+            scores = [
+                rec.sharpe if metric == "sharpe" else rec.total_return for rec in self.records
+            ]
+        else:
+            srs, rets = _matrix_column_scores(mat, ppy=ppy)
+            scores = (srs if metric == "sharpe" else rets).tolist()
+        return self.records[_vstats._best_score_index(scores, should_maximize=True)]
+
+    def rademacher(
+        self,
+        *,
+        metric: _vstats.RademacherMetric = "sharpe",
+        n_draws: int = 10_000,
+        block_len: int = 1,
+        block_lengths: Sequence[int] = (1, 4, 16),
+        delta: float = 0.05,
+        kappa: float | None = None,
+        seed: _vstats.SeedInput = 42,
+    ) -> _vstats.RademacherResult:
+        """Compute empirical Rademacher complexity jointly across all candidates in the ledger."""
+        _, ret_mat, ppy = self.aligned_return_matrix()
+        return _vstats.rademacher_complexity(
+            ret_mat,
+            periods_per_year=ppy,
+            metric=metric,
+            n_draws=n_draws,
+            block_len=block_len,
+            block_lengths=block_lengths,
+            delta=delta,
+            kappa=kappa,
+            seed=seed,
+        )
+
+    def dsr(
+        self,
+        *,
+        metric: LedgerMetric = "sharpe",
+        effective_trials: bool = True,
+        confidence: float = 0.95,
+        n_draws: int = 4096,
+        seed: _vstats.SeedInput = 0,
+    ) -> _vstats.DSRResult:
+        """Compute joint Deflated Sharpe Ratio of the winning candidate across the full ledger."""
+        if metric not in ("sharpe", "total_return"):
+            raise InvalidExprError(f"metric must be 'sharpe' or 'total_return', got {metric!r}.")
+        _, ret_mat, ppy = self.aligned_return_matrix()
+        if ret_mat.shape[0] < 2:
+            raise InvalidExprError(
+                "ReturnLedger.dsr() requires >= 2 common aligned timestamps, "
+                f"got {ret_mat.shape[0]}."
+            )
+        srs, tot_rets = _matrix_column_scores(ret_mat, ppy=ppy)
+        trial_srs = srs.tolist()
+        best_idx = _vstats._best_score_index(
+            trial_srs if metric == "sharpe" else tot_rets.tolist(),
+            should_maximize=True,
+        )
+        return _vstats.deflated_sharpe_ratio(
+            ret_mat[:, best_idx],
+            periods_per_year=ppy,
+            n_trials=len(self.records),
+            trial_sharpes=trial_srs,
+            return_matrix=ret_mat if (effective_trials and len(self.records) >= 2) else None,
+            confidence=confidence,
+            n_draws=n_draws,
+            seed=seed,
+        )
+
+    def pbo(
+        self,
+        *,
+        n_partitions: int = 16,
+        metric: _vstats.CSCVMetric = "sharpe",
+        max_combinations: int = 13_000,
+        seed: _vstats.SeedInput = 42,
+    ) -> _vstats.PBOResult:
+        """Compute CSCV Probability of Backtest Overfitting jointly across the full ledger."""
+        _, ret_mat, ppy = self.aligned_return_matrix()
+        return _vstats.cscv_pbo(
+            ret_mat,
+            periods_per_year=ppy,
+            n_partitions=n_partitions,
+            metric=metric,
+            max_combinations=max_combinations,
+            seed=seed,
+        )
+
+    def summary(self) -> str:
+        """Format a crisp overview of the return ledger's candidates and aligned coverage."""
+        n_cands = len(self.records)
+        strategies = sorted({rec.strategy_name for rec in self.records})
+        tfs = sorted({rec.timeframe for rec in self.records})
+        common_bars = int(self.aligned_return_matrix()[0].size) if n_cands > 0 else 0
+        return _vstats._format_kv_table(
+            f"Return Ledger ({n_cands} candidates)",
+            (
+                ("Strategies", ", ".join(strategies) if strategies else "none"),
+                ("Timeframes", ", ".join(tfs) if tfs else "none"),
+                ("Common Aligned Bars", f"{common_bars}"),
+                (
+                    "Best Sharpe Candidate",
+                    self.best("sharpe").candidate_id if n_cands > 0 else "none",
+                ),
+            ),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "n_candidates": len(self.records),
+            "common_bars": int(self.aligned_return_matrix()[0].size) if self.records else 0,
+            "strategies": sorted({rec.strategy_name for rec in self.records}),
+            "candidates": [rec.to_dict() for rec in self.records],
+        }
 
 
 def _dedup_positions(positions: Sequence[Any]) -> Iterator[Any]:
@@ -1256,6 +2159,10 @@ def _reconstruct_fallback_equity(
 
 __all__ = [
     "BacktestResult",
+    "CandidateRecord",
+    "LedgerMetric",
+    "LedgerSourceKind",
+    "ReturnLedger",
     "SweepResult",
     "_build_equity_df",
     "_compute_metrics_and_frames",

@@ -98,6 +98,7 @@ lazy from naughty.live.watchdog import (
     resolve_stale_feed_timeout_secs,
 )
 lazy from naughty.runner.data import _DATA_FILE_SUFFIXES
+lazy from naughty.runner.results import ReturnLedger
 lazy from naughty.strategy import Strategy, StrategyTemplate
 lazy from naughty.validation.stats import _MINIMIZED_METRICS
 
@@ -1267,6 +1268,30 @@ def _format_sweep_table(df: Any, *, param_cols: Sequence[str], sort_by: str, top
     )
 
 
+def _resolve_tabular_path(
+    raw: str | None,
+    flag: str,
+    *,
+    must_exist: bool = False,
+) -> Path | None:
+    if raw is None:
+        return None
+    path = Path(raw).expanduser()
+    if path.suffix.lower() not in {".csv", ".parquet"}:
+        raise CliError(
+            f"Unsupported {flag} format {path.suffix!r} for {path}.",
+            hint="Use a `.csv` or `.parquet` file path.",
+            exit_code=2,
+        )
+    if must_exist and not path.is_file():
+        raise CliError(
+            f"Included return ledger file not found: {path}.",
+            hint=f"Verify the path passed to `{flag}`.",
+            exit_code=2,
+        )
+    return path
+
+
 def _cmd_sweep(args: argparse.Namespace) -> int:
     capital = _validate_backtest_window(args)
     max_workers = (
@@ -1281,19 +1306,33 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         if args.validate
         else 16
     )
+    rademacher_draws = (
+        _validate_positive_int(args.rademacher_draws, "--rademacher-draws")
+        if args.validate
+        else 10_000
+    )
     confidence = (
         _validate_open_unit_float(args.confidence, "--confidence") if args.validate else 0.95
     )
 
-    export_path: Path | None = None
-    if args.export is not None:
-        export_path = Path(args.export).expanduser()
-        if export_path.suffix.lower() not in {".csv", ".parquet"}:
+    export_path = _resolve_tabular_path(args.export, "--export")
+    export_returns_path = _resolve_tabular_path(args.export_returns, "--export-returns")
+    prior_ledger: ReturnLedger | None = None
+    if args.include_ledger:
+        inc_paths = [
+            p
+            for raw_inc in args.include_ledger
+            if (p := _resolve_tabular_path(raw_inc, "--include-ledger", must_exist=True))
+            is not None
+        ]
+        try:
+            prior_ledger = ReturnLedger.load(*inc_paths)
+        except (InvalidExprError, OSError) as exc:
             raise CliError(
-                f"Unsupported --export format {export_path.suffix!r} for {export_path}.",
-                hint="Use a `.csv` or `.parquet` output file path.",
+                f"Failed to load --include-ledger archive: {exc}",
+                hint="Pass return ledgers exported via `--export-returns` or `ReturnLedger.save`.",
                 exit_code=2,
-            )
+            ) from exc
 
     loaded = _load_template_target(args.target)
     timeframe, symbol, symbols = _resolve_target_scope(args, loaded, fallback_timeframe="1h")
@@ -1326,19 +1365,43 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         else:
             df.write_parquet(export_path)
 
+    active_ledger: ReturnLedger | None = None
+    if prior_ledger is not None or export_returns_path is not None:
+        cur_ledger = grid.to_ledger()
+        active_ledger = (prior_ledger + cur_ledger) if prior_ledger is not None else cur_ledger
+        if export_returns_path is not None:
+            active_ledger.save(export_returns_path)
+
     tearsheet_path: Path | None = None
     tearsheet_stdout: str | None = None
     if best_res is not None:
         tearsheet_path, tearsheet_stdout = _render_tearsheet_args(best_res, args)
 
     val_dsr: Any = None
+    val_rad: Any = None
     val_pbo: Any = None
     val_plateau: Any = None
     if args.validate and grid.results:
-        val_dsr = grid.dsr(sort_by, maximize=should_max, confidence=confidence)
         val_plateau = grid.plateau(sort_by, maximize=should_max)
-        if len(grid) >= 2:
-            val_pbo = grid.pbo(
+        target: ReturnLedger | nt.SweepResult = (
+            active_ledger if (prior_ledger is not None and active_ledger is not None) else grid
+        )
+        if isinstance(target, ReturnLedger):
+            led_metric = (
+                "total_return"
+                if sort_by in {"total_return", "cagr", "final_equity", "net_pnl"}
+                else "sharpe"
+            )
+            val_dsr = target.dsr(metric=led_metric, confidence=confidence)
+        else:
+            val_dsr = target.dsr(sort_by, maximize=should_max, confidence=confidence)
+        val_rad = target.rademacher(
+            metric=args.rademacher_metric,
+            n_draws=rademacher_draws,
+            seed=args.seed,
+        )
+        if len(target) >= 2:
+            val_pbo = target.pbo(
                 n_partitions=pbo_partitions,
                 metric=args.pbo_metric,
                 seed=args.seed,
@@ -1362,12 +1425,18 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
             ),
             "results": df.to_dicts(),
             "export": str(export_path) if export_path is not None else None,
+            "export_returns": (
+                str(export_returns_path) if export_returns_path is not None else None
+            ),
             "tearsheet": str(tearsheet_path) if tearsheet_path is not None else None,
         }
+        if prior_ledger is not None and active_ledger is not None:
+            payload["ledger_count"] = len(active_ledger)
         if args.validate:
             payload["validation"] = (
                 {
                     "dsr": val_dsr.to_dict(),
+                    "rademacher": val_rad.to_dict(),
                     "pbo": val_pbo.to_dict() if val_pbo is not None else None,
                     "plateau": val_plateau.to_dict(),
                 }
@@ -1391,6 +1460,8 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
                 print(f"Best params: {best_res.params}")
         if val_dsr is not None:
             print(f"\n{val_dsr.summary()}")
+        if val_rad is not None:
+            print(f"\n{val_rad.summary()}")
         if val_pbo is not None:
             print(f"\n{val_pbo.summary()}")
         elif args.validate and grid.results:
@@ -1401,6 +1472,8 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
             print(f"\n{tearsheet_stdout}")
         if export_path is not None:
             print(f"Sweep results written to {export_path}")
+        if export_returns_path is not None:
+            print(f"Candidate returns ledger written to {export_returns_path}")
         if tearsheet_path is not None:
             print(f"Best tearsheet written to {tearsheet_path}")
     return 0
@@ -3156,9 +3229,44 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Export full ranked sweep table to `.csv` or `.parquet`.",
     )
     sweep_p.add_argument(
+        "--export-returns",
+        metavar="PATH",
+        help=(
+            "Opt-in export of timestamped net returns and provenance metadata for every "
+            "candidate (including losers) to `.parquet` or `.csv`."
+        ),
+    )
+    sweep_p.add_argument(
+        "--include-ledger",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Include prior exported return ledger(s) (`.parquet`/`.csv`, repeatable) when "
+            "scoring `--validate` or writing `--export-returns`."
+        ),
+    )
+    sweep_p.add_argument(
         "--validate",
         action="store_true",
-        help="Run sweep-level overfitting checks (`grid.dsr()`, `grid.pbo()`, `grid.plateau()`).",
+        help=(
+            "Run sweep-level overfitting checks "
+            "(`grid.dsr()`, `grid.rademacher()`, `grid.pbo()`, `grid.plateau()`)."
+        ),
+    )
+    sweep_p.add_argument(
+        "--rademacher-metric",
+        choices=("sharpe", "mean_return"),
+        default="sharpe",
+        help="Rademacher complexity metric with `--validate` (default: `sharpe`).",
+    )
+    sweep_p.add_argument(
+        "--rademacher-draws",
+        type=int,
+        default=10_000,
+        help=(
+            "Monte Carlo sign draws for Rademacher complexity with `--validate` (default: `10000`)."
+        ),
     )
     sweep_p.add_argument(
         "--pbo-partitions",

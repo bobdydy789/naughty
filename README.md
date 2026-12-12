@@ -26,7 +26,7 @@ To add `naughty` to a `uv` project (`pandas` is optional and lazily imported):
 ```toml
 [project]
 requires-python = ">=3.15"
-dependencies = ["naughty>=0.13.0"]
+dependencies = ["naughty>=0.14.0"]
 
 [tool.uv]
 prerelease = "allow"

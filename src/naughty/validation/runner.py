@@ -30,6 +30,7 @@ lazy from naughty.runner.data import (
 )
 lazy from naughty.runner.results import (
     BacktestResult,
+    ReturnLedger,
     _build_equity_df,
     _compute_return_metrics,
     _step_returns,
@@ -232,6 +233,19 @@ class WalkForwardResult:
     def oos_equity_curve(self) -> pl.DataFrame:
         """Return stitched out-of-sample ``(ts_event, timestamp, equity, drawdown)`` DataFrame."""
         return _build_equity_df(self._oos_eq_ts, self._oos_eq_vals, self._oos_drawdowns)
+
+    def to_ledger(
+        self,
+        *,
+        code_version: str | None = None,
+        recorded_at_utc: str | None = None,
+    ) -> ReturnLedger:
+        """Archive the stitched non-anticipative OOS return series into a :class:`ReturnLedger`."""
+        return ReturnLedger.from_runs(
+            self,
+            code_version=code_version,
+            recorded_at_utc=recorded_at_utc,
+        )
 
     def to_polars(self) -> pl.DataFrame:
         """Return per-fold summary table as a Polars DataFrame."""

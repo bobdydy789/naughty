@@ -17,7 +17,7 @@ lazy from naughty.runner.data import (
 lazy from naughty.runner.data import (
     _prepare_dataset as _prepare_dataset,
 )
-lazy from naughty.runner.results import BacktestResult, SweepResult
+lazy from naughty.runner.results import BacktestResult, CandidateRecord, ReturnLedger, SweepResult
 lazy from naughty.runner.session import execute_nautilus_backtest
 lazy from naughty.runner.sweep import run, shutdown_sweep_pool, sweep
 lazy from naughty.runner.tearsheet import TearsheetFormat, TearsheetTheme
@@ -56,11 +56,13 @@ __all__ = [
     "BacktestResult",
     "BarArraySeries",
     "BarTimestampAlignment",
+    "CandidateRecord",
     "DataInput",
     "FeeTierMode",
     "Fees",
     "NautilusInstrument",
     "QuantizedOhlcv",
+    "ReturnLedger",
     "SingleDataSource",
     "SweepResult",
     "TearsheetFormat",

@@ -1,4 +1,4 @@
-"""Pure statistical validation math (PSR, DSR, MinTRL, Bootstrap, Trade MC, Stability, CSCV/PBO)."""
+"""Pure statistical validation math (PSR, DSR, MinTRL, Bootstrap, Trade MC, Stability, PBO, RAS)."""
 
 import itertools
 import math
@@ -13,14 +13,41 @@ from naughty.expr import InvalidExprError
 
 type BootstrapMethod = Literal["stationary", "circular"]
 type CSCVMetric = Literal["sharpe", "total_return"]
+type RademacherMetric = Literal["sharpe", "mean_return"]
+type RademacherUnits = Literal["annualized_sharpe", "return_per_bar"]
 type SeedInput = int | np.random.Generator | None
 
 _SQRT2: Final[float] = math.sqrt(2.0)
-_EULER_GAMMA: Final[float] = 0.5772156649015329
 _STD_NORMAL: Final[NormalDist] = NormalDist(0.0, 1.0)
 _BOOT_CHUNK_SIZE: Final[int] = 256
 _CSCV_CHUNK_SIZE: Final[int] = 2048
+_RAD_CHUNK_SIZE: Final[int] = 2048
+_DUP_CORR_TOL: Final[float] = 1.0 - 1e-9
 _MINIMIZED_METRICS: Final[frozenset[str]] = frozenset({"max_drawdown", "max_drawdown_pct"})
+
+
+_GL32_UNIT_PAIRS: Final[tuple[tuple[float, float], ...]] = tuple(
+    (0.5 * (float(u) + 1.0), 0.5 * float(w))
+    for u, w in zip(*np.polynomial.legendre.leggauss(32), strict=True)
+)
+
+
+def _expected_max_std_normal(eff_n: float) -> float:
+    """Return exact ``E[max_{1<=i<=nu} Z_i]`` for i.i.d. ``Z_i ~ N(0, 1)`` and real ``nu >= 1``.
+
+    Integrates ``1 - Phi(z)^nu - Phi(-z)^nu`` on ``[0, inf)`` via 32-point Gauss-Legendre
+    quadrature, avoiding the small-``nu`` negative collapse of asymptotic Gumbel approximations.
+    """
+    if eff_n <= 1.0:
+        return 0.0
+    z_max = math.sqrt(2.0 * math.log(eff_n)) + 8.5
+    total = 0.0
+    for u, w in _GL32_UNIT_PAIRS:
+        z = z_max * u
+        q = 0.5 * math.erfc(z / _SQRT2)
+        if q > 0.0:
+            total += w * (-math.expm1(eff_n * math.log1p(-q)) - (q**eff_n))
+    return max(0.0, z_max * total)
 
 
 def _norm_ppf(p: float) -> float:
@@ -522,6 +549,112 @@ class PlateauResult(_JsonResult):
 
 
 @dataclass(frozen=True, slots=True)
+class RademacherResult:
+    """Empirical Rademacher complexity and simultaneous search haircut (Daniel & Paleologo)."""
+
+    metric: RademacherMetric
+    units: RademacherUnits
+    n_obs: int
+    n_variants: int
+    periods_per_year: float
+    n_draws: int
+    block_len: int
+    n_blocks: int
+    rademacher: float
+    mc_std_error: float
+    haircut: float
+    massart_bound: float
+    best_index: int
+    best_observed: float
+    best_adjusted: float
+    rademacher_positive: bool
+    n_rademacher_positive: int
+    block_sensitivity: tuple[tuple[int, float], ...]
+    delta: float
+    kappa: float | None = None
+    kappa_satisfied: bool | None = None
+    estimation_haircut: float | None = None
+    best_lower_bound: float | None = None
+    observed_scores: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.float64),
+        repr=False,
+    )
+    adjusted_scores: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.float64),
+        repr=False,
+    )
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, RademacherResult):
+            return NotImplemented
+        return _array_safe_eq(self, other)
+
+    def _fmt_score(self, val: float, *, signed: bool = True) -> str:
+        if self.units == "return_per_bar":
+            bp = val * 1e4
+            return f"{bp:+.3f} bp" if signed else f"{bp:.3f} bp"
+        return f"{val:+.3f}" if signed else f"{val:.3f}"
+
+    def summary(self) -> str:
+        hdr = (
+            f"Rademacher Complexity ({self.n_variants} vars, T={self.n_obs}, "
+            f"B={self.n_draws}, s={self.block_len})"
+        )
+        rows: list[tuple[str, str]] = [
+            ("Units", self.units),
+            ("Best Observed", self._fmt_score(self.best_observed)),
+            (
+                "Rademacher (R)",
+                f"{self._fmt_score(self.rademacher, signed=False)} +/- "
+                f"{self._fmt_score(self.mc_std_error, signed=False)}",
+            ),
+            ("Search Haircut (2R)", self._fmt_score(self.haircut, signed=False)),
+            ("Best Adjusted (obs - 2R)", self._fmt_score(self.best_adjusted)),
+            ("Massart Upper Bound", self._fmt_score(self.massart_bound, signed=False)),
+            (
+                "Rademacher Positive",
+                f"{'YES' if self.rademacher_positive else 'NO'} "
+                f"({self.n_rademacher_positive}/{self.n_variants})",
+            ),
+        ]
+        if len(self.block_sensitivity) > 1:
+            blk_lbl = "/".join(str(s) for s, _ in self.block_sensitivity)
+            blk_vals = " / ".join(
+                self._fmt_score(r_val, signed=False) for _, r_val in self.block_sensitivity
+            )
+            rows.append((f"Block R (s={blk_lbl})", blk_vals))
+        if self.kappa is not None and self.best_lower_bound is not None:
+            ok_tag = "ok" if self.kappa_satisfied else "VIOLATED"
+            rows.append(("Score Bound (kappa)", f"{self.kappa:.4g} ({ok_tag})"))
+            rows.append(
+                (
+                    f"Bounded Lower ({(1.0 - self.delta) * 100.0:.0f}%)",
+                    self._fmt_score(self.best_lower_bound),
+                )
+            )
+        return _format_kv_table(hdr, rows)
+
+    def to_dict(self) -> dict[str, Any]:
+        pos_ratio = (
+            float(self.n_rademacher_positive) / float(self.n_variants)
+            if self.n_variants > 0
+            else 0.0
+        )
+        return _dataclass_to_dict(
+            self,
+            exclude=("block_sensitivity", "observed_scores", "adjusted_scores"),
+            extra={
+                "rademacher_positive_ratio": pos_ratio,
+                "block_sensitivity": {
+                    str(s): _to_json_value(r_val) for s, r_val in self.block_sensitivity
+                },
+            },
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ValidationReport(_JsonResult):
     """Bundled single-backtest Layer-1 statistical validation summary."""
 
@@ -593,33 +726,112 @@ def probabilistic_sharpe_ratio(
     )
 
 
+def _antithetic_rademacher_max(
+    score_mat: np.ndarray,
+    *,
+    divisor: float,
+    n_draws: int,
+    rng: np.random.Generator,
+) -> tuple[float, float]:
+    """Estimate ``E_eps[max_n (eps @ score_mat) / divisor]`` and its MC standard error.
+
+    Uses antithetic ``(+eps, -eps)`` sign pairs from a single GEMM ``proj = eps @ score_mat``
+    via ``0.5 * (max_n(proj) - min_n(proj))``, halving matrix-multiply work while guaranteeing
+    exact zero for ``N == 1`` or collinear clones.
+    """
+    t_len, n_vars = score_mat.shape
+    if t_len == 0 or n_vars == 0 or divisor <= 0.0:
+        return 0.0, 0.0
+    if n_draws == 1:
+        eps1 = rng.choice((-1.0, 1.0), size=(1, t_len))
+        val = float(np.max((eps1 @ score_mat) / divisor))
+        return val, 0.0
+
+    n_pairs = n_draws // 2
+    rem = n_draws - 2 * n_pairs
+    pair_means = np.empty(n_pairs, dtype=np.float64)
+    chunk = max(1, min(_RAD_CHUNK_SIZE, n_pairs, 2_000_000 // max(t_len, 1)))
+
+    for start_h in range(0, n_pairs, chunk):
+        batch = min(chunk, n_pairs - start_h)
+        eps = rng.choice((-1.0, 1.0), size=(batch, t_len))
+        proj = (eps @ score_mat) / divisor
+        pair_means[start_h : start_h + batch] = 0.5 * (np.max(proj, axis=1) - np.min(proj, axis=1))
+
+    pair_avg = float(np.mean(pair_means))
+    pair_var = float(np.var(pair_means, ddof=1)) if n_pairs >= 2 else 0.0
+    if rem == 0:
+        se = math.sqrt(pair_var / float(n_pairs)) if n_pairs >= 2 else 0.0
+        return pair_avg, se
+
+    eps_rem = rng.choice((-1.0, 1.0), size=(1, t_len))
+    m_rem = float(np.max((eps_rem @ score_mat) / divisor))
+    mean_all = (2.0 * float(np.sum(pair_means)) + m_rem) / float(n_draws)
+    # Conservative combined SE across n_pairs antithetic pairs and 1 independent draw.
+    rem_var = max(pair_var, (m_rem - pair_avg) ** 2)
+    se = math.sqrt((4.0 * float(n_pairs) * pair_var + rem_var) / float(n_draws * n_draws))
+    return mean_all, se
+
+
+def _dedup_standardized_columns(
+    mat: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(centered_active, active_mask, unique_active_indices, unique_corr)``.
+
+    Standardizes columns with ``std(ddof=1) > 1e-15`` and drops collinear duplicates whose
+    correlation with an earlier active column is ``>= 1 - 1e-9``.
+    """
+    t_len = int(mat.shape[0])
+    means = np.mean(mat, axis=0, keepdims=True)
+    centered = mat - means
+    stds = np.sqrt(np.einsum("ij,ij->j", centered, centered) / float(max(t_len - 1, 1)))
+    active = stds > 1e-15
+    n_active = int(np.sum(active))
+    if n_active == 0:
+        empty = np.empty((0, 0), dtype=np.float64)
+        return np.empty((t_len, 0), dtype=np.float64), active, np.empty(0, dtype=np.intp), empty
+
+    normed = centered[:, active] / stds[active]
+    if n_active == 1:
+        active_idx = np.flatnonzero(active)
+        return normed, active, active_idx, np.ones((1, 1), dtype=np.float64)
+
+    corr = np.clip(np.nan_to_num((normed.T @ normed) / float(t_len - 1), nan=0.0), -1.0, 1.0)
+    np.fill_diagonal(corr, 1.0)
+    dup_upper = np.triu(corr >= _DUP_CORR_TOL, k=1)
+    keep_local = ~np.any(dup_upper, axis=0)
+    unique_global = np.flatnonzero(active)[keep_local]
+    unique_corr = corr[np.ix_(keep_local, keep_local)]
+    return normed[:, keep_local], active, unique_global, unique_corr
+
+
+def _effective_trials_from_corr(unique_corr: np.ndarray) -> float:
+    n_u = int(unique_corr.shape[0])
+    if n_u <= 1:
+        return 1.0
+    pos_c = np.maximum(unique_corr, 0.0)
+    row_sq = np.einsum("ij,ij->i", pos_c, pos_c)
+    return float(min(float(n_u), max(1.0, float(np.sum(1.0 / np.maximum(row_sq, 1.0))))))
+
+
+def _dedup_col_indices(unique_idx: np.ndarray, active_mask: np.ndarray) -> np.ndarray:
+    keep = unique_idx.tolist()
+    flat = np.flatnonzero(~active_mask)
+    if flat.size > 0:
+        keep.append(int(flat[0]))
+    return np.asarray(sorted(keep), dtype=np.intp)
+
+
 def estimate_effective_trials(return_matrix: np.ndarray) -> float:
-    """Estimate effective independent trials ``N_eff in [1, N]`` via correlation Frobenius norm."""
+    """Estimate effective independent trials ``N_eff in [1, N]`` invariant to duplicates."""
     mat = np.asarray(return_matrix, dtype=np.float64)
     if mat.ndim != 2 or mat.shape[1] <= 1:
         return float(max(1, mat.shape[1] if mat.ndim == 2 else 1))
     t_len, n_vars = mat.shape
     if t_len < 3:
         return float(n_vars)
-
-    centered = mat - np.mean(mat, axis=0, keepdims=True)
-    stds = np.sqrt(np.einsum("ij,ij->j", centered, centered) / float(t_len - 1))
-    valid = stds > 1e-15
-    n_valid = int(np.sum(valid))
-    if n_valid <= 1:
-        return 1.0
-    if n_valid == n_vars:
-        centered /= stds
-        normed = centered
-    else:
-        normed = centered[:, valid] / stds[valid]
-    corr = np.clip(np.nan_to_num((normed.T @ normed) / float(t_len - 1), nan=0.0), -1.0, 1.0)
-    np.fill_diagonal(corr, 1.0)
-    pos_corr = np.maximum(corr, 0.0)
-    frob_sq = float(np.sum(pos_corr * pos_corr))
-    if frob_sq <= 1e-12:
-        return float(n_valid)
-    return float(min(float(n_valid), max(1.0, (float(n_valid) ** 2) / frob_sq)))
+    clean = np.nan_to_num(mat, nan=0.0, posinf=0.0, neginf=0.0)
+    return _effective_trials_from_corr(_dedup_standardized_columns(clean)[3])
 
 
 def deflated_sharpe_ratio(
@@ -630,53 +842,109 @@ def deflated_sharpe_ratio(
     n_effective_trials: float | None = None,
     sr_variance: float | None = None,
     trial_sharpes: Sequence[float] | np.ndarray | None = None,
+    return_matrix: np.ndarray | None = None,
     confidence: float = 0.95,
+    n_draws: int = 4096,
+    seed: SeedInput = 0,
 ) -> DSRResult:
     """Compute Deflated Sharpe Ratio (DSR) adjusting PSR for multiple-testing selection bias.
 
-    Note: ``sr_variance`` and ``trial_sharpes`` are in **annualized** Sharpe ratio units
-    (matching ``PSRResult.sharpe`` and ``BacktestResult.metrics["sharpe"]``). ``DSRResult.kurtosis``
-    is Pearson kurtosis (3.0 for normal returns) and ``DSRResult.excess_kurtosis = kurtosis - 3.0``.
+    When ``return_matrix`` ``(T, N)`` is supplied (and ``n_effective_trials`` / ``sr_variance``
+    are not explicitly overridden), ``expected_max_sharpe`` is estimated directly from the
+    centered standardized return matrix via antithetic Rademacher draws. ``sr_variance`` and
+    ``trial_sharpes`` are in annualized Sharpe units; ``DSRResult.kurtosis`` is Pearson kurtosis.
     """
     ppy = _validate_finite_float(periods_per_year, "periods_per_year", gt=0.0)
     conf = _validate_open_unit_float(confidence, "confidence")
     n_raw = _validate_int(n_trials, "n_trials", minimum=1)
+    draws = _validate_int(n_draws, "n_draws", minimum=2)
 
     if trial_sharpes is not None and sr_variance is not None:
         raise InvalidExprError("Pass at most one of sr_variance or trial_sharpes, not both.")
 
-    eff_n = (
-        float(n_raw)
-        if n_effective_trials is None
-        else _validate_finite_float(n_effective_trials, "n_effective_trials", ge=1.0)
-    )
+    clean_mat: np.ndarray | None = None
+    unique_normed: np.ndarray | None = None
+    active_mask: np.ndarray | None = None
+    unique_idx: np.ndarray | None = None
+    eff_from_mat: float | None = None
+    if return_matrix is not None:
+        mat_arr = np.asarray(return_matrix, dtype=np.float64)
+        if mat_arr.ndim != 2:
+            raise InvalidExprError(f"return_matrix must be 2D (T, N), got shape {mat_arr.shape}.")
+        if mat_arr.shape[1] > 1 and n_raw == 1:
+            n_raw = int(mat_arr.shape[1])
+        if mat_arr.shape[0] >= 3 and mat_arr.shape[1] >= 1:
+            clean_mat = np.nan_to_num(mat_arr, nan=0.0, posinf=0.0, neginf=0.0)
+            unique_normed, active_mask, unique_idx, unique_corr = _dedup_standardized_columns(
+                clean_mat
+            )
+            if n_effective_trials is None:
+                eff_from_mat = _effective_trials_from_corr(unique_corr)
+
+    if n_effective_trials is not None:
+        eff_n = _validate_finite_float(n_effective_trials, "n_effective_trials", ge=1.0)
+    elif eff_from_mat is not None:
+        eff_n = eff_from_mat
+    else:
+        eff_n = float(n_raw)
 
     r = _clean_returns_1d(returns)
-    n_obs = int(r.size)
-
-    if trial_sharpes is not None:
-        ts_arr = np.asarray(trial_sharpes, dtype=np.float64).ravel()
-        ts_fin = ts_arr[np.isfinite(ts_arr)]
-        if n_raw == 1 and ts_fin.size > 1:
-            n_raw = int(ts_fin.size)
-            if n_effective_trials is None:
-                eff_n = float(n_raw)
-        sr_var_ann = float(np.var(ts_fin, ddof=1)) if ts_fin.size >= 2 else 0.0
-    elif sr_variance is not None:
+    if sr_variance is not None:
         sr_var_ann = _validate_finite_float(sr_variance, "sr_variance", ge=0.0)
+    elif trial_sharpes is not None or clean_mat is not None:
+        if trial_sharpes is not None:
+            ts_arr = np.asarray(trial_sharpes, dtype=np.float64).ravel()
+            if n_raw == 1 and ts_arr.size > 1:
+                n_raw = int(ts_arr.size)
+                if n_effective_trials is None and eff_from_mat is None:
+                    eff_n = float(n_raw)
+        else:
+            assert clean_mat is not None
+            col_stds = np.std(clean_mat, axis=0, ddof=1)
+            ts_arr = np.where(
+                col_stds > 1e-15,
+                (np.mean(clean_mat, axis=0) / np.where(col_stds > 1e-15, col_stds, 1.0))
+                * math.sqrt(ppy),
+                0.0,
+            )
+        if (
+            unique_idx is not None
+            and active_mask is not None
+            and clean_mat is not None
+            and ts_arr.size == clean_mat.shape[1]
+        ):
+            ts_arr = ts_arr[_dedup_col_indices(unique_idx, active_mask)]
+        ts_fin = ts_arr[np.isfinite(ts_arr)]
+        sr_var_ann = float(np.var(ts_fin, ddof=1)) if ts_fin.size >= 2 else 0.0
     else:
-        # Under H0: SR=0, Var(SR_bar) = 1 / (T - 1) => Var(SR_ann) = periods_per_year / (T - 1).
-        sr_var_ann = ppy / float(max(n_obs - 1, 1)) if eff_n > 1.0 else 0.0
+        sr_var_ann = ppy / float(max(int(r.size) - 1, 1)) if eff_n > 1.0 else 0.0
 
-    if eff_n <= 1.0 or sr_var_ann <= 0.0:
+    if (
+        unique_normed is not None
+        and active_mask is not None
+        and clean_mat is not None
+        and n_effective_trials is None
+        and sr_variance is None
+    ):
+        rad_mat = (
+            np.column_stack((unique_normed, np.zeros(clean_mat.shape[0], dtype=np.float64)))
+            if (bool(np.any(~active_mask)) and unique_normed.shape[1] > 0)
+            else unique_normed
+        )
+        if rad_mat.shape[1] <= 1:
+            expected_max_sr = 0.0
+        else:
+            r_bar, _ = _antithetic_rademacher_max(
+                rad_mat,
+                divisor=float(clean_mat.shape[0] - 1),
+                n_draws=draws,
+                rng=_resolve_rng(seed),
+            )
+            expected_max_sr = max(0.0, r_bar * math.sqrt(ppy))
+    elif eff_n <= 1.0 or sr_var_ann <= 0.0:
         expected_max_sr = 0.0
     else:
-        z1 = _norm_ppf(1.0 - 1.0 / eff_n)
-        z2 = _norm_ppf(1.0 - 1.0 / (eff_n * math.e))
-        expected_max_sr = max(
-            0.0,
-            math.sqrt(sr_var_ann) * ((1.0 - _EULER_GAMMA) * z1 + _EULER_GAMMA * z2),
-        )
+        expected_max_sr = max(0.0, math.sqrt(sr_var_ann) * _expected_max_std_normal(eff_n))
 
     psr_res = probabilistic_sharpe_ratio(
         r,
@@ -1331,6 +1599,172 @@ def parameter_plateau(
     )
 
 
+def _block_average_matrix(score_mat: np.ndarray, block_len: int) -> np.ndarray:
+    """Average non-overlapping time blocks of length ``block_len`` along axis 0."""
+    if block_len <= 1:
+        return score_mat
+    n_blocks = score_mat.shape[0] // block_len
+    trimmed = score_mat[: n_blocks * block_len]
+    return np.ascontiguousarray(
+        trimmed.reshape(n_blocks, block_len, score_mat.shape[1]).mean(axis=1),
+        dtype=np.float64,
+    )
+
+
+def rademacher_complexity(
+    returns_matrix: np.ndarray,
+    *,
+    periods_per_year: float,
+    metric: RademacherMetric = "sharpe",
+    n_draws: int = 10_000,
+    block_len: int = 1,
+    block_lengths: Sequence[int] = (1, 4, 16),
+    delta: float = 0.05,
+    kappa: float | None = None,
+    seed: SeedInput = 42,
+) -> RademacherResult:
+    """Compute empirical Rademacher complexity ``R`` and search haircut ``2R`` over ``(T, N)``.
+
+    Applies the same random Rademacher sign ``eps_t in {-1, +1}`` across all ``N`` candidate
+    columns on each date/block (preserving cross-strategy dependence and guaranteeing exact
+    invariance to duplicated candidates).
+
+    - ``metric="sharpe"`` (default): standardizes each active column by its sample standard
+      deviation ``std(ddof=1)`` before taking means and scales outputs by
+      ``sqrt(periods_per_year)`` so ``best_observed``, ``rademacher``, ``haircut``, and
+      ``best_adjusted`` are in **annualized Sharpe units** (invariant to candidate leverage).
+    - ``metric="mean_return"``: evaluates raw per-bar net returns directly in decimal return
+      units per bar.
+    """
+    ppy = _validate_finite_float(periods_per_year, "periods_per_year", gt=0.0)
+    if metric not in ("sharpe", "mean_return"):
+        raise InvalidExprError(f"metric must be 'sharpe' or 'mean_return', got {metric!r}.")
+    draws = _validate_int(n_draws, "n_draws", minimum=1)
+    blk = _validate_int(block_len, "block_len", minimum=1)
+    d_prob = _validate_open_unit_float(delta, "delta")
+    kappa_val = None if kappa is None else _validate_finite_float(kappa, "kappa", gt=0.0)
+
+    mat = np.asarray(returns_matrix, dtype=np.float64)
+    if mat.ndim != 2:
+        raise InvalidExprError(f"returns_matrix must be 2D (T, N), got shape {mat.shape}.")
+    t_len, n_vars = mat.shape
+    if n_vars < 1:
+        raise InvalidExprError(f"rademacher_complexity requires >= 1 variant, got {n_vars}.")
+    if t_len < 2:
+        raise InvalidExprError(f"rademacher_complexity requires >= 2 observations, got {t_len}.")
+    if t_len // blk < 2:
+        raise InvalidExprError(
+            f"block_len={blk} leaves fewer than 2 blocks on T={t_len} observations."
+        )
+
+    clean = np.ascontiguousarray(
+        np.nan_to_num(mat, nan=0.0, posinf=0.0, neginf=0.0),
+        dtype=np.float64,
+    )
+    if metric == "sharpe":
+        stds = np.std(clean, axis=0, ddof=1)
+        valid = stds > 1e-15
+        score_mat = np.zeros_like(clean)
+        if bool(np.any(valid)):
+            score_mat[:, valid] = clean[:, valid] / stds[valid]
+        scale = math.sqrt(ppy)
+        units: RademacherUnits = "annualized_sharpe"
+    else:
+        score_mat = clean
+        scale = 1.0
+        units = "return_per_bar"
+
+    observed = np.mean(score_mat, axis=0) * scale
+    best_idx = int(np.argmax(observed))
+    best_obs = float(observed[best_idx])
+
+    primary_blk_mat = _block_average_matrix(score_mat, blk)
+    n_blocks = int(primary_blk_mat.shape[0])
+
+    rng = _resolve_rng(seed)
+    r_raw, se_raw = _antithetic_rademacher_max(
+        primary_blk_mat,
+        divisor=float(n_blocks),
+        n_draws=draws,
+        rng=rng,
+    )
+    r_scaled = r_raw * scale
+    se_scaled = se_raw * scale
+    haircut = 2.0 * r_scaled
+
+    col_norms = np.sqrt(np.einsum("ij,ij->j", primary_blk_mat, primary_blk_mat))
+    max_norm = float(np.max(col_norms)) if col_norms.size > 0 else 0.0
+    massart = (
+        scale * (max_norm / float(n_blocks)) * math.sqrt(2.0 * math.log(float(n_vars)))
+        if n_vars > 1
+        else 0.0
+    )
+
+    adjusted = observed - haircut
+    best_adj = float(adjusted[best_idx])
+    cand_blocks = {
+        blk,
+        *(
+            s_val
+            for raw_s in block_lengths
+            if t_len // (s_val := _validate_int(raw_s, "block_lengths entry", minimum=1)) >= 2
+        ),
+    }
+    sens_draws = min(draws, 2_048)
+    sensitivity = tuple(
+        (s_val, r_scaled)
+        if s_val == blk
+        else (
+            s_val,
+            _antithetic_rademacher_max(
+                b_mat := _block_average_matrix(score_mat, s_val),
+                divisor=float(b_mat.shape[0]),
+                n_draws=sens_draws,
+                rng=rng,
+            )[0]
+            * scale,
+        )
+        for s_val in sorted(cand_blocks)
+    )
+
+    kappa_ok: bool | None = None
+    est_haircut: float | None = None
+    if kappa_val is not None:
+        max_abs = float(np.max(np.abs(primary_blk_mat))) if primary_blk_mat.size > 0 else 0.0
+        kappa_ok = max_abs <= kappa_val + 1e-12
+        est_haircut = (
+            scale * 3.0 * kappa_val * math.sqrt(2.0 * math.log(2.0 / d_prob) / float(n_blocks))
+        )
+
+    return RademacherResult(
+        metric=metric,
+        units=units,
+        n_obs=t_len,
+        n_variants=n_vars,
+        periods_per_year=ppy,
+        n_draws=draws,
+        block_len=blk,
+        n_blocks=n_blocks,
+        rademacher=r_scaled,
+        mc_std_error=se_scaled,
+        haircut=haircut,
+        massart_bound=massart,
+        best_index=best_idx,
+        best_observed=best_obs,
+        best_adjusted=best_adj,
+        rademacher_positive=best_adj > 0.0,
+        n_rademacher_positive=int(np.sum(adjusted > 0.0)),
+        block_sensitivity=sensitivity,
+        delta=d_prob,
+        kappa=kappa_val,
+        kappa_satisfied=kappa_ok,
+        estimation_haircut=est_haircut,
+        best_lower_bound=(best_adj - est_haircut) if est_haircut is not None else None,
+        observed_scores=observed,
+        adjusted_scores=adjusted,
+    )
+
+
 __all__ = [
     "BootstrapMethod",
     "BootstrapResult",
@@ -1339,6 +1773,9 @@ __all__ = [
     "PBOResult",
     "PSRResult",
     "PlateauResult",
+    "RademacherMetric",
+    "RademacherResult",
+    "RademacherUnits",
     "SeedInput",
     "StabilityResult",
     "TradeMonteCarloResult",
@@ -1349,6 +1786,7 @@ __all__ = [
     "estimate_effective_trials",
     "parameter_plateau",
     "probabilistic_sharpe_ratio",
+    "rademacher_complexity",
     "stability_report",
     "trade_monte_carlo",
 ]
