@@ -312,6 +312,21 @@ class TradeGwSignalFeed:
         with self._lock:
             return {sym: dict(msg) for sym, (msg, _) in self._latest.items()}
 
+    def _import_mapping(self) -> dict[str, Any]:
+        return {
+            "intent_type": "desired_position",
+            "symbol_pointer": "/symbol",
+            "strategy_pointer": "/strategy",
+            "target_mode": self._target_mode,
+            "target_value_pointer": "/target_value",
+            "account_pointer": "/account",
+            "reference_price_pointer": "/reference_price",
+            "source_epoch_pointer": "/source_epoch",
+            "source_seq_pointer": "/source_seq",
+            "max_notional_usd_pointer": "/max_notional_usd",
+            "policy": {"exec_style": self._exec_style},
+        }
+
     def import_token(self) -> str:
         """Return a pasteable trade-gw import token (never carries the bearer secret)."""
         slug = re.sub(r"[^a-z0-9]+", "-", self._strategy.lower()).strip("-") or "strategy"
@@ -325,19 +340,7 @@ class TradeGwSignalFeed:
                 "auth_mode": "bearer" if self._auth_token is not None else "none",
                 "disconnect_flatten_after_ms": self._disconnect_flatten_after_ms,
             },
-            "mapping": {
-                "intent_type": "desired_position",
-                "symbol_pointer": "/symbol",
-                "strategy_pointer": "/strategy",
-                "target_mode": self._target_mode,
-                "target_value_pointer": "/target_value",
-                "account_pointer": "/account",
-                "reference_price_pointer": "/reference_price",
-                "source_epoch_pointer": "/source_epoch",
-                "source_seq_pointer": "/source_seq",
-                "max_notional_usd_pointer": "/max_notional_usd",
-                "policy": {"exec_style": self._exec_style},
-            },
+            "mapping": self._import_mapping(),
         }
         encoded = base64.urlsafe_b64encode(_dumps(bundle).encode()).decode("ascii")
         return f"naughty-import:v1:{encoded.rstrip('=')}"
@@ -429,6 +432,12 @@ class TradeGwSignalFeed:
                 if not server.sockets:
                     raise RuntimeError("trade-gw signal feed bound no sockets.")
                 self._bound_port = int(server.sockets[0].getsockname()[1])
+                logger.info(
+                    "trade-gw signal feed listening on %s (strategy=%s, account=%s)",
+                    self.url,
+                    self._strategy,
+                    self._account or "routed by trade-gw",
+                )
                 if not started.set_running_or_notify_cancel():
                     return
                 started.set_result(None)
@@ -517,6 +526,13 @@ class TradeGwSignalFeed:
         self._on_client_connected()
         with self._lock:
             self._client_count += 1
+            client_count = self._client_count
+        logger.info(
+            "trade-gw connected to the signal feed (strategy=%s, account=%s, clients=%d)",
+            self._strategy,
+            self._account or "routed by trade-gw",
+            client_count,
+        )
         try:
             async with asyncio.TaskGroup() as tg:
 
@@ -539,6 +555,7 @@ class TradeGwSignalFeed:
                 self._client_count = max(0, self._client_count - 1)
                 remaining = self._client_count
             self._on_client_disconnected(remaining)
+            logger.info("trade-gw disconnected from the signal feed (clients=%d)", remaining)
 
     async def _send_loop(
         self,
@@ -584,15 +601,11 @@ class TradeGwSignalFeed:
         ts_utc = _iso_utc_ns(ts)
         wire_symbol = self._symbol_map.get(cleaned_symbol, cleaned_symbol)
 
-        with self._lock:
-            self._seq += 1
-            seq = self._seq
-            message: dict[str, Any] = {
+        return self._publish_frame(
+            wire_symbol,
+            {
                 "type": "target",
                 "intent_type": "desired_position",
-                "seq": seq,
-                "source_epoch": self._source_epoch,
-                "source_seq": seq,
                 "ts_ns": ts,
                 "ts_utc": ts_utc,
                 "strategy": self._strategy,
@@ -602,7 +615,14 @@ class TradeGwSignalFeed:
                 "target_value": value,
                 "reference_price": ref,
                 "max_notional_usd": max_notional,
-            }
+            },
+        )
+
+    def _publish_frame(self, wire_symbol: str, message: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            self._seq += 1
+            seq = self._seq
+            message.update(seq=seq, source_epoch=self._source_epoch, source_seq=seq)
             payload = _dumps(message)
             self._latest.pop(wire_symbol, None)
             self._latest[wire_symbol] = (message, payload)
