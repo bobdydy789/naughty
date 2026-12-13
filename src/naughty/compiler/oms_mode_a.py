@@ -51,7 +51,7 @@ from naughty.compiler.lifecycle import (
     LifecycleStepDecision,
     UnfilledTerminationOutcome,
 )
-from naughty.compiler.oms_ladder import _LadderMixin
+from naughty.compiler.oms_ladder import _LongLimitLadder
 lazy from naughty.compiler.invariants import (
     check_mode_a_entry_notional,
     check_mode_a_lifecycle_invariant,
@@ -226,7 +226,7 @@ def _build_side_risk(spec: Strategy, plan: StrategyPlan, *, is_long: bool) -> _S
     )
 
 
-class _ModeAExecutor(_LadderMixin):
+class _ModeAExecutor:
     """Executes Mode A entries, exits, dynamic targets, scale-out, and fill protection."""
 
     __slots__ = (
@@ -237,9 +237,7 @@ class _ModeAExecutor(_LadderMixin):
         "_has_dynamic_risk",
         "_host",
         "_inst_id_to_tradable_idx",
-        "_ladder_entries",
-        "_ladder_exit",
-        "_ladder_target",
+        "_ladder",
         "_lifecycles",
         "_long_risk",
         "_order_to_tradable_idx",
@@ -280,9 +278,9 @@ class _ModeAExecutor(_LadderMixin):
         self._tape = tape
         self._valuation = valuation
         self._lifecycles = lifecycles
-        self._ladder_entries: list[ClientOrderId | None] = [None] * len(plan.long_limit_slots)
-        self._ladder_exit: ClientOrderId | None = None
-        self._ladder_target = _NAN
+        self._ladder: _LongLimitLadder | None = (
+            _LongLimitLadder(self, len(plan.long_limit_slots)) if plan.long_limit_slots else None
+        )
         self._tradable_symbols = tradable_symbols
         self._tradable_inst_ids = tradable_inst_ids
         self._tradable_inst_id_strs = tradable_inst_id_strs
@@ -319,9 +317,8 @@ class _ModeAExecutor(_LadderMixin):
         self._stray_flatten_cids.clear()
         self._stray_flatten_retry_idxs.clear()
         self._pending_modify_req.clear()
-        self._ladder_entries[:] = [None] * len(self._ladder_entries)
-        self._ladder_exit = None
-        self._ladder_target = _NAN
+        if self._ladder is not None:
+            self._ladder.reset()
 
     def track_canceling_oco_sibling(self, cid: ClientOrderId, idx: int) -> None:
         """Register an in-flight OCO sibling cancel (e.g. during post-restart reconciliation)."""
@@ -743,14 +740,20 @@ class _ModeAExecutor(_LadderMixin):
         if meta is None:
             return
         risk = self._long_risk if is_long else self._short_risk
+        next_sl_val = frozen.sl_val
+        if risk.sl_dynamic and risk.sl_spec is not None:
+            cand_sl = self._read_float(precomp, risk.sl_slot, idx)
+            if _isfinite(cand_sl):
+                next_sl_val = cand_sl
+        next_tp_val = frozen.tp_val
         if self._tp_dynamic and risk.tp_rule is not None:
-            target = self._read_float(precomp, risk.tp_slot, idx)
-            if _isfinite(target):
-                frozen.tp_val = target
+            cand_tp = self._read_float(precomp, risk.tp_slot, idx)
+            if _isfinite(cand_tp):
+                next_tp_val = cand_tp
         price_obj = meta.inst.make_price(price)
         reference = float(price_obj.as_double())
         stop = (
-            _compute_sl_price(frozen.sl_kind, frozen.sl_val, side, reference)
+            _compute_sl_price(frozen.sl_kind, next_sl_val, side, reference)
             if frozen.sl_kind is not None
             else _NAN
         )
@@ -762,9 +765,13 @@ class _ModeAExecutor(_LadderMixin):
             precomp=precomp,
             is_live=is_live,
             record_dust_skip=False,
+            skip_resting_idxs={idx},
         )
-        if qty is not None:
-            self.safe_modify_order(cid, quantity=qty, price=price_obj)
+        if qty is None:
+            return
+        frozen.sl_val = next_sl_val
+        frozen.tp_val = next_tp_val
+        self.safe_modify_order(cid, quantity=qty, price=price_obj)
 
     def _handle_universe_drop(
         self,
@@ -819,7 +826,7 @@ class _ModeAExecutor(_LadderMixin):
 
     def is_all_flat_ready(self) -> bool:
         """True when every tradable symbol is ``FLAT_READY`` with no pending stray retries."""
-        if self._stray_flatten_retry_idxs:
+        if self._ladder is not None or self._stray_flatten_retry_idxs:
             return False
         lfs = self._lifecycles
         if len(lfs) == 1:
@@ -827,8 +834,8 @@ class _ModeAExecutor(_LadderMixin):
         return all(lf.ctx.state is LifecycleState.FLAT_READY for lf in lfs)
 
     def evaluate(self, ts_event: int, *, precomp: PrecomputedTapeState, is_live: bool) -> None:
-        if self._plan.long_limit_slots:
-            self._evaluate_long_limit_ladder(precomp)
+        if self._ladder is not None:
+            self._ladder.evaluate(precomp)
             return
         plan = self._plan
         uni_slot = plan.universe_where_slot
@@ -2283,11 +2290,8 @@ class _ModeAExecutor(_LadderMixin):
         is_live: bool = False,
     ) -> None:
         cid = event.client_order_id
-        if self._plan.long_limit_slots:
-            if self.is_order_fully_filled(cid):
-                self._forget_ladder_order(cid)
-            if event.order_side is OrderSide.BUY:
-                self._sync_ladder_exit()
+        if self._ladder is not None:
+            self._ladder.on_order_filled(cid)
             return
         idx = self.resolve_tradable_idx(cid, event.instrument_id)
         if idx is None:
@@ -2366,6 +2370,9 @@ class _ModeAExecutor(_LadderMixin):
 
     def on_order_accepted(self, event: OrderAccepted, *, precomp: PrecomputedTapeState) -> None:
         cid = event.client_order_id
+        if self._ladder is not None:
+            self._ladder.on_order_accepted(cid)
+            return
         idx = self._order_to_tradable_idx.get(cid)
         if idx is None:
             return
@@ -2398,8 +2405,8 @@ class _ModeAExecutor(_LadderMixin):
         precomp: PrecomputedTapeState,
         is_live: bool,
     ) -> None:
-        if self._plan.long_limit_slots:
-            self._forget_ladder_order(cid)
+        if self._ladder is not None:
+            self._ladder.forget(cid)
             return
         idx = self.resolve_tradable_idx(cid, inst_id)
         self._canceling_oco_siblings.pop(cid, None)

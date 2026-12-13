@@ -791,9 +791,12 @@ def test_long_limit_ladder_fills_three_levels_on_one_wick() -> None:
     )
     run = run_engine(strategy, instruments=[btc], bars=bars, capital=10_000.0)
     buys = [order for order in run["orders"] if order.side is OrderSide.BUY]
+    sells = [order for order in run["orders"] if order.side is OrderSide.SELL]
     assert [float(order.price) for order in buys[:3]] == [102.0, 96.0, 95.0]
     assert all(order.status is OrderStatus.FILLED for order in buys[:3])
     assert {order.ts_last for order in buys[:3]} == {bars[1].ts_event}
+    assert len(sells) == 1
+    assert sells[0].status is OrderStatus.FILLED
     assert run["net_positions"][str(btc.id)] == 0.0
 
 
@@ -823,8 +826,6 @@ def test_long_limit_ladder_respects_default_venue_bar_path() -> None:
         venue=resolve_venue_spec("BINANCE_PERP"),
     )
     assert result.trades()["is_closed"].to_list() == [True, False]
-
-
 
 
 def test_tick_path_can_open_and_exit_ladder_inside_one_bar() -> None:
@@ -863,6 +864,111 @@ def test_tick_path_can_open_and_exit_ladder_inside_one_bar() -> None:
     assert trades.select("ts_opened", "ts_closed", "avg_px_close").rows() == [
         (T0_NS + 2, T0_NS + 3, 110.0)
     ]
+
+
+def test_working_limit_reprices_at_full_max_gross_and_refreshes_dynamic_sl() -> None:
+    """Dynamic limit orders exclude their own resting notional from max_gross and refresh dyn SL."""
+    btc = make_linear_perp("BTCUSDT")
+    spec = (
+        Strategy("dyn_limit_full_gross")
+        .long(enter=close > 100.0, order=Order.limit(at=close - 10.0, dynamic=True))
+        .size(pct_equity=1.0)
+        .stop_loss(at=close - 20.0, dynamic=True)
+    )
+    exchange, strategy = _build_sim_strategy(spec, {"BTCUSDT": btc})
+    exchange.push_bar(strategy, 1, [(btc, 105.0)])
+    (cid,) = exchange.open_cids()
+    exchange.deliver_accept(strategy, cid)
+    assert exchange.orders[cid].price == 95.0
+    assert strategy.lifecycle_fsms[0].ctx.frozen_risk.sl_val == 85.0
+
+    exchange.push_bar(strategy, 2, [(btc, 110.0)])
+    assert exchange.open_cids() == [cid]
+    assert exchange.orders[cid].price == 100.0
+    assert strategy.lifecycle_fsms[0].ctx.frozen_risk.sl_val == 90.0
+
+
+def test_long_limit_ladder_updates_target_across_unarmed_bars() -> None:
+    """Unarmed flat bars still refresh ladder TP so later fills do not exit at a stale target."""
+    spec = (
+        Strategy("ladder_unarmed_tp")
+        .long(enter=close == 105.0)
+        .long_limit_ladder(99.0, 98.0)
+        .size(pct_equity=0.4)
+        .take_profit(at=when(close == 105.0, 105.0).otherwise(120.0), dynamic=True)
+    )
+    data = pl.DataFrame(
+        {
+            "ts_event": [T0_NS, T0_NS + HOUR_NS, T0_NS + 2 * HOUR_NS],
+            "open": [105.0, 120.0, 110.0],
+            "high": [105.0, 120.0, 110.0],
+            "low": [105.0, 120.0, 95.0],
+            "close": [105.0, 120.0, 110.0],
+            "volume": [200_000.0] * 3,
+        }
+    )
+    trades = nt.run(spec, data=data, timeframe="1h", symbol="BTCUSDT").trades()
+    assert trades["is_closed"].to_list() == [False]
+
+
+def test_dynamic_limit_and_ladder_validation_guards() -> None:
+    """Validate DSL, compile-time, and runtime gross-exposure guards for dynamic limits/ladders."""
+    with pytest.raises(nt.InvalidExprError, match=r"Order\.limit"):
+        Order.limit(pct=0.01, dynamic=True)
+
+    with pytest.raises(nt.InvalidExprError, match="fill-price stop anchor"):
+        (
+            Strategy("bad_anchor")
+            .long(enter=close > 0.0, order=Order.limit(at=close - 1.0, dynamic=True))
+            .size(pct_equity=0.5)
+            .stop_loss(pct=0.02, sl_anchor="limit_price")
+            .inspect(timeframe="1h")
+        )
+
+    for bad_levels in ((99.0,), (99.0, 98.0, 97.0, 96.0, 95.0, 94.0)):
+        with pytest.raises(nt.InvalidExprError, match="two to five"):
+            Strategy("bad_count").long_limit_ladder(*bad_levels)
+
+    with pytest.raises(nt.InvalidExprError, match=r"\.long"):
+        Strategy("no_long").long_limit_ladder(99.0, 98.0).inspect(timeframe="1h")
+
+    with pytest.raises(nt.InvalidExprError, match="shared dynamic absolute take-profit"):
+        (
+            Strategy("bad_combo")
+            .long(enter=close > 0.0)
+            .long_limit_ladder(99.0, 98.0)
+            .size(pct_equity=0.4)
+            .take_profit(at=110.0, dynamic=False)
+            .inspect(timeframe="1h")
+        )
+
+    valid_ladder = (
+        Strategy("valid_ladder")
+        .long(enter=close > 0.0)
+        .long_limit_ladder(99.0, 98.0)
+        .size(pct_equity=0.4)
+        .take_profit(at=110.0, dynamic=True)
+    )
+    btc = make_linear_perp("BTCUSDT")
+    eth = make_linear_perp("ETHUSDT")
+    with pytest.raises(nt.CompilationError, match="single-symbol backtest"):
+        valid_ladder.compile(timeframe="1h", instruments={"BTCUSDT": btc.id, "ETHUSDT": eth.id})
+    with pytest.raises(nt.CompilationError, match="single-symbol backtest"):
+        compile_strategy(
+            valid_ladder, timeframe="1h", instruments={"BTCUSDT": btc.id}, is_live=True
+        )
+
+    over_gross = (
+        Strategy("over_gross_ladder")
+        .long(enter=close > 0.0)
+        .long_limit_ladder(99.0, 98.0, 97.0)
+        .size(pct_equity=0.4, max_gross=1.0)
+        .take_profit(at=110.0, dynamic=True)
+    )
+    exchange, strategy = _build_sim_strategy(over_gross, {"BTCUSDT": btc})
+    with pytest.raises(ValueError, match="gross exposure limit"):
+        exchange.push_bar(strategy, 1, [(btc, 105.0)])
+
 
 class _BaseOmsStateMachine(RuleBasedStateMachine):
     """Shared async-exchange state & rules for Mode A and Mode B stateful OMS machines."""
