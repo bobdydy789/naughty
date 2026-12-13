@@ -632,6 +632,18 @@ def _wire_signal_feed(
     return _step
 
 
+def _resolve_log_level(log_level: str | None) -> LogLevel | None:
+    if log_level is None:
+        return None
+    if not isinstance(log_level, str) or not log_level.strip():
+        raise ValueError(f"log_level must be a non-empty level string or None, got {log_level!r}")
+    try:
+        return LogLevel(log_level.strip().upper())
+    except ValueError as exc:
+        valid = ", ".join(str(v) for v in LogLevel.variants())
+        raise ValueError(f"Invalid log_level {log_level!r}; expected one of: {valid}") from exc
+
+
 def _run_node(
     strategy: Strategy,
     *,
@@ -747,6 +759,7 @@ def _run_node(
         raise ValueError(
             f"events_backup_count must be a non-negative integer, got {events_backup_count!r}"
         )
+    eff_log_level = _resolve_log_level(log_level)
     # Eagerly validate non-'auto' stale_feed_timeout syntax before acquiring locks or adapters.
     if not (isinstance(stale_feed_timeout, str) and stale_feed_timeout.strip().lower() == "auto"):
         resolve_stale_feed_timeout_secs(
@@ -1092,10 +1105,8 @@ def _run_node(
         builder.with_delay_post_stop_secs(
             2 if (mode == "live" or flatten_on_stop or on_disconnect == "flatten_and_halt") else 1
         )
-        if log_level is not None:
-            builder.with_logging(
-                LoggerConfig(stdout_level=LogLevel(log_level.upper()), print_config=False)
-            )
+        if eff_log_level is not None:
+            builder.with_logging(LoggerConfig(stdout_level=eff_log_level, print_config=False))
         node = builder.build()
 
         handle = node.handle()
