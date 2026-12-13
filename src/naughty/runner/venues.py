@@ -208,9 +208,10 @@ class VenueSpec:
             )
         if not (0.0 < self.margin_init <= 1.0) or not (0.0 < self.margin_maint <= 1.0):
             raise InvalidExprError("VenueSpec margin_init and margin_maint must be in (0.0, 1.0].")
-        for name in ("bar_adaptive_high_low_ordering", "bar_execution"):
-            if not isinstance(getattr(self, name), bool):
-                raise InvalidExprError(f"VenueSpec.{name} must be a bool.")
+        for name in ("allow_cash_borrowing", "bar_adaptive_high_low_ordering", "bar_execution"):
+            val = getattr(self, name)
+            if not isinstance(val, bool):
+                raise InvalidExprError(f"VenueSpec.{name} must be a bool, got {val!r}.")
 
     def __reduce__(self) -> tuple[Any, ...]:
         kw = {
