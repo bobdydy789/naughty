@@ -432,15 +432,15 @@ class TradeGwSignalFeed:
                 if not server.sockets:
                     raise RuntimeError("trade-gw signal feed bound no sockets.")
                 self._bound_port = int(server.sockets[0].getsockname()[1])
+                if not started.set_running_or_notify_cancel():
+                    return
+                started.set_result(None)
                 logger.info(
                     "trade-gw signal feed listening on %s (strategy=%s, account=%s)",
                     self.url,
                     self._strategy,
                     self._account or "routed by trade-gw",
                 )
-                if not started.set_running_or_notify_cancel():
-                    return
-                started.set_result(None)
                 await stop_async.wait()
         finally:
             self._reset_disconnect_guard()
@@ -618,19 +618,24 @@ class TradeGwSignalFeed:
             },
         )
 
-    def _publish_frame(self, wire_symbol: str, message: dict[str, Any]) -> dict[str, Any]:
+    def _publish_frame(self, wire_symbol: str, message: Mapping[str, Any]) -> dict[str, Any]:
         with self._lock:
             self._seq += 1
             seq = self._seq
-            message.update(seq=seq, source_epoch=self._source_epoch, source_seq=seq)
-            payload = _dumps(message)
+            frame: dict[str, Any] = {
+                **message,
+                "seq": seq,
+                "source_epoch": self._source_epoch,
+                "source_seq": seq,
+            }
+            payload = _dumps(frame)
             self._latest.pop(wire_symbol, None)
-            self._latest[wire_symbol] = (message, payload)
+            self._latest[wire_symbol] = (frame, payload)
             if self._client_count and (loop := self._loop) is not None:
                 with contextlib.suppress(RuntimeError):
                     loop.call_soon_threadsafe(self._broadcast_nowait, seq, payload)
 
-        return dict(message)
+        return dict(frame)
 
     def publish_many(
         self,
